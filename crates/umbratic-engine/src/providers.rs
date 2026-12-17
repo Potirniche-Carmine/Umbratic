@@ -2073,7 +2073,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             args.push("acp".into());
             mode_candidates = match turn.access {
                 Access::Read => vec!["plan"],
-                Access::Auto | Access::Full => Vec::new(),
+                Access::Auto | Access::Full => vec!["build", "default"],
             };
         }
         _ => unreachable!("non-ACP provider passed to acp_launch"),
@@ -2539,7 +2539,7 @@ fn given(input: &Value) -> Option<String> {
     }
 }
 
-fn clip(text: &str, length: usize) -> String {
+pub(crate) fn clip(text: &str, length: usize) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     if line.chars().count() <= length {
         line.to_owned()
@@ -6085,7 +6085,7 @@ cat > /dev/null
         let (args, launch) = acp_launch(&turn(Access::Auto, Some("ses_4f2a1c")), false);
         assert_eq!(args, ["acp"]);
         assert_eq!(launch.session, Some("ses_4f2a1c"));
-        assert!(launch.mode_candidates.is_empty());
+        assert_eq!(launch.mode_candidates, ["build", "default"]);
         let effort = Turn { effort: "high", ..turn(Access::Auto, None) };
         assert_eq!(acp_launch(&effort, false).1.effort.as_deref(), Some("high"));
         assert_eq!(acp_launch(&Turn { effort: "high; rm -rf /", ..effort }, false).1.effort, None);

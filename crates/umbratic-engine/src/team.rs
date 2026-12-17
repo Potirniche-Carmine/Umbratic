@@ -145,6 +145,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
+         {PEER_COMMS}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team, offline),
         also = also_folders(extra_folders),
@@ -278,6 +279,11 @@ pub fn reviewer_brief(folder: &str, extra_folders: &[String]) -> String {
     )
 }
 
+/// How a channel's lead or a DM's agent is told about peer chats working in the same project.
+pub const PEER_COMMS: &str = "Other channels and direct messages may be working in this same project on other CLIs or models. \
+     Use `umbratic_list_peers` to see them, `umbratic_read_peer` to read their notes or recent messages, and \
+     `umbratic_message_peer` to ask or update one of them directly (it wakes that chat and returns its reply, or delivers without waiting when `wait` is false).";
+
 /// How a DM's agent is told to name its chat.
 pub const NAME_CHAT: &str = "As soon as you have understood the first request, call `umbratic_name_chat` once with a title for this chat: \
      two to six words saying what it is about, as a person would label it, in the language of the request, \
@@ -301,6 +307,7 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str]) ->
          When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
          `umbratic_spawn_agents` (`provider`, optional `model`, `prompt`, optional `read_only`, optional `label`). \
          {providers_note} Spawned subagents work at the same time in this same folder, so give them parts that do not touch the same files.\n\n\
+         {PEER_COMMS}\n\n\
          {NAME_CHAT}"
     )
 }

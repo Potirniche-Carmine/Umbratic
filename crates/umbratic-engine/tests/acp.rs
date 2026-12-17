@@ -948,7 +948,10 @@ async fn opencode_acp_scenarios(engine: Arc<Engine>, repo: std::path::PathBuf, s
 async fn acp_end_to_end() {
     let scratch = tempfile::tempdir().unwrap();
     let bin = scratch.path().join("bin");
-    let state = scratch.path().join("state");
+    // Keep stand-in state where OpenCode keeps its state: on macOS, OpenCode runs inside `sandbox-exec`,
+    // which permits writes there, in the workspace folder, and in `$TMPDIR` (`sandbox.rs`).
+    let xdg_state = scratch.path().join("xdg-state");
+    let state = xdg_state.join("opencode");
     let home = scratch.path().join("home");
     let data = scratch.path().join("data");
     let repo = scratch.path().join("repo");
@@ -964,6 +967,8 @@ async fn acp_end_to_end() {
     let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
     std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
     std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_STATE_HOME", &xdg_state);
+    std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
     std::env::set_var("UMBRATIC_ACP_STATE", &state);
     std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 

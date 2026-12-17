@@ -332,7 +332,17 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert_eq!(mcp_replies.len(), 6);
     let listed_tools = mcp_replies[1]["result"]["tools"].as_array().unwrap();
     let tool_names: Vec<_> = listed_tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(tool_names, vec!["umbratic_list_providers", "umbratic_spawn_agents", "umbratic_name_chat"]);
+    assert_eq!(
+        tool_names,
+        vec![
+            "umbratic_list_providers",
+            "umbratic_spawn_agents",
+            "umbratic_name_chat",
+            "umbratic_list_peers",
+            "umbratic_read_peer",
+            "umbratic_message_peer",
+        ]
+    );
     // It named its chat, as it was told in its brief, once: the second title changed nothing.
     assert_eq!(mcp_replies[4]["result"]["isError"], false, "{}", mcp_replies[4]);
     assert_eq!(finished["name"], "Cross-CLI subagents");

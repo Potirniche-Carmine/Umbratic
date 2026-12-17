@@ -118,12 +118,28 @@ pub enum BridgeRequest {
     ListSchedules {
         token: String,
     },
+    ListPeers {
+        token: String,
+    },
+    ReadPeer {
+        token: String,
+        peer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    MessagePeer {
+        token: String,
+        peer: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<bool>,
+    },
 }
 
 impl BridgeRequest {
     pub fn token(&self) -> &str {
         match self {
-            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } => token,
+            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } | BridgeRequest::ListPeers { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::NameChat { token, .. }
             | BridgeRequest::StartTask { token, .. }
@@ -134,7 +150,9 @@ impl BridgeRequest {
             | BridgeRequest::ReadSkill { token, .. }
             | BridgeRequest::SaveSkill { token, .. }
             | BridgeRequest::Schedule { token, .. }
-            | BridgeRequest::Unschedule { token, .. } => token,
+            | BridgeRequest::Unschedule { token, .. }
+            | BridgeRequest::ReadPeer { token, .. }
+            | BridgeRequest::MessagePeer { token, .. } => token,
         }
     }
 }
@@ -432,9 +450,50 @@ fn tool_result(text: String, is_error: bool) -> Value {
     })
 }
 
+fn peer_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "umbratic_list_peers",
+            "description": "List other channels and direct messages currently working in this same project (any CLI or model), with their id, name, kind, CLI/model, working status, and recent context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "umbratic_read_peer",
+            "description": "Read the Notes and recent messages of another channel or direct message working in this same project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": { "type": "string", "description": "The peer chat's id or name (from `umbratic_list_peers`)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "How many recent messages to return (default 10, max 30)." }
+                },
+                "required": ["peer"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "umbratic_message_peer",
+            "description": "Send a message to another channel or direct message working in this same project (any CLI or model). Posts visibly in the target chat, wakes its agent (or queues if busy), and returns its reply when `wait` is true (default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": { "type": "string", "description": "The peer chat's id or name (from `umbratic_list_peers`)." },
+                    "message": { "type": "string", "description": "The question, handoff, or update for the peer agent." },
+                    "wait": { "type": "boolean", "description": "Wait for and return the peer's reply (default true). Set false to deliver asynchronously without waiting." }
+                },
+                "required": ["peer", "message"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
 fn dm_tools() -> Value {
-    json!([
-        {
+    let mut tools = vec![
+        json!({
             "name": "umbratic_list_providers",
             "description": "List all coding agent CLIs known to Umbratic, their connection status, available models, and default model.",
             "inputSchema": {
@@ -442,8 +501,8 @@ fn dm_tools() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "umbratic_spawn_agents",
             "description": "Spawn one or more subagents in parallel across any connected Umbratic CLI (claude, codex, antigravity, grok, opencode). The subagents (subagent-1..N) work at the same time in the folder you work in, so give them parts that do not touch the same files.",
             "inputSchema": {
@@ -486,8 +545,8 @@ fn dm_tools() -> Value {
                 "required": ["agents"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "umbratic_name_chat",
             "description": "Give this chat its title, as it is listed in Umbratic: a few words saying what the chat is about. A chat is named once.",
             "inputSchema": {
@@ -498,13 +557,15 @@ fn dm_tools() -> Value {
                 "required": ["title"],
                 "additionalProperties": false
             }
-        }
-    ])
+        }),
+    ];
+    tools.extend(peer_tools());
+    Value::Array(tools)
 }
 
 fn lead_tools() -> Value {
     let task = json!({ "type": "string", "description": "The task's number." });
-    json!([
+    let mut tools = json!([
         {
             "name": "start_task",
             "description": "Start a task: a worker does it in the background and its report comes back to you. Returns at once with the task's number and worker.",
@@ -618,7 +679,11 @@ fn lead_tools() -> Value {
             "description": "List this channel's automations: each one's id, title, schedule and next run.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         }
-    ])
+    ]);
+    if let Value::Array(ref mut list) = tools {
+        list.extend(peer_tools());
+    }
+    tools
 }
 
 /// A string argument of a tool call; a task's number may come as a number.
@@ -674,6 +739,35 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
     })
 }
 
+fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<BridgeRequest, String>> {
+    let token = token.to_owned();
+    let needs = |key: &str| text_arg(arguments, key).filter(|v| !v.is_empty()).ok_or_else(|| format!("`{name}` needs `{key}`."));
+    Some(match name {
+        "umbratic_list_peers" => Ok(BridgeRequest::ListPeers { token }),
+        "umbratic_read_peer" => Ok(BridgeRequest::ReadPeer {
+            token,
+            peer: match needs("peer") {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            },
+            limit: arguments["limit"].as_u64().map(|n| n as usize),
+        }),
+        "umbratic_message_peer" => Ok(BridgeRequest::MessagePeer {
+            token,
+            peer: match needs("peer") {
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            },
+            message: match needs("message") {
+                Ok(m) => m,
+                Err(e) => return Some(Err(e)),
+            },
+            wait: arguments["wait"].as_bool(),
+        }),
+        _ => return None,
+    })
+}
+
 async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Value {
     let BridgeConfig::Ready { port, token, tools } = config else {
         let BridgeConfig::Unavailable(message) = config else {
@@ -681,6 +775,16 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
         };
         return tool_result(message.clone(), true);
     };
+
+    if let Some(peer_req) = peer_request(&params.name, &params.arguments, token) {
+        return match peer_req {
+            Ok(request) => match forward_to_engine(*port, &request, conn).await {
+                Ok(response) => tool_result(response.text, !response.ok),
+                Err(error) => tool_result(error, true),
+            },
+            Err(error) => tool_result(error, true),
+        };
+    }
 
     if *tools == Tools::Lead {
         return match lead_request(&params.name, &params.arguments, token) {
@@ -1079,7 +1183,21 @@ mod tests {
         let names: Vec<_> = replies[0]["result"]["tools"].as_array().expect("tools").iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert_eq!(
             names,
-            ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill", "schedule", "unschedule", "list_schedules"]
+            [
+                "start_task",
+                "message_task",
+                "finish_task",
+                "stop_task",
+                "update_notes",
+                "read_skill",
+                "save_skill",
+                "schedule",
+                "unschedule",
+                "list_schedules",
+                "umbratic_list_peers",
+                "umbratic_read_peer",
+                "umbratic_message_peer",
+            ]
         );
         assert_eq!(replies[1]["result"]["isError"], false);
         assert_eq!(replies[2]["result"]["isError"], false);

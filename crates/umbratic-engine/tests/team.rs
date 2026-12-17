@@ -576,6 +576,7 @@ async fn whole_run() {
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     std::env::set_var("HOME", &home);
     std::env::set_var("XDG_STATE_HOME", scratch.path().join("xdg-state"));
+    std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
     std::env::set_var("UMBRATIC_STAND_IN", &state);
     std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
 
@@ -1284,7 +1285,18 @@ async fn whole_run() {
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp"), "{kept:?}");
     assert!(!data.join("tmp").exists() || std::fs::read_dir(data.join("tmp")).unwrap().next().is_none());
-    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "something was written to the home folder");
+    let mut leftover = Vec::new();
+    let mut stack = vec![home.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let p = entry.unwrap().path();
+            leftover.push(p.strip_prefix(&home).unwrap().display().to_string());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    assert!(leftover.is_empty(), "something was written to the home folder: {leftover:?}");
     assert!(only_holds(&project, &["part_one.txt"]), "the project holds only what the team wrote");
 }
 

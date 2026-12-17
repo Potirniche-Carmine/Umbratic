@@ -447,6 +447,9 @@ where
         tasks: remembered_tasks(launch.session),
         ..Progress::default()
     };
+    if let Some(window) = session_model_window(&session_res, launch.model.as_deref()) {
+        progress.record_window(window);
+    }
     let mut tool_calls: HashMap<String, ToolState> = HashMap::new();
     let mut pending_perms: Vec<PendingPermission> = Vec::new();
     let mut pending_did: Vec<Did> = Vec::new();
@@ -540,8 +543,9 @@ where
             continue;
         }
 
-        // Agent -> Client notification (`session/update`).
-        if msg["method"].as_str() == Some("session/update") {
+        // Agent -> Client notification (`session/update` or Grok's `_x.ai/session_notification`).
+        let method = msg["method"].as_str();
+        if method == Some("session/update") {
             let update = &msg["params"]["update"];
             if let Some(doing) = apply_session_update(update, &mut tool_calls, &mut progress).map(gist) {
                 if last_doing.as_deref() != Some(doing.as_str()) {
@@ -559,12 +563,26 @@ where
             if let Some(usage) = progress.usage.take() {
                 heard(Heard::Usage(usage));
             }
+        } else if method == Some("_x.ai/session_notification") {
+            let update = &msg["params"]["update"];
+            if update["sessionUpdate"].as_str() == Some("response_completed") {
+                if let Some((total, cached)) = additive_usage(&update["usage"]) {
+                    progress.record_usage(total, cached, None);
+                    if let Some(usage) = progress.usage.take() {
+                        heard(Heard::Usage(usage));
+                    }
+                }
+            }
         }
     }
 
     // Cancel any leftover permission requests if the stream closed unexpectedly.
     for perm in pending_perms.drain(..) {
         remove_pending_cancel(&cancel_state, &perm.rpc_id);
+    }
+
+    if let Some(usage) = progress.usage.take() {
+        heard(Heard::Usage(usage));
     }
 
     let rest = progress.rest();
@@ -900,7 +918,7 @@ fn handle_permission_request(
     };
 
     let lead = launch.bridge.is_some_and(|b| b.lead);
-    let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title);
+    let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title, raw_input);
     let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
         || (lead && kind == "fetch");
 
@@ -936,11 +954,14 @@ fn handle_permission_request(
     Ok(())
 }
 
-fn is_umbratic_tool(name: &str, title: &str) -> bool {
+fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     const BRIDGE_TOOLS: &[&str] = &[
         "umbratic_list_providers",
         "umbratic_spawn_agents",
         "umbratic_name_chat",
+        "umbratic_list_peers",
+        "umbratic_read_peer",
+        "umbratic_message_peer",
         "start_task",
         "message_task",
         "finish_task",
@@ -952,15 +973,48 @@ fn is_umbratic_tool(name: &str, title: &str) -> bool {
         "unschedule",
         "list_schedules",
     ];
-    let check = |s: &str| {
+    let is_bridge_server = |s: &str| {
         let lower = s.to_ascii_lowercase();
+        lower == UMBRATIC_MCP_NAME
+            || (lower.starts_with("umbratic_") && lower != BROWSER_MCP_NAME && !lower.starts_with("umbratic_browser_"))
+    };
+    let matches_tool_name = |lower: &str| {
+        BRIDGE_TOOLS.iter().any(|t| {
+            lower == *t
+                || lower.ends_with(&format!("__{t}"))
+                || lower.ends_with(&format!("_{t}"))
+                || lower.ends_with(&format!("/{t}"))
+                || lower.ends_with(&format!(":{t}"))
+                || lower.ends_with(&format!(" {t}"))
+        })
+    };
+    let check = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.starts_with(BROWSER_MCP_NAME) {
+            return false;
+        }
         lower.starts_with("umbratic_")
             || lower.starts_with("mcp__umbratic__")
             || lower.starts_with("mcp_umbratic_")
             || lower.starts_with("umbratic/")
-            || BRIDGE_TOOLS.iter().any(|t| lower == *t || lower.ends_with(&format!("__{t}")) || lower.ends_with(&format!("_{t}")))
+            || matches_tool_name(&lower)
     };
-    (!name.is_empty() && check(name)) || (!title.is_empty() && check(title))
+    if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
+        return true;
+    }
+    // Antigravity wraps lazy MCP tool invocations in `call_mcp_tool` with `ServerName` and `ToolName` in `rawInput`.
+    if let Some(obj) = raw_input.as_object() {
+        let tool = obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str);
+        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
+        if let Some(tool) = tool {
+            let tool_ok = matches_tool_name(&tool.trim().to_ascii_lowercase());
+            let server_ok = server.is_none_or(is_bridge_server);
+            if tool_ok && server_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn permission_tool_label(name: &str, kind: &str, title: &str) -> String {
@@ -1432,6 +1486,18 @@ fn record_prompt_usage(result: &Value, progress: &mut Progress) {
     }
 }
 
+fn session_model_window(session_res: &Value, wanted_model: Option<&str>) -> Option<u64> {
+    let models = session_res["models"]["availableModels"].as_array()?;
+    let current = wanted_model.or_else(|| session_res["models"]["currentModelId"].as_str());
+    let chosen = current
+        .and_then(|id| models.iter().find(|m| m["modelId"].as_str() == Some(id)))
+        .or_else(|| models.first())?;
+    chosen["_meta"]["totalContextTokens"]
+        .as_u64()
+        .or_else(|| chosen["totalContextTokens"].as_u64())
+        .or_else(|| chosen["contextWindow"].as_u64())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1687,5 +1753,32 @@ mod tests {
         assert!(env.iter().any(|e| e["name"] == crate::mcp::ENV_PORT && e["value"] == "43210"));
         assert!(env.iter().any(|e| e["name"] == crate::mcp::ENV_TOKEN && e["value"] == "secret-tok"));
         assert!(env.iter().any(|e| e["name"] == crate::mcp::ENV_TOOLS && e["value"] == "lead"));
+    }
+
+    #[test]
+    fn recognizes_umbratic_bridge_tools_including_antigravity_call_mcp_tool() {
+        let agy_input = json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_name_chat", "Arguments": {"title": "Hi"}});
+        assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_name_chat", &agy_input));
+        assert!(is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic", "ToolName": "start_task"})));
+        assert!(is_umbratic_tool("mcp__umbratic__update_notes", "", &Value::Null));
+        // Browser MCP or third-party servers must NOT be auto-approved as bridge tools.
+        assert!(!is_umbratic_tool("call_mcp_tool", "MCP Tool browser_navigate", &json!({"ServerName": "umbratic_browser", "ToolName": "browser_navigate"})));
+        assert!(!is_umbratic_tool("umbratic_browser", "", &Value::Null));
+        assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "other_mcp", "ToolName": "start_task"})));
+    }
+
+    #[test]
+    fn extracts_grok_session_model_window() {
+        let res = json!({
+            "sessionId": "s1",
+            "models": {
+                "currentModelId": "grok-4.7",
+                "availableModels": [
+                    {"modelId": "grok-4.7", "_meta": {"totalContextTokens": 256000}}
+                ]
+            }
+        });
+        assert_eq!(session_model_window(&res, None), Some(256000));
+        assert_eq!(session_model_window(&res, Some("grok-4.7")), Some(256000));
     }
 }

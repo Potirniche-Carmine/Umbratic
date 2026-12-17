@@ -373,6 +373,16 @@ struct Item {
     person: bool,
     /// The id of the person's message it is, while it waits for the lead's next turn.
     message: Option<String>,
+    /// Optional oneshot channel waiting for this turn's final reply (from `umbratic_message_peer`).
+    peer_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+    /// Chain of peer channel IDs that led to this turn, used to prevent cycles and bound hop depth.
+    peer_chain: Vec<String>,
+}
+
+impl Item {
+    fn plain(text: String, images: Vec<MessageImage>, person: bool, message: Option<String>) -> Self {
+        Self { text, images, person, message, peer_reply: None, peer_chain: Vec::new() }
+    }
 }
 
 /// What became of the person's messages written while a channel's lead worked: as `Channel` tells it.
@@ -457,6 +467,7 @@ struct BridgeGrant {
     context: Arc<Context>,
     cancel: Arc<Notify>,
     subagent_seq: Arc<AtomicUsize>,
+    peer_chain: Arc<Mutex<Vec<String>>>,
 }
 
 struct BridgeGrantGuard {
@@ -1794,7 +1805,7 @@ impl Engine {
                         let kept = self.stop_task(&channel_id, task_id).await?;
                         let person = team::user_handle(&self.settings()?.user_name);
                         let named = team::named_task(&kept.task.id, &kept.task.title);
-                        self.tell_lead(&channel_id, Item { text: team::person_stopped(&person, &named), images: Vec::new(), person: false, message: None });
+                        self.tell_lead(&channel_id, Item::plain(team::person_stopped(&person, &named), Vec::new(), false, None));
                     }
                     None => self.stop(&channel_id, true).await,
                 }
@@ -2699,7 +2710,7 @@ impl Engine {
             return;
         }
         let _ = self.store.set_channel_paused(&stored.id, None, &[], &[]);
-        let items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item { text: text.clone(), images: Vec::new(), person: *person, message: None }).collect();
+        let items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
         if items.is_empty() {
             return self.changed_channel(&stored.id);
         }
@@ -2770,7 +2781,7 @@ impl Engine {
                         let read =
                             !queue.unwrap_or(settings.queue_messages) && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
                         if !read {
-                            run.waiting.push(Item { text, images, person: true, message: Some(message.id.clone()) });
+                            run.waiting.push(Item::plain(text, images, true, Some(message.id.clone())));
                         }
                     }
                 }
@@ -2780,11 +2791,11 @@ impl Engine {
                 let run_id = random_id(8);
                 let message = self.store.post(written(channel_id, &run_id, body, images.clone()))?;
                 // Writing to a lead paused at a usage limit has it try again, with what it was to read.
-                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item { text: text.clone(), images: Vec::new(), person: *person, message: None }).collect();
+                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
                 if stored.paused_until.is_some() {
                     self.store.set_channel_paused(channel_id, None, &[], &[])?;
                 }
-                items.push(Item { text, images, person: true, message: None });
+                items.push(Item::plain(text, images, true, None));
                 self.start_run(&mut runs, stored, folder, &settings, run_id, items);
                 message
             }
@@ -2848,7 +2859,7 @@ impl Engine {
         let folder = self.folder_of(&stored);
         let context = self.context(stored, folder, &settings, run_id);
         self.tell_worker(context, &kept, team::task_message(&person, body), images);
-        self.tell_lead(&channel_id, Item { text: team::from_person_in_task(&person, &named, body), images: Vec::new(), person: false, message: None });
+        self.tell_lead(&channel_id, Item::plain(team::from_person_in_task(&person, &named, body), Vec::new(), false, None));
         Ok(message)
     }
 
@@ -2891,7 +2902,7 @@ impl Engine {
     /// Puts a line in a channel's lead's inbox without waking it: it reads it in its next turn.
     fn tell_lead_later(&self, channel_id: &str, text: String) {
         if let Some(run) = held(&self.runs).get_mut(channel_id) {
-            run.waiting.push(Item { text, images: Vec::new(), person: false, message: None });
+            run.waiting.push(Item::plain(text, Vec::new(), false, None));
             return;
         }
         held(&self.later).entry(channel_id.to_owned()).or_default().push(text);
@@ -3374,6 +3385,7 @@ impl Engine {
             context
         };
 
+        let grant_peer_chain: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let bridge_guard: BridgeGrantGuard;
         let mut context = match self.ensure_bridge_listener().await {
             Ok(port) => {
@@ -3381,7 +3393,12 @@ impl Engine {
                 let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
                 held(&self.bridge_grants).insert(
                     token.clone(),
-                    BridgeGrant { context: next.clone(), cancel: cancel.clone(), subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)) },
+                    BridgeGrant {
+                        context: next.clone(),
+                        cancel: cancel.clone(),
+                        subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        peer_chain: grant_peer_chain.clone(),
+                    },
                 );
                 bridge_guard = BridgeGrantGuard { engine: self.clone(), token };
                 next
@@ -3398,11 +3415,26 @@ impl Engine {
         loop {
             if !context.direct {
                 let told = held(&self.later).remove(&context.channel_id).unwrap_or_default();
-                items.splice(0..0, told.into_iter().map(|text| Item { text, images: Vec::new(), person: false, message: None }));
+                items.splice(0..0, told.into_iter().map(|text| Item::plain(text, Vec::new(), false, None)));
             }
             let person = items.iter().any(|item| item.person);
             let pending: Vec<(String, bool)> = items.iter().map(|item| (item.text.clone(), item.person)).collect();
-            let (texts, images) = split_waiting(items.into_iter().map(|item| (item.text, item.images)).collect());
+            let mut peer_waiters: Vec<tokio::sync::oneshot::Sender<Result<String, String>>> = Vec::new();
+            let mut turn_chain: Vec<String> = Vec::new();
+            let mut raw_items: Vec<(String, Vec<MessageImage>)> = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(tx) = item.peer_reply {
+                    peer_waiters.push(tx);
+                }
+                for hop in item.peer_chain {
+                    if !turn_chain.contains(&hop) {
+                        turn_chain.push(hop);
+                    }
+                }
+                raw_items.push((item.text, item.images));
+            }
+            *held(&grant_peer_chain) = turn_chain;
+            let (texts, images) = split_waiting(raw_items);
             let prompt = if context.direct {
                 if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
             } else if person {
@@ -3455,8 +3487,12 @@ impl Engine {
                 waiting.extend(self.finish(&context.channel_id).into_iter().map(|item| (item.text, item.person)));
                 return self.pause_lead(&context.channel_id, lead.provider, until, waiting);
             };
+            *held(&grant_peer_chain) = Vec::new();
             match turned {
                 Ok((reply, speed)) => {
+                    for tx in peer_waiters.drain(..) {
+                        let _ = tx.send(Ok(reply.clone()));
+                    }
                     if context.direct {
                         let _ = self.snapshot_team(&context).await;
                     }
@@ -3484,6 +3520,9 @@ impl Engine {
                     }
                 }
                 Err(error) => {
+                    for tx in peer_waiters.drain(..) {
+                        let _ = tx.send(Err(error.clone()));
+                    }
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
                 }
             }
@@ -3576,7 +3615,7 @@ impl Engine {
         let stored = self.store.channel(&automation.channel_id)?;
         let now = (self.clock)();
         let text = team::from_automation(&automation.title, &stored.name, &automation.prompt, &automation.skills);
-        let item = Item { text, images: Vec::new(), person: true, message: None };
+        let item = Item::plain(text, Vec::new(), true, None);
         let body = json!({"id": automation.id, "title": automation.title, "prompt": automation.prompt, "skills": automation.skills}).to_string();
         let mut runs = held(&self.runs);
         let run_id = runs.get(&stored.id).map_or_else(|| random_id(8), |run| run.id.clone());
@@ -3961,7 +4000,7 @@ impl Engine {
                 let error = format!("{} is no longer on the team.", kept.task.handle);
                 self.say_in_task(&kept, &kept.task.handle, LEAD, MessageKind::Error, &error, None, None);
                 self.end_task(&kept, TaskStatus::Failed);
-                self.tell_lead(&channel_id, Item { text: team::worker_failed(&kept.task.handle, &named, &context.person), images: Vec::new(), person: false, message: None });
+                self.tell_lead(&channel_id, Item::plain(team::worker_failed(&kept.task.handle, &named, &context.person), Vec::new(), false, None));
                 return;
             };
             if let Some(seat) = &kept.seat {
@@ -3997,7 +4036,7 @@ impl Engine {
                     }
                     self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&agent)));
                     self.end_task(&kept, TaskStatus::Failed);
-                    self.tell_lead(&channel_id, Item { text: team::worker_failed(&agent.handle, &named, &context.person), images: Vec::new(), person: false, message: None });
+                    self.tell_lead(&channel_id, Item::plain(team::worker_failed(&agent.handle, &named, &context.person), Vec::new(), false, None));
                     return;
                 }
             };
@@ -4014,7 +4053,7 @@ impl Engine {
                     let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Waiting);
                     self.task_changed(&channel_id, &task_id);
                 }
-                self.tell_lead(&channel_id, Item { text: team::worker_report(&agent.handle, &named, &reply.text, asks), images: Vec::new(), person: false, message: None });
+                self.tell_lead(&channel_id, Item::plain(team::worker_report(&agent.handle, &named, &reply.text, asks), Vec::new(), false, None));
                 queued = done.release();
                 if queued.is_empty() {
                     return;
@@ -5070,18 +5109,23 @@ impl Engine {
         }
     }
 
-    /// What one of Umbratic's tools does: a DM's agent has the subagent ones and names its chat, a channel's lead has the task ones.
+    /// What one of Umbratic's tools does: a DM's agent has the subagent ones and names its chat, a channel's lead has the task ones,
+    /// and both share same-project peer communication tools (`umbratic_list_peers`, `umbratic_read_peer`, `umbratic_message_peer`).
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::BridgeRequest as Asked;
         let context = grant.context.clone();
-        let lead_tool = !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
-        if lead_tool == context.direct {
+        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. });
+        let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
+        if !shared_tool && lead_tool == context.direct {
             return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
         }
         let done = match request {
             Asked::ListProviders { .. } => return self.bridge_list_providers(&context),
             Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
             Asked::NameChat { title, .. } => self.agent_names_chat(&context.channel_id, &title),
+            Asked::ListPeers { .. } => self.bridge_list_peers(&context),
+            Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
+            Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -5098,6 +5142,294 @@ impl Engine {
         match done {
             Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
             Err(text) => crate::mcp::BridgeResponse { ok: false, text },
+        }
+    }
+
+    /// Canonical project identity for a folder: the common `.git` directory when inside a git repository
+    /// (so worktrees and subdirectories of the same repo match), otherwise the canonicalized folder path.
+    fn project_root(folder: &Path) -> PathBuf {
+        if let Some(git) = crate::sandbox::repository(folder) {
+            return std::fs::canonicalize(&git).unwrap_or(git);
+        }
+        std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf())
+    }
+
+    fn project_roots(folder: &Path, extra_folders: &[String]) -> Vec<PathBuf> {
+        let mut roots = vec![Self::project_root(folder)];
+        for extra in extra_folders {
+            let root = Self::project_root(Path::new(extra));
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
+    fn same_project_peers(&self, context: &Context) -> Answer<Vec<StoredChannel>> {
+        let mine = Self::project_roots(&context.folder, &context.extra_folders);
+        let mut peers = Vec::new();
+        for ch in self.store.channels()? {
+            if ch.id == context.channel_id || ch.archived {
+                continue;
+            }
+            let folder = self.folder_of(&ch);
+            let theirs = Self::project_roots(&folder, &ch.extra_folders);
+            if mine.iter().any(|root| theirs.contains(root)) {
+                peers.push(ch);
+            }
+        }
+        Ok(peers)
+    }
+
+    fn resolve_peer(&self, context: &Context, query: &str) -> Answer<StoredChannel> {
+        let trimmed = query.trim();
+        let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        let peers = self.same_project_peers(context)?;
+        if let Some(exact_id) = peers.iter().find(|ch| ch.id == trimmed) {
+            return Ok(exact_id.clone());
+        }
+        let matches: Vec<&StoredChannel> = peers.iter().filter(|ch| ch.name.eq_ignore_ascii_case(stripped)).collect();
+        match matches.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("No active peer chat matching `{trimmed}` in this project. Call `umbratic_list_peers` to see available peers.")),
+            many => {
+                let ids: Vec<String> = many.iter().map(|ch| format!("{} ({})", ch.name, ch.id)).collect();
+                Err(format!("Multiple peer chats match `{trimmed}`: {}. Specify the exact id.", ids.join(", ")))
+            }
+        }
+    }
+
+    fn peer_label(stored: &StoredChannel) -> String {
+        if stored.kind == ChannelKind::Dm { stored.name.clone() } else { format!("#{}", stored.name) }
+    }
+
+    fn peer_agent_summary(&self, stored: &StoredChannel) -> (String, String) {
+        let team = self.team_now(stored);
+        match team.agents.first() {
+            Some(agent) => (agent.provider.as_str().to_owned(), agent.model.clone()),
+            None => (String::new(), String::new()),
+        }
+    }
+
+    fn bridge_list_peers(&self, context: &Context) -> Answer<String> {
+        let peers = self.same_project_peers(context)?;
+        let active: HashSet<String> = held(&self.runs).keys().cloned().collect();
+        let items: Vec<Value> = peers
+            .iter()
+            .map(|ch| {
+                let (provider, model) = self.peer_agent_summary(ch);
+                let recent: Vec<Value> = self
+                    .store
+                    .messages_before(&ch.id, i64::MAX, 6)
+                    .map(|(msgs, _)| {
+                        msgs.into_iter()
+                            .filter(|m| m.main)
+                            .rev()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .map(|m| json!({"from": m.from, "body": providers::clip(&m.body, 240)}))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut entry = json!({
+                    "id": ch.id,
+                    "name": Self::peer_label(ch),
+                    "kind": if ch.kind == ChannelKind::Dm { "dm" } else { "channel" },
+                    "provider": provider,
+                    "model": model,
+                    "folder": self.folder_of(ch).to_string_lossy(),
+                    "working": active.contains(&ch.id),
+                    "recent": recent,
+                });
+                let notes = ch.notes.trim();
+                if !notes.is_empty() {
+                    entry["notes"] = json!(providers::clip(notes, 400));
+                }
+                entry
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({"peers": items})).map_err(|error| error.to_string())
+    }
+
+    fn bridge_read_peer(&self, context: &Context, peer: &str, limit: Option<usize>) -> Answer<String> {
+        let target = self.resolve_peer(context, peer)?;
+        let take = limit.unwrap_or(10).clamp(1, 30);
+        let (provider, model) = self.peer_agent_summary(&target);
+        let working = held(&self.runs).contains_key(&target.id);
+        let (raw, _) = self.store.messages_before(&target.id, i64::MAX, take.saturating_mul(2))?;
+        let messages: Vec<Value> = raw
+            .into_iter()
+            .filter(|m| m.main)
+            .rev()
+            .take(take)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| json!({"seq": m.seq, "from": m.from, "body": providers::clip(&m.body, 2000)}))
+            .collect();
+        let payload = json!({
+            "id": target.id,
+            "name": Self::peer_label(&target),
+            "kind": if target.kind == ChannelKind::Dm { "dm" } else { "channel" },
+            "provider": provider,
+            "model": model,
+            "folder": self.folder_of(&target).to_string_lossy(),
+            "working": working,
+            "notes": target.notes.trim(),
+            "messages": messages,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|error| error.to_string())
+    }
+
+    async fn bridge_message_peer(self: &Arc<Self>, grant: BridgeGrant, peer: &str, message: &str, wait: Option<bool>) -> Answer<String> {
+        const MAX_PEER_DEPTH: usize = 3;
+        const PEER_REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+        let message = message.trim();
+        if message.is_empty() {
+            return Err("`umbratic_message_peer` needs a non-empty `message`.".to_owned());
+        }
+        let context = grant.context.clone();
+        let target = self.resolve_peer(&context, peer)?;
+        let target_label = Self::peer_label(&target);
+
+        let chain = held(&grant.peer_chain).clone();
+        if chain.contains(&target.id) {
+            return Err(format!(
+                "Cannot message {target_label} ({}) because it is already waiting in this peer conversation chain (cycle avoided). Reply directly instead.",
+                target.id
+            ));
+        }
+        if chain.len() >= MAX_PEER_DEPTH {
+            return Err(format!(
+                "Peer message depth limit ({MAX_PEER_DEPTH}) reached; reply directly instead."
+            ));
+        }
+        let mut next_chain = chain;
+        next_chain.push(context.channel_id.clone());
+
+        let current_name = self.store.channel(&context.channel_id).map(|ch| ch.name).unwrap_or_else(|_| context.channel_name.clone());
+        let sender_author = context.team.first().map(Author::from);
+        let sender_label = if context.direct {
+            if current_name == NEW_CHAT {
+                context.team.first().map(|a| a.name.clone()).unwrap_or(current_name)
+            } else {
+                current_name
+            }
+        } else {
+            format!("#{current_name}")
+        };
+        let sender_cli = context
+            .team
+            .first()
+            .map(|a| format!("{} ({})", a.name, a.model))
+            .unwrap_or_else(|| "Agent".to_owned());
+        let posted_body = format!("[From {sender_label}]: {message}");
+        let target_prompt = format!(
+            "Message from peer chat {sender_label} ({sender_cli}, id: {}) working in the same project:\n{message}",
+            context.channel_id
+        );
+
+        let settings = self.settings()?;
+        if target.kind == ChannelKind::Dm && self.store.newest(&target.id)? == 0 {
+            let name = if target.name == NEW_CHAT { chat_name(message) } else { None };
+            self.store.begin_chat(&target.id, name.as_deref())?;
+        }
+        let target_folder = self.folder_of(&target);
+        if target.folder.is_none() {
+            std::fs::create_dir_all(&target_folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+        }
+
+        let wait_reply = wait.unwrap_or(true);
+        let (tx, rx) = if wait_reply {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let posted = {
+            let mut runs = held(&self.runs);
+            match runs.get_mut(&target.id) {
+                Some(run) => {
+                    let draft = Draft {
+                        channel_id: &target.id,
+                        run_id: &run.id,
+                        from: "peer",
+                        to: vec![LEAD.to_owned()],
+                        kind: MessageKind::Message,
+                        main: true,
+                        body: &posted_body,
+                        images: Vec::new(),
+                        verdict: None,
+                        author: sender_author,
+                        thread: None,
+                    };
+                    let msg = self.store.post(draft)?;
+                    run.waiting.push(Item {
+                        text: target_prompt,
+                        images: Vec::new(),
+                        person: true,
+                        message: Some(msg.id.clone()),
+                        peer_reply: tx,
+                        peer_chain: next_chain,
+                    });
+                    msg
+                }
+                None => {
+                    let run_id = random_id(8);
+                    let draft = Draft {
+                        channel_id: &target.id,
+                        run_id: &run_id,
+                        from: "peer",
+                        to: vec![LEAD.to_owned()],
+                        kind: MessageKind::Message,
+                        main: true,
+                        body: &posted_body,
+                        images: Vec::new(),
+                        verdict: None,
+                        author: sender_author,
+                        thread: None,
+                    };
+                    let msg = self.store.post(draft)?;
+                    let mut items: Vec<Item> = target
+                        .paused_items
+                        .iter()
+                        .map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None))
+                        .collect();
+                    if target.paused_until.is_some() {
+                        self.store.set_channel_paused(&target.id, None, &[], &[])?;
+                    }
+                    items.push(Item {
+                        text: target_prompt,
+                        images: Vec::new(),
+                        person: true,
+                        message: Some(msg.id.clone()),
+                        peer_reply: tx,
+                        peer_chain: next_chain,
+                    });
+                    self.start_run(&mut runs, target.clone(), target_folder, &settings, run_id, items);
+                    msg
+                }
+            }
+        };
+        self.emit("message", &posted);
+        self.changed_channel(&target.id);
+
+        let Some(rx) = rx else {
+            return Ok(format!("Delivered to {target_label} ({}).", target.id));
+        };
+        tokio::select! {
+            biased;
+            _ = grant.cancel.notified() => Err("Cancelled while waiting for peer reply.".to_owned()),
+            res = rx => match res {
+                Ok(Ok(reply)) => Ok(format!("Reply from {target_label} ({}):\n{reply}", target.id)),
+                Ok(Err(error)) => Err(format!("{target_label} could not reply: {error}")),
+                Err(_) => Err(format!("{target_label} stopped before replying.")),
+            },
+            _ = tokio::time::sleep(PEER_REPLY_TIMEOUT) => Err(format!("Timed out waiting for a reply from {target_label}.")),
         }
     }
 
@@ -5359,7 +5691,7 @@ impl Engine {
                 let mut runs = held(&self.engine.runs);
                 let Some(run) = runs.get_mut(self.ws_id).filter(|run| run.id == self.run_id) else { return };
                 let unread = run.asked.remove(self.handle).unwrap_or_default();
-                run.waiting.extend(unread.into_iter().map(|(text, images)| Item { text, images, person: true, message: None }));
+                run.waiting.extend(unread.into_iter().map(|(text, images)| Item::plain(text, images, true, None)));
             }
         }
 
@@ -5634,7 +5966,7 @@ impl Drop for Live<'_> {
         let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
         run.live = None;
         run.read.extend(read);
-        let unread = unread.into_iter().map(|written| Item { text: written.body, images: written.images, person: true, message: Some(written.id) });
+        let unread = unread.into_iter().map(|written| Item::plain(written.body, written.images, true, Some(written.id)));
         run.waiting.splice(0..0, unread);
     }
 }
@@ -6559,7 +6891,7 @@ mod tests {
             let stored = engine.store.channel(id).unwrap();
             let settings = engine.settings().unwrap();
             let context = engine.context(stored, project.clone(), &settings, "r1".to_owned());
-            super::BridgeGrant { context, cancel: Default::default(), subagent_seq: Default::default() }
+            super::BridgeGrant { context, cancel: Default::default(), subagent_seq: Default::default(), peer_chain: Default::default() }
         };
         let name = |title: &str| BridgeRequest::NameChat { token: "t".to_owned(), title: title.to_owned() };
         let named = |id: &str| engine.store.channel(id).unwrap().name;
@@ -7480,6 +7812,94 @@ mod tests {
         // Fast snapshot works without waiting on ready() and returns the channel list.
         let fast = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
         assert!(fast["channels"].as_array().unwrap().iter().any(|c| c["id"].as_str() == Some(id.as_str())));
+    }
+
+    /// Channel leads and DM agents in the same project (including subfolders of one git repo) can discover,
+    /// read, and message each other, while other projects, scratch channels, archived chats, and cycles are blocked.
+    #[tokio::test]
+    async fn same_project_peers_list_read_and_message_safely() {
+        let (scratch, project, engine) = started().await;
+        // Make `project` a git repo with a `frontend/` subfolder, plus a separate `other/` project.
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let frontend = project.join("frontend");
+        let other = scratch.path().join("other-project");
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let backend_ch = engine.call("channels.create", &json!({"name": "backend", "folder": project})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        engine.store.set_notes(&backend_ch, "Auth API runs on port 4100.").unwrap();
+        let dm_frontend = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": frontend})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let other_ch = engine.call("channels.create", &json!({"name": "unrelated", "folder": other})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let scratch_ch = engine.call("channels.create", &json!({"name": "scratch-pad"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let archived_dm = engine.call("dms.open", &json!({"provider": "codex", "model": "default", "folder": project})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        engine.store.set_archived(std::slice::from_ref(&archived_dm), true).unwrap();
+
+        let make_grant = |id: &str, chain: Vec<String>| {
+            let stored = engine.store.channel(id).unwrap();
+            let folder = engine.folder_of(&stored);
+            let settings = engine.settings().unwrap();
+            let ctx = engine.context(stored, folder, &settings, "r-peer".into());
+            super::BridgeGrant {
+                context: ctx,
+                cancel: Default::default(),
+                subagent_seq: Default::default(),
+                peer_chain: std::sync::Arc::new(std::sync::Mutex::new(chain)),
+            }
+        };
+
+        // 1. DM in `project/frontend` sees `#backend` (same git repo), NOT `unrelated`, `scratch-pad`, `old`, or itself.
+        let list = engine.bridge_call(make_grant(&dm_frontend, vec![]), crate::mcp::BridgeRequest::ListPeers { token: "t".into() }).await;
+        assert!(list.ok, "{}", list.text);
+        let parsed: Value = serde_json::from_str(&list.text).unwrap();
+        let peer_ids: Vec<&str> = parsed["peers"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(peer_ids, vec![backend_ch.as_str()]);
+
+        // 2. Read peer succeeds for `#backend` and returns its Notes, and fails for `unrelated` and `archived`.
+        let read_ok = engine
+            .bridge_call(make_grant(&dm_frontend, vec![]), crate::mcp::BridgeRequest::ReadPeer { token: "t".into(), peer: "#backend".into(), limit: Some(5) })
+            .await;
+        assert!(read_ok.ok && read_ok.text.contains("Auth API runs on port 4100."), "{}", read_ok.text);
+        for blocked in [other_ch.as_str(), scratch_ch.as_str(), archived_dm.as_str()] {
+            let res = engine
+                .bridge_call(make_grant(&dm_frontend, vec![]), crate::mcp::BridgeRequest::ReadPeer { token: "t".into(), peer: blocked.into(), limit: None })
+                .await;
+            assert!(!res.ok, "should refuse cross-project/archived peer {blocked}: {}", res.text);
+        }
+
+        // 3. Cycle detection refuses messaging a peer already in `peer_chain`, and depth limit blocks hop 4.
+        let cycle = engine
+            .bridge_call(
+                make_grant(&dm_frontend, vec![backend_ch.clone()]),
+                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: backend_ch.clone(), message: "ping".into(), wait: Some(true) },
+            )
+            .await;
+        assert!(!cycle.ok && cycle.text.contains("cycle avoided"), "{}", cycle.text);
+
+        let deep = engine
+            .bridge_call(
+                make_grant(&dm_frontend, vec!["a".into(), "b".into(), "c".into()]),
+                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: backend_ch.clone(), message: "ping".into(), wait: Some(true) },
+            )
+            .await;
+        assert!(!deep.ok && deep.text.contains("depth limit"), "{}", deep.text);
+
+        // 4. Async delivery into a busy peer queues the item, posts a visible `[From ...]` message, and carries `peer_chain`.
+        held(&engine.runs).insert(backend_ch.clone(), run());
+        let delivered = engine
+            .bridge_call(
+                make_grant(&dm_frontend, vec![]),
+                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: "backend".into(), message: "Please expose /health.".into(), wait: Some(false) },
+            )
+            .await;
+        assert!(delivered.ok && delivered.text.contains("Delivered to #backend"), "{}", delivered.text);
+        let queued = held(&engine.runs).remove(&backend_ch).unwrap().waiting;
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].text.contains("Please expose /health."));
+        assert_eq!(queued[0].peer_chain, vec![dm_frontend.clone()]);
+        let msgs = engine.store.messages(&backend_ch).unwrap();
+        let last = msgs.last().unwrap();
+        assert_eq!(last.from, "peer");
+        assert!(last.body.contains("Please expose /health."), "{}", last.body);
     }
 
 }
