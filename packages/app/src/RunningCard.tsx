@@ -3,6 +3,7 @@ import {StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
 import {since} from './attention';
 import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
+import {hoverProps} from './host';
 import {Icon} from './Icon';
 import type {Activity, Agent, Provider, Step, Task} from './protocol';
 import {MOST_RUNNING, noteSeen, running, shownRunning, type Running} from './running';
@@ -11,7 +12,8 @@ import {themed, useTheme} from './theme';
 import type {StepsSource} from './Work';
 
 const CARD_WIDTH = 184;
-/** Narrower than this, the chat has no room for the card beside readable text, and it is not shown. */
+/** Narrower than this, the chat has no room for the card's rows beside readable text: the card folds to its heading,
+ * and opens over the chat while it is pointed at. */
 const ROOM = 780;
 const ROW_HEIGHT = 32;
 /** The line over the rows that says what the card is. */
@@ -151,9 +153,10 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
 /**
  * A card at the middle of the chat's right edge with what is running in it now, under a breathing dot and the word
  * Running with how many: the subagents at work, the commands left running in the background and the tasks being
- * worked on, one row each with its kind's icon on a tile, its name and how long it has been going. It is not there while nothing runs. Its
- * wrapper fills the chat, above the message box, and lets everything outside the card through to the messages; the
- * card stays inside it, as a view outside its parent gets no hover or click on the Mac.
+ * worked on, one row each with its kind's icon on a tile, its name and how long it has been going. It is not there while nothing runs. In
+ * a chat too narrow for its rows it is its heading alone, which says that something runs and how much, and opens
+ * while pointed at. Its wrapper fills the chat, above the message box, and lets everything outside the card through
+ * to the messages; the card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
 export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, onOpenAgent, onOpenTask}: {
   channelId: string; direct: boolean; working: boolean; paused?: boolean;
@@ -195,17 +198,28 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
     else onOpenAgent(item.open.handle, item.open.runId ?? runId ?? undefined, item.open.call);
   }, [onOpenAgent, onOpenTask, runId]);
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
-    {(rows.length || more) && size.width >= ROOM ? <View style={styles.card}>
-      <View style={styles.head}>
-        <Pulse size={7} color={colors.pass} paused={paused} />
-        <Text selectable={false} numberOfLines={1} style={styles.heading}>Running</Text>
-        <Text selectable={false} style={styles.count}>{items.length}</Text>
-      </View>
+    {rows.length || more ? <Card count={items.length} folds={size.width < ROOM} paused={paused}>
       {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
       {more ? <Text selectable={false} style={styles.more}>{`+${more} more`}</Text> : null}
-    </View> : null}
+    </Card> : null}
   </View>;
 });
+
+/** The card itself: its heading over its rows. One that folds shows its rows only while the pointer is over it. */
+function Card({count, folds, paused, children}: {count: number; folds: boolean; paused?: boolean; children: React.ReactNode}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [pointed, setPointed] = useState(false);
+  const hover = useMemo(() => hoverProps(setPointed), []);
+  const folded = folds && !pointed;
+  return <View {...hover} accessibilityLabel={folded ? `Running, ${count}` : undefined} style={[styles.card, !folded && styles.open]}>
+    <View style={styles.head}>
+      <Pulse size={7} color={colors.pass} paused={paused} />
+      <Text selectable={false} numberOfLines={1} style={[styles.heading, !folded && styles.wide]}>Running</Text>
+      <Text selectable={false} style={styles.count}>{count}</Text>
+    </View>
+    {folded ? null : children}
+  </View>;
+}
 
 /** Each kind of thing running: its icon, and the word that says what it is. */
 const KINDS = {subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
@@ -236,11 +250,14 @@ const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running;
 const useStyles = themed(colors => StyleSheet.create({
   // Over the whole chat, the card at the middle of its right edge.
   place: {...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'flex-end', paddingVertical: 10, paddingRight: 12},
-  card: {width: CARD_WIDTH, padding: 5, borderRadius: 12, backgroundColor: colors.raised,
+  // Folded, it is as wide as its heading; open, as wide as its rows need.
+  card: {padding: 5, borderRadius: 12, backgroundColor: colors.raised,
     borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.14, shadowRadius: 16, shadowOffset: {width: 0, height: 5}},
+  open: {width: CARD_WIDTH},
   head: {flexDirection: 'row', alignItems: 'center', gap: 7, height: HEAD_HEIGHT, paddingHorizontal: 8},
-  heading: {flex: 1, minWidth: 0, fontSize: 12, lineHeight: 16, fontWeight: '600', color: colors.secondary},
+  heading: {fontSize: 12, lineHeight: 16, fontWeight: '600', color: colors.secondary},
+  wide: {flex: 1, minWidth: 0},
   count: {fontSize: 12, lineHeight: 16, color: colors.muted, fontVariant: ['tabular-nums']},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: ROW_HEIGHT, paddingHorizontal: 5, borderRadius: 8},
   tile: {width: 22, height: 22, borderRadius: 6, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.fill},
