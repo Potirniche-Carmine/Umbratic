@@ -243,6 +243,16 @@ impl Local {
         }
     }
 
+    /// Stops dictation's server immediately if it is running, freeing its memory.
+    pub(super) async fn unload_dictation(&self) -> bool {
+        if let Some(listening) = self.listening.lock().await.take() {
+            crate::log_info!("local", "unloading dictation's server as asked");
+            self.dictation_stopped(listening).await;
+            return true;
+        }
+        false
+    }
+
     /// Whether dictation's server is running.
     #[cfg(test)]
     async fn dictation_serving(&self) -> bool {

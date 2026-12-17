@@ -17,8 +17,8 @@ export type LocalActions = {
   download: (id: string) => Promise<LocalModels>;
   cancel: (id: string) => Promise<LocalModels>;
   remove: (id: string) => Promise<LocalModels>;
-  /** Stops the server of a model that is loaded, which gives its memory back. */
-  unload: (id: string) => Promise<LocalModels>;
+  /** Stops the server of a model that is loaded (or, without `id`, the running inference engine), freeing its memory. */
+  unload: (id?: string) => Promise<LocalModels>;
   /** Brings a GGUF file into the models folder. */
   import: (path: string) => Promise<LocalModels>;
   /** Asks the engine's makers for their newest release, brings the engine up to it, and goes back to the version
@@ -46,6 +46,7 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
   chosen: Record<string, LocalModelSettings>; onChoose: (next: Record<string, LocalModelSettings>) => void;
   onError: (error: string | null) => void;
 }) {
+  const {colors} = useTheme();
   const styles = useStyles();
   const [local, setLocal] = useState<LocalModels | null>(null);
   const [asking, setAsking] = useState<{model: LocalModel; kind: 'download' | 'delete'} | null>(null);
@@ -83,6 +84,7 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
   }
   const asked = asking ? (asking.kind === 'download' ? downloadConfirm(asking.model, local) : deleteConfirm(asking.model)) : null;
   const engine = engineRow(local);
+  const loadedModel = local.models.find(model => model.loaded) ?? null;
   const opened = open ? local.models.find(model => model.id === open) ?? null : null;
   return <>
     <View style={styles.list}>
@@ -99,6 +101,13 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
         <View style={styles.settingTop}>
           <Text numberOfLines={1} style={styles.label}>{engine.name}</Text>
           <View style={styles.engine}>
+            {loadedModel ? <View accessibilityLiveRegion="polite" style={styles.loaded}>
+              <CircleDot size={7} color={colors.pass} />
+              <Text selectable={false} numberOfLines={1} style={styles.fetching}>Loaded</Text>
+            </View> : null}
+            {loadedModel ? <Button label="Unload" disabled={busy === ENGINE || busy === loadedModel.id || loadedModel.inUse}
+              onPress={() => run(ENGINE, () => actions.unload())}
+              accessibilityLabel={`Unload ${engine.name} from memory`} /> : null}
             {engine.status ? <Text accessibilityLiveRegion="polite" numberOfLines={1} style={styles.fetching}>{engine.status}</Text> : null}
             {engine.back ? <Button label={engine.back} disabled={busy === ENGINE} onPress={() => run(ENGINE, actions.resetEngine)} /> : null}
             {engine.update ? <Button label={engine.update} primary disabled={busy === ENGINE} onPress={() => run(ENGINE, actions.updateEngine)} /> : null}
@@ -178,6 +187,7 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
   model: LocalModel; support: LocalSupport; chosen?: LocalModelSettings;
   onChange: (next: LocalModelSettings) => void; onClose: () => void;
 }) {
+  const {colors} = useTheme();
   const styles = useStyles();
   const mark = verdict(model, support);
   return <Dialog title={model.name} onClose={onClose} style={styles.dialog} actions={<Button label="Done" primary onPress={onClose} />}>
@@ -211,6 +221,7 @@ function Mark({verdict}: {verdict: LocalVerdict}) {
 
 /** A line in place of the list: why this computer cannot run local models. */
 function Note({children}: {children: string}) {
+  const {colors} = useTheme();
   const styles = useStyles();
   return <View style={styles.row}><Text style={styles.note}>{children}</Text></View>;
 }

@@ -104,6 +104,9 @@ async fn talk(door: Door, socket: WebSocket) {
     // and a list forwards only the steps of the agent logs it names, which is none while no log is open.
     let mut step_filter: Option<Vec<(String, String, String)>> = None;
     let mut step_watch: Option<crate::engine::StepWatchGuard> = None;
+    // Per-connection browser frame filter set by `browser.watch`: `None` forwards no frames until a window watches one.
+    let mut browser_filter: Option<String> = None;
+    let mut browser_watch: Option<crate::browser::BrowserWatchGuard> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
     loop {
         let heard = async {
@@ -120,6 +123,11 @@ async fn talk(door: Door, socket: WebSocket) {
                             continue;
                         }
                     }
+                    if let Some(browser_id) = &event.browser {
+                        if browser_filter.as_deref() != Some(browser_id.as_str()) {
+                            continue;
+                        }
+                    }
                     seal_msg(&mut sealer, &event.line)
                 }
                 // A window that fell behind gets told to ask for everything again.
@@ -132,13 +140,19 @@ async fn talk(door: Door, socket: WebSocket) {
             },
             Some(answer) = answers.recv() => seal_msg(&mut sealer, &answer),
             frame = incoming.next() => match frame {
-                Some(Ok(Message::Text(frame))) => {
+                Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
                     // A frame that does not open was not sealed by the holder of the key: the conversation is over.
-                    let Some(request) = opener.open(frame.as_str()) else { break };
+                    let opened = match frame {
+                        Some(Ok(Message::Text(frame))) => opener.open(frame.as_str()),
+                        Some(Ok(Message::Binary(frame))) => opener.open_bytes(&frame),
+                        _ => None,
+                    };
+                    let Some(request) = opened else { break };
                     let request: Value = serde_json::from_slice(&request).unwrap_or_default();
                     if events.is_none() {
                         events = Some(engine.events());
                         step_watch = Some(engine.register_step_watcher());
+                        browser_watch = Some(engine.register_browser_watcher());
                     }
                     let method = request["method"].as_str().unwrap_or_default();
                     if method == "steps.watch" {
@@ -153,30 +167,19 @@ async fn talk(door: Door, socket: WebSocket) {
                         }
                         continue;
                     }
-                    let (engine, answered) = (engine.clone(), answered.clone());
-                    tokio::spawn(async move {
-                        let wire = engine.call_wire(&request["id"], request["method"].as_str().unwrap_or_default(), &request["params"]).await;
-                        let _ = answered.send(wire);
-                    });
-                    continue;
-                }
-                Some(Ok(Message::Binary(frame))) => {
-                    let Some(request) = opener.open_bytes(&frame) else { break };
-                    let request: Value = serde_json::from_slice(&request).unwrap_or_default();
-                    if events.is_none() {
-                        events = Some(engine.events());
-                        step_watch = Some(engine.register_step_watcher());
-                    }
-                    let method = request["method"].as_str().unwrap_or_default();
-                    if method == "steps.watch" {
-                        let targets = watched(&request["params"]["targets"]);
-                        if let Some(guard) = step_watch.as_mut() {
-                            guard.set(Some(&targets));
-                        }
-                        step_filter = Some(targets);
+                    if method == "browser.watch" {
+                        let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+                        browser_filter = id.clone();
+                        let cached = browser_watch.as_mut().and_then(|guard| guard.set(id));
                         let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
                         if out.send(seal_msg(&mut sealer, &reply)).await.is_err() {
                             break;
+                        }
+                        if let Some(cached) = cached {
+                            let event = json!({"event": "browserframe", "data": cached}).to_string();
+                            if out.send(seal_msg(&mut sealer, &event)).await.is_err() {
+                                break;
+                            }
                         }
                         continue;
                     }

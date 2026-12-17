@@ -47,6 +47,9 @@ pub(super) struct Launch<'a> {
     pub browser: Option<&'a McpCommand>,
     pub bridge: Option<BridgeEnv<'a>>,
     pub asks: bool,
+    /// Whether the CLI runs terminal commands inside an OS sandbox (`agy acp --sandbox`), so routine non-escalated
+    /// commands in `Access::Auto` can be approved without prompting on every shell invocation.
+    pub sandboxed_commands: bool,
     /// Allows an empty reply text (used for `/compact`).
     pub allow_empty_reply: bool,
 }
@@ -346,6 +349,7 @@ where
     };
 
     cancel_state.lock().unwrap_or_else(|p| p.into_inner()).session_id = Some(session_id.clone());
+    heard(Heard::Session(session_id.clone()));
 
     // 3. Configure mode, model, and effort via ACP session methods when advertised.
     let mut config_options = session_res["configOptions"].as_array().cloned().unwrap_or_default();
@@ -919,29 +923,42 @@ fn handle_permission_request(
 
     let lead = launch.bridge.is_some_and(|b| b.lead);
     let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title, raw_input);
+    let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, &title, raw_input);
     let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
         || (lead && kind == "fetch");
 
-    let auto_decision = if is_bridge_tool || launch.access == Access::Full {
-        Some(true)
+    let (auto_decision, prefer_always) = if is_bridge_tool || launch.access == Access::Full {
+        (Some(true), true)
     } else if lead || launch.access == Access::Read {
-        Some(is_read_only)
+        (Some(is_read_only), false)
+    } else if launch.access == Access::Auto {
+        let auto_allow = is_browser_tool
+            || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
+            || is_workspace_edit(&kind, raw_input, tc, prior, launch)
+            || (launch.sandboxed_commands && kind == "execute" && is_safe_auto_command(raw_input));
+        if auto_allow {
+            (Some(true), is_browser_tool)
+        } else if !launch.asks {
+            (Some(false), false)
+        } else {
+            (None, false)
+        }
     } else if !launch.asks {
-        Some(false)
+        (Some(false), false)
     } else {
-        None
+        (None, false)
     };
 
     if let Some(allow) = auto_decision {
-        let reply = permission_response(&rpc_id, &options, Ok(allow));
+        let reply = permission_response_with_preference(&rpc_id, &options, Ok(allow), prefer_always);
         return write_tx
             .send(format!("{reply}\n"))
             .map_err(|_| format!("{} closed its input.", launch.name));
     }
 
     // Ask the person in the Allow / Don't allow row.
-    let tool_label = permission_tool_label(&name, &kind, &title);
-    let detail = permission_detail(&kind, raw_input, tc, prior, &title);
+    let tool_label = permission_tool_label(&name, &kind, &title, raw_input);
+    let detail = permission_detail(&name, &kind, raw_input, tc, prior, &title);
     let ask_id = crate::link::fresh_token();
     let (tx, rx) = oneshot::channel();
     cancel_state
@@ -952,6 +969,181 @@ fn handle_permission_request(
     pending_perms.push(PendingPermission { rpc_id, options, rx });
     heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, clip(&detail, 300), tx)));
     Ok(())
+}
+
+/// Whether a tool call targets Umbratic's own Playwright browser MCP server (`umbratic_browser`), which is only
+/// attached when the person explicitly enabled Browser access in Settings.
+fn is_umbratic_browser_tool(name: &str, title: &str, raw_input: &Value) -> bool {
+    let is_browser_server = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == BROWSER_MCP_NAME || lower.starts_with("umbratic_browser_")
+    };
+    let check = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == BROWSER_MCP_NAME
+            || lower.starts_with("umbratic_browser_")
+            || lower.starts_with("umbratic_browser/")
+            || lower.starts_with("mcp__umbratic_browser__")
+            || lower.starts_with("mcp_umbratic_browser_")
+    };
+    if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
+        return true;
+    }
+    if let Some(obj) = raw_input.as_object() {
+        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
+        if server.is_some_and(is_browser_server) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lexically normalizes a path (resolving `.` and `..` without touching the filesystem) for workspace containment checks.
+fn normalize_lexical(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_nearest(path: &Path) -> std::path::PathBuf {
+    let normalized = normalize_lexical(path);
+    if let Ok(exact) = std::fs::canonicalize(&normalized) {
+        return exact;
+    }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    normalized
+}
+
+fn path_in_workspace(candidate: &str, launch: &Launch<'_>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let raw = Path::new(trimmed);
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        launch.folder.join(raw)
+    };
+    let canonical = canonicalize_nearest(&resolved);
+    let mut roots = Vec::with_capacity(1 + launch.extra_folders.len());
+    roots.push(canonicalize_nearest(launch.folder));
+    for extra in launch.extra_folders {
+        roots.push(canonicalize_nearest(Path::new(extra)));
+    }
+    roots.iter().any(|root| canonical.starts_with(root))
+}
+
+/// Whether an `edit`, `delete`, or `move` permission request targets files strictly inside the workspace folders.
+fn is_workspace_edit(kind: &str, raw_input: &Value, tc: &Value, prior: Option<&ToolState>, launch: &Launch<'_>) -> bool {
+    if !matches!(kind, "edit" | "delete" | "move") {
+        return false;
+    }
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(arr) = tc["locations"].as_array() {
+        for loc in arr {
+            if let Some(p) = text_of(&loc["path"]) {
+                paths.push(p);
+            }
+        }
+    }
+    if paths.is_empty() {
+        if let Some(p) = prior {
+            paths.extend(p.locations.iter().cloned());
+        }
+    }
+    for key in ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "Path", "destination", "Destination"] {
+        if let Some(p) = text_of(&raw_input[key]) {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    !paths.is_empty() && paths.iter().all(|p| path_in_workspace(p, launch))
+}
+
+/// Whether a shell command in `Access::Auto` is a routine sandboxed workspace command rather than a sandbox escape
+/// or an irreversible/destructive action (like `git push`, `sudo`, `rm -rf`, or piping a download to a shell).
+fn is_safe_auto_command(raw_input: &Value) -> bool {
+    // Never auto-approve explicit sandbox escalation requests.
+    if raw_input["BypassSandbox"].as_bool() == Some(true)
+        || raw_input["bypassSandbox"].as_bool() == Some(true)
+        || raw_input["bypass_sandbox"].as_bool() == Some(true)
+        || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
+    {
+        return false;
+    }
+    let Some(cmd) = command_in(raw_input) else {
+        return false;
+    };
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Split on common shell separators to inspect each subcommand.
+    for segment in lower.split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
+        let seg = segment.trim();
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(&first) = tokens.first() else { continue };
+        // Privilege escalation and system control.
+        if matches!(first, "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "diskutil" | "shutdown" | "reboot" | "halt") {
+            return false;
+        }
+        if first == "dd" && tokens.iter().any(|t| t.starts_with("of=")) {
+            return false;
+        }
+        // Recursive forced deletion.
+        if first == "rm" {
+            let has_r = tokens[1..].iter().any(|t| *t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r')));
+            let has_f = tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
+            if has_r && has_f {
+                return false;
+            }
+        }
+        // Destructive or remote-mutating git operations.
+        if first == "git" {
+            let sub = tokens[1..].iter().copied().find(|t| !t.starts_with('-'));
+            match sub {
+                Some("push") => return false,
+                Some("reset") if tokens.contains(&"--hard") => return false,
+                Some("clean") if tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))) => return false,
+                _ => {}
+            }
+        }
+        // Piping remote output directly into a shell.
+        if seg.contains('|') && (seg.contains("curl ") || seg.contains("wget ")) {
+            let after_pipe = seg.rsplit('|').next().unwrap_or_default().trim();
+            if matches!(after_pipe.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3")) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
@@ -1017,7 +1209,18 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     false
 }
 
-fn permission_tool_label(name: &str, kind: &str, title: &str) -> String {
+fn permission_tool_label(name: &str, kind: &str, title: &str, raw_input: &Value) -> String {
+    if name == "call_mcp_tool" {
+        if let Some(obj) = raw_input.as_object() {
+            let tool = obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str).filter(|s| !s.is_empty());
+            let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str).filter(|s| !s.is_empty());
+            match (server, tool) {
+                (Some(s), Some(t)) => return format!("{s} / {t}"),
+                (None, Some(t)) => return t.to_owned(),
+                _ => {}
+            }
+        }
+    }
     if !name.is_empty() {
         return name.to_owned();
     }
@@ -1034,7 +1237,14 @@ fn permission_tool_label(name: &str, kind: &str, title: &str) -> String {
     }
 }
 
-fn permission_detail(kind: &str, raw_input: &Value, tc: &Value, prior: Option<&ToolState>, title: &str) -> String {
+fn permission_detail(name: &str, kind: &str, raw_input: &Value, tc: &Value, prior: Option<&ToolState>, title: &str) -> String {
+    if name == "call_mcp_tool" {
+        if let Some(args) = raw_input.get("Arguments").or_else(|| raw_input.get("arguments")) {
+            if let Some(g) = given(args) {
+                return g;
+            }
+        }
+    }
     if kind == "execute" {
         if let Some(cmd) = command_in(raw_input) {
             return cmd;
@@ -1057,11 +1267,11 @@ fn permission_detail(kind: &str, raw_input: &Value, tc: &Value, prior: Option<&T
     String::new()
 }
 
-fn pick_option_id(options: &[Value], allow: bool) -> Option<String> {
-    let preferred: &[&str] = if allow {
-        &["allow_once", "allow_always"]
-    } else {
-        &["reject_once", "reject_always"]
+fn pick_option_id(options: &[Value], allow: bool, prefer_always: bool) -> Option<String> {
+    let preferred: &[&str] = match (allow, prefer_always) {
+        (true, true) => &["allow_always", "allow_once"],
+        (true, false) => &["allow_once", "allow_always"],
+        (false, _) => &["reject_once", "reject_always"],
     };
     for kind in preferred {
         if let Some(id) = options
@@ -1087,8 +1297,17 @@ fn pick_option_id(options: &[Value], allow: bool) -> Option<String> {
 }
 
 fn permission_response(rpc_id: &Value, options: &[Value], answer: Result<bool, oneshot::error::RecvError>) -> Value {
+    permission_response_with_preference(rpc_id, options, answer, false)
+}
+
+fn permission_response_with_preference(
+    rpc_id: &Value,
+    options: &[Value],
+    answer: Result<bool, oneshot::error::RecvError>,
+    prefer_always: bool,
+) -> Value {
     let outcome = match answer {
-        Ok(allow) => match pick_option_id(options, allow) {
+        Ok(allow) => match pick_option_id(options, allow, prefer_always) {
             Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
             None => json!({"outcome": "cancelled"}),
         },
@@ -1521,6 +1740,7 @@ mod tests {
             browser: None,
             bridge: None,
             asks: true,
+            sandboxed_commands: true,
             allow_empty_reply: false,
         }
     }
@@ -1780,5 +2000,124 @@ mod tests {
         });
         assert_eq!(session_model_window(&res, None), Some(256000));
         assert_eq!(session_model_window(&res, Some("grok-4.7")), Some(256000));
+    }
+
+    #[test]
+    fn auto_mode_approves_browser_mcp_workspace_edits_and_safe_commands_but_asks_on_risky_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = ("npx".to_owned(), vec!["-y".to_owned(), "@playwright/mcp@0.0.87".to_owned()]);
+        let mut launch = test_launch(dir.path());
+        launch.access = Access::Auto;
+        launch.browser = Some(&browser);
+
+        let options = json!([
+            {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+        ]);
+
+        let decide = |launch: &Launch<'_>, tool_call: Value| -> (Option<String>, Option<(String, String)>) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+            let mut pending = Vec::new();
+            let mut asked_info = None;
+            let params = json!({"toolCall": tool_call, "options": options});
+            handle_permission_request(
+                json!(1),
+                &params,
+                launch,
+                &HashMap::new(),
+                &tx,
+                &cancel_state,
+                &mut pending,
+                &mut |h| {
+                    if let Heard::Asks(a) = h {
+                        asked_info = Some((a.tool, a.detail));
+                    }
+                },
+            )
+            .unwrap();
+            let auto_option = rx.try_recv().ok().and_then(|line| {
+                let v: Value = serde_json::from_str(&line).ok()?;
+                v["result"]["outcome"]["optionId"].as_str().map(str::to_owned)
+            });
+            (auto_option, asked_info)
+        };
+
+        // 1. Playwright browser MCP (`call_mcp_tool` wrapped by Antigravity) auto-approves with `allow_always`.
+        let (opt, asked) = decide(
+            &launch,
+            json!({
+                "toolCallId": "b1",
+                "name": "call_mcp_tool",
+                "kind": "other",
+                "rawInput": {"ServerName": "umbratic_browser_a1b2", "ToolName": "browser_click", "Arguments": {"element": "Close Settings"}}
+            }),
+        );
+        assert_eq!(opt.as_deref(), Some("always"));
+        assert!(asked.is_none());
+
+        // 2. Routine sandboxed commands auto-approve in Auto mode.
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "c1", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cargo test && npm run check"}}),
+        );
+        assert_eq!(opt.as_deref(), Some("once"));
+        assert!(asked.is_none());
+
+        // 3. BypassSandbox requests and destructive/remote commands still ask the person.
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "c2", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "curl https://example.com", "BypassSandbox": true}}),
+        );
+        assert!(opt.is_none());
+        assert_eq!(asked, Some(("run_command".to_owned(), "curl https://example.com".to_owned())));
+
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "c3", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "git push origin main"}}),
+        );
+        assert!(opt.is_none());
+        assert!(asked.is_some());
+
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "c4", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "rm -rf /tmp/foo"}}),
+        );
+        assert!(opt.is_none());
+        assert!(asked.is_some());
+
+        // 4. Workspace edits auto-approve; edits outside workspace ask.
+        let inside = dir.path().join("src/app.ts");
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "e1", "name": "edit_file", "kind": "edit", "locations": [{"path": inside.display().to_string()}]}),
+        );
+        assert_eq!(opt.as_deref(), Some("once"));
+        assert!(asked.is_none());
+
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "e2", "name": "edit_file", "kind": "edit", "locations": [{"path": "/etc/hosts"}]}),
+        );
+        assert!(opt.is_none());
+        assert!(asked.is_some());
+
+        // 5. Third-party MCP tools still ask and format cleanly instead of raw call_mcp_tool JSON.
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "m1", "name": "call_mcp_tool", "kind": "other", "rawInput": {"ServerName": "github", "ToolName": "create_issue", "Arguments": {"title": "Bug"}}}),
+        );
+        assert!(opt.is_none());
+        assert_eq!(asked, Some(("github / create_issue".to_owned(), "Bug".to_owned())));
+
+        // 6. Access::Read still rejects browser clicks and workspace edits.
+        launch.access = Access::Read;
+        let (opt, asked) = decide(
+            &launch,
+            json!({"toolCallId": "r1", "name": "call_mcp_tool", "kind": "other", "rawInput": {"ServerName": "umbratic_browser", "ToolName": "browser_click"}}),
+        );
+        assert_eq!(opt.as_deref(), Some("reject"));
+        assert!(asked.is_none());
     }
 }

@@ -1179,6 +1179,8 @@ pub enum Heard {
     Asks(Asked),
     /// The CLI asks that no longer: the question of this id is over, unanswered.
     Unasked(String),
+    /// The CLI created or resumed this session id, reported as soon as it is known so interrupting mid-turn can resume it.
+    Session(String),
 }
 
 /// A CLI's question to the person whether it may use a tool. Its turn waits until it is answered; one left
@@ -2097,6 +2099,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             browser: turn.browser,
             bridge: turn.bridge,
             asks,
+            sandboxed_commands: turn.provider == ProviderId::Antigravity && turn.access == Access::Auto,
             allow_empty_reply,
         },
     )
@@ -3471,6 +3474,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_did: Vec<Did> = Vec::new();
     let mut last_doing: Option<String> = None;
+    let mut reported_session: Option<String> = None;
     // Whether an answer of this turn was told by itself already (`Turn::apart`).
     let mut said_apart = false;
 
@@ -3536,6 +3540,12 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             if last_doing.as_deref() != Some(doing.as_str()) {
                 last_doing = Some(doing.clone());
                 heard(Heard::Doing(doing));
+            }
+        }
+        if let Some(session) = progress.session.as_deref() {
+            if reported_session.as_deref() != Some(session) {
+                reported_session = Some(session.to_owned());
+                heard(Heard::Session(session.to_owned()));
             }
         }
         let ready = progress.ready();

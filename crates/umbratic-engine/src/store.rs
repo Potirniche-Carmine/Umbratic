@@ -2073,6 +2073,25 @@ impl Store {
         Ok(message)
     }
 
+    /// Removes one message from a channel (used when cancelling or editing a queued user message before a run reads it)
+    /// and returns its original body if it existed.
+    pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<Option<String>> {
+        let db = self.lock();
+        let body: Option<String> = db
+            .prepare_cached("select body from messages where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .query_row(params![channel_id, message_id], |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        if body.is_some() {
+            db.prepare_cached("delete from messages where channel_id = ?1 and id = ?2")
+                .map_err(failed)?
+                .execute(params![channel_id, message_id])
+                .map_err(failed)?;
+        }
+        Ok(body)
+    }
+
     /// The `seq` of a channel's newest message: 0 before its first. O(1) primary-key lookup on `channels`.
     pub fn newest(&self, channel_id: &str) -> Result<i64> {
         Ok(self

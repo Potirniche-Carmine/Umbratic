@@ -27,7 +27,14 @@ const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
 
 /** What the shortcuts do to the composer from outside it. */
-export type ComposerHandle = {focus: () => void};
+export type ComposerHandle = {
+  focus: () => void;
+  /** Places a cancelled queued message's text back into the composer and focuses it for editing. */
+  putDraft: (text: string) => void;
+};
+
+/** One queued or unread steered message shown in the bar above the composer. */
+export type PendingMessageItem = {id: string; preview: string};
 
 export type ComposerProps = {
   channelId: string; working: boolean; sendWithEnter: boolean;
@@ -42,11 +49,17 @@ export type ComposerProps = {
   queueMessages: boolean;
   /** `queue`, only while the team works: this one message is queued (true) or steers the run (false). */
   onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => void; onStop: () => void;
-  /** How many of the person's messages wait for the next turn: said in a line over the box while there are some. */
-  queued?: number;
-  /** Hands what is queued to the lead now: offered in that line where the lead can take it. */
+  /** The person's messages waiting for the lead's next turn, oldest first. */
+  queuedItems?: PendingMessageItem[];
+  /** Steered messages sent to a live CLI that it has not read yet, oldest first. */
+  steeredItems?: PendingMessageItem[];
+  /** Hands what is queued to the lead now, or interrupts the running turn so pending messages go next. */
   onSendNow?: () => void;
-  /** Shown over the box at the left, as the queued line is at the right: the git buttons. */
+  /** Pulls one queued message back out of the queue into the composer for editing. */
+  onEditQueued?: (id: string) => void;
+  /** Cancels and removes one queued message before the lead reads it. */
+  onCancelQueued?: (id: string) => void;
+  /** Shown over the box: the git buttons or an agent's permission prompt. */
   above?: React.ReactNode;
   /** What agents may do unattended, shown and changed at the foot of the box. */
   access: Access;
@@ -392,7 +405,8 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
  * stay the field's own: a new line is always the field's, so its caret goes where the field put it.
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
-  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, queued = 0, onSendNow, above, access, onAccess, connectors,
+  channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
+  queuedItems, steeredItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
   goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -668,6 +682,25 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   useEffect(() => () => onHeld?.(false), [onHeld]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
+    putDraft: (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) {
+        input.current?.focus();
+        return;
+      }
+      const current = draftRef.current;
+      const next = current.trim() ? `${trimmed}\n${current}` : trimmed;
+      draftRef.current = next;
+      setDraft(next);
+      requestAnimationFrame(() => {
+        input.current?.focus();
+        const cursor = next.length;
+        caretRef.current = cursor;
+        selectionRef.current = {start: cursor, end: cursor};
+        if (web) pendingWebCursorRef.current = cursor;
+        else setSelection({start: cursor, end: cursor});
+      });
+    },
   }), []);
 
   useEffect(() => {
@@ -1100,22 +1133,50 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
+  const queuedCount = queuedItems?.length ?? 0;
+  const steeredCount = steeredItems?.length ?? 0;
+  const showQueued = queuedCount > 0;
+  const showSteered = !showQueued && steeredCount > 0;
+  const barItems = showQueued ? queuedItems! : showSteered ? steeredItems! : null;
+  const latestItem = barItems && barItems.length > 0 ? barItems[barItems.length - 1] : null;
+  const previewItem = barItems && barItems.length > 0 ? barItems[0] : null;
+  const barLabel = showQueued
+    ? (queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`)
+    : (steeredCount === 1 ? '1 message steering' : `${steeredCount} messages steering`);
+
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
-    {/* The line over the box, as wide as it: the git buttons at its left, what is queued at its right. It keeps its
-        room whether or not anything is on it, so neither the box nor the chat moves as they come and go, and it is
-        inside this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. */}
+    {/* The line over the box, as wide as it: the git buttons or an agent's permission question. It keeps its room
+        whether or not anything is on it, so neither the box nor the chat moves as they come and go, and it is inside
+        this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. */}
     <View pointerEvents="box-none" style={[styles.over, {width: '100%', maxWidth: preferredWidth}]}>
       {above}
-      <View pointerEvents="none" style={styles.overSpace} />
-      {queued > 0 ? <View accessibilityLiveRegion="polite" style={styles.queued}>
-        <Icon name="clock" color={colors.secondary} size={13} stroke={1.8} />
-        <Text selectable={false} numberOfLines={1} style={styles.queuedText}>{queued === 1 ? '1 message queued' : `${queued} messages queued`}</Text>
-        {onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
-          style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-          {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.sendNowText, hovered && {color: colors.text}]}>Send now</Text>}
-        </Hoverable> : null}
-      </View> : null}
     </View>
+    {barItems && latestItem ? <View accessibilityLiveRegion="polite" style={[styles.queueBar, {width: '100%', maxWidth: preferredWidth}]}>
+      <View style={styles.queueCopy}>
+        <Text selectable={false} numberOfLines={1} style={styles.queueCount}>{barLabel}</Text>
+        {previewItem?.preview ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.queuePreview}>{previewItem.preview}</Text> : null}
+      </View>
+      <View style={styles.queueActions}>
+        {onSendNow ? <Tip text={showQueued ? 'Send now' : 'Interrupt and send now'}>
+          <Hoverable accessibilityRole="button" accessibilityLabel={showQueued ? 'Send now' : 'Interrupt and send now'} hitSlop={4} onPress={onSendNow}
+            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
+          </Hoverable>
+        </Tip> : null}
+        {showQueued && onEditQueued ? <Tip text="Edit queued message">
+          <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
+            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
+          </Hoverable>
+        </Tip> : null}
+        {showQueued && onCancelQueued ? <Tip text="Remove queued message">
+          <Hoverable accessibilityRole="button" accessibilityLabel="Remove queued message" hitSlop={4} onPress={() => onCancelQueued(latestItem.id)}
+            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.8} />}
+          </Hoverable>
+        </Tip> : null}
+      </View>
+    </View> : null}
     <View ref={box} onLayout={onBoxLayout} style={[styles.box, {width: '100%', maxWidth: preferredWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
@@ -1228,7 +1289,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingTop: 2, paddingBottom: 14, backgroundColor: 'transparent'},
   over: {alignSelf: 'center', height: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
-  overSpace: {flex: 1, minWidth: 8},
+  queueBar: {alignSelf: 'center', height: 36, marginBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 14, paddingRight: 8,
+    borderRadius: 11, backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  queueCopy: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8},
+  queueCount: {flexShrink: 0, fontSize: 13, fontWeight: '500', color: colors.text, fontVariant: ['tabular-nums']},
+  queuePreview: {flex: 1, minWidth: 0, fontSize: 13, color: colors.muted},
+  queueActions: {flexShrink: 0, flexDirection: 'row', alignItems: 'center', gap: 2},
+  queueBtn: {width: 26, height: 26, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   box: {alignSelf: 'center', backgroundColor: colors.composer, borderRadius: 16,
     paddingTop: 12, borderWidth: 1, borderColor: colors.inputBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.08, shadowRadius: 10, shadowOffset: {width: 0, height: 3}},
@@ -1250,11 +1317,6 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingLeft: 8, paddingRight: 10},
   // + and Access sit together at the left of the foot.
   rowLeft: {flexDirection: 'row', alignItems: 'center', gap: 2},
-  queued: {height: 24, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, borderRadius: 12,
-    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  queuedText: {fontSize: 12.5, color: colors.secondary, fontVariant: ['tabular-nums']},
-  sendNow: {height: 20, justifyContent: 'center', paddingHorizontal: 7, marginRight: -6, borderRadius: 10},
-  sendNowText: {fontSize: 12.5, fontWeight: '600', color: colors.secondary},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   spacer: {flex: 1, minWidth: 0},
   mic: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},

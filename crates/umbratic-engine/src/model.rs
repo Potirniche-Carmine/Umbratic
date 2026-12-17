@@ -1231,6 +1231,36 @@ pub struct GitState {
     pub remote: bool,
 }
 
+/// A live headless browser an agent currently has open through Playwright MCP.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSession {
+    /// Unique id for this session, passed to `browser.watch`.
+    pub id: String,
+    /// Channel or direct message whose agent opened the browser.
+    pub channel_id: String,
+    /// Handle of the agent using it (`lead`, `worker-1`, `subagent-1`, …).
+    pub handle: String,
+    /// Page title of the active tab, when available.
+    pub title: String,
+    /// URL of the active tab.
+    pub url: String,
+    /// Milliseconds since 1970 when the browser was first seen open.
+    pub started_at: i64,
+}
+
+/// One live JPEG frame from a watched browser session, carried as a `data:image/jpeg;base64,…` URI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFrame {
+    pub id: String,
+    pub uri: String,
+    pub width: u32,
+    pub height: u32,
+    pub url: String,
+    pub title: String,
+}
+
 /// The person, as a message's `from` or `to`.
 pub const USER: &str = "user";
 /// An automation, as the `from` of the message it posts when it runs.

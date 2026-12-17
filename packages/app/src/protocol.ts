@@ -510,6 +510,32 @@ export type BrowserState = {
   megabytes: number;
 };
 
+/** A live headless browser an agent currently has open through Playwright MCP. */
+export type BrowserSession = {
+  /** Unique id for this session, passed to `browser.watch`. */
+  id: string;
+  /** Channel or direct message whose agent opened the browser. */
+  channelId: string;
+  /** Handle of the agent using it (`lead`, `worker-1`, `subagent-1`, …). */
+  handle: string;
+  /** Page title of the active tab, when available. */
+  title: string;
+  /** URL of the active tab. */
+  url: string;
+  /** Milliseconds since 1970 when the browser was first seen open. */
+  startedAt: number;
+};
+
+/** One live JPEG frame from a watched browser session, carried as a `data:image/jpeg;base64,…` URI. */
+export type BrowserFrame = {
+  id: string;
+  uri: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+};
+
 /** What the person set in Settings. The engine keeps it with everything else. */
 export type Settings = {
   theme: Theme;
@@ -807,8 +833,8 @@ export type Methods = {
   /** Removes a model from this computer, stopping its download or its server; one brought, with its file. Refused
    * while a turn uses it. */
   'local.remove': {params: {id: string}; result: LocalModels};
-  /** Stops the server of a model that is loaded, which gives its memory back. Refused while a turn uses it. */
-  'local.unload': {params: {id: string}; result: LocalModels};
+  /** Stops the server of a model that is loaded (or, without `id`, the running inference engine), freeing its memory. */
+  'local.unload': {params: {id?: string}; result: LocalModels};
   /** Asks the engine's makers for their newest release. What they say arrives as a `local` event. */
   'local.checkEngine': {params: {}; result: LocalModels};
   /** Brings the engine up to the newest release its makers publish: downloaded, checked against the SHA-256 they say
@@ -933,12 +959,18 @@ export type Methods = {
   'steps': {params: {channelId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
   /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
   'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
+  /** Currently open headless browser sessions driven by running agents, oldest first. */
+  'browser.list': {params: {}; result: BrowserSession[]};
+  /** Subscribes this window to live `browserframe` events for one browser session, or stops watching when `id` is null. */
+  'browser.watch': {params: {id?: string | null}; result: null};
   /** The person writes in a channel: to its lead, whoever the message names. With `threadId`, in a task's thread: its
    * worker reads it, and the lead hears of it. `queue` decides for this one message what Queue messages decides
    * while the team works (true: it waits for the run's answer; false: it steers the run); absent, the setting does. */
   'send': {params: {channelId: string; body: string; images?: ImageAttachment[]; threadId?: string; queue?: boolean}; result: Message};
   /** The person's messages that wait for the lead's next turn go to it now. */
   'send.now': {params: {channelId: string}; result: null};
+  /** Removes one queued user message before the lead reads it and returns its original body. */
+  'send.cancel': {params: {channelId: string; messageId?: string}; result: string | null};
   /** The person's answer to what an agent's CLI asks (`Channel.asking`): it may use the tool, or it goes on without. */
   'channels.allow': {params: {channelId: string; id: string; allow: boolean}; result: null};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
@@ -960,6 +992,8 @@ export type Events = {
   /** Targeted update when settings change. */
   settings: Settings;
   message: Message;
+  /** One queued user message was cancelled before the lead read it and removed from chat. */
+  messageremoved: {channelId: string; messageId: string};
   activity: Activity;
   /** Live context window usage update for a channel's lead session. */
   context: {channelId: string; context: ContextUsage};
@@ -975,6 +1009,10 @@ export type Events = {
   local: LocalModels;
   /** What the dictation that is going has written so far, as it grows; and with `done`, all of it as it ends. */
   dictation: Dictated;
+  /** Currently open headless browser sessions whenever one opens, navigates or closes. */
+  browsers: BrowserSession[];
+  /** One live JPEG frame from the browser session this window is watching via `browser.watch`. */
+  browserframe: BrowserFrame;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

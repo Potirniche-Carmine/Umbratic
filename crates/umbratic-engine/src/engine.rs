@@ -112,12 +112,14 @@ struct KeptContext {
     usage: ContextUsage,
 }
 
-/// One serialized event broadcast to connected windows, with cheap metadata for per-socket step filtering.
+/// One serialized event broadcast to connected windows, with cheap metadata for per-socket filtering.
 #[derive(Clone, Debug)]
 pub struct BroadcastEvent {
     pub line: Arc<String>,
     /// Present only for `"step"` events: `(channel_id, run_id, handle)`.
     pub step: Option<(String, String, String)>,
+    /// Present only for `"browserframe"` events: the watched browser session id.
+    pub browser: Option<String>,
 }
 
 impl Deref for BroadcastEvent {
@@ -282,6 +284,8 @@ pub struct Engine {
     local: Arc<crate::local::Local>,
     /// The dictation that is going, written by a model on this computer (`dictation.rs`).
     dictation: crate::dictation::Dictation,
+    /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
+    browsers: crate::browser::Browsers,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -418,6 +422,8 @@ struct Run {
     interrupt: Arc<Notify>,
     /// The lead's turn under way goes on in a session its CLI keeps: ended early, its next turn goes on in it.
     resumes: bool,
+    /// A steering message or Send now arrived before the first turn's session id was reported; interrupt as soon as it is.
+    interrupt_when_ready: bool,
 }
 
 /// A task's worker at work.
@@ -685,6 +691,19 @@ impl Engine {
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
+            browsers: crate::browser::Browsers::default(),
+        });
+        let told_browsers = Arc::downgrade(&engine);
+        engine.browsers.when_changed(move |list| {
+            if let Some(engine) = told_browsers.upgrade() {
+                engine.browsers_changed(&list);
+            }
+        });
+        let told_frame = Arc::downgrade(&engine);
+        engine.browsers.when_frame(move |frame| {
+            if let Some(engine) = told_frame.upgrade() {
+                engine.emit_browser_frame(&frame);
+            }
         });
         let told = Arc::downgrade(&engine);
         engine.local.when_changed(move |ready_changed| {
@@ -737,6 +756,7 @@ impl Engine {
 
     /// Gracefully flushes SQLite WAL and runs `PRAGMA optimize` before process exit or update restart.
     pub fn shutdown(&self) {
+        self.browsers.shutdown();
         self.store.close_cleanly();
     }
 
@@ -839,7 +859,12 @@ impl Engine {
         }
     }
 
-    fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>) {
+    /// Registers a WebSocket connection's `browser.watch` subscription.
+    pub fn register_browser_watcher(&self) -> crate::browser::BrowserWatchGuard {
+        self.browsers.register_watcher()
+    }
+
+    fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>, browser: Option<String>) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
             return;
@@ -850,15 +875,26 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(BroadcastEvent { line: Arc::new(line), step });
+            let _ = self.events.send(BroadcastEvent { line: Arc::new(line), step, browser });
         }
     }
 
     fn emit<T: Serialize>(&self, event: &str, data: &T) {
-        self.emit_tagged(event, data, None);
+        self.emit_tagged(event, data, None, None);
+    }
+
+    fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
+        self.emit("browsers", &list);
+    }
+
+    fn emit_browser_frame(&self, frame: &crate::model::BrowserFrame) {
+        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()));
     }
 
     fn emit_step(&self, step: &crate::model::Step) {
+        if crate::browser::is_browser_step(&step.body, step.detail.as_deref()) {
+            self.browsers.nudge(&step.channel_id, &step.handle);
+        }
         let receivers = self.events.receiver_count();
         if receivers == 0 {
             return;
@@ -872,7 +908,7 @@ impl Engine {
                 return;
             }
         }
-        self.emit_tagged("step", step, Some(target));
+        self.emit_tagged("step", step, Some(target), None);
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -1050,7 +1086,7 @@ impl Engine {
             .map(|(id, run)| {
                 let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
                 let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() && (run.live.is_some() || run.resumes);
+                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
                 (id.clone(), Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None })
             })
             .collect();
@@ -1108,7 +1144,7 @@ impl Engine {
             Some(run) => {
                 let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
                 let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() && (run.live.is_some() || run.resumes);
+                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
                 Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
             }
             None => Pending::default(),
@@ -1277,6 +1313,12 @@ impl Engine {
     fn browser_command(&self, settings: &BrowserSettings) -> Option<McpCommand> {
         let (installed, _) = self.cached_browsers();
         providers::playwright_mcp_command(providers::browser_in_effect(settings.chosen, &installed), &self.playwright_browsers)
+    }
+
+    /// Attaches a per-turn live-preview Playwright config when `base` is present, falling back to `base` unchanged
+    /// if a loopback port or temporary config folder cannot be created.
+    fn prepare_browser(&self, channel_id: &str, handle: &str, base: Option<&McpCommand>) -> Option<crate::browser::BrowserLease> {
+        self.browsers.prepare(&self.data_dir, channel_id, handle, base?, Arc::clone(&self.clock))
     }
 
     /// Downloads Chromium, its progress and how it ended told in snapshots. One already under way goes on.
@@ -1514,6 +1556,8 @@ impl Engine {
                 )?);
             }
             "steps.watch" => return Ok(Value::Null),
+            "browser.list" => return answer(self.browsers.list()),
+            "browser.watch" => return Ok(Value::Null),
             "board" => return answer(self.board_result()?),
             "channels.open" => return answer(self.open_channel_result(params)?),
             "channels.earlier" => return answer(self.earlier_messages_result(params)?),
@@ -1629,7 +1673,10 @@ impl Engine {
                 answer(self.local.list())
             }
             "local.unload" => {
-                self.local.unload(&given::<String>(params, "id")?).await?;
+                match params["id"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => self.local.unload(id).await?,
+                    None => self.local.unload_engine().await?,
+                }
                 answer(self.local.list())
             }
             "local.checkEngine" => {
@@ -1817,6 +1864,11 @@ impl Engine {
             "send.now" => {
                 self.send_now(&given::<String>(params, "channelId")?)?;
                 Ok(Value::Null)
+            }
+            "send.cancel" => {
+                let channel_id = given::<String>(params, "channelId")?;
+                let message_id = params["messageId"].as_str();
+                answer(self.cancel_queued(&channel_id, message_id)?)
             }
             "channels.allow" => {
                 self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?);
@@ -2812,11 +2864,20 @@ impl Engine {
                 match subagent.and_then(|handle| run.asked.get_mut(&handle)) {
                     Some(inbox) => inbox.push((body.to_owned(), images)),
                     None => {
+                        let want_queue = queue.unwrap_or(settings.queue_messages);
                         let said = if direct { team::followup_prompt(&[body.to_owned()]) } else { text.clone() };
                         let read =
-                            !queue.unwrap_or(settings.queue_messages) && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
+                            !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
                         if !read {
                             run.waiting.push(Item::plain(text, images, true, Some(message.id.clone())));
+                            // Steering on a CLI without live stdin intake interrupts the running turn as soon as its session can resume.
+                            if !want_queue {
+                                if run.resumes {
+                                    run.interrupt.notify_waiters();
+                                } else {
+                                    run.interrupt_when_ready = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -2842,28 +2903,76 @@ impl Engine {
     }
 
     /// The person's messages that wait for the lead's next turn go to it now: written to its CLI, in order, while it
-    /// reads as it works; otherwise its turn under way ends early and the next starts on them in the same session. A
-    /// turn that can do neither leaves them waiting. Tasks' workers work on.
+    /// reads as it works; otherwise (or when steered messages are still unread on a live CLI) its turn under way ends
+    /// early and the next starts on them in the same session. Tasks' workers work on.
     fn send_now(&self, channel_id: &str) -> Answer<()> {
         let direct = self.store.channel(channel_id)?.kind == ChannelKind::Dm;
         let mut runs = held(&self.runs);
         let Some(run) = runs.get_mut(channel_id) else { return Ok(()) };
         match run.live.clone() {
             Some(live) => {
-                let mut writing = true;
-                run.waiting.retain(|item| {
-                    let Some(id) = item.message.as_deref().filter(|_| writing) else { return true };
-                    let said = if direct { team::followup_prompt(std::slice::from_ref(&item.text)) } else { item.text.clone() };
-                    writing = live.write(id, &said, &item.text, &item.images);
-                    !writing
-                });
+                let had_waiting = run.waiting.iter().any(|item| item.message.is_some());
+                if had_waiting {
+                    let mut writing = true;
+                    let mut wrote_any = false;
+                    run.waiting.retain(|item| {
+                        let Some(id) = item.message.as_deref().filter(|_| writing) else { return true };
+                        let said = if direct { team::followup_prompt(std::slice::from_ref(&item.text)) } else { item.text.clone() };
+                        writing = live.write(id, &said, &item.text, &item.images);
+                        if writing {
+                            wrote_any = true;
+                        }
+                        !writing
+                    });
+                    if !wrote_any && run.resumes {
+                        run.interrupt.notify_waiters();
+                    }
+                } else if !live.written().0.is_empty() && run.resumes {
+                    // Unread steered messages are waiting in Claude's stdin: interrupt the current turn so
+                    // `Live::drop` moves them into `run.waiting` and the next turn starts on them immediately.
+                    run.interrupt.notify_waiters();
+                } else {
+                    return Ok(());
+                }
             }
-            None if run.resumes => run.interrupt.notify_waiters(),
-            None => return Ok(()),
+            None => {
+                if !run.waiting.iter().any(|item| item.message.is_some()) {
+                    return Ok(());
+                }
+                if run.resumes {
+                    run.interrupt.notify_waiters();
+                } else {
+                    run.interrupt_when_ready = true;
+                }
+            }
         }
         drop(runs);
         self.changed_channel(channel_id);
         Ok(())
+    }
+
+    /// Removes one queued user message before the lead reads it, deletes its chat entry, and returns its original body
+    /// so the UI can optionally place it back in the composer for editing.
+    fn cancel_queued(&self, channel_id: &str, message_id: Option<&str>) -> Answer<Option<String>> {
+        let removed_id = {
+            let mut runs = held(&self.runs);
+            let Some(run) = runs.get_mut(channel_id) else { return Ok(None) };
+            let index = match message_id {
+                Some(wanted) => run.waiting.iter().position(|item| item.message.as_deref() == Some(wanted)),
+                None => run.waiting.iter().rposition(|item| item.message.is_some()),
+            };
+            let Some(index) = index else { return Ok(None) };
+            let removed = run.waiting.remove(index);
+            if !run.waiting.iter().any(|item| item.message.is_some()) {
+                run.interrupt_when_ready = false;
+            }
+            removed.message
+        };
+        let Some(id) = removed_id else { return Ok(None) };
+        let body = self.store.delete_message(channel_id, &id)?;
+        self.emit("messageremoved", &json!({"channelId": channel_id, "messageId": id}));
+        self.changed_channel(channel_id);
+        Ok(body)
     }
 
     /// The person writes in a task's thread: its worker reads it in its session, and the lead hears of it.
@@ -2916,6 +3025,7 @@ impl Engine {
             cancel,
             interrupt,
             resumes: false,
+            interrupt_when_ready: false,
         };
         runs.insert(channel_id, run);
     }
@@ -3059,6 +3169,7 @@ impl Engine {
             let waiting = match runs.get_mut(channel_id) {
                 Some(run) => {
                     let waiting = std::mem::take(&mut run.waiting);
+                    run.interrupt_when_ready = false;
                     run.read.extend(waiting.iter().filter_map(|item| item.message.clone()));
                     waiting
                 }
@@ -4119,8 +4230,15 @@ impl Engine {
         let _working = Working::start(self, &context.channel_id, &agent.handle);
         let session = session.filter(|session| self.kept(agent, session));
         let (effort, fast) = self.takes(agent);
-        let browser = context.browser_for(agent.provider, access);
-        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude { providers::ensure_claude_mcp_config(&self.data_dir, browser, false)? } else { None };
+        let base_browser = context.browser_for(agent.provider, access);
+        let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
+        let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
+        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
+            let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
+            providers::ensure_claude_mcp_config(dir, browser, false)?
+        } else {
+            None
+        };
         // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
         let writes = writable(cwd, &context.extra_folders, access);
         let briefed = session
@@ -4744,10 +4862,13 @@ impl Engine {
         // An answer told while the turn goes on (`Heard::Said`) is a message of its own: what is done next comes after it.
         let after = AtomicI64::new(self.store.newest(&context.channel_id)?);
         let after = &after;
-        let browser = context.browser_for(agent.provider, access);
+        let base_browser = context.browser_for(agent.provider, access);
+        let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
+        let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
-            providers::ensure_claude_mcp_config(&self.data_dir, browser, bridge_env.is_some())?
+            let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
+            providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some())?
         } else {
             None
         };
@@ -4772,10 +4893,13 @@ impl Engine {
         let brief = team::with_browser(brief, browser.is_some());
         let brief = brief.as_str();
         let browser_mcp_ref = browser_mcp_config.as_deref();
+        let heard_roster_ref = heard_roster.as_str();
         let attempt = |session: Option<String>| async move {
             let briefed;
+            let attempt_fresh = session.is_none();
+            let early_roster = if command && (attempt_fresh || unbriefed) { team::UNBRIEFED } else { heard_roster_ref };
             // A session that has yet to read its brief gets it: beside a command, and before anything else.
-            let owed = session.is_none() || unbriefed;
+            let owed = attempt_fresh || unbriefed;
             let (prompt, system) = if owed && command {
                 (prompt, Some(brief))
             } else if owed {
@@ -4828,6 +4952,12 @@ impl Engine {
                 }
                 Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
+                Heard::Session(sid) => {
+                    if self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok() {
+                        self.mark_has_session(&context.channel_id, agent);
+                        self.resumes(context, true);
+                    }
+                }
             };
             providers::run(self.paths(), turn, heard).await
         };
@@ -4861,26 +4991,30 @@ impl Engine {
         };
         self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
         if reply.session.is_some() {
-            let fallback_window = self.context_window(agent.provider, &agent.model);
-            let updated = {
-                let mut map = held(&self.contexts);
-                let entry = map.entry(context.channel_id.clone()).or_insert_with(|| KeptContext {
-                    provider: agent.provider,
-                    model: agent.model.clone(),
-                    usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
-                });
-                if !entry.usage.has_session {
-                    entry.usage.has_session = true;
-                    Some(entry.usage.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(usage) = updated {
-                self.emit_context(&context.channel_id, &usage);
-            }
+            self.mark_has_session(&context.channel_id, agent);
         }
         Ok((reply.text, reply.speed))
+    }
+
+    fn mark_has_session(&self, channel_id: &str, agent: &Agent) {
+        let fallback_window = self.context_window(agent.provider, &agent.model);
+        let updated = {
+            let mut map = held(&self.contexts);
+            let entry = map.entry(channel_id.to_owned()).or_insert_with(|| KeptContext {
+                provider: agent.provider,
+                model: agent.model.clone(),
+                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
+            });
+            if !entry.usage.has_session {
+                entry.usage.has_session = true;
+                Some(entry.usage.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(usage) = updated {
+            self.emit_context(channel_id, &usage);
+        }
     }
 
     /// Says whether the lead's turn under way goes on in a kept session, and so whether Send now can end it early.
@@ -4890,7 +5024,11 @@ impl Engine {
             let Some(run) = runs.get_mut(&context.channel_id).filter(|run| run.id == context.run_id) else { return };
             let changed = run.resumes != resumes;
             run.resumes = resumes;
-            changed && run.waiting.iter().any(|item| item.message.is_some())
+            if resumes && run.interrupt_when_ready && run.waiting.iter().any(|item| item.message.is_some()) {
+                run.interrupt_when_ready = false;
+                run.interrupt.notify_waiters();
+            }
+            changed && (run.waiting.iter().any(|item| item.message.is_some()) || run.live.as_ref().is_some_and(|live| !live.written().0.is_empty()))
         };
         if waits {
             self.changed_channel(&context.channel_id);
@@ -5683,7 +5821,7 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(_) | Heard::Said(_) => {}
+                Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) => {}
                 Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
@@ -5764,13 +5902,16 @@ impl Engine {
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
         let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
-        let browser = context.browser_for(agent.provider, access);
+        let base_browser = context.browser_for(agent.provider, access);
+        let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
+        let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
         let brief = team::with_browser(brief, browser.is_some());
         let writes = writable(cwd, &context.extra_folders, access);
         let brief = team::with_sandbox(brief, sandboxed(&agent, access, &writes, context.internet));
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
         let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
-            match providers::ensure_claude_mcp_config(&self.data_dir, browser, false) {
+            let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
+            match providers::ensure_claude_mcp_config(dir, browser, false) {
                 Ok(cfg) => cfg,
                 Err(error) => {
                     self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
@@ -6638,6 +6779,7 @@ mod tests {
             cancel: Default::default(),
             interrupt: Default::default(),
             resumes: false,
+            interrupt_when_ready: false,
         }
     }
 
@@ -7299,8 +7441,9 @@ mod tests {
         assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
     }
 
-    /// Send now ends the turn under way of a lead that cannot be written to when it goes on in a kept session; one
-    /// in a session not kept yet is left to finish, and Send now is not offered.
+    /// Send now ends the turn under way of a lead that cannot be written to once it has a session to resume, and
+    /// arms an immediate interrupt when called before the first turn reports its session. Steering on a non-live CLI
+    /// interrupts the turn as well, and unread steered messages on a live CLI can also be interrupted.
     #[tokio::test]
     async fn send_now_ends_a_turn_that_goes_on_in_its_session() {
         let (_scratch, project, engine) = started().await;
@@ -7308,22 +7451,66 @@ mod tests {
         let at_work = run();
         let interrupt = at_work.interrupt.clone();
         held(&engine.runs).insert(id.clone(), at_work);
-        engine.call("send", &json!({"channelId": id, "body": "now this"})).await.unwrap();
+        engine.call("send", &json!({"channelId": id, "body": "now this", "queue": true})).await.unwrap();
         let notified = interrupt.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        // A first turn, its session not kept yet: nothing to go on in.
-        assert!(!engine.single_channel(&id).unwrap().send_now);
-        engine.call("send.now", &json!({"channelId": id})).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(50), notified.as_mut()).await.is_err());
-
-        held(&engine.runs).get_mut(&id).unwrap().resumes = true;
+        // Even before the first turn reports its session, Send now is offered and arms interrupt_when_ready.
         assert!(engine.single_channel(&id).unwrap().send_now);
         engine.call("send.now", &json!({"channelId": id})).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), notified.as_mut()).await.is_err());
+        assert!(held(&engine.runs)[&id].interrupt_when_ready);
+
+        // As soon as the session is known (`resumes = true`), the armed interrupt fires automatically.
+        let stored = engine.store.channel(&id).unwrap();
+        let settings = engine.settings().unwrap();
+        let ctx = engine.context(stored, project.clone(), &settings, "r1".to_owned());
+        engine.resumes(&ctx, true);
         tokio::time::timeout(Duration::from_secs(1), notified).await.unwrap();
+        assert!(!held(&engine.runs)[&id].interrupt_when_ready);
         // What waits stays for the turn that starts next.
         assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
+
+        // Steering on a non-live CLI interrupts immediately once a session is resumable.
+        let notified2 = interrupt.notified();
+        tokio::pin!(notified2);
+        notified2.as_mut().enable();
+        engine.call("send", &json!({"channelId": id, "body": "steer now", "queue": false})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified2).await.unwrap();
+
+        // Cancelling a queued message removes it from the queue and deletes its chat row, returning its body.
+        let ids = message_ids(&engine, &id);
+        let removed = engine.call("send.cancel", &json!({"channelId": id, "messageId": ids[1]})).await.unwrap();
+        assert_eq!(removed, json!("steer now"));
+        assert_eq!(engine.single_channel(&id).unwrap().queued, [ids[0].clone()]);
+        assert_eq!(message_ids(&engine, &id), [ids[0].clone()]);
+    }
+
+    /// On a live CLI (Claude), an unread steered message can still be interrupted with `send.now`.
+    #[tokio::test]
+    async fn send_now_interrupts_unread_steered_message_on_live_cli() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let steering = std::sync::Arc::new(crate::providers::Steering::default());
+        let _reading = steering.open();
+        let mut at_work = run();
+        at_work.live = Some(steering.clone());
+        at_work.resumes = true;
+        let interrupt = at_work.interrupt.clone();
+        held(&engine.runs).insert(id.clone(), at_work);
+
+        engine.call("send", &json!({"channelId": id, "body": "pivot now", "queue": false})).await.unwrap();
+        let channel = engine.single_channel(&id).unwrap();
+        assert!(channel.queued.is_empty());
+        assert_eq!(channel.sent.len(), 1);
+        assert!(channel.send_now);
+
+        let notified = interrupt.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        engine.call("send.now", &json!({"channelId": id})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified).await.unwrap();
     }
 
     /// A brand-new install opens on `general`, a channel with no folder, made once: not again on the next launch,

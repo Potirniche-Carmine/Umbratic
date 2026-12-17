@@ -665,8 +665,14 @@ export class Engine {
       }
       case 'local.unload': {
         const id = (params as Methods['local.unload']['params']).id;
-        const model = this.local.models.find(item => item.id === id);
-        if (model) Object.assign(model, {loaded: false, inUse: false});
+        if (id) {
+          const model = this.local.models.find(item => item.id === id);
+          if (model) Object.assign(model, {loaded: false, inUse: false});
+        } else {
+          for (const model of this.local.models) {
+            if (model.loaded) Object.assign(model, {loaded: false, inUse: false});
+          }
+        }
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
@@ -761,6 +767,8 @@ export class Engine {
         return {...this.settings};
       }
       case 'browser.download': this.download(); return null;
+      case 'browser.list': return [];
+      case 'browser.watch': return null;
       case 'team.set': {
         this.team = teamOf(params as TeamSetup);
         this.changed();
@@ -1025,6 +1033,20 @@ export class Engine {
         for (const [handle, activity] of kept.activity) if (activity.working) this.doing(kept, handle, false, '');
         this.finish(kept);
         return null;
+      }
+      case 'send.cancel': {
+        const {channelId, messageId} = params as Methods['send.cancel']['params'];
+        const kept = this.find(channelId);
+        const index = messageId
+          ? kept.queue.findIndex(item => item.id === messageId)
+          : kept.queue.map(item => !!item.id).lastIndexOf(true);
+        if (index < 0) return null;
+        const [removed] = kept.queue.splice(index, 1);
+        if (!removed.id) return null;
+        kept.messages = kept.messages.filter(item => item.id !== removed.id);
+        this.emit('messageremoved', {channelId, messageId: removed.id});
+        this.changed();
+        return removed.body;
       }
       case 'stop': {
         const {channelId, taskId} = params as Methods['stop']['params'];

@@ -2,8 +2,9 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {nextWaiting, sidebarOrder} from './attention';
+import {BrowserViewer} from './BrowserViewer';
 import {Chat} from './Chat';
-import {Composer, type ComposerHandle} from './Composer';
+import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
 import {AskRow} from './AskRow';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
@@ -27,7 +28,7 @@ import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {TaskThread} from './TaskThread';
@@ -166,7 +167,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel,
-    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, actions,
+    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
   } = api;
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
@@ -192,6 +193,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [composerHeld, setComposerHeld] = useState(false);
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
+  const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
   const composer = useRef<ComposerHandle>(null);
   const update = useUpdateNotice();
   const mac = appleKeys();
@@ -259,7 +261,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     taskToOpen.current = null;
     setPanelView(taskId ? {kind: 'task', taskId} : {kind: 'roster'});
   }, [channelId]);
-  useEffect(() => { setFileRef(null); }, [channelId]);
+  useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
   useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
   useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
@@ -271,6 +273,16 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
   const tasks = channelId ? (tasksById[channelId] ?? EMPTY_TASKS) : EMPTY_TASKS;
+  const channelBrowsers = useMemo(() => (channelId ? browsers.filter(item => item.channelId === channelId) : []), [browsers, channelId]);
+  const liveBrowser = useMemo(() => (openBrowser ? channelBrowsers.find(item => item.id === openBrowser.id) ?? null : null), [openBrowser, channelBrowsers]);
+  useEffect(() => {
+    if (liveBrowser) setOpenBrowser(prev => (prev && prev.id === liveBrowser.id && prev.url === liveBrowser.url && prev.title === liveBrowser.title ? prev : liveBrowser));
+  }, [liveBrowser]);
+  const onOpenBrowser = useCallback((id: string) => {
+    const found = channelBrowsers.find(item => item.id === id);
+    if (found) setOpenBrowser(found);
+  }, [channelBrowsers]);
+  const closeBrowser = useCallback(() => setOpenBrowser(null), []);
   const loading = channelId ? !!loadingById[channelId] : false;
   const dm = channel?.kind === 'dm' && channel.model ? channel as Channel & {model: Seat} : null;
   const dmName = dm && providers
@@ -476,7 +488,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || menuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile;
+  const held = !!dialog || menuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile || !!openBrowser;
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
@@ -529,6 +541,32 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const askRow = useMemo(() => (asking && channelId ? <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} /> : null), [asking, channelId, actions]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
+  const cancelQueued = useCallback((messageId: string) => {
+    if (channelId) void actions.cancelQueued(channelId, messageId);
+  }, [actions, channelId]);
+  const editQueued = useCallback((messageId: string) => {
+    if (!channelId) return;
+    void actions.cancelQueued(channelId, messageId).then(body => {
+      if (typeof body === 'string') composer.current?.putDraft(body);
+    });
+  }, [actions, channelId]);
+  const pendingComposer = useMemo(() => {
+    if (!channel || (!channel.queued.length && !channel.sent.length)) return {queued: undefined, steered: undefined};
+    const byId = new Map<string, Message>();
+    for (const msg of messages) byId.set(msg.id, msg);
+    const previewOf = (id: string): PendingMessageItem => {
+      const msg = byId.get(id);
+      if (!msg) return {id, preview: ''};
+      const line = msg.body.replace(/\s+/g, ' ').trim();
+      if (line) return {id, preview: line};
+      const count = msg.images?.length ?? 0;
+      return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
+    };
+    return {
+      queued: channel.queued.length ? channel.queued.map(previewOf) : undefined,
+      steered: channel.sent.length ? channel.sent.map(previewOf) : undefined,
+    };
+  }, [channel?.queued, channel?.sent, messages]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = channel?.folder ?? null;
@@ -704,7 +742,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             automations={automations} onOpenAutomation={setEditingAutomation}
             queued={channel.queued} sent={channel.sent} read={channel.read} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
-            tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} onOpenAgent={openAgent} onOpenTask={openTask} />
+            tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
+            onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
         </View>
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -717,7 +756,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={onFindFiles}
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
-          queued={channel.queued.length} onSendNow={channel.sendNow ? sendNow : undefined}
+          queuedItems={pendingComposer.queued} steeredItems={pendingComposer.steered}
+          onSendNow={channel.sendNow ? sendNow : undefined}
+          onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={askRow ?? gitRow} speech={speech}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
@@ -807,6 +848,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
+    {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
+      watch={actions.watchBrowser} listen={actions.onBrowserFrame} onClose={closeBrowser} />}
   </View>;
 }
 

@@ -5,7 +5,7 @@ import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
 import {hoverProps} from './host';
 import {Icon} from './Icon';
-import type {Activity, Agent, Provider, Step, Task} from './protocol';
+import type {Activity, Agent, BrowserSession, Provider, Step, Task} from './protocol';
 import {MOST_RUNNING, noteSeen, running, shownRunning, type Running} from './running';
 import {taskRun} from './tasks';
 import {themed, useTheme} from './theme';
@@ -158,15 +158,18 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
  * at. Its wrapper fills the chat, above the message box, and lets everything outside the card through
  * to the messages; the card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
-export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, onOpenAgent, onOpenTask}: {
+export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, browsers, onOpenBrowser, onOpenAgent, onOpenTask}: {
   channelId: string; direct: boolean; working: boolean; paused?: boolean;
   /** The chat's newest run: the one under way while it works. */
   runId: string | null;
   activity: Record<string, Activity>; tasks: Task[]; agents: Agent[]; providers: Provider[]; steps: StepsSource;
+  browsers?: BrowserSession[];
+  onOpenBrowser?: (id: string) => void;
   onOpenAgent: (handle: string, runId?: string, call?: string) => void; onOpenTask: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const now = useNow(working);
+  const hasBrowsers = !!browsers?.length;
+  const now = useNow(working || hasBrowsers);
   const [size, setSize] = useState({width: 0, height: 0});
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const {width, height} = event.nativeEvent.layout;
@@ -188,15 +191,16 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
     return out;
   }, [working, runId, direct, activity, tasks]);
   const logs = useLogs(steps, channelId, targets);
-  const items = useMemo(() => (working ? running({activity, tasks, logs, seen, agents, providers, now: Date.now()}) : []),
-    [working, activity, tasks, logs, seen, agents, providers]);
+  const items = useMemo(() => (working || hasBrowsers ? running({activity, tasks, logs, seen, agents, providers, browsers, now: Date.now()}) : []),
+    [working, hasBrowsers, activity, tasks, logs, seen, agents, providers, browsers]);
   // As many rows as the chat has room for, five at most, so the card never runs past the chat's top or foot.
   const {rows, more} = shownRunning(items, Math.min(MOST_RUNNING, Math.floor((size.height - AROUND) / ROW_HEIGHT)));
   const open = useCallback((item: Running) => {
     if (!item.open) return;
-    if ('task' in item.open) onOpenTask(item.open.task);
+    if ('browser' in item.open) onOpenBrowser?.(item.open.browser);
+    else if ('task' in item.open) onOpenTask(item.open.task);
     else onOpenAgent(item.open.handle, item.open.runId ?? runId ?? undefined, item.open.call);
-  }, [onOpenAgent, onOpenTask, runId]);
+  }, [onOpenBrowser, onOpenAgent, onOpenTask, runId]);
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
     {rows.length || more ? <Card folds={size.width < ROOM} paused={paused}>
       {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
@@ -221,7 +225,7 @@ function Card({folds, paused, children}: {folds: boolean; paused?: boolean; chil
 }
 
 /** Each kind of thing running: its icon, and the word that says what it is. */
-const KINDS = {subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
+const KINDS = {browser: ['globe', 'browser'], subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
 
 /** One thing running: its kind's icon, its name, cut short, and how long it has been going, with the whole of its name
  * and model in its tip. It opens its log or thread, if it has one. */
@@ -236,7 +240,7 @@ const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running;
     <Text selectable={false} numberOfLines={1} style={styles.name}>{item.name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.time}>{time}</Text>
   </>;
-  return <Tip text={named}>
+  return <Tip text={item.tip ?? named}>
     {onOpen
       ? <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={() => onOpen(item)}
         style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>

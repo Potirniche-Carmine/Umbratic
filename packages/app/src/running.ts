@@ -1,25 +1,27 @@
 // What is running in the open chat right now, for the small card over its messages: the subagents at work, the
 // commands left running in the background and the tasks being worked on, each with when it started.
-import type {Activity, Agent, Provider, Step, Task} from './protocol';
+import type {Activity, Agent, BrowserSession, Provider, Step, Task} from './protocol';
 import {actOf} from './stretches';
 import {agentModelName, authorModelName, roleLabel} from './team';
 
-/** A subagent: one the engine runs (a DM's subagent, a channel's worker or reviewer), or a sub-agent of a CLI's own.
- * A command: one a CLI left running in the background. A task: one of the lead's tasks being worked on, or a to-do a
- * CLI has started and not finished. */
-export type RunningKind = 'subagent' | 'command' | 'task';
+/** A browser: a live headless Playwright browser an agent currently has open. A subagent: one the engine runs (a DM's
+ * subagent, a channel's worker or reviewer), or a sub-agent of a CLI's own. A command: one a CLI left running in the
+ * background. A task: one of the lead's tasks being worked on, or a to-do a CLI has started and not finished. */
+export type RunningKind = 'browser' | 'subagent' | 'command' | 'task';
 
 /** One thing running: what it is called, the model it runs on when there is one, when it started, and what opens it,
- * when there is a place for it: an agent's log (by handle), what a sub-agent of a CLI's own or a command in the
- * background did (by the run and agent whose log has its steps and the `call` that started it), or a task's thread
- * (by id). */
+ * when there is a place for it: a live browser preview (by session id), an agent's log (by handle), what a sub-agent
+ * of a CLI's own or a command in the background did (by the run and agent whose log has its steps and the `call` that
+ * started it), or a task's thread (by id). */
 export type Running = {
   key: string;
   kind: RunningKind;
   name: string;
   model?: string;
+  /** Optional hover tooltip overriding the default `name` / `model` line. */
+  tip?: string;
   at: number;
-  open?: {handle: string; runId?: string; call?: string} | {task: string};
+  open?: {browser: string} | {handle: string; runId?: string; call?: string} | {task: string};
 };
 
 /** The rows the card shows at most: beyond that, a last row says how many more there are. */
@@ -127,16 +129,40 @@ export function noteSeen(seen: Map<string, number>, activity: Record<string, Act
   return seen;
 }
 
+/** A concise display string for a browser session's current page (host + path when possible). */
+function browserWhere(session: BrowserSession): string {
+  const url = session.url.trim();
+  if (!url || url === 'about:blank') return session.title.trim();
+  if (url.startsWith('data:')) return session.title.trim() || 'Page';
+  return url.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+}
+
 /**
- * Everything running in a chat, subagents first, then commands, then tasks, each oldest first. The agents at work
- * other than the lead (a DM's subagents; a channel's workers and reviewer), which open their log; a channel's tasks
- * being worked on, which open their thread; and the sub-agents, commands and to-dos in `logs`, the steps of the turns
- * under way: a sub-agent or a command opens what it did, a to-do nothing.
+ * Everything running in a chat, browsers first, then subagents, commands, and tasks, each oldest first. A live browser
+ * opens its preview popup; agents at work other than the lead (a DM's subagents; a channel's workers and reviewer) open
+ * their log; a channel's tasks being worked on open their thread; and the sub-agents, commands and to-dos in `logs`,
+ * the steps of the turns under way: a sub-agent or a command opens what it did, a to-do nothing.
  */
-export function running({activity, tasks, logs, seen, agents, providers, now}: {
+export function running({activity, tasks, logs, seen, agents, providers, now, browsers = []}: {
   activity: Record<string, Activity>; tasks: Task[]; logs: Step[][]; seen: Map<string, number>;
-  agents: Agent[]; providers: Provider[]; now: number;
+  agents: Agent[]; providers: Provider[]; now: number; browsers?: BrowserSession[];
 }): Running[] {
+  const browserRows: Running[] = [];
+  const multipleBrowsers = browsers.length > 1;
+  for (const session of browsers) {
+    const owner = session.handle === 'lead' ? '' : roleLabel(session.handle);
+    const name = multipleBrowsers && owner ? owner : 'Browser';
+    const where = browserWhere(session);
+    const who = owner ? `${owner} \u00b7 Browser` : 'Browser';
+    browserRows.push({
+      key: `browser:${session.id}`,
+      kind: 'browser',
+      name,
+      tip: where ? `${who} \u2014 ${firstLine(where, 100)}` : who,
+      at: session.startedAt || now,
+      open: {browser: session.id},
+    });
+  }
   const subagents: Running[] = [];
   const commands: Running[] = [];
   const todo: Running[] = [];
@@ -155,7 +181,7 @@ export function running({activity, tasks, logs, seen, agents, providers, now}: {
     for (const item of cliRunning(steps, `${index}:`)) (item.kind === 'subagent' ? subagents : item.kind === 'command' ? commands : todo).push(item);
   });
   const oldest = (a: Running, b: Running) => a.at - b.at || a.name.localeCompare(b.name, undefined, {numeric: true});
-  return [...subagents.sort(oldest), ...commands.sort(oldest), ...todo.sort(oldest)];
+  return [...browserRows.sort(oldest), ...subagents.sort(oldest), ...commands.sort(oldest), ...todo.sort(oldest)];
 }
 
 /** The rows the card shows, `most` lines in all, and how many more there are past them. No room for a line, none. */

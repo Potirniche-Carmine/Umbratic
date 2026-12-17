@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -364,6 +364,7 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
 
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
+const EMPTY_BROWSERS: BrowserSession[] = [];
 
 /**
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
@@ -387,6 +388,8 @@ export function useEngine(props: EngineProps | undefined) {
   const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
   /** Every channel's automations, kept current by `automations` events. */
   const [automations, setAutomations] = useState<Automation[]>([]);
+  /** Live Playwright browser sessions currently open across all chats. */
+  const [browsers, setBrowsers] = useState<BrowserSession[]>(EMPTY_BROWSERS);
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
@@ -415,6 +418,8 @@ export function useEngine(props: EngineProps | undefined) {
   const stepsCacheRef = useRef<Map<string, CachedSteps>>(new Map());
   /** The agent logs on screen, whose live steps this socket hears: counted, as the chat and the panel can show one log at once, and re-applied across reconnects. */
   const watchedStepsRef = useRef<Map<string, {target: {channelId: string; runId: string; handle: string}; count: number}>>(new Map());
+  /** The browser session currently being streamed in this window, re-applied across reconnects. */
+  const watchedBrowserRef = useRef<string | null>(null);
 
   const rememberMessages = useCallback((id: string, list: Message[]) => {
     const cache = messagesCacheRef.current;
@@ -697,6 +702,9 @@ export function useEngine(props: EngineProps | undefined) {
       hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
+      if (watchedBrowserRef.current) {
+        engine.call('browser.watch', {id: watchedBrowserRef.current}).catch(() => undefined);
+      }
       engine.call('snapshot', {fast: true}).then(result => {
         notices.seedChannels(result.channels);
         accept(result);
@@ -705,10 +713,12 @@ export function useEngine(props: EngineProps | undefined) {
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
-      ]).then(([board, autoList]) => {
+        engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
+      ]).then(([board, autoList, liveBrowsers]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
         setAutomations(autoList);
+        setBrowsers(prev => (prev.length === 0 && liveBrowsers.length === 0 ? prev : liveBrowsers));
       }, fail);
     };
     const offs = [
@@ -722,6 +732,7 @@ export function useEngine(props: EngineProps | undefined) {
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('automations', setAutomations),
+      engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
       engine.on('message', message => {
         const id = message.channelId;
         const cached = messagesCacheRef.current.get(id);
@@ -738,6 +749,26 @@ export function useEngine(props: EngineProps | undefined) {
           return {...prev, [id]: next};
         });
         if (message.main && message.from !== 'user') engine.call('channels.read', {id}).catch(() => undefined);
+      }),
+      engine.on('messageremoved', ({channelId: id, messageId}) => {
+        const cached = messagesCacheRef.current.get(id);
+        if (cached) {
+          const next = cached.filter(item => item.id !== messageId);
+          if (next.length !== cached.length) rememberMessages(id, next);
+        }
+        const bucket = inFlightByIdRef.current.get(id);
+        if (bucket) {
+          const filtered = bucket.filter(item => item.id !== messageId);
+          inFlightByIdRef.current.set(id, filtered);
+        }
+        setMessagesById(prev => {
+          const list = prev[id];
+          if (!list) return prev;
+          const next = list.filter(item => item.id !== messageId);
+          if (next.length === list.length) return prev;
+          rememberMessages(id, next);
+          return {...prev, [id]: next};
+        });
       }),
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
@@ -838,6 +869,13 @@ export function useEngine(props: EngineProps | undefined) {
     sendNow(channelId?: string) {
       const id = channelId ?? openRef.current;
       if (id) call('send.now', {channelId: id}).catch(fail);
+    },
+    /** Removes one queued user message before the lead reads it and resolves with its original body. */
+    cancelQueued(channelId: string, messageId?: string): Promise<string | null> {
+      return call('send.cancel', messageId ? {channelId, messageId} : {channelId}).catch(error => {
+        fail(error);
+        return null;
+      });
     },
     /** Stops a channel's lead and every task, or with `taskId` only that task. */
     stop(channelId?: string, taskId?: string) {
@@ -969,10 +1007,10 @@ export function useEngine(props: EngineProps | undefined) {
     cancelLocal(id: string): Promise<LocalModels> { return call('local.cancel', {id}); },
     /** Removes a local model from this computer. Refused while a turn uses it. */
     removeLocal(id: string): Promise<LocalModels> { return call('local.remove', {id}); },
-    /** Unloads a local model from memory. Refused while a turn uses it. */
-    unloadLocal(id: string): Promise<LocalModels> { return call('local.unload', {id}); },
+    /** Unloads a local model from memory, or without `id` unloads the running inference engine. Refused while a turn uses it. */
+    unloadLocal(id?: string): Promise<LocalModels> { return call('local.unload', id ? {id} : {}); },
     /** The same from a chat's header, which says in the window when it could not. */
-    unloadLocalNow(id: string) { call('local.unload', {id}).catch(fail); },
+    unloadLocalNow(id?: string) { call('local.unload', id ? {id} : {}).catch(fail); },
     /** Brings a GGUF file into the models folder. */
     importLocal(path: string): Promise<LocalModels> { return call('local.import', {path}); },
     /** Asks the makers of the local models' engine for their newest release. */
@@ -998,6 +1036,20 @@ export function useEngine(props: EngineProps | undefined) {
      * something is wrong, is said in the window too. Returns what stops it. */
     onDictation(heard: (dictated: Dictated) => void): () => void {
       return engine ? engine.on('dictation', dictated => { if (dictated.error) fail(dictated.error); heard(dictated); }) : () => undefined;
+    },
+    /** Streams live frames for one open browser session until the returned function is called. */
+    watchBrowser(id: string): () => void {
+      watchedBrowserRef.current = id;
+      engine?.call('browser.watch', {id}).catch(() => undefined);
+      return () => {
+        if (watchedBrowserRef.current !== id) return;
+        watchedBrowserRef.current = null;
+        engine?.call('browser.watch', {id: null}).catch(() => undefined);
+      };
+    },
+    /** Calls `heard` with each live JPEG frame from the watched browser session. Returns what stops it. */
+    onBrowserFrame(heard: (frame: BrowserFrame) => void): () => void {
+      return engine ? engine.on('browserframe', heard) : () => undefined;
     },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
@@ -1093,6 +1145,7 @@ export function useEngine(props: EngineProps | undefined) {
     activityById,
     tasksById,
     automations,
+    browsers,
     error,
     teamError,
     settings,

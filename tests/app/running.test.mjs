@@ -173,3 +173,36 @@ test('the card shows five rows at most, the last saying how many more', () => {
   assert.deepEqual(shownRunning(list(8), 0), {rows: [], more: 0});
   assert.deepEqual(shownRunning(list(8), -2), {rows: [], more: 0});
 });
+
+test('open browsers appear first, labeled Browser when alone and by agent when several are open', () => {
+  const browser = (id, handle, url, startedAt) => ({id, channelId: 'c', handle, title: 'App', url, startedAt});
+  const single = running({
+    activity: activity(['worker-1', true]),
+    tasks: [task('1', 'working')],
+    logs: [],
+    seen: new Map([['worker-1', 10]]),
+    agents: [],
+    providers,
+    now: 1000,
+    browsers: [browser('b1', 'lead', 'https://localhost:3000/login/', 200)],
+  });
+  assert.deepEqual(names(single), ['browser Browser', 'subagent Worker 1', 'task Task 1']);
+  assert.deepEqual(single[0].open, {browser: 'b1'});
+  assert.equal(single[0].tip, 'Browser \u2014 localhost:3000/login');
+
+  const multi = running({
+    activity: {},
+    tasks: [],
+    logs: [],
+    seen: new Map(),
+    agents: [],
+    providers,
+    now: 1000,
+    browsers: [
+      browser('b2', 'worker-2', 'about:blank', 300),
+      browser('b1', 'lead', 'http://127.0.0.1:8080', 100),
+    ],
+  });
+  assert.deepEqual(names(multi), ['browser Browser', 'browser Worker 2']);
+  assert.equal(multi[1].tip, 'Worker 2 \u00b7 Browser \u2014 App');
+});

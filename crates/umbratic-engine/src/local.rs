@@ -1535,6 +1535,37 @@ impl Local {
         Ok(())
     }
 
+    /// Stops the running inference engine (Splash / llama.cpp) and any loaded dictation server, freeing their memory.
+    /// Refuses while a chat turn is actively using the loaded model.
+    pub async fn unload_engine(&self) -> Result<(), String> {
+        let _deciding = self.starting.lock().await;
+        let (in_use_id, process) = {
+            let mut state = self.held();
+            match &state.serving {
+                Some(serving) if serving.users > 0 => (Some(serving.id.clone()), None),
+                Some(_) => (None, state.serving.take().and_then(|mut serving| serving.process.take())),
+                None => (None, None),
+            }
+        };
+        if let Some(id) = in_use_id {
+            let name = self.entry(&id).map_or(id, |entry| entry.name);
+            return Err(format!("{name} is answering in a chat. Unload it once it is done, or stop the agent first."));
+        }
+        let mut unloaded = false;
+        if let Some(process) = process {
+            crate::log_info!("local", "unloading the inference engine as asked");
+            self.stopped(process).await;
+            unloaded = true;
+        }
+        if self.unload_dictation().await {
+            unloaded = true;
+        }
+        if unloaded {
+            self.tell(false);
+        }
+        Ok(())
+    }
+
     /// Brings the GGUF file at `from` into the models folder, with the other parts of a split model beside it: a
     /// clone where both are on one APFS volume, which takes no time and no room, else a copy, told as it goes like a
     /// download and stopped with `cancel`. On a Mac Splash then says whether it runs it. Says the id it has; refuses a
@@ -3437,6 +3468,7 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         // The list says which model is loaded and whether a turn uses it, and one in use is not unloaded.
         assert!(state(&local, "b").loaded && state(&local, "b").in_use && !state(&local, "a").loaded);
         assert!(local.unload("b").await.unwrap_err().contains("is answering"));
+        assert!(local.unload_engine().await.unwrap_err().contains("is answering"));
         assert!(alive(b_pid));
 
         // Idle, it stops.
@@ -3453,6 +3485,13 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         assert!(state(&local, "a").loaded && alive(a_again));
         local.unload("a").await.unwrap();
         assert!(local.serving().is_none() && !state(&local, "a").loaded && !alive(a_again) && !root.join(SERVER).exists());
+
+        // Unloading the inference engine stops whichever model is loaded without naming its id.
+        drop(local.lease("a", |_: &str| {}).await.unwrap());
+        let a_third = started(&log)[3]["pid"].as_u64().unwrap() as u32;
+        assert!(state(&local, "a").loaded && alive(a_third));
+        local.unload_engine().await.unwrap();
+        assert!(local.serving().is_none() && !state(&local, "a").loaded && !alive(a_third) && !root.join(SERVER).exists());
     }
 
     /// Splash downloads a model by starting as it would serve it, online, into the model's own HOME; it is stopped as it
