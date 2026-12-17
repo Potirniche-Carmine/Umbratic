@@ -97,10 +97,11 @@ pub enum LocalStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LocalFit {
-    /// All of it fits where it runs fast: this Mac's memory, or the graphics card's.
+    /// It fits where it runs fast: this Mac's memory, or on Windows the graphics card's, beside which a model's
+    /// experts may wait in main memory.
     Good,
-    /// It runs, slowly: on Windows from main memory, not the graphics card's; on a Mac with Splash streaming what
-    /// does not fit from the disk.
+    /// It runs slowly, if it loads: on Windows with part of what every token goes through in main memory, not on the
+    /// graphics card; on a Mac with Splash streaming what does not fit from the disk.
     Slow,
     /// This computer has too little memory for it.
     None,
@@ -118,10 +119,11 @@ pub struct LocalSupport {
     /// The memory of this computer, in bytes. 0 when it could not be told.
     pub memory: u64,
     /// What of it a model may take: on a Mac what Metal lets the graphics use (two thirds of up to 36 GB, three
-    /// quarters of more), the rest being the system's; on Windows the same share of main memory.
+    /// quarters of more), the rest being the system's; on Windows the same share of main memory, which a model has
+    /// beside the graphics card's.
     pub room: u64,
-    /// The memory of the graphics card llama.cpp runs on, in bytes: 0 without one, or until the engine is here to
-    /// list them.
+    /// The memory of the graphics card llama.cpp runs on, in bytes: as Windows says it until the engine is here to
+    /// list them, and 0 without one.
     pub graphics: u64,
 }
 

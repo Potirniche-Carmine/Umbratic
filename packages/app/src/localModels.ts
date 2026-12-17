@@ -39,14 +39,15 @@ export type LocalVerdict = {recommended: boolean; label: string; note: string | 
 
 /**
  * Whether a model with its settings is recommended for this computer: one that runs where it runs fast, a Mac's
- * memory or the graphics card's. One that runs slowly is not, and may not work; one too large is not downloaded.
- * Null when this computer's memory could not be told.
+ * memory, or on Windows the graphics card with what the card has no room for of a model's experts in main memory.
+ * One that runs slowly is not, and may not load; one too large is not downloaded. Null when this computer's memory
+ * could not be told.
  */
 export function verdict(model: Pick<LocalModel, 'fit'>, support: Pick<LocalSupport, 'engine' | 'memory'>): LocalVerdict | null {
   if (!support.memory) return null;
   const here = support.engine === 'splash' ? 'this Mac' : 'this computer';
   if (model.fit === 'good') return {recommended: true, label: 'Recommended', note: null};
-  if (model.fit === 'slow') return {recommended: false, label: 'Not recommended', note: `It may run slowly on ${here}, or not at all.`};
+  if (model.fit === 'slow') return {recommended: false, label: 'Not recommended', note: `It may run slowly on ${here}, or not load at all.`};
   return {recommended: false, label: 'Too large', note: `It needs more memory than ${here} has.`};
 }
 
@@ -125,19 +126,22 @@ export function asksFirst(model: LocalModel): boolean {
 }
 
 /** What the dialog before a download says: its size, and the engine's when the engine comes with it. A model brought
- * in downloads only what runs it: the engine, or on a Mac its draft model. */
+ * in downloads only what runs it: the engine, or on a Mac its draft model. One that is not recommended here says what
+ * to expect of it, as its row does, before any of it is fetched. */
 export function downloadConfirm(model: LocalModel, local: Pick<LocalModels, 'support' | 'engineReady' | 'engineSize'>): {title: string; body: string} {
   const engine = local.support.engine ? ENGINE_NAMES[local.support.engine] : null;
+  const note = verdict(model, local.support)?.note;
+  const warned = (body: string) => (note ? `${body} ${note}` : body);
   if (model.imported) {
     const body = !local.engineReady && engine
       ? `OpenCode runs it on this computer with ${engine}, a ${sizeLabel(local.engineSize)} download.`
       : 'Splash runs it with a small draft model of its family, a download from Hugging Face.';
-    return {title: `Download what ${model.name} needs?`, body};
+    return {title: `Download what ${model.name} needs?`, body: warned(body)};
   }
   const body = !local.engineReady && engine
     ? `OpenCode runs it on this computer with ${engine}. It is a ${sizeLabel(model.size)} download, and ${sizeLabel(local.engineSize)} for ${engine}.`
     : `OpenCode runs it on this computer. It is a ${sizeLabel(model.size)} download.`;
-  return {title: `Download ${model.name}?`, body};
+  return {title: `Download ${model.name}?`, body: warned(body)};
 }
 
 /** Whether Delete asks first: always, but for a file that never came into the folder, which only leaves the list. */

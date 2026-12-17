@@ -33,10 +33,10 @@ test('context lengths and cache precisions read as they are offered', () => {
 
 test('a model is marked recommended where it runs fast, and says what to expect where it does not', () => {
   assert.deepEqual(verdict(model(), support), {recommended: true, label: 'Recommended', note: null});
-  assert.deepEqual(verdict(model({fit: 'slow'}), {...support, memory: 24 * GIB}), {recommended: false, label: 'Not recommended', note: 'It may run slowly on this Mac, or not at all.'});
+  assert.deepEqual(verdict(model({fit: 'slow'}), {...support, memory: 24 * GIB}), {recommended: false, label: 'Not recommended', note: 'It may run slowly on this Mac, or not load at all.'});
   assert.deepEqual(verdict(model({fit: 'none'}), support), {recommended: false, label: 'Too large', note: 'It needs more memory than this Mac has.'});
   assert.deepEqual(verdict(model(), windows), {recommended: true, label: 'Recommended', note: null});
-  assert.equal(verdict(model({fit: 'slow'}), windows).note, 'It may run slowly on this computer, or not at all.');
+  assert.equal(verdict(model({fit: 'slow'}), windows).note, 'It may run slowly on this computer, or not load at all.');
   assert.equal(verdict(model({fit: 'none'}), windows).note, 'It needs more memory than this computer has.');
   // A computer whose memory could not be told marks nothing.
   assert.equal(verdict(model(), {...support, memory: 0}), null);
@@ -100,6 +100,11 @@ test('the download dialog names the size, and the engine when it comes with the 
   assert.deepEqual(downloadConfirm(brought, {support: windows, engineReady: false, engineSize: 31_000_000}),
     {title: 'Download what Qwen3.5-9B needs?', body: 'OpenCode runs it on this computer with llama.cpp, a 31 MB download.'});
   assert.equal(downloadConfirm(brought, {support, engineReady: true, engineSize: 1}).body, 'Splash runs it with a small draft model of its family, a download from Hugging Face.');
+  // One that is not recommended here says so before any of it is fetched.
+  assert.equal(downloadConfirm(model({fit: 'slow', name: 'Qwen3.6 27B', size: 16_500_000_000}), {support: windows, engineReady: true, engineSize: 1}).body,
+    'OpenCode runs it on this computer. It is a 17 GB download. It may run slowly on this computer, or not load at all.');
+  assert.equal(downloadConfirm({...brought, fit: 'none'}, {support: windows, engineReady: false, engineSize: 31_000_000}).body,
+    'OpenCode runs it on this computer with llama.cpp, a 31 MB download. It needs more memory than this computer has.');
 });
 
 test('the delete dialog says how much room it frees, and that a brought file goes', () => {

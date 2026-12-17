@@ -4,6 +4,8 @@
 
 - Umbratic no longer opens on **Connect at least one** while it is still looking for your CLIs. On a first start, and on the first start with a new data folder, that screen came up at once, every CLI then turned **Connected** on it, and it stayed until you clicked **Continue**. It now shows only when no CLI is signed in.
 - Umbratic looks for a new version as it opens also when it takes more than a few seconds to start, as it can on Windows. Before, that first look was passed over without a word, and the next came ten hours later; **Check for updates** in **Settings** was the only way to hear of an update sooner.
+- On Windows, **Settings › Local models** now counts your graphics card's memory together with the computer's main memory, and no longer says "Local models need at least 32 GB of memory; this computer has 32 GB." on a computer with 32 GB. **Qwen4 35B A3B** and **Qwen4 35B A3B Uncensored** are **Recommended** on a card of 6 GB or more beside enough main memory, such as a 16 GB card with 32 GB: llama.cpp keeps on the card what every word goes through, fills the rest of the card, and leaves what is over in main memory. **Qwen3.6 27B** runs well only when all of it is on the card, which takes about 24 GB; on less it is marked **Not recommended**. You can still download it, and the dialog before **Download** now says, as its row does, that it may run slowly or not load at all.
+- The chat takes its new width while you drag the edge of the sidebar or of the panel at the right, so what you see as you drag is what you get. Before, the chat kept its old width until you let go, and was blank or covered beside the edge.
 
 ## [0.2.5](docs/releases/0.2.5.md)
 

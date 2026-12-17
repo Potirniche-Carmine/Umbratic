@@ -43,9 +43,10 @@ export type LocalState = 'absent' | 'downloading' | 'ready' | 'failed';
  * setting up what it fetched, or bringing a GGUF file the person chose into the models folder. */
 export type LocalStep = 'engine' | 'model' | 'checking' | 'importing';
 
-/** Whether this computer runs a model with its settings: `good` all of it where it runs fast (a Mac's memory, or the
- * graphics card's); `slow` it runs, on Windows from main memory, on a Mac with Splash streaming what does not fit from
- * the disk; `none` too little memory. */
+/** Whether this computer runs a model with its settings: `good` where it runs fast (a Mac's memory, or on Windows the
+ * graphics card's, beside which a model's experts may wait in main memory); `slow` it runs slowly, if it loads, on
+ * Windows with part of what every token goes through in main memory, on a Mac with Splash streaming what does not fit
+ * from the disk; `none` too little memory. */
 export type LocalFit = 'good' | 'slow' | 'none';
 
 /** Whether this computer can run local models at all, and if not why, in words for the person. */
@@ -58,9 +59,10 @@ export type LocalSupport = {
   /** This computer's memory, in bytes; 0 when it could not be told. */
   memory: number;
   /** What of it a model may take: on a Mac what Metal lets the graphics use (two thirds of up to 36 GB, three
-   * quarters of more); on Windows the same share of main memory. */
+   * quarters of more); on Windows the same share of main memory, which a model has beside the graphics card's. */
   room: number;
-  /** The memory of the graphics card llama.cpp runs on, in bytes: 0 without one, or until the engine is here. */
+  /** The memory of the graphics card llama.cpp runs on, in bytes: as Windows says it until the engine is here to list
+   * them, and 0 without one. */
   graphics: number;
 };
 

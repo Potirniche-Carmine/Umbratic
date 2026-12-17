@@ -142,12 +142,10 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   useEffect(() => () => onMenu(false), [onMenu]);
 
   const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
-  // The width it is drawn at: the one it was given, and while its edge is dragged the pointer's, at most once a frame.
+  // The width it has: the one it was given, and while its edge is dragged the pointer's, at most once a frame. The
+  // chat beside it takes the rest as it goes, so what shows while dragging is what there will be on release.
   const [liveWidth, setLiveWidth] = useState(clampedWidth);
-  // The room it keeps beside the chat while its edge is dragged: the width the drag began at. The sidebar is drawn
-  // over that room at the pointer's width, so the chat is laid out again once, on release, and not at every step:
-  // on a Mac a long chat takes longer than a frame to lay out, and the edge would not keep up with the pointer.
-  const [held, setHeld] = useState<number | null>(null);
+  const [resizing, setResizing] = useState(false);
   const liveRef = useRef(liveWidth);
   liveRef.current = liveWidth;
   const resizingRef = useRef(false);
@@ -162,7 +160,6 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     if (!resizingRef.current) setLiveWidth(clampedWidth);
   }, [clampedWidth]);
 
-  const resizing = held !== null;
   const [gripHovered, setGripHovered] = useState(false);
   useHoverCursor('col-resize', gripHovered);
   useEffect(() => () => {
@@ -184,7 +181,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       }
       lockDragCursor(null);
       resizingRef.current = false;
-      setHeld(null);
+      setResizing(false);
       const dragged = pendingWidth.current ?? startWidth.current;
       pendingWidth.current = null;
       if (moved) {
@@ -212,7 +209,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         startWidth.current = liveRef.current;
         pendingWidth.current = liveRef.current;
         resizingRef.current = true;
-        setHeld(liveRef.current);
+        setResizing(true);
         lockDragCursor('col-resize');
       },
       onPanResponderMove: (_, gesture) => {
@@ -238,8 +235,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const person = userName.trim() || 'You';
   const ringed = useMemo(() => providers.some(hasRing), [providers]);
 
-  return <View style={[styles.room, {width: held ?? liveWidth}]}>
-    <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
+  return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Tip text={homeTip}>
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
@@ -286,13 +282,11 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       <MenuRule />
       <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
     </Popover> : null}
-    </View>
   </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  room: {zIndex: 1},
-  sidebar: {position: 'absolute', top: 0, bottom: 0, left: 0, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12, gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},

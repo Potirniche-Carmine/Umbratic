@@ -111,6 +111,9 @@ pub struct Entry {
     /// Splash reads the experts it has no room for from the disk as it goes, so it runs, slowly, on a Mac of less
     /// memory than it holds.
     pub streams: bool,
+    /// What of `weights` is its experts, in bytes: 0 for a model without them. A token uses a few of them, so those
+    /// the graphics card has no room for llama.cpp keeps in main memory at little cost (`fit`).
+    pub experts: u64,
     pub source: Source,
 }
 
@@ -144,6 +147,10 @@ const QWEN27B_DRAFT: u64 = 3_848_817_896;
 /// KV heads of 256; Qwen3.6 27B in 16 of 64 with 4.
 const QWEN4_KV: u64 = 10 * 2 * 512 * 2;
 const QWEN27B_KV: u64 = 16 * 4 * 512 * 2;
+/// The experts in each Qwen4's first file, as its header lists them: the tensors `blk.N.ffn_*_exps`, 123 of them.
+/// The rest of that file, under 3.2 GB, is what every token goes through.
+const QWEN4_EXPERTS: u64 = 20_703_084_544;
+const UNCENSORED_EXPERTS: u64 = 21_344_813_056;
 
 /// Splash 1.8.2, for macOS 26 on Apple silicon.
 pub fn splash_release() -> Release {
@@ -277,6 +284,7 @@ pub fn splash_models() -> Vec<Entry> {
             kv_token: QWEN4_KV,
             four_bit: true,
             streams: true,
+            experts: 0,
             source: splash(&format!("{QWEN4}:UD-Q4_K_M"), QWEN4_AT),
         },
         Entry {
@@ -290,6 +298,7 @@ pub fn splash_models() -> Vec<Entry> {
             kv_token: QWEN27B_KV,
             four_bit: false,
             streams: false,
+            experts: 0,
             source: splash(&format!("{QWEN36_27B}:Q4_K_M"), QWEN36_27B_AT),
         },
         Entry {
@@ -303,12 +312,15 @@ pub fn splash_models() -> Vec<Entry> {
             kv_token: QWEN4_KV,
             four_bit: true,
             streams: true,
+            experts: 0,
             source: splash(&format!("{UNCENSORED}:AD-Q4_K_M"), UNCENSORED_AT),
         },
     ]
 }
 
-/// What llama.cpp offers: the same three models, as the same GGUF files, which it loads whole into memory.
+/// What llama.cpp offers: the same three models, as the same GGUF files. Its makers say no figure a computer needs
+/// for them: what one has is counted (`fit`). Of a Qwen4 it holds the first file; the second is a table it reads from
+/// the disk a row at a time (its `--lazy-mode`, on for a tensor over 4 GiB), as Splash does.
 pub fn llama_models() -> Vec<Entry> {
     let qwen4 = vec![
         gguf(
@@ -344,23 +356,24 @@ pub fn llama_models() -> Vec<Entry> {
             "4efe6316660dd33f098820555c7f94b5c4d8c895421185b228314be08c8fd651",
         ),
     ];
-    let entry = |id: &str, name: &str, memory: u64, kv_token: u64, files: Vec<File>| Entry {
+    let entry = |id: &str, name: &str, experts: u64, kv_token: u64, files: Vec<File>| Entry {
         id: id.into(),
         name: name.into(),
         size: files.iter().map(|file| file.size).sum(),
-        memory: memory * GIB,
+        memory: 0,
         context: 262_144,
         output: 16_384,
-        weights: files.iter().map(|file| file.size).sum(),
+        weights: files[0].size,
         kv_token,
         four_bit: true,
         streams: false,
+        experts,
         source: Source::Gguf { files },
     };
     vec![
-        entry("qwen4-35b-a3b", "Qwen4 35B A3B", 48, QWEN4_KV, qwen4),
-        entry("qwen3.6-27b", "Qwen3.6 27B", 32, QWEN27B_KV, qwen27b),
-        entry("qwen4-35b-a3b-uncensored", "Qwen4 35B A3B Uncensored", 48, QWEN4_KV, uncensored),
+        entry("qwen4-35b-a3b", "Qwen4 35B A3B", QWEN4_EXPERTS, QWEN4_KV, qwen4),
+        entry("qwen3.6-27b", "Qwen3.6 27B", 0, QWEN27B_KV, qwen27b),
+        entry("qwen4-35b-a3b-uncensored", "Qwen4 35B A3B Uncensored", UNCENSORED_EXPERTS, QWEN4_KV, uncensored),
     ]
 }
 
@@ -394,7 +407,9 @@ pub fn support(catalog: Option<&Catalog>) -> LocalSupport {
         }
         _ => None,
     });
-    LocalSupport { engine, supported: reason.is_none(), reason, memory, room: room(memory), graphics: 0 }
+    // Windows knows the card before llama.cpp is here to list it, so a model is not held too large for want of asking.
+    let graphics = if engine == Some(LocalEngine::Llamacpp) { graphics() } else { 0 };
+    LocalSupport { engine, supported: reason.is_none(), reason, memory, room: room(memory), graphics }
 }
 
 /// What of a computer's memory a model may take: what Metal lets a Mac's graphics use of it, two thirds of up to 36
@@ -404,6 +419,20 @@ pub fn room(memory: u64) -> u64 {
         memory / 3 * 2
     } else {
         memory / 4 * 3
+    }
+}
+
+/// What of a graphics card's memory llama.cpp fills: all but the gigabyte it leaves free (its `--fit-target`).
+fn card(graphics: u64) -> u64 {
+    graphics.saturating_sub(GIB)
+}
+
+/// What a model may take on this computer in all: a Mac's share of its memory; on Windows the graphics card's and
+/// main memory's together, as llama.cpp puts what the card has no room for in main memory.
+pub fn has(engine: LocalEngine, support: &LocalSupport) -> u64 {
+    match engine {
+        LocalEngine::Splash => support.room,
+        LocalEngine::Llamacpp => support.room + card(support.graphics),
     }
 }
 
@@ -447,7 +476,10 @@ pub fn needs(entry: &Entry, engine: LocalEngine, context: u64, kv: u8) -> u64 {
 
 /// Whether this computer runs a model that needs `needed` (`needs`). A Mac runs it in its memory, and Splash a model it
 /// streams also when its weights do not fit, as long as its makers say this Mac has the memory and its cache fits. On
-/// Windows llama.cpp runs it on the graphics card when it fits there, else from main memory, slowly.
+/// Windows llama.cpp fills the graphics card and puts the rest in main memory, so the two together are what a model
+/// has. It runs well with all that every token goes through on the card: the whole of a model without experts, and
+/// of one with them all but its experts, which wait in main memory at little cost. With less on the card it runs
+/// slowly, if it loads.
 pub fn fit(entry: &Entry, engine: LocalEngine, support: &LocalSupport, needed: u64) -> LocalFit {
     if support.memory == 0 {
         return LocalFit::Good;
@@ -455,8 +487,9 @@ pub fn fit(entry: &Entry, engine: LocalEngine, support: &LocalSupport, needed: u
     match engine {
         LocalEngine::Splash if needed <= support.room => LocalFit::Good,
         LocalEngine::Splash if entry.streams && support.memory >= entry.memory && needed.saturating_sub(entry.weights) <= support.room => LocalFit::Slow,
-        LocalEngine::Llamacpp if support.graphics > 0 && needed <= support.graphics => LocalFit::Good,
-        LocalEngine::Llamacpp if needed <= support.room => LocalFit::Slow,
+        LocalEngine::Llamacpp if needed > has(engine, support) => LocalFit::None,
+        LocalEngine::Llamacpp if needed.saturating_sub(entry.experts) <= card(support.graphics) => LocalFit::Good,
+        LocalEngine::Llamacpp => LocalFit::Slow,
         _ => LocalFit::None,
     }
 }
@@ -550,6 +583,42 @@ fn memory() -> u64 {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn memory() -> u64 {
+    0
+}
+
+/// The display adapters of Windows, as its registry lists them: each driver writes its card's memory under its own
+/// number there.
+#[cfg(windows)]
+const ADAPTERS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// The memory of this computer's largest graphics card, in bytes, as its driver wrote it in the registry; 0 when none
+/// says. It tells the card before llama.cpp is here to list its devices, which is what says it from then on.
+#[cfg(windows)]
+fn graphics() -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u64, size: *mut u32) -> i32;
+    }
+    // HKEY_LOCAL_MACHINE, and a value of 8 bytes: a QWORD, or binary of that length.
+    const MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const EIGHT_BYTES: u32 = 0x0000_0040 | 0x0000_0008;
+    let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let value = wide("HardwareInformation.qwMemorySize");
+    (0..16)
+        .filter_map(|number| {
+            let subkey = wide(&format!("{ADAPTERS}\\{number:04}"));
+            let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>() as u32);
+            // SAFETY: both names end in a zero, and `bytes` is the 8 bytes `size` says there is room for.
+            let said = unsafe { RegGetValueW(MACHINE, subkey.as_ptr(), value.as_ptr(), EIGHT_BYTES, std::ptr::null_mut(), &mut bytes, &mut size) };
+            (said == 0 && size == 8).then_some(bytes)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn graphics() -> u64 {
     0
 }
 
@@ -996,7 +1065,8 @@ impl Local {
     /// Whether this computer can run local models, with what it has for them now.
     fn support_now(&self) -> LocalSupport {
         let mut support = self.support.clone();
-        support.graphics = self.held().graphics.unwrap_or(0);
+        // What llama.cpp lists is what it runs on; until it is here, or when it lists none, what Windows says.
+        support.graphics = self.held().graphics.filter(|&listed| listed > 0).unwrap_or(support.graphics);
         support
     }
 
@@ -1118,8 +1188,9 @@ impl Local {
         let brought = matches!(entry.source, Source::Brought { .. });
         let (context, kv) = chosen(&entry, self.settings_of(id).as_ref());
         let needed = needs(&entry, engine, context, kv);
-        if !brought && fit(&entry, engine, &self.support_now(), needed) == LocalFit::None {
-            return Err(format!("{} needs {} GB of memory; this computer has {} GB for models.", entry.name, needed.div_ceil(GIB), self.support.room / GIB));
+        let support = self.support_now();
+        if !brought && fit(&entry, engine, &support, needed) == LocalFit::None {
+            return Err(format!("{} needs {} GB of memory; this computer has {} GB for models.", entry.name, needed.div_ceil(GIB), has(engine, &support) / GIB));
         }
         if self.engine_ready() && self.model_ready(id) {
             return Ok(());
@@ -2454,7 +2525,9 @@ fn splash_brought_arguments(file: &Path, id: &str, draft: Option<&Path>, port: u
 
 /// What llama-server is given: the model's first file, its id, loopback, offline, the context, and the KV cache's
 /// type for K and V, f16, q8_0 or q4_0. A quantized V cache needs flash attention, which is named on then rather than
-/// left for llama.cpp to decide.
+/// left for llama.cpp to decide. Where each layer goes is left to it: named no layers, it fills the graphics card and
+/// keeps in main memory what the card has no room for, a model's experts first (its `--fit`), which is what `fit`
+/// counts on.
 fn llama_arguments(file: &Path, id: &str, port: u16, context: u64, kv: u8) -> Vec<OsString> {
     let cache = match kv {
         16 => "f16",
@@ -2768,6 +2841,7 @@ impl Brought {
             kv_token: header.and_then(gguf::Header::kv_bytes_per_token).unwrap_or(UNKNOWN_KV),
             four_bit: engine != Some(LocalEngine::Splash) || qwen4,
             streams: false,
+            experts: 0,
             source: Source::Brought {
                 files: self.files.clone(),
                 detail: header.and_then(|header| header.quantization.clone().or_else(|| header.size_label.clone())),
@@ -3050,7 +3124,7 @@ mod tests {
     fn a_model_of_unknown_efforts_is_offered_them_all() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
-        let entry = |source: Source| Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, source };
+        let entry = |source: Source| Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, experts: 0, source };
         assert_eq!(local.efforts(&entry(Source::Brought { files: Vec::new(), detail: None })), EFFORTS);
         assert_eq!(local.efforts(&entry(Source::Gguf { files: Vec::new() })), EFFORTS);
         assert!(local.efforts(&entry(Source::Splash { model: "a/b:Q4".into(), revision: None })).is_empty());
@@ -3082,6 +3156,7 @@ mod tests {
             kv_token: 0,
             four_bit: true,
             streams: false,
+            experts: 0,
             source: Source::Gguf { files: vec![file(sha256)] },
         };
         let catalog = Catalog { engine: LocalEngine::Llamacpp, release, models: vec![entry("good", sha(&model)), entry("bad", "0".repeat(64))] };
@@ -3286,6 +3361,7 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
             kv_token: 0,
             four_bit: true,
             streams: false,
+            experts: 0,
             source: Source::Gguf { files: vec![File { url: String::new(), name: format!("{id}.gguf"), size: 1, sha256: String::new() }] },
         };
         for id in ["a", "b"] {
@@ -3402,6 +3478,7 @@ else:
             kv_token: 0,
             four_bit: true,
             streams: false,
+            experts: 0,
             source: Source::Splash { model: "org/model:Q4".into(), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -3557,6 +3634,7 @@ time.sleep(60)
             kv_token: 0,
             four_bit: true,
             streams: false,
+            experts: 0,
             source: Source::Splash { model: format!("org/{id}:Q4"), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -3629,6 +3707,7 @@ time.sleep(60)
             kv_token: 0,
             four_bit: true,
             streams: false,
+            experts: 0,
             source: Source::Splash { model: "org/m:Q4".into(), revision: None },
         };
         let release = Release { name: "splash-1".into(), url: String::new(), size: 1, sha256: String::new() };
@@ -3740,15 +3819,40 @@ time.sleep(60)
         let dense = splash_models().into_iter().nth(1).unwrap();
         assert_eq!(needs(&dense, LocalEngine::Splash, 16_384, 8), 24 * GIB);
         assert_eq!(fit(&dense, LocalEngine::Splash, &support(32 * GIB, 0), 24 * GIB), LocalFit::None);
-        // On Windows: the graphics card when it fits there, main memory slowly, else not at all.
-        let llama = llama_models().into_iter().nth(1).unwrap();
-        let needed = needs(&llama, LocalEngine::Llamacpp, 65_536, 8);
-        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, needed + GIB), needed), LocalFit::Good);
-        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, 12 * GIB), needed), LocalFit::Slow);
-        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(64 * GIB, 0), needed), LocalFit::Slow);
-        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(24 * GIB, 12 * GIB), needed), LocalFit::None);
         // Memory that could not be told stops nothing.
-        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(0, 0), needed), LocalFit::Good);
+        let llama = llama_models().into_iter().nth(1).unwrap();
+        assert_eq!(fit(&llama, LocalEngine::Llamacpp, &support(0, 0), needs(&llama, LocalEngine::Llamacpp, 65_536, 8)), LocalFit::Good);
+    }
+
+    /// On Windows a model has the graphics card and main memory together. One without experts runs well whole on the
+    /// card and slowly with part of it in main memory. One with experts runs well with the rest of it on the card,
+    /// its experts where there is room: Qwen4 35B A3B on a 16 GB card beside 32 GB, where Qwen3.6 27B is slow.
+    #[test]
+    fn llama_counts_the_card_and_main_memory() {
+        let mut models = llama_models().into_iter();
+        let (qwen4, dense, uncensored) = (models.next().unwrap(), models.next().unwrap(), models.next().unwrap());
+        let at = |entry: &Entry, memory: u64, graphics: u64| fit(entry, LocalEngine::Llamacpp, &support(memory, graphics), needs(entry, LocalEngine::Llamacpp, 65_536, 8));
+        // No figure of its makers is a floor, and the table in a Qwen4's second file is read from the disk, not held.
+        assert!(llama_models().iter().all(|entry| entry.memory == 0));
+        assert_eq!((qwen4.weights, qwen4.size), (23_664_328_800, 23_664_328_800 + 11_520_258_240));
+        assert_eq!(needs(&qwen4, LocalEngine::Llamacpp, 65_536, 8), qwen4.weights + (QWEN4_KV as f64 * 65_536.0 * 34.0 / 64.0) as u64 + margin(LocalEngine::Llamacpp));
+        // A 16 GB card beside 32 GB of main memory, which Windows says as a little under 32.
+        let (memory, graphics) = (32 * GIB - 200 * (1 << 20), 16 * GIB);
+        assert_eq!(at(&qwen4, memory, graphics), LocalFit::Good);
+        assert_eq!(at(&uncensored, memory, graphics), LocalFit::Good);
+        assert_eq!(at(&dense, memory, graphics), LocalFit::Slow);
+        assert_eq!(has(LocalEngine::Llamacpp, &support(memory, graphics)), room(memory) + 15 * GIB);
+        // Whole on a 24 GB card, the one without experts runs well too.
+        assert_eq!(at(&dense, memory, 24 * GIB), LocalFit::Good);
+        // The experts may all wait in main memory, as long as the rest is on the card: 6 GB holds it, 4 GB does not.
+        assert_eq!(at(&qwen4, 64 * GIB, 6 * GIB), LocalFit::Good);
+        assert_eq!(at(&qwen4, 64 * GIB, 4 * GIB), LocalFit::Slow);
+        // Without a card it runs from main memory, slowly; with too little of both, not at all.
+        assert_eq!(at(&qwen4, 64 * GIB, 0), LocalFit::Slow);
+        assert_eq!(at(&dense, 64 * GIB, 0), LocalFit::Slow);
+        assert_eq!(at(&qwen4, 16 * GIB, 8 * GIB), LocalFit::None);
+        assert_eq!(at(&dense, 16 * GIB, 0), LocalFit::None);
+        assert_eq!(has(LocalEngine::Splash, &support(48 * GIB, 16 * GIB)), 36 * GIB);
     }
 
     /// The context is 64K unless chosen, one of those offered and never more than the model takes; the cache 8 bits

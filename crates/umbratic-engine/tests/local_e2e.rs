@@ -38,6 +38,7 @@ fn catalog(engine: &str) -> (Catalog, String) {
                     kv_token: 0,
                     four_bit: true,
                     streams: false,
+                    experts: 0,
                     source: Source::Splash {
                         model: "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q2_K_XL".into(),
                         revision: Some("a483e9e6cbd595906af30beda3187c2663a1118c".into()),
@@ -62,6 +63,7 @@ fn catalog(engine: &str) -> (Catalog, String) {
                     kv_token: 0,
                     four_bit: true,
                     streams: false,
+                    experts: 0,
                     source: Source::Gguf {
                         files: vec![File {
                             url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf"
