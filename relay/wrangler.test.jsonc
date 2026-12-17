@@ -1,0 +1,46 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Local tests only (`npm run dev:test`, `npm test`): never deployed. The same relay as wrangler.jsonc, from
+  // src/test-entry.ts, which adds the /test/ routes. Email is captured in the local database, not sent.
+  "name": "umbratic-relay-test",
+  "main": "src/test-entry.ts",
+  "compatibility_date": "2026-11-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none",
+    "run_worker_first": ["/", "/device", "/api/*", "/v1/*", "/test/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "umbratic-relay", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "send_email": [{ "name": "EMAIL" }],
+  // Higher than production, so a test that opens many sockets from one address is not cut short.
+  "ratelimits": [
+    { "name": "AUTH_LIMITER", "namespace_id": "2001", "simple": { "limit": 10000, "period": 60 } },
+    { "name": "API_LIMITER", "namespace_id": "2002", "simple": { "limit": 10000, "period": 60 } },
+    { "name": "ROOM_LIMITER", "namespace_id": "2003", "simple": { "limit": 10000, "period": 60 } },
+    { "name": "CLAIM_LIMITER", "namespace_id": "2004", "simple": { "limit": 10000, "period": 60 } }
+  ],
+  "vars": {
+    // PUBLIC_URL is set to the port served on by scripts/dev-test.mjs.
+    "PUBLIC_URL": "http://127.0.0.1:8799",
+    "EMAIL_MODE": "capture",
+    "EMAIL_FROM": "Umbratic <login@example.test>",
+    "SIGNUP_CODES_PER_DAY": "1000",
+    "DAILY_LIVE_SECONDS": "7200",
+    "SLOW_AFTER_SECONDS": "120",
+    "SLOW_EVERY_MS": "5000",
+    "PAUSE_AFTER_SECONDS": "600",
+    "MAX_FRAME_BYTES": "65536",
+    "MAX_PHONES": "3",
+    // A fixed secret for local tests, never used anywhere else.
+    "BETTER_AUTH_SECRET": "local-test-secret-not-for-production-0123456789"
+  }
+}
