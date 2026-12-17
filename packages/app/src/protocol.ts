@@ -559,6 +559,8 @@ export type Settings = {
   sidebarWidth: number | null;
   /** Keep the computer and its screen on while Umbratic is open. */
   keepAwake: boolean;
+  /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
+  boardWorkers: boolean;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
   /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
@@ -911,6 +913,9 @@ export type Methods = {
   'channels.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
   'channels.remove': {params: {id: string}; result: null};
+  /** Empties a channel's chat: stops its team, and removes its messages, its tasks and the worktrees they were in. Its
+   * name, folders, team, Notes and automations stay. Every window hears `cleared`. Not for a DM. */
+  'channels.clear': {params: {id: string}; result: null};
   /** Moves a channel to an absolute folder on this computer, or to a scratch folder with null; its agents start
    * over there. A DM keeps its folder once it has a message. `extraFolders`, on a channel only, replace the ones it
    * had; left out, it keeps them. */
@@ -1000,6 +1005,8 @@ export type Events = {
   message: Message;
   /** One queued user message was cancelled before the lead read it and removed from chat. */
   messageremoved: {channelId: string; messageId: string};
+  /** A channel's chat was emptied: what a window keeps of its messages, tasks and steps is no more. */
+  cleared: {channelId: string};
   activity: Activity;
   /** Live context window usage update for a channel's lead session. */
   context: {channelId: string; context: ContextUsage};

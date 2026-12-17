@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, dictationRow, downloadConfirm, engineRow, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
+import {loadedIn, asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, dictationRow, downloadConfirm, engineRow, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
@@ -149,4 +149,20 @@ test('the dictation model\u2019s switch is on from the moment it is asked for, a
   // A download that failed turns the switch off and says why.
   assert.deepEqual(dictationRow(dictation({state: 'failed', error: 'The download stopped: no connection.'})),
     {on: false, caption: 'The download stopped: no connection.', danger: true});
+});
+
+test('a header speaks of the model in memory only where its chat has used it', () => {
+  const loaded = {id: 'q', model: 'umbratic/q', name: 'Qwen', inUse: false};
+  const qwen = {provider: 'opencode', model: 'umbratic/q'};
+  const claude = {provider: 'claude', model: 'opus'};
+  const chat = more => ({direct: false, agents: [claude, qwen], messages: [], tasks: [], ...more});
+  // On the team, as the shared team puts it in every channel, but never at work here.
+  assert.equal(loadedIn(loaded, chat({messages: [{author: null}, {author: claude}]})), null);
+  assert.equal(loadedIn(loaded, chat({messages: [{author: qwen}]})), loaded);
+  assert.equal(loadedIn(loaded, chat({tasks: [{author: qwen}]})), loaded);
+  // It wrote here once and is off the team now.
+  assert.equal(loadedIn(loaded, chat({agents: [claude], messages: [{author: qwen}]})), null);
+  assert.equal(loadedIn(loaded, chat({direct: true, agents: [qwen]})), loaded);
+  assert.equal(loadedIn(loaded, chat({direct: true, agents: [claude]})), null);
+  assert.equal(loadedIn(null, chat({direct: true, agents: [qwen]})), null);
 });

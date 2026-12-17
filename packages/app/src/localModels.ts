@@ -74,6 +74,21 @@ export function loadedLocal(local: Pick<LocalModels, 'models'>, before: LoadedLo
   return {id: found.id, model: found.model, name: found.name, inUse: found.inUse};
 }
 
+/** Who wrote something, as far as telling which model it was. */
+type Wrote = {author?: {provider: string; model: string} | null};
+
+/**
+ * The model in memory, when this chat is on it: one of its seats is, and it has written here. A channel can have the
+ * model on its team without ever using it, as every channel that was left on the shared team has; its header then
+ * says nothing of it. A DM is with its one model alone.
+ */
+export function loadedIn(loaded: LoadedLocal | null, chat: {direct: boolean; agents: {provider: string; model: string}[]; messages: Wrote[]; tasks: Wrote[]}): LoadedLocal | null {
+  if (!loaded) return null;
+  const on = (seat?: {provider: string; model: string} | null) => seat?.provider === 'opencode' && seat.model === loaded.model;
+  if (!chat.agents.some(on)) return null;
+  return chat.direct || chat.messages.some(({author}) => on(author)) || chat.tasks.some(({author}) => on(author)) ? loaded : null;
+}
+
 /** What a model's row offers at its right. */
 export type LocalAction = 'download' | 'resume' | 'cancel' | 'delete' | null;
 

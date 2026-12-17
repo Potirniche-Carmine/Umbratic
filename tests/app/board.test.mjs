@@ -138,3 +138,12 @@ test('an archived chat is no card, whatever it is doing', () => {
   ], NOW);
   assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
 });
+
+test('without workers a task has a card only while it needs the person', () => {
+  const channels = [channel('a', {waiting: 'question', question: 'Which?', repliedAt: NOW - 50}), chat('c', {working: true, repliedAt: NOW - 5})];
+  const tasksById = {a: [task('1', 'a', {status: 'waiting', updatedAt: NOW - 100}), task('2', 'a'), task('3', 'a', {status: 'done'}),
+    task('4', 'a', {status: 'done', landing: landing({status: 'blocked'}), updatedAt: NOW - 200})]};
+  assert.deepEqual(ids(boardColumns(tasksById, channels, NOW, [], false)), [
+    ['needs', ['a/question', 'a/1', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
+  ]);
+});

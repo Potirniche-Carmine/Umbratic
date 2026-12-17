@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](docs/releases/0.3.0.md)
+
+- Open a channel's ⋯ menu in the sidebar and choose **Clear history…** to empty the channel and start again in it. Its team stops, and its messages and tasks are deleted, with any changes not applied yet; its folders, team, Notes and automations stay. Umbratic asks before it clears anything, because this cannot be undone.
+- **Workers**, at the top right of the Board, hides the workers' tasks when you turn it off. A task that needs you stays on the Board either way.
+- The green dot and name of a loaded local model, with **Unload**, now show in the header of a channel only when that model is on the channel's team and has worked in it. Before, they showed in every channel that used the usual team.
+- The ⋯ button on a channel and the Board's icon are redrawn, so they are even and sharp at their small size. On the Board's cards, a task's state, such as **Done**, and its time now sit on one line.
+
 ## [0.2.6](docs/releases/0.2.6.md)
 
 - Umbratic no longer opens on **Connect at least one** while it is still looking for your CLIs. On a first start, and on the first start with a new data folder, that screen came up at once, every CLI then turned **Connected** on it, and it stayed until you clicked **Continue**. It now shows only when no CLI is signed in.
