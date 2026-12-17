@@ -759,6 +759,8 @@ pub struct Settings {
     pub sidebar_width: Option<u32>,
     /// Keep the computer and its screen on while Umbratic is open.
     pub keep_awake: bool,
+    /// The Board shows the workers' tasks. Off, it shows only those that need the person.
+    pub board_workers: bool,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
     /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
@@ -872,6 +874,7 @@ impl Default for Settings {
             panel_width: None,
             sidebar_width: None,
             keep_awake: false,
+            board_workers: true,
             browser: BrowserSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,

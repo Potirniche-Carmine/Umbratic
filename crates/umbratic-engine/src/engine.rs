@@ -1804,6 +1804,21 @@ impl Engine {
                 }
                 Ok(Value::Null)
             }
+            "channels.clear" => {
+                let id: String = given(params, "id")?;
+                let stored = self.store.channel(&id)?;
+                if stored.kind != ChannelKind::Channel {
+                    return Err("Only a channel's history is cleared. Delete the chat instead.".to_owned());
+                }
+                self.let_go(&stored, paths).await;
+                held(&self.later).remove(&id);
+                self.store.clear_channel(&id)?;
+                self.emit("cleared", &json!({"channelId": id}));
+                self.changed();
+                let engine = self.clone();
+                tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
+                Ok(Value::Null)
+            }
             "channels.setFolder" => {
                 let id: String = given(params, "id")?;
                 let folder = folder_param(params)?;
@@ -8132,6 +8147,42 @@ mod tests {
         let heard = std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.as_ref().contains("\"event\":\"automations\""));
         assert!(heard, "no automations event");
         assert!(engine.call("automations.remove", &json!({"id": automation.id})).await.is_err());
+    }
+
+    /// Clearing a channel empties its chat for good and leaves what the person set up; a DM is not cleared.
+    #[tokio::test]
+    async fn a_channels_history_is_cleared_and_the_channel_stays() {
+        let (_scratch, project, engine) = started().await;
+        let (id, other) = (channel_in(&engine, &project).await, channel_in(&engine, &project).await);
+        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+        for channel in [&id, &other] {
+            let written = engine.store.post(super::written(channel, "r1", "Fix the login", Vec::new())).unwrap();
+            assert_eq!(written.seq, 1);
+            engine.store.add_task(channel, "worker-1", "Fix login", true, "Fix it.", &author, 0, &[]).unwrap();
+            engine.store.set_session(channel, "lead", ProviderId::Claude, Some("s1"), "opus", "").unwrap();
+            engine.call("channels.setNotes", &json!({"id": channel, "notes": "Use tabs."})).await.unwrap();
+        }
+        let picture = engine.store.save_images(&id, &[crate::model::ImageAttachment { uri: "data:image/png;base64,iVBORw0KGgo=".into(), media_type: None }]);
+        let mut events = engine.events();
+
+        engine.call("channels.clear", &json!({"id": id})).await.unwrap();
+
+        let opened = engine.call("channels.open", &json!({"id": id})).await.unwrap();
+        assert_eq!((opened["messages"].clone(), opened["tasks"].clone()), (json!([]), json!([])));
+        let kept = engine.store.channel(&id).unwrap();
+        assert_eq!((kept.name.as_str(), kept.notes.as_str(), kept.unread), ("general", "Use tabs.", 0));
+        assert_eq!(kept.folder.as_deref(), engine.store.channel(&other).unwrap().folder.as_deref());
+        assert!(!engine.store.has_session(&id, "lead", ProviderId::Claude).unwrap());
+        assert!(picture.unwrap().iter().all(|image| !std::path::Path::new(&image.path).exists()));
+        let cleared = json!({"event": "cleared", "data": {"channelId": id}}).to_string();
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| serde_json::from_str::<Value>(event.as_ref()).unwrap() == serde_json::from_str::<Value>(&cleared).unwrap()));
+        // What comes after is numbered on, and the other channel has lost nothing.
+        assert_eq!(engine.store.post(super::written(&id, "r2", "Again", Vec::new())).unwrap().seq, 2);
+        assert_eq!(engine.call("channels.open", &json!({"id": other})).await.unwrap()["messages"].as_array().unwrap().len(), 1);
+
+        let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap();
+        assert!(engine.call("channels.clear", &json!({"id": dm["id"]})).await.is_err());
+        assert!(project.is_dir());
     }
 
     /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.

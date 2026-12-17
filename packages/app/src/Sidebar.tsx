@@ -73,7 +73,7 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
         {provider ? <Avatar provider={provider} size={20} />
-          : <Icon name={icon ?? 'hash'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} stroke={1.8} />}
+          : <Icon name={icon ?? 'hash'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} />}
       </View>
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
@@ -113,19 +113,19 @@ function SectionHeader({title, children}: {title: string; children?: React.React
 
 /**
  * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
- * waits, Rename and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
+ * waits, Rename, Clear history and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
  * update, the usage rings of the CLIs, the person and Settings. Its right edge resizes it between 200 and 400 points, following
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
   update?: UpdateNotice; onUpdate?: () => void;
   onResizeEnd: (width: number) => void;
   onHome: () => void; onOpen: (id: string) => void; onOpenDm: (seat: Seat) => void; onCreate: () => void;
-  onRename: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onRemove: (channel: Channel) => void;
+  onRename: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onClear: (channel: Channel) => void; onRemove: (channel: Channel) => void;
   onAskLimits: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void; onProfile: () => void;
   /** Absent where there is no Settings to open: the website's demo. */
   onSettings?: () => void;
@@ -280,6 +280,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} />
       {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}
       <MenuRule />
+      <MenuRow label="Clear history…" icon="eraser" danger onPress={run(() => onClear(shown))} />
       <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
     </Popover> : null}
   </View>;

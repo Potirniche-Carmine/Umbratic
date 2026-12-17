@@ -19,7 +19,7 @@ import {__iconData as GoalIcon} from 'lucide-react-native/icons/goal';
 import {__iconData as CopyIcon} from 'lucide-react-native/icons/copy';
 import {__iconData as UpIcon} from 'lucide-react-native/icons/corner-left-up';
 import {__iconData as DownloadIcon} from 'lucide-react-native/icons/download';
-import {__iconData as MoreIcon} from 'lucide-react-native/icons/ellipsis';
+import {__iconData as EraserIcon} from 'lucide-react-native/icons/eraser';
 import {__iconData as NotesIcon} from 'lucide-react-native/icons/notebook-text';
 import {__iconData as ExternalIcon} from 'lucide-react-native/icons/external-link';
 import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
@@ -28,7 +28,6 @@ import {__iconData as BranchIcon} from 'lucide-react-native/icons/git-branch';
 import {__iconData as GlobeIcon} from 'lucide-react-native/icons/globe';
 import {__iconData as ZapIcon} from 'lucide-react-native/icons/zap';
 import {__iconData as HashIcon} from 'lucide-react-native/icons/hash';
-import {__iconData as BoardIcon} from 'lucide-react-native/icons/square-kanban';
 import {__iconData as ListTodoIcon} from 'lucide-react-native/icons/list-todo';
 import {__iconData as PaperclipIcon} from 'lucide-react-native/icons/paperclip';
 import {__iconData as PauseIcon} from 'lucide-react-native/icons/pause';
@@ -131,12 +130,33 @@ function SettingsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
   </Svg>;
 }
 
+/** Three filled dots, each a whole number of the screen's pixels across and the same room apart, so they come out round
+ * and alike at every size. Lucide's are drawn as tiny rings, which fall apart when they are fitted to the pixels. */
+function MoreGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
+  const box = Math.round(size * (PixelRatio.get() || 1));
+  // As wide as the box is even or odd, so the middle dot sits on the box's middle and on whole pixels at once.
+  const dot = Math.max(2, Math.round((box * 0.17 - box % 2) / 2) * 2 + box % 2);
+  const step = Math.round(box * 0.31);
+  return <Svg width={size} height={size} viewBox={`0 0 ${box} ${box}`} fill="none" accessible={accessible}>
+    {[-step, 0, step].map(x => <Circle key={x} cx={box / 2 + x} cy={box / 2} r={dot / 2} fill={color} />)}
+  </Svg>;
+}
+
+/** A board of two lists in its frame, on the 16-unit grid: every edge of the lists is on a whole or half point. */
+function BoardGlyph({size = 16, color = 'currentColor', strokeWidth, accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Rect x={1.75} y={1.75} width={12.5} height={12.5} rx={3} stroke={color} strokeWidth={strokeWidth ?? 1.5} />
+    <Rect x={4.5} y={4.5} width={2.5} height={7} rx={0.75} fill={color} />
+    <Rect x={9} y={4.5} width={2.5} height={4} rx={0.75} fill={color} />
+  </Svg>;
+}
+
 // One import per icon keeps the rest of Lucide out of the bundle. Each is the icon's drawing, on Lucide's 24-unit grid.
 const drawings = {
   archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
-  copy: CopyIcon, download: DownloadIcon, up: UpIcon, more: MoreIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
-  hash: HashIcon, board: BoardIcon, swap: SwapIcon, listTodo: ListTodoIcon,
+  copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
+  hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
   shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
@@ -145,13 +165,13 @@ const drawings = {
 
 /** The glyphs drawn here: the microphone, and the pixel-snapped 16-unit ones, which keep their own stroke unless one is given. */
 const glyphs = {
-  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph, settings: SettingsGlyph,
+  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph, settings: SettingsGlyph,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
 };
 
 export type IconName = keyof typeof drawings | keyof typeof glyphs;
 
-const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'settings']);
+const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'settings', 'board', 'more']);
 
 /** The outlines already fitted, by icon, size and the screen's pixels: a list of rows draws the same few many times. */
 const fitted = new Map<string, {d: string; box: number; line: number}>();

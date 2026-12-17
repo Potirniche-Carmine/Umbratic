@@ -15,7 +15,7 @@ export type EngineProps = {url: string; key: string; theme?: Theme};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  sidebarWidth: null, keepAwake: false, boardWorkers: true, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
 };
 
@@ -215,7 +215,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.queueMessages !== b.queueMessages
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.queueMessages !== b.queueMessages
     || a.localInternet !== b.localInternet) {
     return false;
   }
@@ -789,6 +789,16 @@ export function useEngine(props: EngineProps | undefined) {
           return {...prev, [id]: next};
         });
       }),
+      engine.on('cleared', ({channelId: id}) => {
+        messagesCacheRef.current.delete(id);
+        hasMoreCacheRef.current.delete(id);
+        for (const key of Array.from(stepsCacheRef.current.keys())) if (key.startsWith(`${id}:`)) stepsCacheRef.current.delete(key);
+        setMessagesById(({[id]: _gone, ...kept}) => kept);
+        setHasMoreById(({[id]: _gone, ...kept}) => kept);
+        setTasksById(({[id]: _gone, ...kept}) => kept);
+        setActivityById(({[id]: _gone, ...kept}) => kept);
+        if (id === openRef.current) loadChannel(id);
+      }),
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
         const entry = stepsCacheRef.current.get(key);
@@ -972,6 +982,7 @@ export function useEngine(props: EngineProps | undefined) {
       } catch (cause) { fail(cause); }
     },
     renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
+    clearChannel(id: string) { call('channels.clear', {id}).catch(fail); },
     removeChannel(id: string) { call('channels.remove', {id}).then(refresh, fail); },
     /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. */
     removeChats(ids: string[]) {

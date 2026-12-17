@@ -35,10 +35,10 @@ const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
  * automations (Scheduled, after Working, empty or not: the soonest first, the paused ones last), and what is over in
  * the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
  * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
- * those days; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out.
+ * those days; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out. Without `workers`
+ * a worker's task has a card only while it needs the person.
  */
-
-export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
+export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = [], workers = true): BoardColumn[] {
   const live = new Set<string>();
   const needs: BoardCard[] = [];
   const working: BoardCard[] = [];
@@ -67,6 +67,8 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       const task = tasks[i];
       if (task.status === 'waiting' || task.landing?.status === 'blocked') {
         needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
+      } else if (!workers) {
+        continue;
       } else if (task.status === 'working' || task.status === 'paused') {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
