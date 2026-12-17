@@ -2,6 +2,8 @@
 
 ## [0.3.0](docs/releases/0.3.0.md)
 
+- When the lead hands out parts of your request, what it tells you as it does so now stays in the chat as a message. Before, it could appear and then disappear, as in a chat with a local model or OpenCode. The lead gives such a status when something has moved on, such as two tasks being back and two more starting, and not at every step.
+- Once the last task is back, the lead answers what you asked, in full, from everything its workers found, with what you added while they worked. Before, it could reply to the last worker's report instead. A model in a direct message does the same with its subagents.
 - Open a channel's ⋯ menu in the sidebar and choose **Clear history…** to empty the channel and start again in it. Its team stops, and its messages and tasks are deleted, with any changes not applied yet; its folders, team, Notes and automations stay. Umbratic asks before it clears anything, because this cannot be undone.
 - **Workers**, at the top right of the Board, hides the workers' tasks when you turn it off. A task that needs you stays on the Board either way.
 - **12 hours**, **24 hours** and **7 days**, at the top right of the Board, choose how far back **Done** goes. It starts at **24 hours**; before, it always showed the last 7 days. What needs you, is being worked on or is scheduled stays on the Board however old it is.

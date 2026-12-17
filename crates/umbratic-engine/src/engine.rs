@@ -1816,6 +1816,7 @@ impl Engine {
                 }
                 self.let_go(&stored, paths).await;
                 held(&self.later).remove(&id);
+                held(&self.asked_since).remove(&id);
                 self.store.clear_channel(&id)?;
                 self.emit("cleared", &json!({"channelId": id}));
                 self.changed();
@@ -3552,23 +3553,29 @@ impl Engine {
 
     /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
     /// lead's last message before the request (`asked_since`), follow-ups and automations' prompts among it. Not known
-    /// since Umbratic opened, it is what they wrote since the lead last spoke before their newest message.
+    /// since Umbratic opened, it is what they wrote since the lead last spoke before their newest message. Where the lead
+    /// spoke after the request reached it, as when it was sent while the lead worked, it is their newest message.
     fn requested(&self, channel_id: &str) -> Vec<String> {
-        let since = held(&self.asked_since).get(channel_id).copied().unwrap_or_else(|| {
-            let newest = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
-            self.store.latest_main_seq_before(channel_id, LEAD, newest).unwrap_or(0)
-        });
+        let asked_at = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
         let newest = self.store.newest(channel_id).unwrap_or(0);
-        self.store
-            .main_messages_between(channel_id, since, newest, 24)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|message| match message.kind {
-                MessageKind::Message if message.from == USER => Some(message.body),
-                MessageKind::Automation => serde_json::from_str::<Value>(&message.body).ok().and_then(|body| body["prompt"].as_str().map(str::to_owned)),
-                _ => None,
-            })
-            .collect()
+        let since = held(&self.asked_since)
+            .get(channel_id)
+            .copied()
+            .unwrap_or_else(|| self.store.latest_main_seq_before(channel_id, LEAD, asked_at).unwrap_or(0));
+        let asked = |since: i64, upto: i64| -> Vec<String> {
+            self.store
+                .main_messages_between(channel_id, since, upto, 24)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|message| match message.kind {
+                    MessageKind::Message if message.from == USER => Some(message.body),
+                    MessageKind::Automation => serde_json::from_str::<Value>(&message.body).ok().and_then(|body| body["prompt"].as_str().map(str::to_owned)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let found = asked(since, newest);
+        if found.is_empty() { asked(asked_at - 1, asked_at) } else { found }
     }
 
     /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
@@ -8229,6 +8236,31 @@ mod tests {
         let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap();
         assert!(engine.call("channels.clear", &json!({"id": dm["id"]})).await.is_err());
         assert!(project.is_dir());
+    }
+
+    /// The last wake quotes what the person asked since the lead last spoke before it, and their newest message where
+    /// the lead spoke after it.
+    #[tokio::test]
+    async fn the_request_is_found_also_when_the_lead_spoke_after_it() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let lead = |body: &'static str| crate::store::Draft {
+            channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind: MessageKind::Message, main: true,
+            body, images: Vec::new(), verdict: None, author: None, thread: None,
+        };
+        assert!(engine.requested(&id).is_empty());
+        engine.store.post(super::written(&id, "r1", "Fix the login", Vec::new())).unwrap();
+        let said = engine.store.post(lead("Fixed.")).unwrap().seq;
+        engine.store.post(super::written(&id, "r1", "Map the code", Vec::new())).unwrap();
+        engine.store.post(super::written(&id, "r1", "And the docs", Vec::new())).unwrap();
+        assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
+        super::held(&engine.asked_since).insert(id.clone(), said);
+        let after = engine.store.post(lead("Started two tasks.")).unwrap().seq;
+        assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
+        super::held(&engine.asked_since).insert(id.clone(), after);
+        assert_eq!(engine.requested(&id), ["And the docs"]);
+        engine.call("channels.clear", &json!({"id": id})).await.unwrap();
+        assert!(engine.requested(&id).is_empty());
     }
 
     /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.
