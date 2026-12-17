@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
-    act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, may_show, named_act, picture_path, pictures_in,
+    act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
     read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, Did, Doing, Heard, McpCommand,
     Progress, Reply, Running, Seen, BROWSER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
@@ -578,6 +578,13 @@ where
                 last_stream_at = None;
                 heard(Heard::Stream(String::new()));
             }
+            // What the agent wrote as it handed out work is told now, after the steps that led to it.
+            if let Some(status) = progress.status() {
+                if !pending_did.is_empty() {
+                    heard(Heard::Did(std::mem::take(&mut pending_did)));
+                }
+                heard(Heard::Said(status));
+            }
             let ready = progress.ready();
             if !ready.is_empty() {
                 pending_did.extend(ready);
@@ -629,12 +636,13 @@ where
         return Err(format!("{} closed before finishing its turn.", launch.name));
     }
     match progress.text {
-        Some(text) if !text.trim().is_empty() => Ok(Reply {
+        Some(text) if !text.trim().is_empty() && progress.untold(&text) => Ok(Reply {
             text: text.trim().to_owned(),
             session: progress.session,
             speed: None,
         }),
-        _ if launch.allow_empty_reply => Ok(Reply {
+        // Its status said what it had to say.
+        _ if launch.allow_empty_reply || progress.status_told.is_some() => Ok(Reply {
             text: String::new(),
             session: progress.session,
             speed: None,
@@ -1660,6 +1668,12 @@ fn log_tool_call(
         return doing;
     }
 
+    // Antigravity names an MCP tool in what it gives `call_mcp_tool`.
+    let raw_tool = state.raw_input.get("ToolName").or_else(|| state.raw_input.get("toolName")).and_then(Value::as_str).unwrap_or_default();
+    if state.within.is_none() && [state.name.as_str(), state.title.as_str(), raw_tool].into_iter().any(hands_out_work) {
+        progress.hands_work();
+    }
+
     // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
     if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
         progress.flush_grok_pending(true);
@@ -1899,6 +1913,78 @@ mod tests {
             assert!(steps.iter().any(|s| s.kind == StepKind::Tool && s.body == "Run git push"));
             assert!(steps.iter().any(|s| s.kind == StepKind::Output && s.body == "pushed ok"));
             assert_eq!(usage.unwrap().context_tokens, 4200);
+        }
+    }
+
+    /// What an ACP agent streamed just before it handed out work is told as its status (`Heard::Said`) when it calls
+    /// the tool, and not kept as a step; a turn that says nothing after it has said what it had to.
+    #[tokio::test]
+    async fn words_before_handing_out_work_are_said_and_the_turn_may_end_on_them() {
+        for after in ["NOTHING", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+            let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_in).lines();
+                let mut writer = server_out;
+                while let Some(line) = reader.next_line().await.unwrap() {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let id = msg.get("id").cloned();
+                    let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-1", "update": update}});
+                    let chunk = |text: &str| update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}));
+                    let replies = match msg["method"].as_str().unwrap_or_default() {
+                        "initialize" => vec![json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})],
+                        "session/new" => vec![json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "sess-1"}})],
+                        "session/set_mode" | "session/set_config_option" => vec![json!({"jsonrpc": "2.0", "id": id, "result": {}})],
+                        "session/prompt" => {
+                            let mut out = vec![
+                                chunk("Let me look."),
+                                update(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Read", "kind": "read", "status": "completed"})),
+                                chunk("Tasks 1 and 2 are back. "),
+                                chunk("Starting 3 and 4."),
+                                update(json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "umbratic_finish_task", "kind": "other", "status": "completed"})),
+                                update(json!({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "umbratic_start_task", "kind": "other", "status": "completed"})),
+                            ];
+                            if !after.is_empty() {
+                                out.push(chunk(after));
+                            }
+                            out.push(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
+                            out
+                        }
+                        _ => vec![],
+                    };
+                    let done = msg["method"] == "session/prompt";
+                    for reply in replies {
+                        writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                    }
+                    if done {
+                        break;
+                    }
+                }
+            });
+            let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+            let writer_task = tokio::spawn(async move {
+                let mut w = client_out;
+                while let Some(line) = write_rx.recv().await {
+                    if w.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let launch = test_launch(dir.path());
+            let (mut said, mut texts) = (Vec::new(), Vec::new());
+            let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |heard| match heard {
+                Heard::Said(text) => said.push(text),
+                Heard::Did(batch) => texts.extend(batch.into_iter().filter(|did| did.kind == StepKind::Text).map(|did| did.body)),
+                _ => {}
+            })
+            .await
+            .unwrap();
+            let _ = writer_task.await;
+            server.await.unwrap();
+            assert_eq!(said, ["Tasks 1 and 2 are back. Starting 3 and 4."], "{after}");
+            assert_eq!(texts, ["Let me look."], "{after}");
+            assert_eq!(reply.text, after);
         }
     }
 

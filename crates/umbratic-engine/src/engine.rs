@@ -239,6 +239,9 @@ pub struct Engine {
     asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
     /// What a channel's lead reads in its next turn, of what happened while it was not at work.
     later: Mutex<HashMap<String, Vec<String>>>,
+    /// By channel, the lead's last main message before the person asked for the work its tasks do now: what the person
+    /// wrote after it is what the lead answers once the last task is back.
+    asked_since: Mutex<HashMap<String, i64>>,
     /// What a writing task's folder held when it started, for its review, when the folder is not a git repository.
     baselines: Mutex<HashMap<TaskKey, FolderBaseline>>,
     /// What each working agent is doing.
@@ -668,6 +671,7 @@ impl Engine {
             workers: Mutex::default(),
             asks: Mutex::default(),
             later: Mutex::default(),
+            asked_since: Mutex::default(),
             baselines: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
@@ -3531,6 +3535,27 @@ impl Engine {
         })
     }
 
+    /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
+    /// lead's last message before the request (`asked_since`), follow-ups and automations' prompts among it. Not known
+    /// since Umbratic opened, it is what they wrote since the lead last spoke before their newest message.
+    fn requested(&self, channel_id: &str) -> Vec<String> {
+        let since = held(&self.asked_since).get(channel_id).copied().unwrap_or_else(|| {
+            let newest = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
+            self.store.latest_main_seq_before(channel_id, LEAD, newest).unwrap_or(0)
+        });
+        let newest = self.store.newest(channel_id).unwrap_or(0);
+        self.store
+            .main_messages_between(channel_id, since, newest, 24)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|message| match message.kind {
+                MessageKind::Message if message.from == USER => Some(message.body),
+                MessageKind::Automation => serde_json::from_str::<Value>(&message.body).ok().and_then(|body| body["prompt"].as_str().map(str::to_owned)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
     /// nothing is left.
     /// `interrupt` ends a turn early: the next one starts on what waits, in the same session.
@@ -3629,6 +3654,12 @@ impl Engine {
             let prompt = if context.direct {
                 if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
             } else if person {
+                // Asked with no task open, it is new work: what the person writes from here on is what it is for.
+                let open = self.store.tasks(&context.channel_id).unwrap_or_default().iter().any(|kept| unfinished(kept.task.status));
+                if !open {
+                    let said = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).unwrap_or(0);
+                    held(&self.asked_since).insert(context.channel_id.clone(), said);
+                }
                 texts.join("\n\n")
             } else {
                 let active_handles: HashSet<String> = held(&self.activity)
@@ -3644,9 +3675,11 @@ impl Engine {
                     .filter(|kept| kept.task.status == TaskStatus::Paused || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle)))
                     .map(|kept| format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle))
                     .collect();
-                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working)
+                let asked = if still_working.is_empty() { self.requested(&context.channel_id) } else { Vec::new() };
+                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working, &asked)
             };
             first = false;
+            let newest_before = self.store.newest(&context.channel_id).unwrap_or(0);
             let turned = loop {
                 let lead = context.team[0].clone();
                 // A channel's lead pinned to a CLI at its limit waits for it without trying.
@@ -3700,21 +3733,26 @@ impl Engine {
                     if context.direct {
                         let _ = self.snapshot_team(&context).await;
                     }
-                    // A turn on nothing of the person's says only what they need to hear.
-                    let quiet = reply.trim().is_empty() || (!person && reply.trim() == team::NOTHING);
-                    let said = if quiet {
+                    // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
+                    let spoken = if context.direct { reply.trim() } else { team::spoken(&reply) };
+                    let said = if spoken.is_empty() {
                         None
                     } else {
-                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, false, speed)
+                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, spoken, None, false, speed)
                     };
                     let started = held(&self.runs)
                         .get_mut(&context.channel_id)
                         .filter(|run| run.id == context.run_id)
                         .map(|run| std::mem::take(&mut run.started))
                         .unwrap_or_default();
-                    if let Some(said) = &said {
+                    // The tasks it started hang under what it said last in this turn: its reply, or what it told the
+                    // person as it started them.
+                    let root = said.as_ref().map(|said| said.seq).or_else(|| {
+                        self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).ok().filter(|seq| *seq > newest_before)
+                    });
+                    if let Some(root) = root {
                         for id in started {
-                            let _ = self.store.set_task_root(&context.channel_id, &id, said.seq);
+                            let _ = self.store.set_task_root(&context.channel_id, &id, root);
                             self.task_changed(&context.channel_id, &id);
                         }
                     }
@@ -5016,8 +5054,13 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
+                // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
-                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
+                    let answer = team::spoken(&answer);
+                    if answer.is_empty() {
+                        return;
+                    }
+                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, answer, None, true) {
                         after.store(message.seq, Ordering::Relaxed);
                     }
                 }
@@ -5029,8 +5072,11 @@ impl Engine {
                         self.resumes(context, true);
                     }
                 }
+                // A reply on its way to `NOTHING` is not shown as it is written, as it is not shown once written.
                 Heard::Stream(text) => {
-                    self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
+                    if text.trim().is_empty() || !team::NOTHING.starts_with(text.trim()) {
+                        self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
+                    }
                 }
             };
             providers::run(self.paths(), turn, heard).await
@@ -5888,12 +5934,12 @@ impl Engine {
             .map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
         let results = join_all(runs).await;
         let ok = results.iter().any(|item| item.succeeded);
-        let text = results
+        let reports = results
             .into_iter()
             .map(|item| item.summary)
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
-        crate::mcp::BridgeResponse { ok, text }
+        crate::mcp::BridgeResponse { ok, text: format!("{}\n\n{reports}", team::subagent_reports(&context.person)) }
     }
 
     /// One turn of an agent of a channel that keeps no session of the channel's (a subagent, a task's worker, the
