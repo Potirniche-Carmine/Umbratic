@@ -404,7 +404,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     const rel = relative(root, file).replace(/\\/g, '/');
     const source = readFileSync(file, 'utf8');
     // Ignore unit test modules for source-level checks.
-    const prod = source.split('#[cfg(test)]')[0];
+    const prod = source.split(/#\[cfg\((?:all\()?test\b/)[0];
 
     // TcpListener::bind must bind strictly to 127.0.0.1.
     for (const m of prod.matchAll(/TcpListener::bind\(([^)]+)\)/g)) {
@@ -552,7 +552,7 @@ export function checkReleaseDocs(root = repositoryRoot) {
 // `docs/remote.md` is the protocol the relay, the engine and the phone are each written against: no one of them can hold it.
 const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs/remote.md', 'relay/README.md']);
 const ALLOWED_RELEASE_NOTE = /^docs\/releases\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.md$/;
-const IGNORED_DIRS = new Set(['.git', '.claude', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', '.claude', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor', '.wrangler']);
 
 function listMarkdownFiles(dir, root) {
   const out = [];

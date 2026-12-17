@@ -1,0 +1,94 @@
+{
+  "about": "Made by crates/umbratic-engine/src/remote/noise.rs (phone_vectors_are_current) with fixed keys. Bytes are base64url without padding; frames start with their kind byte (docs/remote.md).",
+  "claim": {
+    "claim": "TuGFBompuMZlCe-Hw_VE_6hDKqcMCeiwAidGkSNMk90",
+    "claimHash": "U7sSDgeceNNfTeAqC-qUMSE13fYiIAvg4pDxtWLM3PE",
+    "secret": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU"
+  },
+  "handshakes": [
+    {
+      "computerEphemeral": "REREREREREREREREREREREREREREREREREREREREREQ",
+      "computerStatic": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+      "computerStaticPublic": "ew1H2TQn-DERYHgcfHM_2J-IlwrvSQ2KoO4ZpMuKGxQ",
+      "frame1": "AQ-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gUVbElb5L697veLWG3zTB1TTtPlXFFzLYXIbWEWjcUz6p9y-X-cJSMZVhFyce8vL6REdumGJJgQcnaUzBjQeAvo29SI94azKJ4SRWTF0w4fO15Td0yPsKopvBhnm4",
+      "frame2": "A_8u5FYB7BtnMQx3kEBFha5pczHu4cH4zyQZcxwf_z5r02idM8RAFBb6hKpf9gH7lxl09-2xeWQDT6MNOktW-GGNten4oWZL_5kh8Mg2tOFemcuJth1hdgbigpQK",
+      "kind": 1,
+      "pairingId": "AAECAwQFBgcICQoLDA0ODw",
+      "payload1": "{\"v\":1,\"name\":\"Ada's iPhone\"}",
+      "payload2": "{\"v\":1,\"name\":\"Ada's Mac\",\"version\":\"0.3.0\"}",
+      "phoneEphemeral": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "phoneStatic": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "phoneStaticPublic": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+      "prologue": "umbratic-remote-v1\nAAECAwQFBgcICQoLDA0ODw",
+      "protocol": "Noise_IKpsk2_25519_ChaChaPoly_SHA256",
+      "psk": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU",
+      "transport": [
+        {
+          "frame": "BIRhyUnQE3CRMY0FDHM0mClyhA2N6aOOJyh_NnmFR5B-2uDVjno7xzFrmI9zLqKrvF19XK9bRT_Hfw",
+          "from": "phone",
+          "plaintext": "{\"id\":1,\"method\":\"snapshot\",\"params\":{}}"
+        },
+        {
+          "frame": "BPzECzBE-YgUVMbD7r6jf2flidKbyc2JlOdtg-iVMu01b3W8TvkQ5ELNZn-PVcu4iajsetw4-w",
+          "from": "phone",
+          "plaintext": "{\"id\":2,\"method\":\"board\",\"params\":{}}"
+        },
+        {
+          "frame": "BO-opxr5n72Kg4qOlsCpMFAuHXtrW6tbVTK4W1HAbDz40SZovSNE-RjL2Kk5ddxDSjM",
+          "from": "computer",
+          "plaintext": "{\"id\":1,\"ok\":true,\"result\":null}"
+        },
+        {
+          "frame": "BNtDaRz_b6Rj_hzH5fPshFnUXVcz1lfgzBpYfW-M03cKr3CQrwknDepaskZ7jr6sT92JwZI-spbOGOzaVuE",
+          "from": "computer",
+          "plaintext": "{\"event\":\"message\",\"data\":{\"body\":\"héllo\"}}"
+        }
+      ]
+    },
+    {
+      "computerEphemeral": "REREREREREREREREREREREREREREREREREREREREREQ",
+      "computerStatic": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+      "computerStaticPublic": "ew1H2TQn-DERYHgcfHM_2J-IlwrvSQ2KoO4ZpMuKGxQ",
+      "frame1": "Ag-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gGAIJ0i5slb87GY79DjrywSGmo0ZN7Ri9YKmWpj5VuGmNXkS8LU9DBZgevlSK4EJwcTRTwEOVp90bw6pm-cK6qNENupKTFPanRke8lgSooVh6GfaGyHL7slExoOQd",
+      "frame2": "A_8u5FYB7BtnMQx3kEBFha5pczHu4cH4zyQZcxwf_z5rn8ZuuXYPyk_T6QlcKSt-rBGLogfWUJaB0Zk05xd_My_tawcnapK3ZsuLlsjaBtfs49yuUre_SNOTZitt",
+      "kind": 2,
+      "pairingId": "AAECAwQFBgcICQoLDA0ODw",
+      "payload1": "{\"v\":1,\"name\":\"Ada's iPhone\"}",
+      "payload2": "{\"v\":1,\"name\":\"Ada's Mac\",\"version\":\"0.3.0\"}",
+      "phoneEphemeral": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "phoneStatic": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "phoneStaticPublic": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+      "prologue": "umbratic-remote-v1\nAAECAwQFBgcICQoLDA0ODw",
+      "protocol": "Noise_IK_25519_ChaChaPoly_SHA256",
+      "psk": null,
+      "transport": [
+        {
+          "frame": "BB8FgeVLbOY7o_ovY2CCFwkIFpcenJVpm0ieCAom0gOJXlin2DLIFuLPXV5-bNBMo6-dwlQpsbiOJg",
+          "from": "phone",
+          "plaintext": "{\"id\":1,\"method\":\"snapshot\",\"params\":{}}"
+        },
+        {
+          "frame": "BI6YW8kqWfYPuNnCo-nZmNJN3yM4OgvLly7joXeaOfNznz-ccdvYAM26kkc372HiOqts8aKy5w",
+          "from": "phone",
+          "plaintext": "{\"id\":2,\"method\":\"board\",\"params\":{}}"
+        },
+        {
+          "frame": "BGt22NAbkLzL0F4LPX-Tk9n3wfBk6L8lmi2rQVgua6EKFLZhVYSV4ewGtI_jjagsmWc",
+          "from": "computer",
+          "plaintext": "{\"id\":1,\"ok\":true,\"result\":null}"
+        },
+        {
+          "frame": "BPlTxGLbBfTNBp3Uo_w2MpWT8DTqXaFe6ELL6jly18Bs2SfpECrcY2pm1si-pMdwNsxxMs_amfM7F2r5Hcg",
+          "from": "computer",
+          "plaintext": "{\"event\":\"message\",\"data\":{\"body\":\"héllo\"}}"
+        }
+      ]
+    }
+  ],
+  "signature": {
+    "devicePrivate": "ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY",
+    "devicePublic": "NLTZBDFWy23PC-sKKUm3VZyUDSvLbb6MU6mzAnjjp0Y",
+    "signature": "6l6SR9dxgfn1p28UWTZhqRo2nFhrIt2VlqmuoCeC9bU3dCzcmfcSN7UHRU0x3H5ytnPSl-bbIuh83QACqBW0AQ",
+    "text": "umbratic-relay-v1\nAAECAwQFBgcICQoLDA0ODw\nphone\nAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+  }
+}

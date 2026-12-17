@@ -20,3 +20,5 @@ xcuserdata/
 __pycache__/
 *.pyc
 .claude/worktrees/
+.wrangler/
+.dev.vars

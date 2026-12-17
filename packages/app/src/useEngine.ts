@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -18,7 +18,7 @@ export type RemoteProps = {link: EngineLink};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, boardWorkers: true, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
 };
 
@@ -218,7 +218,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.queueMessages !== b.queueMessages
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
     || a.localInternet !== b.localInternet) {
     return false;
   }
@@ -370,6 +370,9 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_BROWSERS: BrowserSession[] = [];
+
+/** The methods of remote control. */
+type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
 
 /**
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
@@ -978,6 +981,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
+    /** Calls `heard` with remote control's state whenever it changes. Returns what stops it. */
+    onRemote(heard: (remote: Remote) => void): () => void { return engine ? engine.on('remote', heard) : () => undefined; },
+    /** Asks remote control something: every answer is its whole state. */
+    remote<M extends RemoteMethod>(method: M, params: Methods[M]['params']): Promise<Remote> { return call(method, params); },
     /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
     onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
     /** Calls `heard` with each channel the engine changes, and with undefined on full snapshots. Returns what stops it. */

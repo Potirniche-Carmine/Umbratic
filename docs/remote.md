@@ -40,19 +40,23 @@ All paths are on the relay's origin, `https://relay.umbratic.ai`. Bodies are JSO
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
-| `POST /api/app/device/code` | engine | `{}` | `{deviceCode, userCode, verificationUrl, expiresIn, interval}` |
-| `POST /api/app/device/token` | engine | `{deviceCode}` | `{token, email}`, or the error `authorization_pending`, `slow_down`, `access_denied`, `expired_token` |
+| `POST /api/app/device/code` | engine | `{}` | `{deviceCode, userCode, verificationUrl, expiresIn, interval}`; the page is `/device?code=<userCode>` |
+| `POST /api/app/device/token` | engine | `{deviceCode}` | `{token, email}`, or the error `authorization_pending` (400), `slow_down` (429), `access_denied` (403), `expired_token` (410) |
 | `POST /api/app/sign-out` | engine, bearer | `{}` | `{}`; ends the session |
 | `GET /api/me` | bearer or cookie | | `{email, plan: "free", limits: Limits}` |
 | `PUT /api/desktop` | engine, bearer | `{publicKey, name}` | `{deviceId}`; the same key again gives the same device |
 | `POST /api/pairings` | engine, bearer | `{deviceId, claimHash}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `expiresAt` is in ms, five minutes on |
-| `GET /api/pairings` | engine, bearer | | `{pairings: [{pairingId, deviceId, phoneName, pairedAt}]}`, the claimed ones |
-| `DELETE /api/pairings/:id` | engine (bearer) or cookie | | `{}`; both ends are cut off at once |
+| `GET /api/pairings` | engine (bearer) or cookie | | `{pairings: [{pairingId, deviceId, phoneName, pairedAt, deviceName}]}`, the claimed ones |
+| `DELETE /api/pairings/:id` | engine (bearer) or cookie | | `{}`; both ends are cut off at once. `503` if the room could not be told yet: ask again |
 | `POST /api/pairings/:id/claim` | phone, no account | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
 | `DELETE /api/account` | cookie | | `{}`; every session, device and pairing goes with it |
 | `GET /v1/rooms/:id?role=desktop` or `phone` | both | WebSocket | below |
 
 `Limits` is `{dailyLiveSeconds, slowAfterSeconds, slowEveryMs, pauseAfterSeconds, maxFrameBytes, maxPhones}`.
+
+A claim that does not match, or names no pairing, is the error `not_found` (404); the right claim past its time is
+`expired` (410), one another phone took is `taken` (409), and one past `maxPhones` is `too_many_phones` (409), which
+`POST /api/pairings` answers too.
 
 A pairing id is 16 random bytes in base64url. Names are cut to 60 characters and shown as plain text.
 
@@ -69,23 +73,26 @@ the devices' own, and the room passes each on as it came.
    `{"type":"joined","peer":<whether the other end is here>,"limits":Limits,"liveLeft":<seconds left today>}`.
 
 Until then nothing is passed on, the peer hears nothing, and any other frame closes the socket with 4401. At most four
-sockets wait to be proved; a fifth closes the oldest. A device that joins again takes the place of its earlier socket,
-which closes with 4409.
+sockets wait to be proved; a fifth closes the oldest with 4401. A device that joins again takes the place of its earlier
+socket, which closes with 4409. After joining, text other than `ping` closes the socket with 1008.
 
 Then the room says `{"type":"peer","here":true}` or `false` as the other end joins and leaves, and
 `{"type":"pace","everyMs":<n>}` when the computer should send no more often than that (0: as it likes). Either end may send
 the text `ping`, which is answered `pong` without waking the room.
 
 A binary frame longer than `maxFrameBytes` closes its sender with 4413. A binary frame when the other end is not here is
-dropped, and the sender told `{"type":"peer","here":false}`.
+dropped, and the sender told `{"type":"peer","here":false}`, at most once a second. A socket that sends more than 2048
+frames at once, or more than 512 a second after that, is closed with 4429.
 
 ### Limits on the free plan
 
 Time is **live** while both ends are joined, and counts between one binary frame and the next, at most 30 seconds for a gap.
 
-- `dailyLiveSeconds`: past it in one UTC day, the phone's socket closes with 4429 and cannot join until the day ends.
+- `dailyLiveSeconds`: past it in one UTC day, counted for the account with all its phones together, the phone's socket
+  closes with 4429 and cannot join until the day ends.
 - After `slowAfterSeconds` without a frame from the phone, the room tells the computer to slow to `slowEveryMs`. The
-  phone's next frame ends that. A computer that sends far more often than it was told is closed with 4429.
+  phone's next frame, or a phone joining, ends that. A computer that sends far more often than it was told is closed
+  with 4429: more than three sends in one interval, a send being frames less than 250 ms apart within one second.
 - After `pauseAfterSeconds` without a frame from the phone, the next frame from the computer closes the phone's socket
   with 4408. The phone shows that it is paused and joins again when touched.
 

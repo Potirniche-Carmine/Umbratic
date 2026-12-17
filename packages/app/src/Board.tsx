@@ -3,10 +3,10 @@ import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-
 import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
 import {since} from './attention';
-import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
+import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, DONE_HOURS, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
 import {Pulse, TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
-import {Button, Checkbox, Hoverable} from './controls';
+import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {ConfirmDialog} from './Dialog';
 import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
@@ -172,13 +172,13 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
 
 /**
  * The Board, at the top of the sidebar: every channel's tasks and every direct message chat in columns, what needs the
- * person, what is at work, what is scheduled and what is done this week. A card opens its channel or chat, and a task's
- * thread beside it. Each lane is as tall as its cards. Workers, over the lanes, takes the workers' tasks off it, but for
- * those that need the person.
+ * person, what is at work, what is scheduled and what is done in the hours chosen. A card opens its channel or chat, and a task's
+ * thread beside it. Each lane is as tall as its cards. Over the lanes, Workers takes the workers' tasks off it, but for
+ * those that need the person, and the hours say how far back Done goes.
  */
-export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, workers, onWorkers, onOpen, onOpenTask, onNewChannel, automationActions}: {
+export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onNewChannel, automationActions}: {
   channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
-  workers: boolean; onWorkers: (shown: boolean) => void;
+  workers: boolean; onWorkers: (shown: boolean) => void; hours: number; onHours: (hours: number) => void;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onNewChannel: () => void;
   automationActions: AutomationActions;
 }) {
@@ -188,9 +188,9 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
   const [menu, setMenu] = useState<{automation: Automation; anchor: Rect} | null>(null);
   const [editing, setEditing] = useState<Automation | null>(null);
   const [removing, setRemoving] = useState<Automation | null>(null);
-  // Bucket the 7-day "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
+  // Bucket the "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
   const cutoffBucket = Math.floor(now / 600_000) * 600_000;
-  const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations, workers), [tasksById, channels, cutoffBucket, automations, workers]);
+  const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations, workers, hours), [tasksById, channels, cutoffBucket, automations, workers, hours]);
   const lead = useMemo(() => agents.find(agent => agent.role === 'lead'), [agents]);
   const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
   const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
@@ -218,6 +218,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
     <View style={styles.center}>
       <View style={[styles.tools, most ? {maxWidth: most} : null]}>
         <Checkbox label="Workers" accessibilityLabel="Show workers" value={workers} onChange={onWorkers} />
+        <Segmented label="Show done from the last" value={hours} options={DONE_HOURS} onChange={onHours} style={styles.hours} />
       </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
         {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
@@ -250,7 +251,8 @@ const useStyles = themed(colors => StyleSheet.create({
     borderColor: colors.hairline, backgroundColor: colors.panel},
   logo: {width: 34, height: 43, opacity: 0.85},
   button: {height: 34, paddingHorizontal: 16},
-  tools: {width: '100%', flexDirection: 'row', justifyContent: 'flex-end', marginBottom: 8},
+  tools: {width: '100%', flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 12, marginBottom: 10},
+  hours: {width: 252},
   columns: {width: '100%', flexDirection: 'row', alignItems: 'flex-start', gap: LANE_GAP},
   stacked: {flexDirection: 'column', alignItems: 'stretch', gap: 14},
   lane: {flex: 1, minWidth: 0, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.hairline, borderRadius: 14},

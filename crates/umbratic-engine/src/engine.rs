@@ -239,6 +239,9 @@ pub struct Engine {
     asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
     /// What a channel's lead reads in its next turn, of what happened while it was not at work.
     later: Mutex<HashMap<String, Vec<String>>>,
+    /// By channel, the lead's last main message before the person asked for the work its tasks do now: what the person
+    /// wrote after it is what the lead answers once the last task is back.
+    asked_since: Mutex<HashMap<String, i64>>,
     /// What a writing task's folder held when it started, for its review, when the folder is not a git repository.
     baselines: Mutex<HashMap<TaskKey, FolderBaseline>>,
     /// What each working agent is doing.
@@ -286,6 +289,8 @@ pub struct Engine {
     dictation: crate::dictation::Dictation,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
+    /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
+    remote: Arc<crate::remote::Remote>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -668,6 +673,7 @@ impl Engine {
             workers: Mutex::default(),
             asks: Mutex::default(),
             later: Mutex::default(),
+            asked_since: Mutex::default(),
             baselines: Mutex::default(),
             activity: Mutex::default(),
             turns: Mutex::default(),
@@ -692,6 +698,7 @@ impl Engine {
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
             browsers: crate::browser::Browsers::default(),
+            remote: crate::remote::Remote::new(data),
         });
         let told_browsers = Arc::downgrade(&engine);
         engine.browsers.when_changed(move |list| {
@@ -725,6 +732,7 @@ impl Engine {
                 paused.wake_paused();
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
+            engine.remote.attach(Arc::downgrade(&engine));
         }
         Ok(engine)
     }
@@ -881,6 +889,11 @@ impl Engine {
 
     fn emit<T: Serialize>(&self, event: &str, data: &T) {
         self.emit_tagged(event, data, None, None);
+    }
+
+    /// Remote control's state, to the windows on this computer.
+    pub(crate) fn tell_remote(&self, state: &crate::model::Remote) {
+        self.emit("remote", state);
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
@@ -1614,6 +1627,15 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
+            // Remote control, for the window on this computer alone: a phone's session never reaches these.
+            "remote.get" => return self.remote.call(method, params).await,
+            "remote.set" => return self.remote.call(method, params).await,
+            "remote.signIn" => return self.remote.call(method, params).await,
+            "remote.cancelSignIn" => return self.remote.call(method, params).await,
+            "remote.signOut" => return self.remote.call(method, params).await,
+            "remote.pair" => return self.remote.call(method, params).await,
+            "remote.cancelPair" => return self.remote.call(method, params).await,
+            "remote.revoke" => return self.remote.call(method, params).await,
             _ => {}
         }
         let paths = self.ready().await;
@@ -1812,6 +1834,7 @@ impl Engine {
                 }
                 self.let_go(&stored, paths).await;
                 held(&self.later).remove(&id);
+                held(&self.asked_since).remove(&id);
                 self.store.clear_channel(&id)?;
                 self.emit("cleared", &json!({"channelId": id}));
                 self.changed();
@@ -3546,6 +3569,33 @@ impl Engine {
         })
     }
 
+    /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
+    /// lead's last message before the request (`asked_since`), follow-ups and automations' prompts among it. Not known
+    /// since Umbratic opened, it is what they wrote since the lead last spoke before their newest message. Where the lead
+    /// spoke after the request reached it, as when it was sent while the lead worked, it is their newest message.
+    fn requested(&self, channel_id: &str) -> Vec<String> {
+        let asked_at = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
+        let newest = self.store.newest(channel_id).unwrap_or(0);
+        let since = held(&self.asked_since)
+            .get(channel_id)
+            .copied()
+            .unwrap_or_else(|| self.store.latest_main_seq_before(channel_id, LEAD, asked_at).unwrap_or(0));
+        let asked = |since: i64, upto: i64| -> Vec<String> {
+            self.store
+                .main_messages_between(channel_id, since, upto, 24)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|message| match message.kind {
+                    MessageKind::Message if message.from == USER => Some(message.body),
+                    MessageKind::Automation => serde_json::from_str::<Value>(&message.body).ok().and_then(|body| body["prompt"].as_str().map(str::to_owned)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let found = asked(since, newest);
+        if found.is_empty() { asked(asked_at - 1, asked_at) } else { found }
+    }
+
     /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
     /// nothing is left.
     /// `interrupt` ends a turn early: the next one starts on what waits, in the same session.
@@ -3644,6 +3694,12 @@ impl Engine {
             let prompt = if context.direct {
                 if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
             } else if person {
+                // Asked with no task open, it is new work: what the person writes from here on is what it is for.
+                let open = self.store.tasks(&context.channel_id).unwrap_or_default().iter().any(|kept| unfinished(kept.task.status));
+                if !open {
+                    let said = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).unwrap_or(0);
+                    held(&self.asked_since).insert(context.channel_id.clone(), said);
+                }
                 texts.join("\n\n")
             } else {
                 let active_handles: HashSet<String> = held(&self.activity)
@@ -3659,9 +3715,11 @@ impl Engine {
                     .filter(|kept| kept.task.status == TaskStatus::Paused || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle)))
                     .map(|kept| format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle))
                     .collect();
-                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working)
+                let asked = if still_working.is_empty() { self.requested(&context.channel_id) } else { Vec::new() };
+                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working, &asked)
             };
             first = false;
+            let newest_before = self.store.newest(&context.channel_id).unwrap_or(0);
             let turned = loop {
                 let lead = context.team[0].clone();
                 // A channel's lead pinned to a CLI at its limit waits for it without trying.
@@ -3715,21 +3773,26 @@ impl Engine {
                     if context.direct {
                         let _ = self.snapshot_team(&context).await;
                     }
-                    // A turn on nothing of the person's says only what they need to hear.
-                    let quiet = reply.trim().is_empty() || (!person && reply.trim() == team::NOTHING);
-                    let said = if quiet {
+                    // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
+                    let spoken = if context.direct { reply.trim() } else { team::spoken(&reply) };
+                    let said = if spoken.is_empty() {
                         None
                     } else {
-                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &reply, None, false, speed)
+                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, spoken, None, false, speed)
                     };
                     let started = held(&self.runs)
                         .get_mut(&context.channel_id)
                         .filter(|run| run.id == context.run_id)
                         .map(|run| std::mem::take(&mut run.started))
                         .unwrap_or_default();
-                    if let Some(said) = &said {
+                    // The tasks it started hang under what it said last in this turn: its reply, or what it told the
+                    // person as it started them.
+                    let root = said.as_ref().map(|said| said.seq).or_else(|| {
+                        self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).ok().filter(|seq| *seq > newest_before)
+                    });
+                    if let Some(root) = root {
                         for id in started {
-                            let _ = self.store.set_task_root(&context.channel_id, &id, said.seq);
+                            let _ = self.store.set_task_root(&context.channel_id, &id, root);
                             self.task_changed(&context.channel_id, &id);
                         }
                     }
@@ -5031,8 +5094,13 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
+                // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
-                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
+                    let answer = team::spoken(&answer);
+                    if answer.is_empty() {
+                        return;
+                    }
+                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, answer, None, true) {
                         after.store(message.seq, Ordering::Relaxed);
                     }
                 }
@@ -5044,8 +5112,11 @@ impl Engine {
                         self.resumes(context, true);
                     }
                 }
+                // A reply on its way to `NOTHING` is not shown as it is written, as it is not shown once written.
                 Heard::Stream(text) => {
-                    self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
+                    if text.trim().is_empty() || !team::NOTHING.starts_with(text.trim()) {
+                        self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
+                    }
                 }
             };
             providers::run(self.paths(), turn, heard).await
@@ -5903,12 +5974,12 @@ impl Engine {
             .map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
         let results = join_all(runs).await;
         let ok = results.iter().any(|item| item.succeeded);
-        let text = results
+        let reports = results
             .into_iter()
             .map(|item| item.summary)
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
-        crate::mcp::BridgeResponse { ok, text }
+        crate::mcp::BridgeResponse { ok, text: format!("{}\n\n{reports}", team::subagent_reports(&context.person)) }
     }
 
     /// One turn of an agent of a channel that keeps no session of the channel's (a subagent, a task's worker, the
@@ -8183,6 +8254,31 @@ mod tests {
         let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap();
         assert!(engine.call("channels.clear", &json!({"id": dm["id"]})).await.is_err());
         assert!(project.is_dir());
+    }
+
+    /// The last wake quotes what the person asked since the lead last spoke before it, and their newest message where
+    /// the lead spoke after it.
+    #[tokio::test]
+    async fn the_request_is_found_also_when_the_lead_spoke_after_it() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let lead = |body: &'static str| crate::store::Draft {
+            channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind: MessageKind::Message, main: true,
+            body, images: Vec::new(), verdict: None, author: None, thread: None,
+        };
+        assert!(engine.requested(&id).is_empty());
+        engine.store.post(super::written(&id, "r1", "Fix the login", Vec::new())).unwrap();
+        let said = engine.store.post(lead("Fixed.")).unwrap().seq;
+        engine.store.post(super::written(&id, "r1", "Map the code", Vec::new())).unwrap();
+        engine.store.post(super::written(&id, "r1", "And the docs", Vec::new())).unwrap();
+        assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
+        super::held(&engine.asked_since).insert(id.clone(), said);
+        let after = engine.store.post(lead("Started two tasks.")).unwrap().seq;
+        assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
+        super::held(&engine.asked_since).insert(id.clone(), after);
+        assert_eq!(engine.requested(&id), ["And the docs"]);
+        engine.call("channels.clear", &json!({"id": id})).await.unwrap();
+        assert!(engine.requested(&id).is_empty());
     }
 
     /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.
