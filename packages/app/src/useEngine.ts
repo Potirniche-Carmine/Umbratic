@@ -2,11 +2,11 @@ import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore}
 import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineStatus} from './engine';
-import {notify, onReturn, onWillTerminate, onWindowBlur} from './host';
+import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, Channel, ContextUsage, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -981,6 +981,24 @@ export function useEngine(props: EngineProps | undefined) {
     updateLocalEngine(): Promise<LocalModels> { return call('local.updateEngine', {}); },
     /** Goes back to the engine's version Umbratic comes with. */
     resetLocalEngine(): Promise<LocalModels> { return call('local.resetEngine', {}); },
+    /** Turns dictation with the model on this computer on, which downloads it, or off, which removes it. How the
+     * download goes arrives through `onLocal`. */
+    setDictationModel(on: boolean): Promise<LocalModels> { return call(on ? 'dictation.download' : 'dictation.remove', {}); },
+    /** Opens the microphone for the model to write what it hears, once the person lets Umbratic hear it, and gives
+     * the dictation's number. Why it could not is said in the window. */
+    startDictation(): Promise<number> {
+      return requestMicrophone().then(allowed => {
+        if (!allowed) throw new Error('Umbratic may not use the microphone. Allow it in System Settings \u203a Privacy & Security \u203a Microphone.');
+        return call('dictation.start', {});
+      }).then(started => started.id, cause => { fail(cause); throw cause; });
+    },
+    /** Closes the microphone of that dictation, and gives all that was said. */
+    stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
+    /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
+     * something is wrong, is said in the window too. Returns what stops it. */
+    onDictation(heard: (dictated: Dictated) => void): () => void {
+      return engine ? engine.on('dictation', dictated => { if (dictated.error) fail(dictated.error); heard(dictated); }) : () => undefined;
+    },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {

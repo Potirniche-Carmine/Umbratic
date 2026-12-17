@@ -132,6 +132,34 @@ export type LocalModels = {
   /** The engine's release; null on a computer that has no engine. */
   engine: LocalEngineState | null;
   models: LocalModel[];
+  dictation: DictationModel;
+};
+
+/** The model that takes dictation on this computer in place of the system's dictation, and where it stands. It is
+ * here once the person turns it on, and gone when they turn it off. */
+export type DictationModel = {
+  /** Whether this computer runs it: llama.cpp, which it runs in, is published for it. */
+  supported: boolean;
+  /** What turning it on downloads, in bytes: its files, and llama.cpp when that is not here. */
+  size: number;
+  state: LocalState;
+  /** Bytes on this computer, of `total`, while it downloads. */
+  done: number;
+  total: number;
+  /** Why its last download failed. */
+  error: string | null;
+};
+
+/** What a dictation heard so far, told as it goes and as it ends (the `dictation` event). */
+export type Dictated = {
+  /** Which dictation: the number `dictation.start` gave. */
+  id: number;
+  /** All of it, as the model writes it now: what was said last may still change. */
+  text: string;
+  /** It ended: it was stopped, another took its place, the microphone gave nothing, or it went on too long. */
+  done: boolean;
+  /** Why it ended, when something went wrong, in words for the person. */
+  error: string | null;
 };
 
 /** The release of the engine in use, and the newest its makers publish once they were asked. */
@@ -788,6 +816,19 @@ export type Methods = {
   'local.updateEngine': {params: {}; result: LocalModels};
   /** Goes back to the engine's version Umbratic comes with. Refused while a turn uses a local model. */
   'local.resetEngine': {params: {}; result: LocalModels};
+  /** Turns dictation with a model on: fetches the model, and llama.cpp first where it is not here. How it goes
+   * arrives as `local` events, in `dictation`. */
+  'dictation.download': {params: {}; result: LocalModels};
+  /** Turns dictation with the model off: its download, its server and a dictation that is going stop, and its files
+   * leave this computer. */
+  'dictation.remove': {params: {}; result: LocalModels};
+  /** Opens the microphone and writes what it hears with the model, and gives the dictation's number. The words so
+   * far arrive as `dictation` events with it. One dictation goes at a time: one that is going is ended first, which
+   * a `dictation` event says. Refused when the model is not here, or there is no microphone. */
+  'dictation.start': {params: {}; result: {id: number}};
+  /** Closes the microphone of that dictation, and gives all that was said once the last of it is written. Empty
+   * when it is not the one going. */
+  'dictation.stop': {params: {id: number}; result: {text: string}};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked
@@ -932,6 +973,8 @@ export type Events = {
   automations: Automation[];
   /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
   local: LocalModels;
+  /** What the dictation that is going has written so far, as it grows; and with `done`, all of it as it ends. */
+  dictation: Dictated;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

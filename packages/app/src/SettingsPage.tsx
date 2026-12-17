@@ -11,8 +11,9 @@ import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {BrowserSettings, BrowserState, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
+import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
+import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
@@ -146,6 +147,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
+        {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
         {desktop ? <Row label="Keep computer awake" caption="Keeps the computer and its screen on while Umbratic is open.">
           <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
@@ -353,6 +355,26 @@ function Row({label, caption, lines, children, last, below, danger}: {
     </View>
     {below}
   </View>;
+}
+
+/** General › Dictate with Cohere Transcribe: on, the model that takes dictation is downloaded and the mic of the message
+ * box writes with it; off, it leaves this computer. Not shown where the model does not run. */
+function DictationRow({actions, onError}: {actions: LocalActions; onError: (why: string | null) => void}) {
+  const [model, setModel] = useState<DictationModel | null>(null);
+  useEffect(() => {
+    let heard = false;
+    const off = actions.listen(local => { heard = true; setModel(local.dictation); });
+    actions.list().then(local => { if (!heard) setModel(local.dictation); }, () => undefined);
+    return off;
+  }, [actions]);
+  if (!model?.supported) return null;
+  const row = dictationRow(model);
+  return <Row label="Dictate with Cohere Transcribe" caption={row.caption} danger={row.danger}>
+    <Switch label="Dictate with Cohere Transcribe" value={row.on} onChange={on => {
+      onError(null);
+      actions.dictation(on).then(local => setModel(local.dictation), cause => onError(cause instanceof Error ? cause.message : String(cause)));
+    }} />
+  </Row>;
 }
 
 /** A chord as keycaps. */

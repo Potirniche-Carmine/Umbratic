@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
@@ -466,6 +467,15 @@ RCT_EXPORT_METHOD(startDictation)
       [NSApp sendAction:@selector(startDictation:) to:nil from:nil];
     }
   });
+}
+
+// Whether Umbratic may hear the microphone; the first time, macOS asks the person. Dictation with a model asks this
+// before the engine opens the microphone: the engine is the app's own to the system, and hears silence until allowed.
+RCT_EXPORT_METHOD(requestMicrophone:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+    resolve(@(granted));
+  }];
 }
 
 // The Edit menu's Stop Dictation: AppKit has the action (-[NSApplication stopDictation:]) but does not declare it.

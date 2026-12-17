@@ -28,6 +28,8 @@ export type LocalActions = {
   resetEngine: () => Promise<LocalModels>;
   /** Has the person choose a file, then calls `choose` with its path. */
   pick: (choose: (path: string) => void) => void;
+  /** Turns dictation with the model on this computer on, which downloads it, or off, which removes it. */
+  dictation: (on: boolean) => Promise<LocalModels>;
 };
 
 /**

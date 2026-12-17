@@ -73,9 +73,10 @@ export function signApp(appPath, {identity = process.env.UMBRATIC_MACOS_SIGN_IDE
   for (const target of targets) {
     const args = ['--force', '--sign', signer.identity];
     if (signer.developerID) args.push('--options', 'runtime', '--timestamp');
-    // Only the app bundle carries its (empty) entitlements file. Hermes needs no JIT, and the engine
-    // and the update helper need nothing beyond the hardened runtime's defaults, so nested code gets none.
-    if (target === app) args.push('--entitlements', appEntitlements);
+    // The app bundle and the engine carry the entitlements file: the microphone, which the engine hears for
+    // dictation with a model. Hermes needs no JIT, and the update helper and the rest of the nested code need
+    // nothing beyond the hardened runtime's defaults, so they get none.
+    if (target === app || target === path.join(app, 'Contents/MacOS/umbratic-engine')) args.push('--entitlements', appEntitlements);
     args.push(target);
     // Sign each code object inside-out; --deep is reserved for verification.
     run('/usr/bin/codesign', args);

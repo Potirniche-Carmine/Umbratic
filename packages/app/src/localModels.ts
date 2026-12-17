@@ -1,4 +1,4 @@
-import type {LocalEngine, LocalModel, LocalModels, LocalSupport} from './protocol';
+import type {DictationModel, LocalEngine, LocalModel, LocalModels, LocalSupport} from './protocol';
 
 /** Sizes on disk and downloads count in thousands, as the computer's own file browser does; memory in 1024s. */
 const GB = 1e9;
@@ -156,4 +156,15 @@ export function deleteConfirm(model: LocalModel): {title: string; body: string} 
     title: `Delete ${model.name}?`,
     body: model.imported ? `Its file leaves the models folder, which frees ${sizeLabel(model.size)}.` : `This frees ${sizeLabel(model.size)} on this computer.`,
   };
+}
+
+/** Settings › Dictate with Cohere Transcribe: whether its switch is on, and what the row says under its name. The
+ * switch is on from the moment the model is asked for, while it still downloads; a download that failed turns it off
+ * and says why. */
+export function dictationRow(model: DictationModel): {on: boolean; caption: string; danger: boolean} {
+  const what = 'Writes what you say on this computer, in place of the system\u2019s dictation.';
+  if (model.state === 'downloading') return {on: true, caption: `Downloading\u2026 ${percent(model)}%`, danger: false};
+  if (model.state === 'ready') return {on: true, caption: what, danger: false};
+  if (model.state === 'failed' && model.error) return {on: false, caption: model.error, danger: true};
+  return {on: false, caption: `${what} A ${sizeLabel(model.size)} download.`, danger: false};
 }

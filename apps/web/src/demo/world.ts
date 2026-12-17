@@ -71,7 +71,12 @@ export const LOCAL: LocalModels = {
       contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
     local('qwen3.5-9b-q4-k-m', 'Qwen3.5-9B', 5_680_522_464, 7, 5_680_522_464, {imported: true, detail: 'Q4_K_M'}),
   ],
+  // Dictation with the model is there to turn on: its two files and llama.cpp are yet to be downloaded.
+  dictation: {supported: true, size: 455_459_054, state: 'absent', done: 0, total: 455_459_054, error: null},
 };
+
+/** What the made-up person says when they dictate, which the demo writes a few words at a time. */
+export const DICTATED = 'Add a retry to the upload queue, and say in Settings when a file is still waiting to be sent.';
 
 /** What a token of each model's context takes at 16 bits, which the demo's estimate follows a change of settings with. */
 export const KV_TOKEN: Record<string, number> = {'qwen4-35b-a3b': 20_480, 'qwen4-35b-a3b-uncensored': 20_480, 'qwen3.6-27b': 65_536, 'qwen3.5-9b-q4-k-m': 32_768};

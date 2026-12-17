@@ -57,7 +57,7 @@ test('only an exact, unambiguous Developer ID identity may sign distribution cod
   assert.throws(() => resolveSigner(fingerprint, () => identities.replace('Developer ID Application:', 'Apple Development:')), /Developer ID Application/);
   assert.equal(resolveSigner(undefined, () => assert.fail('Development must not inspect the keychain')).identity, '-');
 });
-test('distribution signing timestamps every code object and grants entitlements only to the app', posixOnly, t => {
+test('distribution signing timestamps every code object and grants entitlements only to the app and its engine', posixOnly, t => {
   const {app} = fixture(t), calls = [];
   signApp(app, {identity: fingerprint, run: (program, args) => {
     calls.push({program, args});
@@ -68,13 +68,16 @@ test('distribution signing timestamps every code object and grants entitlements 
   for (const {args} of signs) {
     assert.ok(args.includes('--timestamp') && args.includes('runtime'));
     assert.equal(args.includes('--deep'), false);
-    assert.equal(args.includes('--entitlements'), args.at(-1) === app);
+    // The engine hears the microphone for dictation with a model; the update helper and the rest get nothing.
+    assert.equal(args.includes('--entitlements'), args.at(-1) === app || args.at(-1) === path.join(app, 'Contents/MacOS/umbratic-engine'));
     assert.equal(args[args.indexOf('--sign') + 1], fingerprint);
   }
   const appSign = signs.at(-1).args;
   assert.equal(appSign.at(-1), app);
   assert.equal(appSign[appSign.indexOf('--entitlements') + 1], appEntitlements);
-  assert.ok(fs.existsSync(appEntitlements));
+  assert.match(fs.readFileSync(appEntitlements, 'utf8'), /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\/>/);
+  const engineSign = signs.find(({args}) => args.at(-1) === path.join(app, 'Contents/MacOS/umbratic-engine')).args;
+  assert.equal(engineSign[engineSign.indexOf('--entitlements') + 1], appEntitlements);
   assert.deepEqual(calls.at(-1).args, ['--verify', '--deep', '--strict', app]);
 });
 test('ad-hoc packaging refuses an existing Developer ID signature before modifying it', posixOnly, t => {

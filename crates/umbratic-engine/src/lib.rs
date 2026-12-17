@@ -5,6 +5,7 @@
 pub mod ask;
 pub mod auto;
 pub mod automations;
+pub mod dictation;
 pub mod engine;
 pub mod finder;
 pub mod gguf;

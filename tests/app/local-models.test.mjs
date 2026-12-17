@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, engineRow, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
+import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, dictationRow, downloadConfirm, engineRow, kvLabel, loadedLocal, localRow, needsWords, percent, sizeLabel, speedWords, verdict} from '../../packages/app/src/localModels.ts';
 
 const GIB = 2 ** 30;
 const model = (change = {}) => ({id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', model: 'umbratic/qwen4-35b-a3b', size: 35_974_913_368, imported: false,
@@ -135,4 +135,18 @@ test('the engine says its version, and offers the newest once its makers were as
   assert.equal(engineRow(engine({latest: '1.8.2', error: 'The newest release could not be looked up.'})).status, null);
   assert.equal(engineRow({support: windows, engine: engine({version: 'b13361', tested: 'b13361'}).engine}).name, 'llama.cpp b13361');
   assert.equal(engineRow({support, engine: null}), null);
+});
+
+test('the dictation model\u2019s switch is on from the moment it is asked for, and its row says where it stands', () => {
+  const dictation = (change = {}) => ({supported: true, size: 455_459_054, state: 'absent', done: 0, total: 455_459_054, error: null, ...change});
+  const what = 'Writes what you say on this computer, in place of the system\u2019s dictation.';
+  assert.deepEqual(dictationRow(dictation()), {on: false, caption: `${what} A 455 MB download.`, danger: false});
+  // With llama.cpp here already (the local models' own on Windows), only the model is left to download.
+  assert.equal(dictationRow(dictation({size: 437_836_384})).caption, `${what} A 438 MB download.`);
+  assert.deepEqual(dictationRow(dictation({state: 'downloading', done: 155_000_000})), {on: true, caption: 'Downloading\u2026 34%', danger: false});
+  assert.deepEqual(dictationRow(dictation({state: 'downloading', done: 455_459_054})), {on: true, caption: 'Downloading\u2026 99%', danger: false});
+  assert.deepEqual(dictationRow(dictation({state: 'ready', size: 437_836_384, done: 437_836_384, total: 437_836_384})), {on: true, caption: what, danger: false});
+  // A download that failed turns the switch off and says why.
+  assert.deepEqual(dictationRow(dictation({state: 'failed', error: 'The download stopped: no connection.'})),
+    {on: false, caption: 'The download stopped: no connection.', danger: true});
 });

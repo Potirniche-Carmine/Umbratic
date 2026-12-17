@@ -280,6 +280,8 @@ pub struct Engine {
     firing: Mutex<()>,
     /// The models that run on this computer (`local.rs`).
     local: Arc<crate::local::Local>,
+    /// The dictation that is going, written by a model on this computer (`dictation.rs`).
+    dictation: crate::dictation::Dictation,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -682,6 +684,7 @@ impl Engine {
             automations_changed: Arc::new(Notify::new()),
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
+            dictation: crate::dictation::Dictation::default(),
         });
         let told = Arc::downgrade(&engine);
         engine.local.when_changed(move |ready_changed| {
@@ -1641,6 +1644,32 @@ impl Engine {
                 self.local.reset_engine().await?;
                 answer(self.local.list())
             }
+            "dictation.download" => {
+                self.local.dictation_download()?;
+                answer(self.local.list())
+            }
+            "dictation.remove" => {
+                self.dictation.stop(None).await;
+                self.local.dictation_remove().await;
+                answer(self.local.list())
+            }
+            "dictation.start" => {
+                let (told, listening) = (Arc::downgrade(self), Arc::downgrade(self));
+                let id = self
+                    .dictation
+                    .start(
+                        self.local.clone(),
+                        move |dictated| {
+                            if let Some(engine) = told.upgrade() {
+                                engine.dictated(&dictated);
+                            }
+                        },
+                        move || listening.upgrade().is_some_and(|engine| engine.events.receiver_count() > 0),
+                    )
+                    .await?;
+                Ok(json!({"id": id}))
+            }
+            "dictation.stop" => Ok(json!({"text": self.dictation.stop(Some(given(params, "id")?)).await})),
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {
@@ -2353,6 +2382,11 @@ impl Engine {
         if changed {
             self.changed();
         }
+    }
+
+    /// Tells the windows what a dictation wrote so far, or all of it and how it ended.
+    fn dictated(&self, dictated: &crate::model::Dictated) {
+        self.emit("dictation", dictated);
     }
 
     /// Tells the windows where the local models stand, and when one became ready or went, lists OpenCode's anew.

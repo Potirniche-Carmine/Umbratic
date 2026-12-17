@@ -13,6 +13,7 @@ type UmbraticWindow = {
   windowReady?(): void;
   startDictation?(): void;
   stopDictation?(): void;
+  requestMicrophone?(): Promise<boolean>;
   scrollCaretIntoView?(): void;
   copyImage?(uriOrPath: string): Promise<boolean>;
   saveImage?(uriOrPath: string, suggestedName: string): Promise<boolean>;
@@ -519,6 +520,13 @@ export function startDictation(handlers: DictationHandlers): ((ask?: boolean) =>
     listening?.remove();
     if (ask) window_?.stopDictation?.();
   };
+}
+
+/** Whether Umbratic may hear the microphone, for dictation with a model: a Mac asks the person the first time, and
+ * says no from then on if they refused. Elsewhere the system decides as the microphone is opened. */
+export function requestMicrophone(): Promise<boolean> {
+  if (!macos || typeof window_?.requestMicrophone !== 'function') return Promise.resolve(true);
+  return window_.requestMicrophone().then(Boolean, () => true);
 }
 
 /** Keeps the computer and its screen on while Umbratic is open, or lets them sleep again (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */

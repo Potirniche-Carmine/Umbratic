@@ -6,7 +6,7 @@ import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DISK, DRAFT, FILES, HOME, KV_TOKEN, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DICTATED, DISK, DRAFT, FILES, HOME, KV_TOKEN, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -101,6 +101,9 @@ export class Engine {
   private local: LocalModels = structuredClone(LOCAL);
   /** The downloads under way, each advancing on a timer. */
   private downloads = new Map<string, ReturnType<typeof setInterval>>();
+  /** A dictation under way: its number, the words written so far, and what writes the next. */
+  private dictated: {id: number; words: number; going: ReturnType<typeof setInterval>} | null = null;
+  private dictations = 0;
   private ids = 0;
   private stepId = 0;
   private quiet = false;
@@ -610,6 +613,17 @@ export class Engine {
     this.downloads.delete(id);
   }
 
+  /** Ends the dictation under way, which it says, and gives what was written of it. */
+  private stopDictation(): string {
+    const dictated = this.dictated;
+    if (!dictated) return '';
+    clearInterval(dictated.going);
+    this.dictated = null;
+    const text = DICTATED.split(' ').slice(0, dictated.words).join(' ');
+    this.emit('dictation', {id: dictated.id, text, done: true, error: null});
+    return text;
+  }
+
   /** The ready local models among OpenCode's, as the engine lists them. */
   private listLocal() {
     const opencode = providerOf('opencode');
@@ -689,6 +703,44 @@ export class Engine {
         this.emit('local', structuredClone(this.local));
         return structuredClone(this.local);
       }
+      case 'dictation.download': {
+        const model = this.local.dictation;
+        if (model.state !== 'ready' && !this.downloads.has('.dictation')) {
+          Object.assign(model, {state: 'downloading', done: 0, total: model.size, error: null});
+          this.downloads.set('.dictation', setInterval(() => {
+            model.done = Math.min(model.total, model.done + Math.round(model.total * 0.2));
+            if (model.done >= model.total) {
+              this.stopDownload('.dictation');
+              model.state = 'ready';
+            }
+            this.emit('local', structuredClone(this.local));
+          }, 500));
+        }
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
+      case 'dictation.remove': {
+        this.stopDownload('.dictation');
+        this.stopDictation();
+        Object.assign(this.local.dictation, {state: 'absent', done: 0, error: null});
+        this.emit('local', structuredClone(this.local));
+        return structuredClone(this.local);
+      }
+      case 'dictation.start': {
+        // Nobody is heard in the demo: the made-up person's words are written, a few each half second.
+        if (this.local.dictation.state !== 'ready') throw new Error("Dictation's model is not on this computer. Turn it on in Settings.");
+        this.stopDictation();
+        const all = DICTATED.split(' ');
+        const id = ++this.dictations;
+        const dictated = {id, words: 0, going: setInterval(() => {
+          dictated.words = Math.min(all.length, dictated.words + 3);
+          this.emit('dictation', {id, text: all.slice(0, dictated.words).join(' '), done: false, error: null});
+          if (dictated.words >= all.length) clearInterval(dictated.going);
+        }, 500)};
+        this.dictated = dictated;
+        return {id};
+      }
+      case 'dictation.stop': return {text: this.dictated?.id === (params as Methods['dictation.stop']['params']).id ? this.stopDictation() : ''};
       case 'local.remove': {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);

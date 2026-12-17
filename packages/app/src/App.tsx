@@ -27,7 +27,7 @@ import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, ProviderId, Seat, Task} from './protocol';
+import type {Access, Activity, Agent, Automation, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {TaskThread} from './TaskThread';
@@ -283,14 +283,21 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const dms = useMemo(() => dmModels(settings.dmModels, providers ?? []), [settings.dmModels, providers]);
   // The model of this computer in memory now, which the chat of an agent on it marks and offers to unload.
   const [loaded, setLoaded] = useState<LoadedLocal | null>(null);
+  // Whether the model that takes dictation is on this computer: the message box's mic then writes with it.
+  const [dictationModel, setDictationModel] = useState(false);
   const connected = !!snapshot;
   useEffect(() => {
     if (!connected) return;
     let heard = false;
-    const off = actions.onLocal(local => { heard = true; setLoaded(before => loadedLocal(local, before)); });
-    actions.localModels().then(local => { if (!heard) setLoaded(before => loadedLocal(local, before)); }, () => undefined);
+    const stands = (local: LocalModels) => { setLoaded(before => loadedLocal(local, before)); setDictationModel(local.dictation.state === 'ready'); };
+    const off = actions.onLocal(local => { heard = true; stands(local); });
+    actions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
   }, [actions, connected]);
+  const speech = useMemo(
+    () => (dictationModel ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation} : undefined),
+    [actions, dictationModel],
+  );
   const loadedHere = loaded && agents.some(agent => agent.provider === 'opencode' && agent.model === loaded.model) ? loaded : null;
 
   // The open channel's steps, for the panel beside it. A new source each time the channel or reconnect generation
@@ -499,6 +506,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     list: actions.localModels, listen: actions.onLocal, download: actions.downloadLocal, cancel: actions.cancelLocal, remove: actions.removeLocal,
     unload: actions.unloadLocal, import: actions.importLocal,
     checkEngine: actions.checkLocalEngine, updateEngine: actions.updateLocalEngine, resetEngine: actions.resetLocalEngine,
+    dictation: actions.setDictationModel,
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);
@@ -710,7 +718,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
           queued={channel.queued.length} onSendNow={channel.sendNow ? sendNow : undefined}
-          above={askRow ?? gitRow}
+          above={askRow ?? gitRow} speech={speech}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

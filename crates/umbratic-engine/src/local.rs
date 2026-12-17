@@ -10,6 +10,7 @@
 //!   engines/<name>/            the engine, unpacked; `.ready` once whole
 //!   models/<id>/               one model: its GGUF files for llama.cpp, or for Splash the HOME it runs with, which
 //!                              holds its Hugging Face cache and its own data; `.ready` once whole
+//!   dictation/                 the model that takes dictation (`dictation`), when the person turned it on
 //!   tmp/                       the engine's temporary files
 //!   server.log, server.json    what the running server printed, and its process, for a start after a crash
 //! ```
@@ -33,6 +34,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
+
+mod dictation;
 
 use crate::gguf;
 use crate::model::{LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
@@ -841,6 +844,10 @@ pub struct Local {
     fetching_engine: tokio::sync::Mutex<()>,
     /// Told when what `list` says changed: with true when a model became ready or was removed.
     told: OnceLock<Told>,
+    /// What takes dictation on this computer; none where llama.cpp is not published.
+    listens: Option<dictation::Listens>,
+    /// The server that transcribes, while it runs. Held while it starts, so that one does.
+    listening: tokio::sync::Mutex<Option<dictation::Listening>>,
 }
 
 /// The local models of this run of the engine, which OpenCode's turns and its listing reach.
@@ -911,6 +918,10 @@ impl Local {
     }
 
     fn with_limits(root: PathBuf, catalog: Option<Catalog>, idle: Duration, stall: Duration) -> Arc<Local> {
+        Self::made(root, catalog, idle, stall, dictation::offered())
+    }
+
+    fn made(root: PathBuf, catalog: Option<Catalog>, idle: Duration, stall: Duration, listens: Option<dictation::Listens>) -> Arc<Local> {
         let support = support(catalog.as_ref());
         let local = Arc::new(Local {
             root,
@@ -923,6 +934,8 @@ impl Local {
             freed: Notify::new(),
             fetching_engine: tokio::sync::Mutex::new(()),
             told: OnceLock::new(),
+            listens,
+            listening: tokio::sync::Mutex::new(None),
         });
         local.keeps_chosen();
         // Before any server of this run starts, so that its record is not taken for one left behind.
@@ -1075,8 +1088,9 @@ impl Local {
         let engine_ready = self.engine_ready();
         let support = self.support_now();
         let folder = self.models_dir().to_string_lossy().into_owned();
+        let dictation = self.dictation();
         let Some(catalog) = &self.catalog else {
-            return LocalModels { support, folder, engine_ready: false, engine_size: 0, engine: None, models: Vec::new() };
+            return LocalModels { support, folder, engine_ready: false, engine_size: 0, engine: None, models: Vec::new(), dictation };
         };
         let engine = catalog.engine;
         let state = self.held();
@@ -1174,7 +1188,7 @@ impl Local {
             total: updating.map_or(0, |progress| progress.total),
             error: state.failed.get(ENGINE).cloned(),
         };
-        LocalModels { support, folder, engine_ready, engine_size: release.size, engine: Some(engine_state), models }
+        LocalModels { support, folder, engine_ready, engine_size: release.size, engine: Some(engine_state), models, dictation }
     }
 
     /// Starts downloading a model, and the engine first if it is not here yet; for a brought one, the engine and the
@@ -1867,28 +1881,33 @@ impl Local {
         let engine = self.engine_dir().ok_or("This computer has no engine for local models.")?;
         let at = |done: u64, step: LocalStep| Progress { done: engine_total + done, total, step: Some(step) };
         match &entry.source {
-            Source::Gguf { files } => {
-                let mut before = 0;
-                for file in files {
-                    let path = model_dir.join(&file.name);
-                    if !path.is_file() || size_of(&path) != file.size {
-                        let part = model_dir.join(format!("{}.part", file.name));
-                        self.curl(&entry.id, &file.url, &part, file.size, |done| at(before + done, LocalStep::Model)).await?;
-                        self.progress(&entry.id, at(before + file.size, LocalStep::Checking));
-                        check(&part, &file.sha256).await.inspect_err(|_| {
-                            let _ = std::fs::remove_file(&part);
-                        })?;
-                        std::fs::rename(&part, &path).map_err(|error| format!("{} could not be kept: {error}.", file.name))?;
-                    }
-                    before += file.size;
-                }
-            }
+            Source::Gguf { files } => self.fetch_files(&entry.id, &model_dir, files, &at).await?,
             Source::Splash { model, revision } => {
                 self.splash_install(&entry.id, &engine, model, revision.as_deref(), &model_dir, |done, step| at(done.min(entry.size), step)).await?;
             }
             Source::Brought { .. } => return Err("A model brought into the models folder is not downloaded.".to_owned()),
         }
         std::fs::write(model_dir.join(READY), b"").map_err(|error| format!("{} could not be kept: {error}.", entry.name))?;
+        Ok(())
+    }
+
+    /// Fetches a model's files into `dir`, each checked against its SHA-256 before it takes its name. One that is
+    /// here whole is left as it is.
+    async fn fetch_files(&self, id: &str, dir: &Path, files: &[File], at: impl Fn(u64, LocalStep) -> Progress) -> Result<(), String> {
+        let mut before = 0;
+        for file in files {
+            let path = dir.join(&file.name);
+            if !path.is_file() || size_of(&path) != file.size {
+                let part = dir.join(format!("{}.part", file.name));
+                self.curl(id, &file.url, &part, file.size, |done| at(before + done, LocalStep::Model)).await?;
+                self.progress(id, at(before + file.size, LocalStep::Checking));
+                check(&part, &file.sha256).await.inspect_err(|_| {
+                    let _ = std::fs::remove_file(&part);
+                })?;
+                std::fs::rename(&part, &path).map_err(|error| format!("{} could not be kept: {error}.", file.name))?;
+            }
+            before += file.size;
+        }
         Ok(())
     }
 
@@ -2373,6 +2392,7 @@ impl Local {
                 local.stopped(process).await;
                 local.tell(false);
             }
+            local.stop_idle_dictation().await;
         }
     }
 
@@ -2393,6 +2413,7 @@ impl Local {
             }
         }
         self.stop_left(&self.root.join(SERVER), "a model server");
+        self.stop_left(&self.dictation_dir().join(SERVER), "dictation's server");
         if let Ok(models) = std::fs::read_dir(self.root.join("models")) {
             for model in models.flatten() {
                 let name = model.file_name().to_string_lossy().into_owned();
@@ -2971,21 +2992,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn sha(bytes: &[u8]) -> String {
+    pub(super) fn sha(bytes: &[u8]) -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn url(path: &Path) -> String {
+    pub(super) fn url(path: &Path) -> String {
         format!("file://{}", path.display())
     }
 
-    fn script(path: &Path, text: &str) {
+    pub(super) fn script(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
         let started = Instant::now();
         while !done() {
             assert!(started.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");

@@ -14,7 +14,7 @@ import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type 
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import {baseName, offersFor, offerText, rank, sectionOf, SECTIONS, type Offer} from './lookup';
-import type {Access, Connector, Found, ImageAttachment, ProviderId, Skill} from './protocol';
+import type {Access, Connector, Dictated, Found, ImageAttachment, ProviderId, Skill} from './protocol';
 import {ACCESS, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
@@ -75,6 +75,20 @@ export type ComposerProps = {
   onHeld?: (open: boolean) => void;
   /** Called when the composer input receives focus (used to activate its split pane). */
   onFocus?: () => void;
+  /** Dictation by the model on this computer, where the person turned it on: the mic then writes with it instead of
+   * the system's dictation. */
+  speech?: Speech;
+};
+
+/** The model that takes dictation, as the message box uses it. */
+export type Speech = {
+  /** Opens the microphone, and gives the dictation's number; refused when it cannot be opened. It ends a dictation
+   * that is going, in whichever message box. */
+  start: () => Promise<number>;
+  /** Closes the microphone of that dictation, and gives all that was said once the last of it is written. */
+  stop: (id: number) => Promise<string>;
+  /** Calls `heard` with all that a dictation heard so far as it grows, and when it ends. Returns what stops it. */
+  listen: (heard: (dictated: Dictated) => void) => () => void;
 };
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i;
@@ -379,7 +393,7 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop, queued = 0, onSendNow, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -396,6 +410,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [plusHovered, setPlusHovered] = useState(false);
   const [micHovered, setMicHovered] = useState(false);
   const [dictating, setDictating] = useState(false);
+  /** The model on this computer is writing what is said: its words are in the field, faint until it is stopped. */
+  const [writing, setWriting] = useState(false);
   const [focused, setFocused] = useState(false);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [accessAnchor, setAccessAnchor] = useState<Rect | null>(null);
@@ -432,6 +448,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
   const stopDictationRef = useRef<((ask?: boolean) => void) | null>(null);
+  /** While the model writes: stops it once its last words are in the field. */
+  const finishDictationRef = useRef<(() => void) | null>(null);
+  /** The model's dictation was asked for and has not begun: the microphone is being opened. */
+  const startingDictationRef = useRef(false);
   const dictationSessionRef = useRef(0);
   const dictationBaseRef = useRef('');
   const dictationFinalRef = useRef('');
@@ -606,7 +626,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
+    finishDictationRef.current = null;
     setDictating(false);
+    setWriting(false);
     const nextDraft = draftOf(channelId);
     draftRef.current = nextDraft;
     caretRef.current = nextDraft.length;
@@ -670,17 +692,29 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
   };
 
-  /** `ask` false: the system has already stopped (the field or the window lost the focus), so only the button goes off. */
+  /** Ends dictation at once, with the words that are in the field. `ask` false: the system has already stopped (the
+   * field or the window lost the focus), so only the button goes off. */
   const stopDictation = useCallback((ask = true) => {
     dictationSessionRef.current++;
     stopDictationRef.current?.(ask);
     stopDictationRef.current = null;
+    finishDictationRef.current = null;
     setDictating(false);
+    setWriting(false);
   }, []);
+  /** Ends dictation as the person does: the model writes its last words first. */
+  const endDictation = useCallback(() => {
+    if (finishDictationRef.current) finishDictationRef.current();
+    else stopDictation();
+  }, [stopDictation]);
   // Escape ends dictation first, wherever the focus is.
-  useEscape(stopDictation, dictating);
-  // The system's dictation stops when the window loses the focus.
-  useEffect(() => (desktop && dictating ? onWindowBlur(() => stopDictation(false)) : undefined), [dictating, stopDictation]);
+  useEscape(endDictation, dictating);
+  // The system's dictation stops when the window loses the focus, and the model's is stopped then: the microphone is
+  // not left open behind another app.
+  useEffect(() => {
+    if (!desktop || !dictating) return;
+    return onWindowBlur(() => { if (finishDictationRef.current) finishDictationRef.current(); else stopDictation(false); });
+  }, [dictating, stopDictation]);
 
   const change = (text: string) => {
     if (sent.current) {
@@ -691,7 +725,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         return;
       }
     }
-    if (dictating) {
+    if (writing) {
+      // The field saying again what was put in it is no edit. One by the person keeps the words as they are now and
+      // ends the dictation: the model writes all of it anew each time, and would write over the edit.
+      if (text === draftRef.current) return;
+      stopDictation();
+    } else if (dictating) {
       dictationBaseRef.current = text;
       dictationFinalRef.current = '';
       dictationInterimRef.current = '';
@@ -905,14 +944,62 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const toggleDictation = () => {
     if (dictating) {
-      stopDictation();
+      endDictation();
       return;
     }
+    // The microphone is being opened for the model: it is on in a moment.
+    if (startingDictationRef.current) return;
     input.current?.focus();
     const session = ++dictationSessionRef.current;
     dictationBaseRef.current = draftRef.current;
     dictationFinalRef.current = '';
     dictationInterimRef.current = '';
+    if (speech) {
+      // The model on this computer writes: all it heard so far comes each time, and goes after what the field held.
+      startingDictationRef.current = true;
+      const mine = () => dictationSessionRef.current === session;
+      speech.start().then(id => {
+        startingDictationRef.current = false;
+        // Ended before it began (sent, another channel): the microphone closes again.
+        if (!mine()) { speech.stop(id).catch(() => undefined); return; }
+        // What was typed while the microphone opened stays before the words.
+        dictationBaseRef.current = draftRef.current;
+        const show = (spoken: string) => {
+          const next = joinSpeech(dictationBaseRef.current, spoken);
+          if (next === draftRef.current) return;
+          draftRef.current = next;
+          // The newest words stay in sight as the field fills.
+          pendingCaretScrollRef.current = true;
+          if (web) pendingWebScrollRef.current = true;
+          setDraft(next);
+          applyCursor(next.length);
+        };
+        const over = () => {
+          if (!mine()) return;
+          off();
+          stopDictationRef.current = null;
+          finishDictationRef.current = null;
+          setDictating(false);
+          setWriting(false);
+        };
+        const off = speech.listen(dictated => {
+          if (dictated.id !== id || !mine()) return;
+          show(dictated.text);
+          if (dictated.done) over();
+        });
+        // Ended at once (sent, edited, another channel): the microphone closes, and the words in the field stay.
+        stopDictationRef.current = () => { off(); speech.stop(id).catch(() => undefined); };
+        let finishing = false;
+        finishDictationRef.current = () => {
+          if (finishing) return;
+          finishing = true;
+          speech.stop(id).then(said => { if (mine() && said) show(said); over(); }, over);
+        };
+        setDictating(true);
+        setWriting(true);
+      }, () => { startingDictationRef.current = false; });
+      return;
+    }
     const syncSpeech = () => {
       if (dictationSessionRef.current !== session) return;
       const spoken = joinSpeech(dictationFinalRef.current, dictationInterimRef.current);
@@ -1007,7 +1094,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   const isDirect = !!agentName;
   const leadName = agentName ?? 'Lead';
-  const dictateAvailable = canDictate();
+  const dictateAvailable = !!speech || canDictate();
   const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const empty = !draft.trim() && images.length === 0;
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
@@ -1044,7 +1131,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         </View>
       )}
       <View style={styles.inputRow}>
-        <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change} placeholder={isDirect ? `Message ${leadName}…` : 'Message the lead…'}
+        <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
+          placeholder={writing ? 'Listening…' : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
@@ -1058,12 +1146,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             if (selection) setSelection(undefined);
           }}
           onFocus={() => { setFocused(true); onFocus?.(); }}
-          // The system's dictation ends when the field loses the focus.
-          onBlur={() => { setFocused(false); if (desktop && dictating) stopDictation(false); }}
+          // Dictation ends when the field loses the focus: the system's has by then, and the model's is stopped. Not
+          // in a browser, where a click on the mic takes the focus from the field first, and would start it again.
+          onBlur={() => {
+            setFocused(false);
+            if (!desktop || !dictating) return;
+            if (finishDictationRef.current) finishDictationRef.current();
+            else stopDictation(false);
+          }}
           onKeyPress={onKeyPress} {...desktopKeys}
           {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste, hideVerticalScrollIndicator: true} : {})}
           scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
-          style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}]} />
+          style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}, writing && styles.heard]} />
       </View>
       <View style={styles.row}>
         <View style={styles.rowLeft}>
@@ -1150,6 +1244,8 @@ const useStyles = themed(colors => StyleSheet.create({
   input: {flex: 1, minWidth: 0, marginTop: 0, marginRight: 16, paddingTop: 2, paddingBottom: 2, paddingHorizontal: 0, textAlignVertical: 'top',
     backgroundColor: 'transparent', borderWidth: 0},
   inputDesktop: {minHeight: MIN_HEIGHT, maxHeight: MAX_HEIGHT},
+  // What the model has written while it still listens: faint, until dictation is stopped.
+  heard: {color: colors.placeholder},
   inputRow: {flexDirection: 'row', alignItems: 'flex-start', paddingLeft: 16},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 28, marginTop: 10, marginBottom: 8, paddingLeft: 8, paddingRight: 10},
   // + and Access sit together at the left of the foot.

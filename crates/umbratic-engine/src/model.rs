@@ -186,6 +186,38 @@ pub struct LocalModels {
     /// The engine's release; none on a computer that has no engine.
     pub engine: Option<LocalEngineState>,
     pub models: Vec<LocalModel>,
+    pub dictation: DictationModel,
+}
+
+/// The model that takes dictation on this computer in place of the system's dictation, and where it stands. It is
+/// here once the person turns it on, and gone when they turn it off.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationModel {
+    /// Whether this computer runs it: llama.cpp, which it runs in, is published for it.
+    pub supported: bool,
+    /// What turning it on downloads, in bytes: its files, and llama.cpp when that is not here.
+    pub size: u64,
+    pub state: LocalState,
+    /// Bytes on this computer, of `total`, while it downloads.
+    pub done: u64,
+    pub total: u64,
+    /// Why its last download failed.
+    pub error: Option<String>,
+}
+
+/// What a dictation heard so far, told as it goes and as it ends (the `dictation` event).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dictated {
+    /// Which dictation: the number `dictation.start` gave.
+    pub id: u64,
+    /// All of it, as the model writes it now: what was said last may still change.
+    pub text: String,
+    /// It ended: it was stopped, another took its place, the microphone gave nothing, or it went on too long.
+    pub done: bool,
+    /// Why it ended, when something went wrong, in words for the person.
+    pub error: Option<String>,
 }
 
 /// The release of the engine in use, and the newest its makers publish once they were asked.
