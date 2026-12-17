@@ -29,7 +29,7 @@ async function step(label: string, run: () => Promise<void>, failed: { n: number
 export async function runCron(env: Env): Promise<void> {
   const started = Date.now();
   const now = nowSeconds();
-  const nowMs = now * 1000;
+  const nowMs = Date.now();
   const timeLeft = () => Date.now() < started + BUDGET_MS;
   const done: Record<string, number> = { unclaimed: 0, rooms_told: 0 };
   const failed = { n: 0 };

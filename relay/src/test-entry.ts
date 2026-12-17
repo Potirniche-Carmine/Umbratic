@@ -33,9 +33,13 @@ function counting(env: Env): Env {
             const stub = target.getByName(name);
             return new Proxy(stub, {
               get(s, p) {
-                if (p === "fetch") roomRequests++;
-                const v = Reflect.get(s, p);
-                return typeof v === "function" ? v.bind(s) : v;
+                if (p === "fetch") {
+                  return (input: RequestInfo, init?: RequestInit) => {
+                    roomRequests++;
+                    return s.fetch(input, init);
+                  };
+                }
+                return Reflect.get(s, p);
               },
             });
           };

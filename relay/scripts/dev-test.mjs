@@ -50,7 +50,7 @@ const server = spawn(
   process.execPath,
   [
     WRANGLER, "dev", "--config", CONFIG, "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state,
-    "--var", `PUBLIC_URL:${origin}`, "--show-interactive-dev-session=false", "--log-level", "warn",
+    "--var", `PUBLIC_URL:${origin}`, "--show-interactive-dev-session=false", "--log-level", process.env.RELAY_LOG_LEVEL ?? "warn",
   ],
   { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
 );

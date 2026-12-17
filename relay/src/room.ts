@@ -30,6 +30,8 @@ interface Socket {
   at: number;
   /** On the phone's socket while it is joined: the room's state that changes with every frame. */
   live?: Live;
+  /** On the computer's socket: the pace it was last told, 0 for as it likes. */
+  told?: number;
 }
 
 /** The free plan's counting, for this pairing on the current UTC day (docs/remote.md "Limits on the free plan"). */
@@ -135,13 +137,16 @@ export class Room extends DurableObject<Env> {
     }
     if (this.ctx.storage.kv.get("pairing") !== pairing) this.ctx.storage.kv.put("pairing", pairing);
     if (this.ctx.storage.kv.get("account") !== account) this.ctx.storage.kv.put("account", account);
-    const waiting = this.sockets().filter((s) => !s.att.proved).sort((a, b) => a.att.at - b.att.at);
-    for (let i = 0; i <= waiting.length - MAX_WAITING; i++) this.close(waiting[i]!.ws, CLOSE.notProved);
+    const waiting = this.sockets()
+      .filter((s) => !s.att.proved && !s.att.gone && s.ws.readyState === WebSocket.OPEN)
+      .sort((a, b) => a.att.at - b.att.at);
+    const oldest = waiting.slice(0, Math.max(0, waiting.length - MAX_WAITING + 1));
     const nonce = base64url(crypto.getRandomValues(new Uint8Array(32)));
     this.ctx.acceptWebSocket(server);
     const att: Socket = { role, key, nonce, proved: false, gone: false, at: this.now() };
     server.serializeAttachment(att);
     server.send(JSON.stringify({ type: "challenge", nonce }));
+    for (const s of oldest) this.close(s.ws, CLOSE.notProved);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -231,6 +236,10 @@ export class Room extends DurableObject<Env> {
       live.phoneAt = now;
       live.slowSince = null;
       att.live = live;
+    } else {
+      // A new socket of the computer was told nothing yet: it sends as it likes.
+      live.slowSince = null;
+      att.told = 0;
     }
     if (peer) live.lastAt = now;
     ws.serializeAttachment(att);
@@ -246,8 +255,8 @@ export class Room extends DurableObject<Env> {
     );
     if (peer) {
       peer.ws.send(JSON.stringify({ type: "peer", here: true }));
-      // A computer joining a phone that has been quiet hears at once that it may send at its own pace.
-      if (att.role === "desktop") ws.send(JSON.stringify({ type: "pace", everyMs: 0 }));
+      // A computer told to slow down for a phone that has since left may send as it likes again for the new one.
+      if (att.role === "phone") this.pace(peer, 0);
     }
     log("room_joined", { role: att.role, peer: peer !== null });
   }
@@ -308,10 +317,8 @@ export class Room extends DurableObject<Env> {
 
     if (att.role === "phone") {
       live.phoneAt = now;
-      if (live.slowSince !== null) {
-        live.slowSince = null;
-        desktop.ws.send(JSON.stringify({ type: "pace", everyMs: 0 }));
-      }
+      live.slowSince = null;
+      this.pace(desktop, 0);
     } else {
       const quiet = now - live.phoneAt;
       if (quiet >= limits.pauseAfterSeconds * 1000) {
@@ -327,7 +334,7 @@ export class Room extends DurableObject<Env> {
         live.sends = 0;
         live.sendAt = 0;
         live.lastDesktopAt = 0;
-        ws.send(JSON.stringify({ type: "pace", everyMs: limits.slowEveryMs }));
+        this.pace(desktop, limits.slowEveryMs);
       } else if (live.slowSince !== null && !this.desktopSends(live, now, limits.slowEveryMs)) {
         log("limit_hit", { limiter: "pace" });
         phone.ws.serializeAttachment(phone.att);
@@ -358,6 +365,14 @@ export class Room extends DurableObject<Env> {
     live.sendAt = now;
     live.sends += 1;
     return live.sends <= SENDS_PER_INTERVAL;
+  }
+
+  /** Tells the computer its pace, if that is not what it was last told. */
+  private pace(desktop: { ws: WebSocket; att: Socket }, everyMs: number): void {
+    if ((desktop.att.told ?? 0) === everyMs) return;
+    desktop.att.told = everyMs;
+    desktop.ws.serializeAttachment(desktop.att);
+    desktop.ws.send(JSON.stringify({ type: "pace", everyMs }));
   }
 
   /** One frame from the flood count of `ws`; false when it has none left. */
