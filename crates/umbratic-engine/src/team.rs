@@ -10,6 +10,17 @@ use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
 
+/// What a lead's reply says to the person: all of it but a last line of only `NOTHING`, which is not shown.
+pub fn spoken(reply: &str) -> &str {
+    let reply = reply.trim();
+    let (before, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
+    if last.trim().trim_matches(['*', '`', '_', '.']) == NOTHING {
+        before.trim_end()
+    } else {
+        reply
+    }
+}
+
 /// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
 /// Falls back to `"You"` if empty or if it would collide with a teammate handle (`lead`, `reviewer`, `worker-*`,
 /// `subagent-*`).
@@ -140,8 +151,11 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Set `writes` to false for a task that only reads. When you start a task, tell {person} in a sentence what you started.\n\n\
          {seats} One task per worker at a time. `message_task` tells a task more, `stop_task` stops one. \
          When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed. \
-         When you split a request across multiple parallel tasks, do not relay each worker's full report to {person} one by one: as earlier tasks come back, check them, call `finish_task`, \
-         keep useful findings in Notes, and reply with only `{NOTHING}` while sibling tasks are still running (unless {person}'s input is needed now). Once all of them are back, synthesize their findings into one clear, cohesive final answer.\n\n\
+         When you split a request across parallel tasks, do not relay each worker's report to {person} one by one: as tasks come back, check them, call `finish_task` \
+         and keep useful findings in Notes. Reports are material from your workers, not messages from {person}, who has not seen them. \
+         While sibling tasks still run, tell {person} a short status only at a milestone (a batch is back and you start more, the plan changed, something failed), \
+         written before you call the tools, and otherwise reply with only `{NOTHING}` (unless {person}'s input is needed now). \
+         Once all of them are back, answer {person}'s request in full from everything the tasks found, as your own answer.\n\n\
          Ask {person} only what you cannot decide yourself. Keep the channel's Notes current with `update_notes`: what {person} wants, \
          what was decided, what is under way. Your next session starts from them.\n\n\
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
@@ -314,7 +328,8 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str], se
              By default, omit `provider` and `model` so subagents run on your own CLI and model ({own}); only pass a different \
              `provider` or `model` when {person} explicitly asks for one. Never use a CLI's own built-in subagent/task tool \
              instead of `umbratic_spawn_agents`. {providers_note} Spawned subagents work at the same time in this same folder, \
-             so give them parts that do not touch the same files."
+             so give them parts that do not touch the same files. Their reports come back to you, not to {person}: \
+             end with your own answer to what {person} asked, from everything they found."
         )
     } else {
         "Subagent spawning is disabled for this local model in Settings › Local models. Handle requests directly yourself without spawning subagents.".to_owned()
@@ -327,6 +342,11 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str], se
          {PEER_COMMS}\n\n\
          {NAME_CHAT}"
     )
+}
+
+/// What heads the reports `umbratic_spawn_agents` gives back to a DM's agent.
+pub fn subagent_reports(person: &str) -> String {
+    format!("Your subagents' reports, material for you: {person} has not seen them. Answer {person}'s request yourself, in full, from all of them.")
 }
 
 /// Concise instructions for a subagent spawned via `umbratic_spawn_agents` in Direct mode. It works in the folder the
@@ -463,19 +483,40 @@ pub fn task_paused(handle: &str, task: &str) -> String {
     format!("{task} is paused: {handle} reached a usage limit and no other could take it on. It goes on by itself when the limit resets.")
 }
 
+/// The most of the person's request a wake quotes: of each message, and how many messages, the newest.
+const ASKED_CHARS: usize = 1500;
+const ASKED_MESSAGES: usize = 4;
+
 /// What the lead is told after what reached it when none of it is from the person.
-/// `still_working` names any sibling tasks still running so the lead can wait and synthesize one final report instead
-/// of dumping each worker's report into the channel one by one.
-pub fn wake_prompt(told: &str, person: &str, still_working: &[String]) -> String {
+/// `still_working` names any sibling tasks still running so the lead can wait and give one answer instead of passing
+/// on each worker's report. Once none is, `asked` is what the person wrote that the work was for, quoted for the
+/// answer: a small model otherwise answers the last report instead.
+pub fn wake_prompt(told: &str, person: &str, still_working: &[String], asked: &[String]) -> String {
+    let material = format!("These reports are material from your workers, not messages from {person}, and {person} has not seen them.");
     if still_working.is_empty() {
+        let asked: Vec<String> = asked[asked.len().saturating_sub(ASKED_MESSAGES)..]
+            .iter()
+            .map(|body| body.trim())
+            .filter(|body| !body.is_empty())
+            .map(|body| {
+                let cut = match body.char_indices().nth(ASKED_CHARS) {
+                    Some((end, _)) => format!("{}…", &body[..end]),
+                    None => body.to_owned(),
+                };
+                cut.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+            })
+            .collect();
+        let request = if asked.is_empty() { format!("{person}'s request") } else { "that request".to_owned() };
+        let quoted = if asked.is_empty() { String::new() } else { format!("{person} asked:\n{}\n\n", asked.join("\n\n")) };
         format!(
-            "{told}\n\nSynthesize what came back into one concise, cohesive answer for {person} rather than repeating each worker's report verbatim. \
-             If there is nothing {person} needs to hear now, reply with only {NOTHING}."
+            "{told}\n\nNo task is still running. {quoted}{material} Answer {request} now, in full, from everything the tasks found, as your own answer to {person}. \
+             If nothing came back that {person} needs to hear, reply with only {NOTHING}."
         )
     } else {
         format!(
-            "{told}\n\nStill running:\n{}\n\nIf you are waiting for these tasks to finish before giving {person} one combined answer (and nothing needs {person}'s input right now), \
-             check or finish what just arrived, record anything useful in Notes, and reply with only {NOTHING}.",
+            "{told}\n\nStill running:\n{}\n\n{material} Check or finish what just arrived and record anything useful in Notes. \
+             At a milestone (a batch is back and you start more, the plan changed, something failed) tell {person} in a sentence or two where things stand, \
+             before you call the tools. Otherwise, unless {person}'s input is needed now, reply with only {NOTHING}.",
             still_working.join("\n"),
         )
     }
@@ -744,7 +785,7 @@ mod tests {
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
             worker_report("worker-1", &named_task("3", "Export"), "Done.", false),
             worker_failed("worker-2", &named_task("4", "Docs"), "Carmine"),
-            wake_prompt("worker-1 finished task 3 'Export'.", "Carmine", &[]),
+            wake_prompt("worker-1 finished task 3 'Export'.", "Carmine", &[], &["Add export.".to_owned()]),
             from_person("Carmine", "general", "Also the docs."),
             roster(&team[0], &team, &[]),
         ];
@@ -897,10 +938,44 @@ mod tests {
         assert!(reviewer.contains("Pass by default"), "{reviewer}");
         assert!(reviewer.contains("unrequested refactors"), "{reviewer}");
         assert!(reviewer.contains("style preferences"), "{reviewer}");
-        assert!(wake_prompt("x", "Carmine", &[]).ends_with("reply with only NOTHING."));
-        let waiting = wake_prompt("worker-1 finished task 1.", "Carmine", &["- task 2 'Docs': worker-2".to_owned()]);
+        assert!(wake_prompt("x", "Carmine", &[], &[]).ends_with("reply with only NOTHING."));
+        let waiting = wake_prompt("worker-1 finished task 1.", "Carmine", &["- task 2 'Docs': worker-2".to_owned()], &["Map the code.".to_owned()]);
         assert!(waiting.contains("Still running:\n- task 2 'Docs': worker-2"), "{waiting}");
         assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
+    }
+
+    /// A lead's `NOTHING` is never shown, alone or as the last line of what it wrote.
+    #[test]
+    fn nothing_is_not_spoken() {
+        assert_eq!(spoken(" NOTHING\n"), "");
+        assert_eq!(spoken("**NOTHING.**"), "");
+        assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
+        assert_eq!(spoken("Nothing failed."), "Nothing failed.");
+        assert_eq!(spoken("I found NOTHING wrong."), "I found NOTHING wrong.");
+    }
+
+    /// Once the last task is back, the lead is told what the person asked, to answer it from what the tasks found; while
+    /// some still run, which.
+    #[test]
+    fn the_last_wake_quotes_the_request() {
+        let report = "worker-1 finished task 2 'Docs':\n\nThe docs are in docs/.";
+        let last = wake_prompt(report, "Carmine", &[], &["Map the code.\nAnd the docs.".to_owned(), "Also the tests.".to_owned()]);
+        assert!(last.starts_with(report), "{last}");
+        assert!(last.contains("No task is still running. Carmine asked:\n> Map the code.\n> And the docs.\n\n> Also the tests.\n\n"), "{last}");
+        assert!(last.contains("not messages from Carmine, and Carmine has not seen them"), "{last}");
+        assert!(last.contains("Answer that request now, in full, from everything the tasks found, as your own answer to Carmine."), "{last}");
+        assert!(last.ends_with("reply with only NOTHING."), "{last}");
+        let long = "x".repeat(5000);
+        let many: Vec<String> = (0..6).map(|n| format!("{n} {long}")).collect();
+        let bounded = wake_prompt(report, "Carmine", &[], &many);
+        assert!(!bounded.contains("> 1 x") && bounded.contains("> 2 x") && bounded.contains("> 5 x"), "{bounded}");
+        assert!(bounded.len() < report.len() + 4 * 1600 + 600, "{}", bounded.len());
+        assert!(wake_prompt(report, "Carmine", &[], &[]).contains("Answer Carmine's request now"));
+
+        let waiting = wake_prompt(report, "Carmine", &["- task 3 'Tests': worker-2".to_owned()], &["Map the code.".to_owned()]);
+        assert!(!waiting.contains("Map the code."), "{waiting}");
+        assert!(waiting.contains("At a milestone"), "{waiting}");
+        assert!(subagent_reports("Carmine").contains("Carmine has not seen them"));
     }
 
     /// Every agent of a channel with folders besides its own is told of them in one line; one without hears nothing of them.
