@@ -588,6 +588,25 @@ const B = await account("b");
   d.c.ws.close();
 }
 
+// Frames that arrive while the room writes its minute down.
+{
+  const { acct, desk, phone, p } = await paired("burst");
+  const userId = (await sql(`select id from "user" where email = ?`, [acct.email]))[0].id;
+  const d = await join(p.pairingId, "desktop", desk.privateKey);
+  const ph = await join(p.pairingId, "phone", phone.privateKey);
+  await d.c.next(ofType("peer"));
+  for (let i = 0; i < 3; i++) {
+    await advance(p.pairingId, 30_000);
+    for (let n = 0; n < 100; n++) (n % 2 ? ph : d).c.ws.send(frame(8));
+    await sleep(300);
+  }
+  ph.c.ws.close();
+  await sleep(500);
+  const total = (await sql("select ms from live_day where user_id = ?", [userId]))[0].ms;
+  check("a minute of live time is counted once, however many frames arrive as it is written", total >= 90_000 && total < 95_000, total);
+  d.c.ws.close();
+}
+
 // A flood from a device with a valid key.
 {
   const { desk, phone, p } = await paired("flood");

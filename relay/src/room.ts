@@ -440,23 +440,31 @@ export class Room extends DurableObject<Env> {
   private async report(live: Live, always: boolean): Promise<void> {
     const delta = live.usedMs - live.reportedMs;
     if (delta <= 0 && !always) return;
-    const account = this.ctx.storage.kv.get<string>("account") ?? "";
-    if (delta > 0) {
-      try {
-        await this.env.DB.prepare(
-          "insert into live_day (user_id, day, ms) values (?1, ?2, ?3) on conflict (user_id, day) do update set ms = ms + ?3",
-        )
-          .bind(account, live.day, delta)
-          .run();
-        live.reportedMs += delta;
-      } catch (e) {
-        // Kept, and added with the next report.
-        log("error", { where: "writing the account's live time", ...errorFields(e) });
-      }
-    }
+    // Taken as reported before the write: frames go on arriving while D1 answers, and each reads the state kept here.
+    live.reportedMs += delta;
     this.stored = { day: live.day, usedMs: live.usedMs, reportedMs: live.reportedMs };
     this.ctx.storage.kv.put("live", this.stored);
     this.keep(live);
+    if (delta <= 0) return;
+    try {
+      await this.env.DB.prepare(
+        "insert into live_day (user_id, day, ms) values (?1, ?2, ?3) on conflict (user_id, day) do update set ms = ms + ?3",
+      )
+        .bind(this.ctx.storage.kv.get<string>("account") ?? "", live.day, delta)
+        .run();
+    } catch (e) {
+      log("error", { where: "writing the account's live time", ...errorFields(e) });
+      // Put back on the state as it is by now, and added with the next report.
+      if (this.stored.day === live.day) {
+        this.stored = { ...this.stored, reportedMs: this.stored.reportedMs - delta };
+        this.ctx.storage.kv.put("live", this.stored);
+      }
+      const current = this.joined("phone")?.att.live;
+      if (current?.day === live.day) {
+        current.reportedMs -= delta;
+        this.keep(current);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------------------------------------------
