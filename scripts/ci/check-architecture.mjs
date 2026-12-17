@@ -549,9 +549,10 @@ export function checkReleaseDocs(root = repositoryRoot) {
   return errors;
 }
 
-const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md']);
+// docs/remote.md is the contract the relay, the engine and the phone follow; relay/ is its own package with its own README.
+const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs/remote.md', 'relay/README.md']);
 const ALLOWED_RELEASE_NOTE = /^docs\/releases\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.md$/;
-const IGNORED_DIRS = new Set(['.git', '.claude', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor']);
+const IGNORED_DIRS = new Set(['.git', '.claude', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor', '.wrangler']);
 
 function listMarkdownFiles(dir, root) {
   const out = [];
