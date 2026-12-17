@@ -76,7 +76,10 @@ function Root() {
 
   let body: React.ReactNode;
   if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
-  else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}><WideButton label="Unlock" onPress={read} /></View>;
+  else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
+    {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
+    <WideButton label="Unlock" onPress={read} />
+  </View>;
   else if (kept.kind === 'none') body = <Pair onLink={offer} error={error} />;
   else body = <Paired key={kept.pairing.pairingId} pairing={kept.pairing} onUnpair={unpair}
     onKept={pairing => { if (pairing) keep(JSON.stringify(pairing)).catch(() => undefined); else forget().catch(() => undefined); }} />;
@@ -206,6 +209,7 @@ const useStyles = themed(colors => StyleSheet.create({
   fill: {flex: 1},
   center: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20},
   padded: {paddingHorizontal: 24, alignItems: 'stretch'},
+  why: {fontSize: 15, color: colors.secondary, textAlign: 'center'},
   big: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center'},
   banner: {minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
   bannerText: {fontSize: 14, color: colors.secondary, textAlign: 'center'},
