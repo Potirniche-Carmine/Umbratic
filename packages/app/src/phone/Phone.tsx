@@ -109,7 +109,8 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
   const [state, setState] = useState<RemoteState>(link.state);
   useEffect(() => link.onState(setState), [link]);
   useEffect(() => {
-    const listening = AppState.addEventListener('change', next => link.setActive(next === 'active'));
+    // `inactive` is Control Center or a system question over the app: the room is kept.
+    const listening = AppState.addEventListener('change', next => { if (next !== 'inactive') link.setActive(next === 'active'); });
     return () => listening.remove();
   }, [link]);
 
@@ -174,7 +175,7 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
       userName={settings.userName} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
       loading={!!api.loadingById[channel.id]} hasMoreEarlier={!!api.hasMoreById[channel.id]} loadingEarlier={!!api.loadingEarlierById[channel.id]}
-      automations={api.automations} steps={steps} error={api.error} onDismissError={actions.dismissError}
+      automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow) => actions.allow(channel.id, id, allow)}

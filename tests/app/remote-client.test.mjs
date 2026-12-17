@@ -211,6 +211,25 @@ test('a tampered chunk closes the socket with 1008 and joins again at once', asy
   engine.close();
 });
 
+test('what the computer sent for the session before is dropped while a new one begins', async () => {
+  const room = new Room();
+  const {engine} = start(room);
+  for (let i = 0; i < 4; i++) await flush();
+  const socket = room.current;
+  const heard = [];
+  engine.on('x', data => heard.push(data));
+  // The phone is told the computer is back, and what was under way arrives before the answer to its hello.
+  room.peer(true);
+  room.send(socket, {event: 'x', data: 1});
+  for (let i = 0; i < 4; i++) await flush();
+  assert.equal(socket.closedWith, null);
+  assert.equal(room.sockets.length, 1);
+  assert.equal(engine.status, 'open');
+  room.send(socket, {event: 'x', data: 2});
+  assert.deepEqual(heard, [2]);
+  engine.close();
+});
+
 test('each close code does what the page says', async () => {
   // 4401: stops, no longer paired.
   {

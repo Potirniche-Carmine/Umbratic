@@ -142,7 +142,8 @@ mixed with another's. A message from the phone is at most 24 MB, one from the co
 replaced with an error.
 
 Any chunk that does not open, is out of order or breaks these rules ends the session: the device closes its socket with
-1008 and joins again. Nothing after it is read.
+1008 and joins again. Nothing after it is read. A chunk that comes to a device before the handshake of its new session is
+over was sealed for the session before, and is dropped.
 
 ### Pace and resync
 

@@ -353,7 +353,9 @@ export class RemoteEngine implements EngineLink {
       this.setStatus('open');
       return;
     }
-    if (kind !== SEALED || !session?.receive) throw new Error('A frame out of place.');
+    if (kind !== SEALED || !session) throw new Error('A frame out of place.');
+    // Sent before the computer read this session's hello, for the one before.
+    if (!session.receive) return;
     const message = session.assembler.take(session.receive.decryptWithAd(NO_AD, body));
     if (message) this.deliver(JSON.parse(fromUtf8(message)));
   }

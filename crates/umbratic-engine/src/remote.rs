@@ -1080,7 +1080,8 @@ impl Remote {
                                 CHUNK => {
                                     let opened = match session.as_mut() {
                                         Some(Session::Opening { channel, .. } | Session::Live { channel, .. }) => channel.open(&bytes),
-                                        None => return broken(&mut sink).await,
+                                        // Sent before the phone heard that this end joined again: of the session before.
+                                        None => continue,
                                     };
                                     let message = match opened {
                                         Ok(message) => message,

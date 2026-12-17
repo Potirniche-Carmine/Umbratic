@@ -29,6 +29,8 @@ export type ChatProps = {
   channel: Channel; teamAgents: Agent[]; providers: Provider[]; userName: string;
   messages: Message[] | undefined; tasks: Task[] | undefined; activity: Record<string, Activity> | undefined;
   loading: boolean; hasMoreEarlier: boolean; loadingEarlier: boolean; automations: Automation[]; steps: StepsSource;
+  /** Whether the computer can be reached now. */
+  connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
   onAllow: (id: string, allow: boolean) => void; onOpenTask: (taskId: string) => void; onNewChat?: () => void;
@@ -64,7 +66,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     </View>
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}
     {channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
-    <Composer key={channel.id} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} />
+    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} />
   </View>;
 });
 
@@ -87,9 +89,10 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
   </View>;
 });
 
-/** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. */
-const Composer = memo(function Composer({working, onSend, onStop}: {
-  working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+/** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
+ * computer, so what is written stays in the box until it can be sent. */
+const Composer = memo(function Composer({connected, working, onSend, onStop}: {
+  connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
@@ -107,6 +110,7 @@ const Composer = memo(function Composer({working, onSend, onStop}: {
     }, () => undefined);
   };
   const stop = working && empty;
+  const off = !connected || (!stop && empty);
   return <View style={styles.composer}>
     {photos.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.photos}>
       {photos.map((photo, index) => <View key={index}>
@@ -121,9 +125,9 @@ const Composer = memo(function Composer({working, onSend, onStop}: {
       <GlyphButton name="plus" label="Add photos" size={22} color={colors.muted} disabled={photos.length >= MOST_PHOTOS} onPress={addPhotos} />
       <TextInput value={text} onChangeText={setText} multiline placeholder="Message" placeholderTextColor={colors.placeholder}
         style={styles.field} accessibilityLabel="Message" />
-      <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={!stop && empty}
-        onPress={stop ? onStop : send} style={({pressed}) => [styles.send, {backgroundColor: !stop && empty ? colors.fill : colors.ink}, pressed && styles.pressed]}>
-        {stop ? <View style={[styles.stop, {backgroundColor: colors.onInk}]} /> : <Icon name="arrowUp" size={18} color={empty ? colors.faint : colors.onInk} />}
+      <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={off}
+        onPress={stop ? onStop : send} style={({pressed}) => [styles.send, {backgroundColor: off ? colors.fill : colors.ink}, pressed && styles.pressed]}>
+        {stop ? <View style={[styles.stop, {backgroundColor: off ? colors.faint : colors.onInk}]} /> : <Icon name="arrowUp" size={18} color={off ? colors.faint : colors.onInk} />}
       </Pressable>
     </View>
   </View>;
