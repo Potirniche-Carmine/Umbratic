@@ -368,13 +368,13 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_BROWSERS: BrowserSession[] = [];
 
+/** The methods of remote control. */
+type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
+
 /**
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
-/** The methods of remote control. */
-type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
-
 export function useEngine(props: EngineProps | undefined) {
   const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');

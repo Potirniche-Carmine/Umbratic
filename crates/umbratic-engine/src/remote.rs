@@ -46,6 +46,8 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENT_AT_MOST: Duration = Duration::from_secs(90);
 /// How often revocations the relay did not hear are told again.
 const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How often the account is asked for, so that its sign-in, which ends after 30 days unused, lasts on a computer left on.
+const STAY_SIGNED_IN: Duration = Duration::from_secs(24 * 60 * 60);
 /// Failed pairing handshakes after which the pairing ends.
 const MOST_FAILURES: u32 = 3;
 
@@ -500,9 +502,17 @@ impl Remote {
                 }
             }
         }
+        let mut asked = SystemTime::now();
         loop {
             nap(REVOKE_AGAIN).await;
             self.tell_revoked().await;
+            if asked.elapsed().unwrap_or(STAY_SIGNED_IN) >= STAY_SIGNED_IN {
+                if let Some(token) = self.token() {
+                    if self.api.ask("GET", "/api/me", Some(&token), None).await.is_ok() {
+                        asked = SystemTime::now();
+                    }
+                }
+            }
         }
     }
 
@@ -1097,14 +1107,16 @@ impl Remote {
                                         }
                                         let Some(engine) = self.engine() else { return Ended::Stop("Umbratic is closing.") };
                                         let Some(Session::Opening { channel, .. }) = session.take() else { unreachable!() };
-                                        let (to, requests) = mpsc::channel(64);
+                                        let (to, requests) = mpsc::channel(256);
                                         let (said, from) = mpsc::channel(256);
                                         let task = Task::spawn(crate::server::converse(engine, Role::Phone, PhoneIn(requests), PhoneOut(said)));
                                         session = Some(Session::Live { channel, to, from, _task: task });
                                     }
                                     if let (Some(message), Some(Session::Live { to, .. })) = (message, session.as_ref()) {
-                                        if to.send(message).await.is_err() {
-                                            session = None;
+                                        // Never waited for: the session may itself be waiting for what it says to be sent.
+                                        // A phone with more under way than fits has its session ended.
+                                        if to.try_send(message).is_err() {
+                                            return broken(&mut sink).await;
                                         }
                                     }
                                 }
