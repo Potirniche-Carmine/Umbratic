@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="turnstile-site-key" content="">
+  <meta name="referrer" content="no-referrer">
+  <title>Sign in a computer · Umbratic</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/common.js" defer></script>
+  <script src="/device.js" defer></script>
+</head>
+<body>
+  <main>
+    <p data-view="loading" class="muted">Loading…</p>
+    <section data-view="signin" hidden>
+      <h1>Sign in to Umbratic</h1>
+      <div data-step="email">
+        <label for="email">Email</label>
+        <input id="email" type="email" autocomplete="email" spellcheck="false">
+        <div class="turnstile" hidden></div>
+        <div class="row"><button class="primary" data-action="send">Send code</button></div>
+      </div>
+      <div data-step="code" hidden>
+        <p class="muted">Enter the code sent to <span class="sent-to"></span>.</p>
+        <label for="code">Code</label>
+        <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6">
+        <div class="row">
+          <button class="primary" data-action="verify">Sign in</button>
+          <button data-action="resend">Send a new code</button>
+          <button data-action="other">Use another email</button>
+        </div>
+      </div>
+    </section>
+    <div data-view="approve" hidden>
+      <h1>Sign in a computer</h1>
+      <p>A computer asked to use remote control as <span class="address"></span>.</p>
+      <p class="muted">Approve only if Umbratic on your computer shows this code now.</p>
+      <p class="code"></p>
+      <div class="row">
+        <button class="primary" data-action="approve">Approve</button>
+        <button data-action="deny">Deny</button>
+      </div>
+    </div>
+    <div data-view="approved" hidden>
+      <h1>Computer signed in</h1>
+      <p class="muted">You can go back to Umbratic.</p>
+    </div>
+    <div data-view="denied" hidden>
+      <h1>Sign-in denied</h1>
+      <p class="muted">The computer was not signed in.</p>
+    </div>
+    <div data-view="invalid" hidden>
+      <h1>This code does not work</h1>
+      <p class="muted">It may have expired. Start signing in again on your computer.</p>
+    </div>
+    <p class="message" role="alert" hidden></p>
+  </main>
+</body>
+</html>
