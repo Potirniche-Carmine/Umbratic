@@ -4,7 +4,7 @@
 import {mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
-import {delimiter, join} from 'node:path';
+import {delimiter, dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 
@@ -19,13 +19,20 @@ try {
   mkdirSync(output, {recursive: true});
   mkdirSync(join(stage, 'tests/app'), {recursive: true});
   const source = new URL('../../packages/app/src/', import.meta.url);
-  for (const name of readdirSync(source).filter(name => name.endsWith('.ts'))) {
+  // Every .ts file, in subfolders too (`remote/`), at the same relative path; .tsx stays out.
+  const sources = readdirSync(source, {recursive: true}).map(name => String(name).replace(/\\/g, '/'));
+  for (const name of sources.filter(name => name.endsWith('.ts') && !name.endsWith('.d.ts'))) {
     const result = ts.transpileModule(readFileSync(new URL(name, source), 'utf8'), {
       fileName: name, compilerOptions: {module: ts.ModuleKind.CommonJS, esModuleInterop: true, target: ts.ScriptTarget.ES2022, resolveJsonModule: true},
     });
+    mkdirSync(dirname(join(output, name)), {recursive: true});
     writeFileSync(join(output, name.replace(/\.ts$/, '.js')), result.outputText);
   }
-  for (const name of readdirSync(source).filter(name => name.endsWith('.json'))) writeFileSync(join(output, name), readFileSync(new URL(name, source)));
+  for (const name of sources.filter(name => name.endsWith('.json'))) {
+    mkdirSync(dirname(join(output, name)), {recursive: true});
+    writeFileSync(join(output, name), readFileSync(new URL(name, source)));
+  }
+  for (const name of readdirSync(directory).filter(name => name.endsWith('.json'))) writeFileSync(join(stage, 'tests/app', name), readFileSync(new URL(name, directory)));
   const tests = names.map(name => {
     const path = join(stage, 'tests/app', name);
     const text = readFileSync(new URL(name, directory), 'utf8').replace(/(from\s+['"]\.\.?\/[^'"]+)\.ts(['"])/g, '$1.js$2');

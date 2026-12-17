@@ -9,6 +9,9 @@ vendor/bundle/
 macos/Pods/
 macos/build/
 macos/.xcode.env.local
+ios/Pods/
+ios/build/
+ios/.xcode.env.local
 *.xcuserstate
 xcuserdata/
 .env

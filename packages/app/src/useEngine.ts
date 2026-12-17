@@ -1,7 +1,7 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
-import {Engine, type EngineStatus} from './engine';
+import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
@@ -11,6 +11,9 @@ import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
 export type EngineProps = {url: string; key: string; theme?: Theme};
+/** A link made elsewhere: the phone's, through the relay. It may call only what the engine lists for a phone, and
+ * whoever made it closes it. */
+export type RemoteProps = {link: EngineLink};
 
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
@@ -375,8 +378,11 @@ type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
-export function useEngine(props: EngineProps | undefined) {
-  const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
+export function useEngine(props: EngineProps | RemoteProps | undefined) {
+  const remote = props && 'link' in props ? props.link : null;
+  const local = props && 'url' in props ? props : undefined;
+  const engine = useMemo<EngineLink | null>(
+    () => remote ?? (local ? new Engine(local.url, local.key) : null), [remote, local?.url, local?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
   /** How often everything was asked for again: what is on screen from before may have gaps. */
   const [reloads, setReloads] = useState(0);
@@ -695,11 +701,15 @@ export function useEngine(props: EngineProps | undefined) {
 
   useEffect(() => {
     if (!engine) return;
-    configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
-    configureDraftImageStore({
-      save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
-      load: id => engine.call('channels.draftImages', {id}),
-    });
+    // A phone keeps no drafts on the computer and sees no browsers.
+    const phone = engine === remote;
+    if (!phone) {
+      configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
+      configureDraftImageStore({
+        save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
+        load: id => engine.call('channels.draftImages', {id}),
+      });
+    }
     readKeptPicturesWith(path => engine.call('images.read', {path}));
     const offQuit = onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
@@ -733,7 +743,7 @@ export function useEngine(props: EngineProps | undefined) {
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
-        engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
+        phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
       ]).then(([board, autoList, liveBrowsers]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
@@ -850,9 +860,9 @@ export function useEngine(props: EngineProps | undefined) {
       configureDraftImageStore(null);
       readKeptPicturesWith(null);
       offs.forEach(off => off());
-      engine.close();
+      if (!phone) engine.close();
     };
-  }, [engine, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages]);
+  }, [engine, remote, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);

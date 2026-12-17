@@ -10,6 +10,8 @@ const textVersions = [
   ['Cargo.lock', /name = "umbratic-engine"\r?\nversion = "([^"]+)"/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleVersion<\/key>\s*<string>([^<]+)<\/string>/, version => version],
+  ['ios/Umbratic-iOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/, version => version],
+  ['ios/Umbratic-iOS/Info.plist', /<key>CFBundleVersion<\/key>\s*<string>([^<]+)<\/string>/, version => version],
   ['apps/windows/Umbratic/UmbraticVersion.h', /^#define UMBRATIC_VERSION "([^"]+)"/m, version => version],
   ['apps/windows/Umbratic.Package/Package.appxmanifest', /<Identity[^>]*\bVersion="([^"]+)"/, version => `${version}.0`],
 ];

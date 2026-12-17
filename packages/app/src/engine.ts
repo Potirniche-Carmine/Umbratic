@@ -7,13 +7,24 @@ type Pending = {resolve: (value: unknown) => void; reject: (error: Error) => voi
 type Listener<E extends keyof Events> = (data: Events[E]) => void;
 type Frame = Response | {event: keyof Events | 'behind'; data: unknown};
 
+/** What the interface needs of a link to an engine: this computer's (`Engine`) or one reached through the relay
+ * (`remote/client.ts`). */
+export interface EngineLink {
+  readonly status: EngineStatus;
+  call<M extends keyof Methods>(method: M, params: Methods[M]['params']): Promise<Methods[M]['result']>;
+  on<E extends keyof Events>(event: E, listener: Listener<E>): () => void;
+  onBehind(listener: () => void): () => void;
+  onStatus(listener: (status: EngineStatus) => void): () => void;
+  close(): void;
+}
+
 /**
  * The one socket to the engine: typed requests, the events it pushes, and a reconnect with backoff when it drops.
  * Everything on it is sealed (`link.ts`): each connection opens with its own exchange, and the status is `open` only
  * once the engine has answered it. A request made while the socket is down fails at once; the interface asks again
  * for what it needs on reconnect, and again when the engine says it fell behind.
  */
-export class Engine {
+export class Engine implements EngineLink {
   private socket: WebSocket | null = null;
   private seal: Link | null = null;
   private ready = false;
