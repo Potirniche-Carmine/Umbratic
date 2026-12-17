@@ -377,4 +377,81 @@ mod tests {
         assert_eq!(claim_hash(&claim), <[u8; 32]>::from(Sha256::digest(claim)));
         assert_eq!(hello_text("p", "desktop", "n"), "umbratic-relay-v1\np\ndesktop\nn");
     }
+
+    /// The vectors the phone's side is tested against (`tests/app/remote-vectors.json`), made here with fixed keys.
+    /// Run with `UMBRATIC_WRITE_VECTORS=1` to write them again.
+    #[test]
+    fn phone_vectors_are_current() {
+        use crate::remote::b64;
+        use ed25519_dalek::Signer;
+        use serde_json::json;
+        let fixed = |byte: u8| [byte; 32];
+        let (phone_static, phone_ephemeral, computer_static, computer_ephemeral) = (fixed(0x11), fixed(0x22), fixed(0x33), fixed(0x44));
+        let pairing_id = "AAECAwQFBgcICQoLDA0ODw";
+        let secret = fixed(0x55);
+        let mut patterns = Vec::new();
+        for (kind, pattern, psk) in [(HELLO_PAIRING, PAIRING, Some(&secret)), (HELLO_SESSION, SESSION, None)] {
+            let prologue = prologue(pairing_id);
+            let hello = br#"{"v":1,"name":"Ada's iPhone"}"#;
+            let answer = br#"{"v":1,"name":"Ada's Mac","version":"0.3.0"}"#;
+            let (frame1, phone) = initiate(kind, pairing_id, &phone_static, &public_key(&computer_static), psk, Some(&phone_ephemeral), hello).unwrap();
+            let mut responder = builder(pattern, &prologue, &computer_static, psk).unwrap().fixed_ephemeral_key_for_testing_only(&computer_ephemeral).build_responder().unwrap();
+            let mut read = vec![0u8; frame1.len()];
+            let length = responder.read_message(&frame1[1..], &mut read).unwrap();
+            assert_eq!(&read[..length], hello);
+            let answering = Answering { state: responder, phone: public_key(&phone_static), payload: read[..length].to_vec() };
+            let (frame2, mut computer) = answering.reply(answer).unwrap();
+            let (said, mut phone) = phone.finish(&frame2).unwrap();
+            assert_eq!(said, answer);
+            let mut transport = Vec::new();
+            for (from, text) in [("phone", r#"{"id":1,"method":"snapshot","params":{}}"#), ("phone", r#"{"id":2,"method":"board","params":{}}"#)] {
+                let frame = phone.seal(text.as_bytes()).remove(0);
+                assert_eq!(computer.open(&frame).unwrap().unwrap(), text.as_bytes());
+                transport.push(json!({"from": from, "plaintext": text, "frame": b64(&frame)}));
+            }
+            for (from, text) in [("computer", r#"{"id":1,"ok":true,"result":null}"#), ("computer", r#"{"event":"message","data":{"body":"héllo"}}"#)] {
+                let frame = computer.seal(text.as_bytes()).remove(0);
+                assert_eq!(phone.open(&frame).unwrap().unwrap(), text.as_bytes());
+                transport.push(json!({"from": from, "plaintext": text, "frame": b64(&frame)}));
+            }
+            patterns.push(json!({
+                "protocol": pattern,
+                "kind": kind,
+                "pairingId": pairing_id,
+                "prologue": String::from_utf8(prologue).unwrap(),
+                "psk": psk.map(|psk| b64(psk)),
+                "phoneStatic": b64(&phone_static),
+                "phoneStaticPublic": b64(&public_key(&phone_static)),
+                "phoneEphemeral": b64(&phone_ephemeral),
+                "computerStatic": b64(&computer_static),
+                "computerStaticPublic": b64(&public_key(&computer_static)),
+                "computerEphemeral": b64(&computer_ephemeral),
+                "payload1": String::from_utf8(hello.to_vec()).unwrap(),
+                "payload2": String::from_utf8(answer.to_vec()).unwrap(),
+                "frame1": b64(&frame1),
+                "frame2": b64(&frame2),
+                "transport": transport,
+            }));
+        }
+        let device = ed25519_dalek::SigningKey::from_bytes(&fixed(0x66));
+        let hello = hello_text(pairing_id, "phone", "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA");
+        let claim = claim(&secret);
+        let vectors = json!({
+            "about": "Made by crates/umbratic-engine/src/remote/noise.rs (phone_vectors_are_current) with fixed keys. Bytes are base64url without padding; frames start with their kind byte (docs/remote.md).",
+            "handshakes": patterns,
+            "claim": {"secret": b64(&secret), "claim": b64(&claim), "claimHash": b64(&claim_hash(&claim))},
+            "signature": {
+                "devicePrivate": b64(&fixed(0x66)),
+                "devicePublic": b64(&device.verifying_key().to_bytes()),
+                "text": hello,
+                "signature": b64(&device.sign(hello.as_bytes()).to_bytes()),
+            },
+        });
+        let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/app/remote-vectors.json");
+        if std::env::var_os("UMBRATIC_WRITE_VECTORS").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), text, "run with UMBRATIC_WRITE_VECTORS=1 to write them again");
+    }
 }
