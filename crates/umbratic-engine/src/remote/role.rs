@@ -1,0 +1,344 @@
+//! What a phone may do and hear (`docs/remote.md`, What a phone may do). Everything is refused unless it is listed
+//! here: methods, the params of each, events, and the fields of a snapshot and of a CLI in it. Something the engine
+//! gains later reaches a phone only once it is added here, and the tests below fail until it is decided on.
+
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+
+use crate::engine::Engine;
+use crate::remote::noise::MOST_FROM_COMPUTER;
+
+/// The answer to anything a phone may not do.
+pub const REFUSED: &str = "Not available from a phone.";
+
+/// The methods a phone may call, and the params each may carry. A param not named is dropped before the engine sees it.
+const METHODS: &[(&str, &[&str])] = &[
+    ("snapshot", &["fast"]),
+    ("board", &[]),
+    ("automations.list", &[]),
+    ("channels.open", &["id", "includeLast", "afterSeq", "limit"]),
+    ("channels.earlier", &["id", "beforeSeq", "limit"]),
+    ("channels.read", &["id"]),
+    ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
+    ("steps.watch", &["targets"]),
+    ("dms.open", &["provider", "model", "effort", "fast", "folder"]),
+    ("dms.newSession", &["id"]),
+    ("dms.past", &["provider", "model"]),
+    ("send", &["channelId", "body", "images", "threadId", "queue"]),
+    ("send.now", &["channelId"]),
+    ("send.cancel", &["channelId", "messageId"]),
+    ("stop", &["channelId", "taskId"]),
+    ("channels.allow", &["channelId", "id", "allow"]),
+    ("images.read", &["path"]),
+    ("tasks.diff", &["channelId", "taskId"]),
+];
+
+/// The events a phone hears.
+const EVENTS: &[&str] = &["snapshot", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
+
+/// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "home", "data", "version"];
+const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
+/// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
+/// code, and its account.
+const PROVIDER_KEPT: &[&str] = &[
+    "id", "name", "agent", "cli", "installed", "version", "newer", "signedIn", "freeOnly", "wasConnected", "models", "install", "signIn", "canSignIn", "canSignOut",
+    "planLink", "busy", "needsCode", "error", "limits", "tellsLimits", "goal", "limitedUntil",
+];
+const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
+
+/// Whether a phone may call `method` at all.
+pub fn allowed(method: &str) -> bool {
+    METHODS.iter().any(|(name, _)| *name == method)
+}
+
+/// A refusal as the answer to a request.
+pub fn refusal(id: &Value) -> String {
+    json!({"id": id, "ok": false, "error": REFUSED}).to_string()
+}
+
+/// The params a phone's request is run with: only those listed for its method, and narrowed as the page says.
+/// An error is the answer to give instead of running it.
+pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Result<Value, String> {
+    let Some((_, names)) = METHODS.iter().find(|(name, _)| *name == method) else { return Err(REFUSED.to_owned()) };
+    let mut kept = Map::new();
+    for name in *names {
+        if let Some(value) = params.get(*name).filter(|value| !value.is_null()) {
+            kept.insert((*name).to_owned(), value.clone());
+        }
+    }
+    match method {
+        // Never made the chat open on the computer.
+        "channels.open" => {
+            kept.insert("setCurrent".to_owned(), Value::Bool(false));
+        }
+        // Only a folder that a channel or chat already has.
+        "dms.open" => {
+            if let Some(folder) = kept.get("folder") {
+                let folder = folder.as_str().ok_or(REFUSED)?;
+                let snapshot = engine.call("snapshot", &json!({"fast": true})).await?;
+                let known = snapshot["channels"].as_array().is_some_and(|channels| channels.iter().any(|channel| channel["folder"].as_str() == Some(folder)));
+                if !known {
+                    return Err(REFUSED.to_owned());
+                }
+            }
+        }
+        // Images only as `data:` URLs: a path would have the engine read a file of the computer's.
+        "send" => {
+            if let Some(images) = kept.get_mut("images") {
+                let images = images.as_array_mut().ok_or(REFUSED)?;
+                for image in images.iter_mut() {
+                    let uri = image["uri"].as_str().ok_or(REFUSED)?;
+                    if !uri.trim_start().starts_with("data:") {
+                        return Err(REFUSED.to_owned());
+                    }
+                    let mut only = Map::new();
+                    only.insert("uri".to_owned(), Value::String(uri.to_owned()));
+                    if let Some(media) = image.get("mediaType").filter(|media| media.is_string()) {
+                        only.insert("mediaType".to_owned(), media.clone());
+                    }
+                    *image = Value::Object(only);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(Value::Object(kept))
+}
+
+/// An answer as a phone is sent it: a snapshot redacted, and one longer than the computer may send replaced with
+/// an error.
+pub fn answer(method: &str, wire: String) -> String {
+    let wire = if method == "snapshot" {
+        match serde_json::from_str::<Value>(&wire) {
+            Ok(mut answer) => {
+                if answer["ok"] == true {
+                    answer["result"] = redact_snapshot(&answer["result"]);
+                }
+                answer.to_string()
+            }
+            Err(_) => return json!({"id": null, "ok": false, "error": "That answer could not be read."}).to_string(),
+        }
+    } else {
+        wire
+    };
+    if wire.len() <= MOST_FROM_COMPUTER {
+        return wire;
+    }
+    let id = serde_json::from_str::<Value>(&wire).map(|answer| answer["id"].clone()).unwrap_or(Value::Null);
+    json!({"id": id, "ok": false, "error": "That answer is too long to send to a phone."}).to_string()
+}
+
+/// The name of the event a line carries, as the engine writes it: `{"event":"<name>",…`.
+fn event_name(line: &str) -> Option<&str> {
+    line.strip_prefix("{\"event\":\"")?.split('"').next()
+}
+
+/// An event as a phone hears it, with the subject that pacing keeps only the newest of; `None` for one it does not hear.
+pub fn event(line: &str) -> Option<(String, Option<String>)> {
+    let name = event_name(line)?;
+    if !EVENTS.contains(&name) {
+        return None;
+    }
+    if !matches!(name, "snapshot" | "stream" | "activity" | "channel" | "context") {
+        return Some((line.to_owned(), None));
+    }
+    let mut parsed: Value = serde_json::from_str(line).ok()?;
+    let data = &parsed["data"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let subject = match name {
+        "snapshot" => "snapshot".to_owned(),
+        "stream" | "activity" => format!("{name}\n{}\n{}", text(&data["channelId"]), text(&data["handle"])),
+        "channel" => format!("channel\n{}", text(&data["id"])),
+        _ => format!("context\n{}", text(&data["channelId"])),
+    };
+    if name == "snapshot" {
+        parsed["data"] = redact_snapshot(&parsed["data"]);
+        return Some((parsed.to_string(), Some(subject)));
+    }
+    Some((line.to_owned(), Some(subject)))
+}
+
+/// A snapshot with only the fields decided on: a CLI's sign-in link, code and account, and unsent drafts, are
+/// emptied, and a field no one has decided on is left out.
+pub fn redact_snapshot(snapshot: &Value) -> Value {
+    let mut out = Map::new();
+    for name in SNAPSHOT_KEPT {
+        if let Some(value) = snapshot.get(*name) {
+            out.insert((*name).to_owned(), value.clone());
+        }
+    }
+    for name in SNAPSHOT_EMPTIED {
+        out.insert((*name).to_owned(), if *name == "drafts" { json!({}) } else { json!([]) });
+    }
+    if let Some(providers) = snapshot["providers"].as_array() {
+        let providers = providers
+            .iter()
+            .map(|provider| {
+                let mut kept = Map::new();
+                for name in PROVIDER_KEPT {
+                    if let Some(value) = provider.get(*name) {
+                        kept.insert((*name).to_owned(), value.clone());
+                    }
+                }
+                for name in PROVIDER_EMPTIED {
+                    kept.insert((*name).to_owned(), Value::Null);
+                }
+                Value::Object(kept)
+            })
+            .collect();
+        out.insert("providers".to_owned(), Value::Array(providers));
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn provider() -> Provider {
+        // Every field is named: a field added to `Provider` stops this from compiling until it is decided on below.
+        Provider {
+            id: ProviderId::Claude,
+            name: "Claude Code".into(),
+            agent: "Claude".into(),
+            cli: "claude".into(),
+            installed: true,
+            version: Some("1".into()),
+            newer: None,
+            signed_in: false,
+            free_only: false,
+            was_connected: true,
+            models: Vec::new(),
+            install: "install".into(),
+            sign_in: "claude".into(),
+            can_sign_in: true,
+            can_sign_out: true,
+            account: Some(Account { name: Some("ada@example.com".into()), plan: Some("Max".into()) }),
+            plan_link: None,
+            busy: Some(Busy::SigningIn),
+            link: Some("https://claude.ai/oauth?code=secret".into()),
+            needs_code: true,
+            sign_in_code: Some("ABCD-EFGH".into()),
+            error: None,
+            limits: Vec::new(),
+            tells_limits: true,
+            goal: None,
+            limited_until: None,
+        }
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            providers: vec![provider()],
+            looked: true,
+            channels: Vec::new(),
+            team: Team { agents: Vec::new(), access: Access::Auto },
+            current: None,
+            settings: Settings::default(),
+            browser: BrowserState { current: Browser::Chromium, installed: Vec::new(), downloaded: false, download: Download::default(), megabytes: 0 },
+            drafts: BTreeMap::from([("c1".to_owned(), "my unsent password idea".to_owned())]),
+            draft_images: vec!["c1".to_owned()],
+            home: "/Users/ada".into(),
+            data: "/Users/ada/data".into(),
+            version: "0.3.0".into(),
+        }
+    }
+
+    fn keys(value: &Value) -> BTreeSet<String> {
+        value.as_object().unwrap().keys().cloned().collect()
+    }
+
+    fn decided(kept: &[&str], emptied: &[&str]) -> BTreeSet<String> {
+        kept.iter().chain(emptied).map(|name| (*name).to_owned()).collect()
+    }
+
+    /// Every field of a snapshot and of a CLI is decided on: a new one fails here until it is listed as kept or
+    /// emptied for phones.
+    #[test]
+    fn every_field_is_decided_on() {
+        let whole = serde_json::to_value(snapshot()).unwrap();
+        assert_eq!(keys(&whole), decided(SNAPSHOT_KEPT, SNAPSHOT_EMPTIED));
+        assert_eq!(keys(&whole["providers"][0]), decided(PROVIDER_KEPT, PROVIDER_EMPTIED));
+    }
+
+    #[test]
+    fn a_phone_is_sent_no_sign_in_account_or_draft() {
+        let whole = serde_json::to_value(snapshot()).unwrap();
+        let redacted = redact_snapshot(&whole);
+        let text = redacted.to_string();
+        for secret in ["oauth?code=secret", "ABCD-EFGH", "ada@example.com", "unsent password"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+        assert_eq!(redacted["drafts"], json!({}));
+        assert_eq!(redacted["draftImages"], json!([]));
+        assert_eq!(redacted["providers"][0]["busy"], "signingIn");
+        assert_eq!(keys(&redacted), keys(&whole));
+        // A field nobody decided on is left out.
+        let mut more = whole.clone();
+        more["newThing"] = json!("x");
+        more["providers"][0]["token"] = json!("y");
+        let redacted = redact_snapshot(&more);
+        assert!(redacted.get("newThing").is_none() && redacted["providers"][0].get("token").is_none());
+
+        let sent = format!(r#"{{"event":"snapshot","data":{whole}}}"#);
+        let (line, subject) = event(&sent).unwrap();
+        assert!(!line.contains("ABCD-EFGH") && !line.contains("unsent password"));
+        assert_eq!(subject.as_deref(), Some("snapshot"));
+        let answer = answer("snapshot", json!({"id": 3, "ok": true, "result": serde_json::to_value(snapshot()).unwrap()}).to_string());
+        assert!(!answer.contains("ABCD-EFGH") && answer.contains("\"id\":3"));
+    }
+
+    #[test]
+    fn a_phone_hears_only_its_events() {
+        // As the engine writes them: the event's name first.
+        let line = |name: &str, data: Value| format!(r#"{{"event":"{name}","data":{data}}}"#);
+        for name in ["settings", "extensions", "local", "dictation", "browsers", "browserframe", "remote", "somethingNew"] {
+            assert!(event(&line(name, json!({}))).is_none(), "{name}");
+        }
+        let message = line("message", json!({"id": "m"}));
+        assert_eq!(event(&message), Some((message.clone(), None)));
+        assert!(event(&line("cleared", json!({"channelId": "c"}))).is_some());
+        let stream = event(&line("stream", json!({"channelId": "c", "handle": "lead", "text": "hi"}))).unwrap();
+        assert_eq!(stream.1.as_deref(), Some("stream\nc\nlead"));
+        assert_eq!(event(&line("context", json!({"channelId": "c"}))).unwrap().1.as_deref(), Some("context\nc"));
+        assert_eq!(event(&line("channel", json!({"id": "c"}))).unwrap().1.as_deref(), Some("channel\nc"));
+        assert!(event("not json").is_none());
+    }
+
+    #[test]
+    fn what_is_held_back_is_refused() {
+        for method in ["settings.set", "team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "automations.run"] {
+            assert!(!allowed(method), "{method}");
+        }
+        assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch"));
+        assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from a phone."}));
+        let long = format!(r#"{{"id":9,"ok":true,"result":"{}"}}"#, "x".repeat(MOST_FROM_COMPUTER));
+        assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
+    }
+
+    #[tokio::test]
+    async fn params_are_narrowed() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let opened = narrow(&engine, "channels.open", &json!({"id": "c", "setCurrent": true, "limit": 5, "other": 1})).await.unwrap();
+        assert_eq!(opened, json!({"id": "c", "limit": 5, "setCurrent": false}));
+        // A folder no channel has, and an image by its path, are refused.
+        assert_eq!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": "/etc"})).await, Err(REFUSED.to_owned()));
+        assert!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": null})).await.is_ok());
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().display().to_string();
+        engine.call("channels.create", &json!({"name": "web", "folder": folder})).await.unwrap();
+        assert!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": folder})).await.is_ok());
+        let path = json!({"channelId": "c", "body": "hi", "images": [{"uri": "/Users/ada/.ssh/id_ed25519"}]});
+        assert_eq!(narrow(&engine, "send", &path).await, Err(REFUSED.to_owned()));
+        let file = json!({"channelId": "c", "body": "hi", "images": [{"uri": "file:///etc/passwd"}]});
+        assert_eq!(narrow(&engine, "send", &file).await, Err(REFUSED.to_owned()));
+        let data_url = json!({"channelId": "c", "body": "hi", "images": [{"uri": "data:image/png;base64,AA==", "path": "/x"}]});
+        assert_eq!(narrow(&engine, "send", &data_url).await.unwrap()["images"], json!([{"uri": "data:image/png;base64,AA=="}]));
+        assert_eq!(narrow(&engine, "settings.set", &json!({})).await, Err(REFUSED.to_owned()));
+    }
+}

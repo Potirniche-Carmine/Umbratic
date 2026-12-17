@@ -286,6 +286,8 @@ pub struct Engine {
     dictation: crate::dictation::Dictation,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
+    /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
+    remote: Arc<crate::remote::Remote>,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -692,6 +694,7 @@ impl Engine {
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
             browsers: crate::browser::Browsers::default(),
+            remote: crate::remote::Remote::new(data),
         });
         let told_browsers = Arc::downgrade(&engine);
         engine.browsers.when_changed(move |list| {
@@ -725,6 +728,7 @@ impl Engine {
                 paused.wake_paused();
             });
             runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
+            engine.remote.attach(Arc::downgrade(&engine));
         }
         Ok(engine)
     }
@@ -881,6 +885,11 @@ impl Engine {
 
     fn emit<T: Serialize>(&self, event: &str, data: &T) {
         self.emit_tagged(event, data, None, None);
+    }
+
+    /// Remote control's state, to the windows on this computer.
+    pub(crate) fn tell_remote(&self, state: &crate::model::Remote) {
+        self.emit("remote", state);
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
@@ -1614,6 +1623,15 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
+            // Remote control, for the window on this computer alone: a phone's session never reaches these.
+            "remote.get" => return self.remote.call(method, params).await,
+            "remote.set" => return self.remote.call(method, params).await,
+            "remote.signIn" => return self.remote.call(method, params).await,
+            "remote.cancelSignIn" => return self.remote.call(method, params).await,
+            "remote.signOut" => return self.remote.call(method, params).await,
+            "remote.pair" => return self.remote.call(method, params).await,
+            "remote.cancelPair" => return self.remote.call(method, params).await,
+            "remote.revoke" => return self.remote.call(method, params).await,
             _ => {}
         }
         let paths = self.ready().await;

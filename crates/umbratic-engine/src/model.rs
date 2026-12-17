@@ -1303,3 +1303,55 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
     all.extend(team.reviewer.iter().map(|reviewer| seat(REVIEWER.into(), Role::Reviewer, reviewer)));
     all
 }
+
+/// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remote {
+    pub on: bool,
+    /// The account it is signed in to.
+    pub email: Option<String>,
+    /// A sign-in under way: the code to compare and the page it opens.
+    pub sign_in: Option<RemoteSignIn>,
+    /// A pairing under way: the QR's modules by row, "1" dark, and the link it holds.
+    pub pairing: Option<RemotePairing>,
+    pub phones: Vec<RemotePhone>,
+    pub status: RemoteStatus,
+    /// Seconds of today's live time left on the free plan, once the relay said.
+    pub live_left: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RemoteSignIn {
+    pub code: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairing {
+    pub rows: Vec<String>,
+    pub link: String,
+    /// In milliseconds since 1970.
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePhone {
+    pub id: String,
+    pub name: String,
+    pub paired_at: i64,
+    pub here: bool,
+    pub seen_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteStatus {
+    Off,
+    Connecting,
+    Ready,
+    Offline,
+}

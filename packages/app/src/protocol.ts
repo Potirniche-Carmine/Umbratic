@@ -585,6 +585,30 @@ export type LocalModelSettings = {
   subagents?: boolean | null;
 };
 
+/** How remote control stands (`docs/remote.md`); the `remote` event sends it whole at every change. */
+export type Remote = {
+  on: boolean;
+  /** The account it is signed in to. */
+  email: string | null;
+  /** A sign-in under way: the code to compare and the page it opens. */
+  signIn: RemoteSignIn | null;
+  /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
+  pairing: RemotePairing | null;
+  phones: RemotePhone[];
+  status: RemoteStatus;
+  /** Seconds of today's live time left on the free plan, once the relay said. */
+  liveLeft: number | null;
+  error: string | null;
+};
+
+export type RemoteSignIn = {code: string; url: string};
+
+export type RemotePairing = {rows: string[]; link: string; expiresAt: number};
+
+export type RemotePhone = {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null};
+
+export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
+
 export type Snapshot = {
   providers: Provider[];
   /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
@@ -988,6 +1012,20 @@ export type Methods = {
   'tasks.diff': {params: {channelId: string; taskId: string}; result: string};
   /** Stops the agents' work in a channel: its lead and every task. With `taskId`, only that task, and the lead hears of it. */
   'stop': {params: {channelId: string; taskId?: string}; result: null};
+  /** Remote control, for the window on this computer alone: each answers with the whole state. */
+  'remote.get': {params: {}; result: Remote};
+  /** Turns remote on, or off: off closes every connection at once, and phones stay paired. */
+  'remote.set': {params: {on: boolean}; result: Remote};
+  /** Starts the account's sign-in: `signIn` holds the code to compare and the page to open. */
+  'remote.signIn': {params: {}; result: Remote};
+  'remote.cancelSignIn': {params: {}; result: Remote};
+  /** Signs out, and revokes every phone. */
+  'remote.signOut': {params: {}; result: Remote};
+  /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes. */
+  'remote.pair': {params: {}; result: Remote};
+  'remote.cancelPair': {params: {}; result: Remote};
+  /** Forgets a phone on this computer, then tells the relay. */
+  'remote.revoke': {params: {id: string}; result: Remote};
 };
 
 export type Events = {
@@ -1021,6 +1059,8 @@ export type Events = {
   browserframe: BrowserFrame;
   /** Ephemeral live streaming response text from an agent while it writes (empty string clears it). */
   stream: {channelId: string; handle: string; text: string};
+  /** Remote control's whole state, whenever it changes. To the windows on this computer only. */
+  remote: Remote;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

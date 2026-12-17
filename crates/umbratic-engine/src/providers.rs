@@ -3164,8 +3164,14 @@ pub struct Process {
 
 /// Starts one of the local models' programs (`Process`).
 pub fn start_process(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
+    start_process_fed(program, arguments, env, folder, Stdio::null(), output, errors)
+}
+
+/// Starts one of the engine's own programs (`Process`) with what it reads given as `input`: what must stay out of its
+/// arguments, which every account of the computer can see, goes there (`remote/relay.rs`).
+pub fn start_process_fed(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, input: Stdio, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
     let mut command = Command::new(program);
-    command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(Stdio::null()).stdout(output).stderr(errors).kill_on_drop(true);
+    command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(input).stdout(output).stderr(errors).kill_on_drop(true);
     if let Some(folder) = folder {
         command.current_dir(folder);
     }
