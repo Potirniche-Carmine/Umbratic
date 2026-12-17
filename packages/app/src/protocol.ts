@@ -561,6 +561,8 @@ export type Settings = {
   keepAwake: boolean;
   /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
   boardWorkers: boolean;
+  /** How far back the Board's Done goes, in hours: 12, 24 or 168. */
+  boardHours: number;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
   /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */

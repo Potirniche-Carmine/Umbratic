@@ -761,6 +761,8 @@ pub struct Settings {
     pub keep_awake: bool,
     /// The Board shows the workers' tasks. Off, it shows only those that need the person.
     pub board_workers: bool,
+    /// How far back the Board's Done goes, in hours: 12, 24 or 168.
+    pub board_hours: u16,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
     /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
@@ -825,6 +827,9 @@ impl Settings {
                 return Err(format!("The sidebar can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
             }
         }
+        if !matches!(self.board_hours, 12 | 24 | 168) {
+            return Err("The Board can show the last 12 hours, 24 hours or 7 days.".to_owned());
+        }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
             return Err("Those shortcuts cannot be kept.".to_owned());
@@ -875,6 +880,7 @@ impl Default for Settings {
             sidebar_width: None,
             keep_awake: false,
             board_workers: true,
+            board_hours: 24,
             browser: BrowserSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,

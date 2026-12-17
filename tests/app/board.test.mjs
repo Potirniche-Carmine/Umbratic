@@ -147,3 +147,18 @@ test('without workers a task has a card only while it needs the person', () => {
     ['needs', ['a/question', 'a/1', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
   ]);
 });
+
+test('the hours chosen cut Done only: what needs the person, works or is scheduled stays, however old', () => {
+  const HOUR = DAY / 24;
+  const tasksById = {a: [
+    task('1', 'a', {status: 'done', updatedAt: NOW - 11 * HOUR}), task('2', 'a', {status: 'done', updatedAt: NOW - 13 * HOUR}),
+    task('3', 'a', {status: 'failed', updatedAt: NOW - 3 * DAY}), task('4', 'a', {status: 'waiting', updatedAt: NOW - 9 * DAY}),
+    task('5', 'a', {createdAt: NOW - 9 * DAY}),
+  ]};
+  const channels = [channel('a'), chat('c', {repliedAt: NOW - 20 * HOUR})];
+  const at = hours => ids(boardColumns(tasksById, channels, NOW, [], true, hours));
+  const kept = [['needs', ['a/4']], ['working', ['a/5']], ['scheduled', []]];
+  assert.deepEqual(at(12), [...kept, ['done', ['a/1']]]);
+  assert.deepEqual(at(24), [...kept, ['done', ['a/1', 'a/2', 'c/chat']]]);
+  assert.deepEqual(at(168), [...kept, ['done', ['a/1', 'a/2', 'c/chat', 'a/3']]]);
+});

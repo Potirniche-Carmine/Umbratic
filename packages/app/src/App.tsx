@@ -653,6 +653,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
   const onBoardWorkers = useCallback((boardWorkers: boolean) => actions.setSettings({boardWorkers}), [actions]);
+  const onBoardHours = useCallback((boardHours: number) => actions.setSettings({boardHours}), [actions]);
   const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
   const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
   const onReplyTask = useCallback((body: string, taskId: string) => { if (channelId) actions.send(body, undefined, channelId, taskId); }, [actions, channelId]);
@@ -734,7 +735,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
+      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const shownError = error ?? teamError;
