@@ -1,0 +1,74 @@
+/**
+ * What the iPhone app adds to React Native (`native/ios/`): the system's random numbers, the Keychain, the QR scanner
+ * and the photo picker. Nothing here exists on the desktop.
+ */
+import {NativeModules, requireNativeComponent, type ViewProps} from 'react-native';
+import type {ImageAttachment} from '../protocol';
+import {fromBase64url} from '../remote/bytes';
+import {setRandomSource} from '../remote/random';
+
+type RandomModule = {bytes(count: number): string | null};
+type KeychainModule = {
+  get(key: string, reason: string): Promise<string | null>;
+  set(key: string, value: string): Promise<boolean>;
+  remove(key: string): Promise<boolean>;
+  simulator?: boolean;
+  deviceName?: string;
+};
+type PhotosModule = {pick(limit: number): Promise<(ImageAttachment & {width: number; height: number})[]>};
+
+const random = NativeModules.UmbraticRandom as RandomModule | undefined;
+const keychain = NativeModules.UmbraticKeychain as KeychainModule | undefined;
+const photos = NativeModules.UmbraticPhotos as PhotosModule | undefined;
+const scanner = NativeModules.UmbraticScanner as {available?: boolean} | undefined;
+
+/**
+ * Hands the remote link the system's secure random numbers. Throws when the app was built without them: a phone with
+ * guessable keys must not pair at all.
+ */
+export function installSystemRandom() {
+  if (!random) throw new Error('This build of Umbratic has no secure random numbers.');
+  setRandomSource(bytes => {
+    const filled = fromBase64url(random.bytes(bytes.length) ?? '');
+    if (!filled || filled.length !== bytes.length) throw new Error('This device gave no secure random numbers.');
+    bytes.set(filled);
+  });
+}
+
+/** This iPhone's name, as the computer lists it. */
+export const deviceName = keychain?.deviceName || 'iPhone';
+/** A build for the iOS Simulator: no camera, and maybe no Face ID. */
+export const simulator = !!keychain?.simulator;
+/** Whether there is a camera to scan a pairing code with. */
+export const canScan = !!scanner?.available;
+
+const PAIRING = 'pairing';
+
+/** The kept pairing as it was written, after Face ID. Null when there is none; throws when the person cancelled. */
+export function readKept(): Promise<string | null> {
+  if (!keychain) return Promise.reject(new Error('This build of Umbratic cannot reach the Keychain.'));
+  return keychain.get(PAIRING, 'Unlock Umbratic');
+}
+
+export function keep(value: string): Promise<void> {
+  if (!keychain) return Promise.reject(new Error('This build of Umbratic cannot reach the Keychain.'));
+  return keychain.set(PAIRING, value).then(() => undefined);
+}
+
+export function forget(): Promise<void> {
+  return keychain ? keychain.remove(PAIRING).then(() => undefined) : Promise.resolve();
+}
+
+/** Photos the person picks, each a downscaled JPEG `data:` URL. Empty when they picked none. */
+export function pickPhotos(limit: number): Promise<ImageAttachment[]> {
+  if (!photos) return Promise.resolve([]);
+  return photos.pick(limit).then(list => list.map(({uri, mediaType}) => ({uri, mediaType})));
+}
+
+type ScannerProps = ViewProps & {
+  onCode?: (event: {nativeEvent: {data: string}}) => void;
+  onDenied?: () => void;
+};
+
+/** The camera, reading QR codes. */
+export const ScannerView = scanner ? requireNativeComponent<ScannerProps>('UmbraticScanner') : null;

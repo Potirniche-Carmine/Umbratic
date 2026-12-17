@@ -28,26 +28,47 @@
 
 @end
 
-@implementation AppDelegate {
-  // The factory holds its delegate weakly.
-  ReactNativeDelegate *_reactNativeDelegate;
-  RCTReactNativeFactory *_reactNativeFactory;
-}
+@implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
   _reactNativeDelegate = [ReactNativeDelegate new];
   _reactNativeDelegate.dependencyProvider = [RCTAppDependencyProvider new];
   _reactNativeFactory = [[RCTReactNativeFactory alloc] initWithDelegate:_reactNativeDelegate];
-  self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-  [_reactNativeFactory startReactNativeWithModuleName:@"Umbratic" inWindow:self.window launchOptions:launchOptions];
   return YES;
 }
 
-// umbratic://pair?... reaches the interface through Linking; it asks before it pairs.
-- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
+- (UISceneConfiguration *)application:(UIApplication *)application
+    configurationForConnectingSceneSession:(UISceneSession *)session
+                                   options:(UISceneConnectionOptions *)options
 {
-  return [RCTLinkingManager application:application openURL:url options:options];
+  UISceneConfiguration *configuration = [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:session.role];
+  configuration.delegateClass = [SceneDelegate class];
+  return configuration;
+}
+
+@end
+
+// iOS gives the app its window through a scene.
+@implementation SceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
+{
+  if (![scene isKindOfClass:[UIWindowScene class]]) return;
+  AppDelegate *app = (AppDelegate *)UIApplication.sharedApplication.delegate;
+  self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+  // A pairing link that opened the app is what Linking.getInitialURL gives.
+  NSURL *url = options.URLContexts.anyObject.URL;
+  NSDictionary *launchOptions = url ? @{UIApplicationLaunchOptionsURLKey: url} : @{};
+  [app.reactNativeFactory startReactNativeWithModuleName:@"Umbratic" inWindow:self.window launchOptions:launchOptions];
+}
+
+// umbratic://pair?... reaches the interface through Linking; it asks before it pairs.
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)contexts
+{
+  for (UIOpenURLContext *context in contexts) {
+    [RCTLinkingManager application:UIApplication.sharedApplication openURL:context.URL options:@{}];
+  }
 }
 
 @end
