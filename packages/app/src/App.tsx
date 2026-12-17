@@ -530,6 +530,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);
+  const remote = useMemo(() => ({
+    get: () => actions.remote('remote.get', {}), listen: actions.onRemote, set: (on: boolean) => actions.remote('remote.set', {on}),
+    signIn: () => actions.remote('remote.signIn', {}), cancelSignIn: () => actions.remote('remote.cancelSignIn', {}),
+    signOut: () => actions.remote('remote.signOut', {}), pair: () => actions.remote('remote.pair', {}),
+    cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),
+  }), [actions]);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;
@@ -821,6 +827,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
+            remote={remote}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
