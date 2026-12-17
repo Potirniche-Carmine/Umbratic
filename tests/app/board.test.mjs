@@ -138,3 +138,27 @@ test('an archived chat is no card, whatever it is doing', () => {
   ], NOW);
   assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
 });
+
+test('without workers a task has a card only while it needs the person', () => {
+  const channels = [channel('a', {waiting: 'question', question: 'Which?', repliedAt: NOW - 50}), chat('c', {working: true, repliedAt: NOW - 5})];
+  const tasksById = {a: [task('1', 'a', {status: 'waiting', updatedAt: NOW - 100}), task('2', 'a'), task('3', 'a', {status: 'done'}),
+    task('4', 'a', {status: 'done', landing: landing({status: 'blocked'}), updatedAt: NOW - 200})]};
+  assert.deepEqual(ids(boardColumns(tasksById, channels, NOW, [], false)), [
+    ['needs', ['a/question', 'a/1', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
+  ]);
+});
+
+test('the hours chosen cut Done only: what needs the person, works or is scheduled stays, however old', () => {
+  const HOUR = DAY / 24;
+  const tasksById = {a: [
+    task('1', 'a', {status: 'done', updatedAt: NOW - 11 * HOUR}), task('2', 'a', {status: 'done', updatedAt: NOW - 13 * HOUR}),
+    task('3', 'a', {status: 'failed', updatedAt: NOW - 3 * DAY}), task('4', 'a', {status: 'waiting', updatedAt: NOW - 9 * DAY}),
+    task('5', 'a', {createdAt: NOW - 9 * DAY}),
+  ]};
+  const channels = [channel('a'), chat('c', {repliedAt: NOW - 20 * HOUR})];
+  const at = hours => ids(boardColumns(tasksById, channels, NOW, [], true, hours));
+  const kept = [['needs', ['a/4']], ['working', ['a/5']], ['scheduled', []]];
+  assert.deepEqual(at(12), [...kept, ['done', ['a/1']]]);
+  assert.deepEqual(at(24), [...kept, ['done', ['a/1', 'a/2', 'c/chat']]]);
+  assert.deepEqual(at(168), [...kept, ['done', ['a/1', 'a/2', 'c/chat', 'a/3']]]);
+});

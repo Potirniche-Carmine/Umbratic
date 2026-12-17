@@ -91,7 +91,7 @@ export class Engine {
   /** The pictures of unsent drafts, by channel, as the page has them. */
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+    panelWidth: null, sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
   private browsers: Browser[] = ['chrome'];
@@ -889,6 +889,14 @@ export class Engine {
         if (this.current === id) this.current = null;
         this.changed();
         this.emit('automations', this.automationList());
+        return null;
+      }
+      case 'channels.clear': {
+        const kept = this.find((params as Methods['channels.clear']['params']).id);
+        kept.timers.forEach(clearTimeout);
+        Object.assign(kept, {messages: [], steps: [], activity: new Map(), tasks: [], started: [], timers: [], run: null, queue: [], next: null});
+        this.emit('cleared', {channelId: kept.id});
+        this.changed();
         return null;
       }
       case 'channels.setFolder': {

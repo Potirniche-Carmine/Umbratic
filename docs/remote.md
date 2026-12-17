@@ -159,7 +159,7 @@ chat already has. `send` takes images only as `data:` URLs, never paths.
 Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
 pushing changes, removing and clearing, local models, dictation, and `remote.*`. They are held back by not being listed.
 
-What the phone hears is narrowed too: only the events `snapshot`, `channel`, `message`, `messageremoved`, `activity`,
+What the phone hears is narrowed too: only the events `snapshot`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
 `context`, `step`, `task`, `automations` and `stream`. In a snapshot, a sign-in link or code of a CLI, its account, and
 unsent drafts are left out.
 

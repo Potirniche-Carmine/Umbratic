@@ -4,8 +4,8 @@ import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
 import {clockTime, taskStatusLabel} from './tasks';
 
-/** How long a task that is over, or a chat its model last replied in, stays on the Board, and the most of them it shows. */
-export const DONE_DAYS = 7;
+/** How far back Done goes, in hours, as chosen over the lanes, and the most cards it shows. */
+export const DONE_HOURS = [{id: 12, label: '12 hours'}, {id: 24, label: '24 hours'}, {id: 168, label: '7 days'}];
 export const DONE_MOST = 30;
 
 /** A card on the Board: a task, a channel whose lead asked the person something, a direct message chat, or an
@@ -33,17 +33,17 @@ const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
  * The Board's columns from every channel's tasks the interface knows and the channels as the engine says they are:
  * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), the
  * automations (Scheduled, after Working, empty or not: the soonest first, the paused ones last), and what is over in
- * the last `DONE_DAYS` days (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
+ * the last `hours` (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
  * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
- * those days; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out.
+ * those hours; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out. Without `workers`
+ * a worker's task has a card only while it needs the person.
  */
-
-export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = []): BoardColumn[] {
+export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = [], workers = true, hours = 168): BoardColumn[] {
   const live = new Set<string>();
   const needs: BoardCard[] = [];
   const working: BoardCard[] = [];
   const done: BoardCard[] = [];
-  const since = now - DONE_DAYS * 24 * 60 * 60 * 1000;
+  const since = now - hours * 60 * 60 * 1000;
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
     if (channel.kind === 'dm') {
@@ -67,6 +67,8 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       const task = tasks[i];
       if (task.status === 'waiting' || task.landing?.status === 'blocked') {
         needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
+      } else if (!workers) {
+        continue;
       } else if (task.status === 'working' || task.status === 'paused') {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
