@@ -1219,6 +1219,7 @@ impl Engine {
         let draft_images: Vec<String> = data.channels.iter().filter(|ws| ws.draft_images).map(|ws| ws.id.clone()).collect();
         Ok(Snapshot {
             providers,
+            looked: self.paths.initialized(),
             channels,
             team,
             current,
@@ -7812,6 +7813,19 @@ mod tests {
         // Fast snapshot works without waiting on ready() and returns the channel list.
         let fast = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
         assert!(fast["channels"].as_array().unwrap().iter().any(|c| c["id"].as_str() == Some(id.as_str())));
+    }
+
+    /// A snapshot asked for before the engine has looked for the CLIs says so: on a first start it lists none, which
+    /// is not yet that none is connected.
+    #[tokio::test]
+    async fn a_snapshot_says_whether_the_clis_were_looked_for() {
+        let scratch = tempfile::tempdir().unwrap();
+        let engine = Engine::start(&scratch.path().join("data"), false).unwrap();
+        let before = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
+        assert_eq!((before["looked"].as_bool(), before["providers"].as_array().map(Vec::len)), (Some(false), Some(0)));
+        engine.ready().await;
+        let after = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
+        assert_eq!((after["looked"].as_bool(), after["providers"].as_array().map(Vec::len)), (Some(true), Some(ProviderId::ALL.len())));
     }
 
     /// Channel leads and DM agents in the same project (including subfolders of one git repo) can discover,

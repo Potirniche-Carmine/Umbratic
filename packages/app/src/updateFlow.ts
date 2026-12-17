@@ -17,7 +17,7 @@ type Operations = {
 };
 const running = (state: NativeUpdateState) => ['downloading', 'verifying', 'installing'].includes(state.status);
 const message = (cause: unknown) => cause instanceof Error ? cause.message : 'The update could not be completed. Try again.';
-/** The first automatic check runs as the app opens: a moment in, once the updater has said what it already holds. */
+/** The first automatic check runs as the app opens: a moment in, or as soon after as it can (`first`). */
 export const FIRST_CHECK_MS = 5 * 1000;
 /** Then it looks again this often while the app stays open. The engine looks for newer CLIs at the same times. */
 export const CHECK_INTERVAL_MS = 10 * 60 * 60 * 1000;
@@ -33,6 +33,8 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
   let checkTimer: ReturnType<typeof setInterval> | undefined;
   let firstTimer: ReturnType<typeof setTimeout> | undefined;
   let automaticChecks = true;
+  /** The check as the app opens is still to run. */
+  let firstDue = false;
   let generation = 0, reading = 0;
   let request: AbortController | null = null;
   const publish = (change: Partial<UpdateSnapshot>) => {
@@ -57,6 +59,7 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
     if (ownGeneration === generation && ownRead === reading && listeners.size && (running(snapshot.native) || snapshot.action === 'prepare') && !snapshot.stateError) {
       timer = setTimeout(() => { timer = undefined; void refresh(); }, pollMs);
     }
+    first();
   };
   const available = () => snapshot.release?.kind === 'available' ? snapshot.release : null;
   const locked = () => !snapshot.loaded || snapshot.checking || snapshot.action !== null || (!snapshot.stateError && running(snapshot.native));
@@ -80,13 +83,23 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
       if (request === ownRequest) { request = null; publish({checking: false}); }
     }
   };
+  /**
+   * The check as the app opens waits for what it needs instead of being passed over: the updater's state, and the
+   * person's own setting, which comes with the engine. On a computer where either takes longer than the first moment,
+   * it would otherwise not run until the next one, ten hours on.
+   */
+  function first() {
+    if (!firstDue || !automaticChecks || !snapshot.loaded) return;
+    firstDue = false;
+    void check(true);
+  }
   return {
     getSnapshot: () => snapshot,
     hasUpdate: () => available() !== null || snapshot.native.status === 'ready',
     /** An update is downloaded and checked: a restart installs it. */
     isReady: () => !snapshot.stateError && snapshot.native.status === 'ready',
     /** Whether to look for a new version without being asked (`Settings.checkUpdates`). */
-    setAutomatic(on: boolean) { automaticChecks = on; },
+    setAutomatic(on: boolean) { automaticChecks = on; first(); },
     subscribe(listener: () => void) {
       listeners.add(listener);
       if (listeners.size === 1) {
@@ -95,7 +108,9 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
         void refresh();
         firstTimer = setTimeout(() => {
           firstTimer = undefined;
-          if (ownGeneration === generation) void check(true);
+          if (ownGeneration !== generation) return;
+          firstDue = true;
+          first();
         }, timing.firstCheckMs);
         checkTimer = setInterval(() => { void check(true); }, timing.intervalMs);
       }
@@ -105,7 +120,7 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
           ++generation; ++reading; stopTimer();
           if (checkTimer !== undefined) clearInterval(checkTimer);
           if (firstTimer !== undefined) clearTimeout(firstTimer);
-          checkTimer = undefined; firstTimer = undefined;
+          checkTimer = undefined; firstTimer = undefined; firstDue = false;
           request?.abort(); request = null;
           publish({checking: false});
         }

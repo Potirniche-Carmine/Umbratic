@@ -244,9 +244,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [settingsOpen, settingsShown, reduceMotion, settingsProgress]);
 
   const signedIn = !!snapshot?.providers.some(provider => provider.signedIn);
-  // With no CLI signed in the Connect screen shows at once; having shown, it stays until Continue.
-  useEffect(() => { if (snapshot && !signedIn) setConnecting(true); }, [snapshot, signedIn]);
-  const connect = connecting || (!!snapshot && !signedIn);
+  // The engine answers at once with the CLIs it found last time, before it has looked again, and on a first start
+  // with none: that is not yet that none is connected, and the chat waits for the look.
+  const unlooked = !!snapshot && !snapshot.looked && !snapshot.providers.length;
+  // With no CLI signed in the Connect screen shows at once. Having shown for what the engine found when it looked,
+  // it stays until Continue.
+  useEffect(() => { if (snapshot?.looked && !signedIn) setConnecting(true); }, [snapshot?.looked, signedIn]);
+  const connect = connecting || (!!snapshot && !unlooked && !signedIn);
   const channelId = channel?.id ?? null;
   // A channel opens on its members, or on the task a Board card was opened for.
   const taskToOpen = useRef<string | null>(null);
@@ -665,7 +669,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile]);
 
   let body: React.ReactNode;
-  if (!snapshot) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
+  if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
@@ -724,7 +728,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
   const crumbs = useMemo(() => (settingsAt ? ['Settings'] : atHome ? ['Board'] : []), [settingsAt, atHome]);
-  const navShown = !!snapshot && !connect;
+  const navShown = !!snapshot && !connect && !unlooked;
 
   return <View style={styles.root}>
     <TitleBar crumbs={crumbs} notice={notice}

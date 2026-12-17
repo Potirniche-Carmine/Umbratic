@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.6](docs/releases/0.2.6.md)
+
+- Umbratic no longer opens on **Connect at least one** while it is still looking for your CLIs. On a first start, and on the first start with a new data folder, that screen came up at once, every CLI then turned **Connected** on it, and it stayed until you clicked **Continue**. It now shows only when no CLI is signed in.
+- Umbratic looks for a new version as it opens also when it takes more than a few seconds to start, as it can on Windows. Before, that first look was passed over without a word, and the next came ten hours later; **Check for updates** in **Settings** was the only way to hear of an update sooner.
+
 ## [0.2.5](docs/releases/0.2.5.md)
 
 - In **Settings › Local models**, each model now carries a mark beside its name instead of a line such as "Needs 26 of 36 GB", which read as if your computer had less memory than it has. **Recommended**, in green, means the model runs well on this computer. **Not recommended** means it may run slowly or not at all, and **Too large** means it needs more memory than this computer has and cannot be downloaded. A model's settings still say how much memory it needs as you change them.

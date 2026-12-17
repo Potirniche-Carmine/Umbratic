@@ -76,6 +76,34 @@ test('with automatic checks off nothing is fetched unasked, and a check from Set
   assert.equal(h.view().label, 'Update');
 });
 
+test('the first check waits for the engine and the updater when they are slower than the first moment', async t => {
+  const timers = fakeTimers(t);
+  // The person's setting comes with the engine: until then the app holds automatic checks off.
+  const late = harness();
+  late.controller.setAutomatic(false);
+  const close = late.controller.subscribe(() => {}); t.after(close);
+  await timers.tick(FIRST_CHECK_MS * 3); assert.equal(late.calls.check, 0);
+  late.controller.setAutomatic(true); await settle(); assert.equal(late.calls.check, 1);
+  assert.equal(late.controller.hasUpdate(), true);
+  // Said again, it does not check again before the next one is due.
+  late.controller.setAutomatic(true); await settle(); assert.equal(late.calls.check, 1);
+  await timers.tick(CHECK_INTERVAL_MS); assert.equal(late.calls.check, 2);
+
+  // The updater has not said what it holds yet.
+  const state = deferred();
+  const slow = harness({state: () => state.promise});
+  const closeSlow = slow.controller.subscribe(() => {}); t.after(closeSlow);
+  await timers.tick(FIRST_CHECK_MS * 3); assert.equal(slow.calls.check, 0);
+  state.resolve({status: 'idle'}); await settle(); assert.equal(slow.calls.check, 1);
+
+  // Before the first moment has passed nothing is fetched, however early the engine is there.
+  const early = harness();
+  early.controller.setAutomatic(false);
+  const closeEarly = early.controller.subscribe(() => {}); t.after(closeEarly); await settle();
+  early.controller.setAutomatic(true); await settle(); assert.equal(early.calls.check, 0);
+  await timers.tick(FIRST_CHECK_MS); assert.equal(early.calls.check, 1);
+});
+
 test('download progress, verification and a ready update read as the section shows them', async t => {
   const timers = fakeTimers(t);
   const h = harness();

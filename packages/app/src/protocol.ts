@@ -525,6 +525,8 @@ export type LocalModelSettings = {
 
 export type Snapshot = {
   providers: Provider[];
+  /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
+  looked: boolean;
   /** Channels and DM chats, oldest first. */
   channels: Channel[];
   /** The team every channel has, each seat resolved to a CLI and a model. */

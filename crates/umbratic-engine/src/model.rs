@@ -870,6 +870,9 @@ pub struct BrowserState {
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub providers: Vec<Provider>,
+    /// The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and
+    /// none on a first start.
+    pub looked: bool,
     pub channels: Vec<Channel>,
     pub team: Team,
     pub current: Option<String>,
