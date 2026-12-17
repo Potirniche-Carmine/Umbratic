@@ -72,7 +72,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
         <Button label="Sign out" onPress={() => { void run(actions.signOut); }} />
       </Row> : remote.signIn ? <Row label="Code" last>
         <View style={styles.signing}>
-          <Text selectable style={styles.code}>{remote.signIn.code}</Text>
+          <Text selectable style={styles.code}>{shownCode(remote.signIn.code)}</Text>
           <Button label="Cancel" onPress={() => { void run(actions.cancelSignIn); }} />
         </View>
       </Row> : <Row label="Account" last>
@@ -96,6 +96,11 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
       onClose={() => setRemoving(null)} onConfirm={() => { void run(() => actions.revoke(removing.id)); }} /> : null}
   </>;
+}
+
+/** The code as the relay's page writes it (`relay/public/device.js`), since the two are compared. */
+function shownCode(code: string): string {
+  return `${code.slice(0, 4)}-${code.slice(4)}`;
 }
 
 function seen(at: number, now: number): string {
