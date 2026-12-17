@@ -16,6 +16,7 @@ const versionFiles = [
   'Cargo.lock',
   'crates/umbratic-engine/Cargo.toml',
   'macos/Umbratic-macOS/Info.plist',
+  'ios/Umbratic-iOS/Info.plist',
   'apps/windows/Umbratic/UmbraticVersion.h',
   'apps/windows/Umbratic.Package/Package.appxmanifest',
 ];
