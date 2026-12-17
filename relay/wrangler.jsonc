@@ -23,8 +23,7 @@
     {
       "binding": "DB",
       "database_name": "umbratic-relay",
-      // TO BE FILLED IN AT DEPLOY: the id `wrangler d1 create umbratic-relay` prints (README.md "Deploying").
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "b54971d7-220e-4056-afc3-0486d807d051",
       "migrations_dir": "migrations"
     }
   ],
@@ -67,8 +66,9 @@
     "SLOW_EVERY_MS": "5000",
     "PAUSE_AFTER_SECONDS": "600",
     "MAX_FRAME_BYTES": "65536",
-    "MAX_PHONES": "3"
-    // Turnstile on the sign-in pages: set TURNSTILE_SITE_KEY here and the secret TURNSTILE_SECRET_KEY (README.md).
+    "MAX_PHONES": "3",
+    // Turnstile on the sign-in pages: the widget "Umbratic relay sign-in"; its secret is TURNSTILE_SECRET_KEY (README.md).
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAG1DvPRGATJgJ82z"
   }
   // Secrets (`npx wrangler secret put <NAME>`, never committed; README.md "Secrets"): BETTER_AUTH_SECRET,
   // TURNSTILE_SECRET_KEY, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
