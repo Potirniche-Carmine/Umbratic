@@ -11,6 +11,7 @@ if (-not $Architecture) {
     $Architecture = if ($osArch -eq 'arm64') { 'arm64' } else { 'x64' }
 }
 . (Join-Path $PSScriptRoot 'package-validation.ps1')
+. (Join-Path $PSScriptRoot 'release-archive.ps1')
 function Read-PackageIdentity([string]$Path) {
     $archive = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
@@ -115,25 +116,7 @@ $nativeCount = Initialize-DevelopmentLayout (Join-Path $stage 'Package') $Archit
 $makePri = Find-MakePri
 Initialize-DesktopLayout $stage $Architecture $makePri
 Write-Host "Validated $nativeCount native PE files and all manifest activation paths for $Architecture."
-if ($Sign) {
-    # Microsoft's runtime files keep their own signatures; only unsigned code is signed.
-    $unsigned = @(Get-ChildItem (Join-Path $stage 'Package') -Recurse -File -Force | Where-Object {
-        $_.Extension -in '.dll', '.exe' -and (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -ne 'Valid'
-    } | ForEach-Object FullName)
-    if ($unsigned.Count) { & (Join-Path $PSScriptRoot 'sign.ps1') -Path $unsigned }
-    else { Write-Host 'Every native file is already signed.' }
-}
+if ($Sign) { Invoke-StageSigning $stage }
 if ($LocalStage) { return }
-$zip = Join-Path $output "Umbratic-windows-$Architecture.zip"
-if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-# ZIP supports timestamps 1980 through 2107; clamp staged copies so Compress-Archive never rejects epoch files.
-$zipMinimum = [datetime]::new(1980, 1, 2)
-$zipMaximum = [datetime]::new(2107, 12, 30)
-Get-ChildItem $stage -Recurse -Force | ForEach-Object {
-    if ($_.LastWriteTime -lt $zipMinimum) { $_.LastWriteTime = $zipMinimum }
-    elseif ($_.LastWriteTime -gt $zipMaximum) { $_.LastWriteTime = $zipMaximum }
-}
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText("$zip.sha256", "$hash  Umbratic-windows-$Architecture.zip`n", [Text.Encoding]::ASCII)
+$zip = New-ReleaseArchive $stage $Architecture $output
 Write-Host "Release package: $zip"
