@@ -1321,10 +1321,8 @@ pub struct Remote {
     /// This computer's device key, for a relay's `OWNER`, and its code. None while remote is off.
     pub key: Option<String>,
     pub code: Option<String>,
-    /// The relay it uses.
+    /// How a phone reaches this computer: over Tailscale, or through a relay of the person's own.
     pub relay: Option<RemoteRelay>,
-    /// A relay being set up on Cloudflare, and how far it is.
-    pub setup: Option<RemoteSetup>,
     /// A pairing under way: the QR's modules by row, "1" dark, and the link it holds.
     pub pairing: Option<RemotePairing>,
     pub phones: Vec<RemotePhone>,
@@ -1332,19 +1330,18 @@ pub struct Remote {
     pub error: Option<String>,
 }
 
-/// A relay: its address, and whether Umbratic set it up on Cloudflare.
+/// The way to this computer, and its address: with Tailscale, this computer's own there while Tailscale runs.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RemoteRelay {
-    pub origin: String,
-    pub cloudflare: bool,
+    pub kind: RemoteRelayKind,
+    pub origin: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum RemoteSetup {
-    Account,
-    Upload,
-    Wait,
+pub enum RemoteRelayKind {
+    Tailscale,
+    Address,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

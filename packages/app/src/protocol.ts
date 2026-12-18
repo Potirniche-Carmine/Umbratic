@@ -595,10 +595,8 @@ export type Remote = {
   /** This computer's device key, for a relay's `OWNER`, and its code. Null while remote is off. */
   key: string | null;
   code: string | null;
-  /** The relay it uses: its address, and whether Umbratic set it up on Cloudflare. */
+  /** The relay it uses: Tailscale, where this computer is the relay, or a relay the person runs. Null until chosen. */
   relay: RemoteRelay | null;
-  /** A relay being set up on Cloudflare, and how far it is. */
-  setup: RemoteSetup | null;
   /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
   pairing: RemotePairing | null;
   phones: RemotePhone[];
@@ -606,9 +604,11 @@ export type Remote = {
   error: string | null;
 };
 
-export type RemoteRelay = {origin: string; cloudflare: boolean};
+/** For `tailscale`, `origin` is this computer's Tailscale address, `http://100.x.y.z:<port>`, and null while Tailscale
+ * is not running here; for `address`, the relay's `https://` origin. */
+export type RemoteRelay = {kind: RemoteRelayKind; origin: string | null};
 
-export type RemoteSetup = 'account' | 'upload' | 'wait';
+export type RemoteRelayKind = 'tailscale' | 'address';
 
 export type RemotePairing = {rows: string[]; link: string; expiresAt: number};
 
@@ -1026,13 +1026,11 @@ export type Methods = {
   'remote.get': {params: {}; result: Remote};
   /** Turns remote on, or off: off closes every connection at once, and phones stay paired. */
   'remote.set': {params: {on: boolean}; result: Remote};
-  /** Sets a relay up on the Cloudflare account the token reaches. Answers at once with `setup` set; the state that
-   * follows has the relay, or the error. The token is used for that and then dropped. */
-  'remote.cloudflare': {params: {token: string}; result: Remote};
-  'remote.cancelSetup': {params: {}; result: Remote};
+  /** Uses Tailscale: phones reach this computer on its Tailscale address, and it serves as the relay. */
+  'remote.tailscale': {params: {}; result: Remote};
   /** Uses a relay the person deployed, kept once it answers this computer. */
   'remote.relay': {params: {origin: string}; result: Remote};
-  /** Removes every phone, then forgets the relay. The Worker stays on Cloudflare. */
+  /** Removes every phone, then forgets the relay, of either kind. */
   'remote.forget': {params: {}; result: Remote};
   /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes. */
   'remote.pair': {params: {}; result: Remote};

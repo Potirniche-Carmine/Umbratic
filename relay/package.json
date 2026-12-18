@@ -5,6 +5,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && node test/run.mjs",
+    "start": "node scripts/serve.mjs",
     "dev:test": "node scripts/dev-test.mjs"
   },
   "devDependencies": {

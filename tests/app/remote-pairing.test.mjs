@@ -30,6 +30,23 @@ test('http only to this computer, and only in a debug build', () => {
   }
 });
 
+test('http to a Tailscale address, in any build', () => {
+  for (const origin of ['http://100.64.0.1', 'http://100.101.102.103:51820', 'http://100.127.255.255:8787']) {
+    assert.equal(relayOrigin(origin, false), origin);
+    assert.equal(relayOrigin(`${origin}/`, true), origin);
+  }
+  const read = parsePairLink(link(encodeURIComponent('http://100.101.102.103:51820')), false);
+  assert.equal(read.relay, 'http://100.101.102.103:51820');
+  assert.equal(read.pairingId, id);
+  assert.equal(relayHost(read.relay), '100.101.102.103:51820');
+  for (const origin of ['http://192.168.1.2', 'http://100.63.0.1', 'http://100.128.0.1', 'http://100.64.0.1.evil.com',
+    'http://100.64.0', 'http://100.064.0.1', 'http://100.64.0.256', 'http://100.64.0.1:0', 'http://100.64.0.1/path',
+    'http://user@100.64.0.1', 'http://tailnet.ts.net', 'http://relay.umbratic.ai']) {
+    assert.equal(relayOrigin(origin, true), null, origin);
+    assert.equal(parsePairLink(link(encodeURIComponent(origin)), false), null, origin);
+  }
+});
+
 test('anything else is refused', () => {
   const bad = [
     '',

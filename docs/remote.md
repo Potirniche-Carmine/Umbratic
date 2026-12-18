@@ -1,14 +1,17 @@
 # Remote control
 
-How a phone reaches the engine on a computer, through a relay that can read none of it. Three programs follow this
-page: the relay (`relay/`), the engine (`crates/umbratic-engine/src/remote*`) and the phone's side of the interface
-(`packages/app/src/remote/`). Change the page in the same commit as any of them.
+How a phone reaches the engine on a computer: over the person's Tailscale network, or through a relay of their own
+that can read none of it. Three programs follow this page: the relay (`relay/`), the engine
+(`crates/umbratic-engine/src/remote*`) and the phone's side of the interface (`packages/app/src/remote/`). Change the page in the same commit as any of them.
 
 ## What holds
 
 - Remote is off until the person turns it on. With it off the engine makes no connection, and Umbratic needs no account.
-- There is no relay of Umbratic's. Each person runs their own, on their own Cloudflare account, and no one else's
-  computer can use it. Umbratic has no account, no sign-in and no server.
+- There is no relay of Umbratic's, and Umbratic has no account, no sign-in and no server. A phone reaches a computer
+  one of two ways, chosen in Settings › Remote: over the person's own Tailscale network, where the engine is its own
+  relay and nothing stands between the two; or through a relay the person runs, which no one else's computer can use.
+- Either way the session is sealed end to end between the phone and the engine. Over Tailscale that is on top of
+  Tailscale's own encryption, so plain HTTP is used there.
 - The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device:
   what it is set up with is a public key.
 - A relay's address shows nothing to someone who only found it. Without a computer's signature, a pairing id the relay
@@ -16,8 +19,8 @@ page: the relay (`relay/`), the engine (`crates/umbratic-engine/src/remote*`) an
 - A relay answers to the computers whose keys it was set up with. Reaching a relay does not give access to a computer:
   a phone must also hold a key the computer took during pairing.
 - A phone may call only what the engine lists for it. What can harm the computer is not on the list.
-- A relay's limits keep one person's use inside Cloudflare's free plan, where going over a limit is refused and never
-  billed.
+- The limits of the relay in `relay/` keep one person's use inside Cloudflare's free plan, where going over a limit
+  is refused and never billed.
 - The link between the interface and the engine on one computer (`link.rs`, `link.ts`) is not part of this and stays as it is.
 
 ## Keys
@@ -183,24 +186,32 @@ account share its free plan.
 | 4429 | over a limit | waits; the reason is JSON `{"until": <ms>}` where there is a time |
 | others | network | reconnects, 1 s doubling to 60 s with jitter, at once when the app opens or the computer wakes |
 
-## Setting a relay up
+## Over Tailscale
 
-Two ways, both from Settings › Remote on the computer.
+With Tailscale the engine is its own relay (`remote/direct.rs`): it serves what "What a computer asks of it" and "The
+room" describe, itself, and a phone on the same tailnet joins it there.
 
-**With Cloudflare.** The person makes an API token that may edit Workers scripts on their account, and gives it to
-Umbratic once. The engine, with that token, through Cloudflare's API (`https://api.cloudflare.com/client/v4`):
+- It listens on a port chosen at random among 49152–65535 when Tailscale is first used, and kept: on `127.0.0.1`,
+  where the engine itself reaches it as it would any relay, and on this computer's Tailscale address, where phones do.
+  On no other address.
+- The Tailscale address is what Tailscale's own program says (`tailscale ip -4`), an IPv4 address in `100.64.0.0/10`;
+  where that program is not found, the address in that range the system would reach `100.100.100.100` from. The engine
+  looks every ten seconds, and serves there for as long as there is one. A debug build takes `UMBRATIC_TAILSCALE` in
+  its place, for tests.
+- It answers to this computer alone: its `OWNER` is this computer's device key. It has no page, and to a request
+  without a computer's signature it answers 404.
+- A pairing id is 16 random bytes. Claimed pairings, with each phone's device key, are kept in `remote/direct.json`,
+  readable by the person alone; a pairing waiting to be claimed is kept in memory only.
+- It tells no pace and counts no frames: `joined` is `{"type":"joined","peer":<…>,"limits":{maxFrameBytes, maxPhones}}`,
+  with the same two limits. A socket that does not prove its device within ten seconds is closed with 4401.
+- The link's `r` is `http://<the Tailscale address>:<port>`. A phone accepts `http` for an address in `100.64.0.0/10`,
+  and for no other but this computer's own in a debug build.
+- Turning remote off, or no longer using Tailscale, closes every connection it took, with 1001.
 
-1. finds the one account the token reaches, and its `workers.dev` subdomain, which it makes if the account has none;
-2. uploads `relay.js` as a Worker named `umbratic-relay-<8 random letters and digits>`, with `OWNER` set to this
-   computer's device key, the `Relay` class and its first migration;
-3. turns the Worker's `workers.dev` address on, and waits until `GET /api/relay` there answers this computer.
+## A relay of your own
 
-The token is used for those requests and then dropped: it is never written down, logged or sent anywhere but
-Cloudflare. The relay's address is not secret, but it is not listed anywhere either, its random name keeps it from
-being guessed, and to someone who has it and nothing else it answers 404.
-
-**With an address.** The person deploys `relay/` themselves, with `OWNER` set to the key Settings shows, and gives
-Umbratic the address. The engine keeps it once `GET /api/relay` there answers this computer.
+The person runs `relay/` themselves (`relay/README.md` says where and how), with `OWNER` set to the key Settings
+shows, and gives Umbratic its address. The engine keeps the address once `GET /api/relay` there answers this computer.
 
 An address is only kept as an `https` origin, except `http://127.0.0.1` and `http://localhost` in a debug build.
 
@@ -213,7 +224,8 @@ An address is only kept as an `https` origin, except `http://127.0.0.1` and `htt
 4. They do the pairing handshake. The computer takes the phone's X25519 key only if that handshake succeeds, then
    forgets the secret. A secret works for one phone. Three failed handshakes end the pairing.
 
-The phone accepts `r` only as an `https` origin, except `http://127.0.0.1` and `http://localhost` in a debug build.
+The phone accepts `r` only as an `https` origin, except `http` to an address in `100.64.0.0/10` (Over Tailscale), and
+`http://127.0.0.1` and `http://localhost` in a debug build.
 
 ## Session
 
@@ -285,10 +297,11 @@ type Remote = {
   /** This computer's device key, for a relay's `OWNER`, and its code. Null while remote is off. */
   key: string | null;
   code: string | null;
-  /** The relay it uses: its address, and whether Umbratic set it up on Cloudflare. */
-  relay: {origin: string; cloudflare: boolean} | null;
-  /** A relay being set up on Cloudflare, and how far it is. */
-  setup: 'account' | 'upload' | 'wait' | null;
+  /**
+   * The way to this computer. `tailscale`: `origin` is this computer's address there, `http://100.x.y.z:<port>`,
+   * while Tailscale runs, else null. `address`: a relay of the person's own, and its address.
+   */
+  relay: {kind: 'tailscale' | 'address'; origin: string | null} | null;
   /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
   pairing: {rows: string[]; link: string; expiresAt: number} | null;
   phones: {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null}[];
@@ -297,15 +310,15 @@ type Remote = {
 };
 ```
 
-`remote.get`, `remote.set {on}`, `remote.cloudflare {token}`, `remote.cancelSetup`, `remote.relay {origin}`,
-`remote.forget`, `remote.pair`, `remote.cancelPair`, `remote.revoke {id}`.
+`remote.get`, `remote.set {on}`, `remote.tailscale`, `remote.relay {origin}`, `remote.forget`, `remote.pair`,
+`remote.cancelPair`, `remote.revoke {id}`.
 
-`remote.cloudflare` answers at once with `setup` set; the state that follows has the relay, or the error.
-`remote.forget` removes every phone and then forgets the relay; the Worker stays on Cloudflare until the person
-deletes it there.
+`remote.tailscale` is refused while Tailscale is not running on this computer, and `remote.relay` until the relay at
+that address answers this computer; one is not taken beside the other. `remote.forget` removes every phone and then
+forgets the relay, or stops using Tailscale; a relay of the person's own stays where they run it.
 
 Turning remote off closes every connection at once, whatever the network does; phones stay paired and can return when
 it is on again. Revoking forgets the phone's key on the computer first and tells the relay after, so a phone is out even
 when the relay cannot be reached; the relay is told again later.
 
-`remote/state.json` keeps whether remote is on, the relay and the phones. It holds no token.
+`remote/state.json` keeps whether remote is on, the relay's address or the port used with Tailscale, and the phones.

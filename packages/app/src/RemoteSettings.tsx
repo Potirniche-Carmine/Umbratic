@@ -5,9 +5,9 @@ import {since} from './attention';
 import {lightColors} from './colors';
 import {Button, CommandBox, Switch} from './controls';
 import {ConfirmDialog, Dialog, DialogSheet, SingleLineInput} from './Dialog';
-import {copyText, openLink} from './host';
+import {copyText} from './host';
 import {Portal} from './Portal';
-import type {Remote, RemotePairing, RemotePhone, RemoteSetup} from './protocol';
+import type {Remote, RemotePairing, RemotePhone} from './protocol';
 import {Group, Row} from './SettingsPage';
 import {themed} from './theme';
 
@@ -17,22 +17,12 @@ export type RemoteActions = {
   /** The state whenever it changes. Returns what stops it. */
   listen: (heard: (remote: Remote) => void) => () => void;
   set: (on: boolean) => Promise<Remote>;
-  cloudflare: (token: string) => Promise<Remote>;
-  cancelSetup: () => Promise<Remote>;
+  tailscale: () => Promise<Remote>;
   relay: (origin: string) => Promise<Remote>;
   forget: () => Promise<Remote>;
   pair: () => Promise<Remote>;
   cancelPair: () => Promise<Remote>;
   revoke: (id: string) => Promise<Remote>;
-};
-
-/** Cloudflare's form for a new API token, filled in with the one permission a relay needs: editing Workers scripts. */
-export const CLOUDFLARE_TOKEN_URL = 'https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=%2A&zoneId=all&name=Umbratic%20relay';
-
-const SETUP_WORDS: Record<RemoteSetup, string> = {
-  account: 'Checking the account…',
-  upload: 'Uploading the relay…',
-  wait: 'Waiting for the relay…',
 };
 
 /** Modules of quiet zone round the QR, as the standard asks. */
@@ -41,11 +31,11 @@ const QUIET = 4;
 const QR_SIZE = 264;
 
 /**
- * Settings › Remote: the switch; with no relay, Cloudflare with Connect (a token, used once to set a relay up on the
- * person's account) and Relay address with Add (this computer's key for a relay they deployed, and its address); while
- * one is set up, how far it is with Cancel; with a relay, its host and this computer's code with Remove, the paired
- * phones (here now, or when last seen) with Remove, and Pair a phone, which shows the QR until the phone is paired or
- * the time is over.
+ * Settings › Remote: the switch; with no relay, Tailscale with Use (this computer serves as the relay on its Tailscale
+ * address) and Relay address with Add (this computer's key for a relay they run, and its address); with Tailscale, its
+ * address, or that it is not running here, with Remove; with a relay address, its host and this computer's code with
+ * Remove; then the paired phones (here now, or when last seen) with Remove, and Pair a phone, which shows the QR until
+ * the phone is paired or the time is over.
  */
 export function RemoteSettings({actions}: {actions: RemoteActions}) {
   const styles = useStyles();
@@ -54,7 +44,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   const [pairing, setPairing] = useState(false);
   const [removing, setRemoving] = useState<RemotePhone | null>(null);
   const [forgetting, setForgetting] = useState(false);
-  const [asking, setAsking] = useState<'cloudflare' | 'address' | null>(null);
+  const [asking, setAsking] = useState<'address' | null>(null);
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -83,14 +73,15 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
       <Row label="Remote control" caption={error ?? undefined} danger={!!error} last={!remote.on}>
         <Switch label="Remote control" value={remote.on} onChange={on => { void run(() => actions.set(on)); }} />
       </Row>
-      {!remote.on ? null : relay ? <Row label={hostOf(relay.origin)} last
+      {!remote.on ? null : relay?.kind === 'tailscale' ? <Row label="Tailscale" last
+        caption={relay.origin ? hostOf(relay.origin) : 'Not running on this computer'}>
+        <Button label="Remove" onPress={() => setForgetting(true)} />
+      </Row> : relay ? <Row label={hostOf(relay.origin ?? '')} last
         caption={remote.status === 'offline' ? 'Offline' : remote.code ? `Code ${shownCode(remote.code)}` : undefined}>
         <Button label="Remove" onPress={() => setForgetting(true)} />
-      </Row> : remote.setup ? <Row label="Cloudflare" caption={SETUP_WORDS[remote.setup]} last>
-        <Button label="Cancel" onPress={() => { void run(actions.cancelSetup); }} />
       </Row> : <>
-        <Row label="Cloudflare">
-          <Button label="Connect" onPress={() => setAsking('cloudflare')} />
+        <Row label="Tailscale">
+          <Button label="Use" onPress={() => { void run(actions.tailscale); }} />
         </Row>
         <Row label="Relay address" last>
           <Button label="Add" onPress={() => setAsking('address')} />
@@ -108,15 +99,15 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
         void run(actions.pair).then(state => { if (state?.pairing) setPairing(true); });
       }} />
     </View> : null}
-    {asking === 'cloudflare' ? <Portal><CloudflareDialog onClose={() => setAsking(null)}
-      onConnect={token => { void run(() => actions.cloudflare(token)); }} /></Portal> : null}
     {asking === 'address' ? <Portal><AddressDialog computerKey={remote.key} onClose={() => setAsking(null)}
       onUse={origin => { void run(() => actions.relay(origin)); }} /></Portal> : null}
     {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} onClose={() => { setPairing(false); void run(actions.cancelPair); }} /> : null}
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
       onClose={() => setRemoving(null)} onConfirm={() => { void run(() => actions.revoke(removing.id)); }} /> : null}
-    {forgetting ? <ConfirmDialog title="Remove this relay?" confirm="Remove"
-      body="Your phones will no longer reach this computer. The Worker stays on Cloudflare until you delete it there."
+    {forgetting ? relay?.kind === 'tailscale' ? <ConfirmDialog title="Stop using Tailscale?" confirm="Remove"
+      body="Your phones will no longer reach this computer."
+      onClose={() => setForgetting(false)} onConfirm={() => { void run(actions.forget); }} /> : <ConfirmDialog title="Remove this relay?" confirm="Remove"
+      body="Your phones will no longer reach this computer. The relay stays where you run it."
       onClose={() => setForgetting(false)} onConfirm={() => { void run(actions.forget); }} /> : null}
   </>;
 }
@@ -129,22 +120,6 @@ function hostOf(origin: string): string {
 /** The code as the relay's page writes it, `0000-0000-0000`, since the two are compared by eye. */
 function shownCode(code: string): string {
   return /^\d{12}$/.test(code) ? `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}` : code;
-}
-
-/** Asks for a Cloudflare API token. It lives here alone, while the dialog is open, and goes to the engine once. */
-function CloudflareDialog({onConnect, onClose}: {onConnect: (token: string) => void; onClose: () => void}) {
-  const styles = useStyles();
-  const [token, setToken] = useState('');
-  const given = token.trim();
-  const connect = () => { if (given) { onClose(); onConnect(given); } };
-  return <DialogSheet title="Connect Cloudflare" onClose={onClose} actions={<>
-    <Button label="Create token" onPress={() => openLink(CLOUDFLARE_TOKEN_URL)} />
-    <Button label="Connect" primary disabled={!given} onPress={connect} />
-  </>}>
-    <Text style={styles.body}>Umbratic uses the token once to set the relay up and does not keep it.</Text>
-    <SingleLineInput autoFocus secureTextEntry autoCorrect={false} autoCapitalize="none" value={token} onChangeText={setToken}
-      placeholder="API token" accessibilityLabel="API token" onSubmitEditing={connect} />
-  </DialogSheet>;
 }
 
 /** This computer's key, to set as a relay's `OWNER`, and the address of that relay. */

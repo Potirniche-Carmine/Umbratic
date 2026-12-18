@@ -398,7 +398,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     }
   }
 
-  // 2. Engine source invariants: loopback-only bind, key.hex() only in main.rs, CLI commands only in providers.
+  // 2. Engine source invariants: loopback-only bind (but for Tailscale's address in remote/direct.rs), key.hex() only in main.rs, CLI commands only in providers.
   const rustFiles = listFiles(join(root, 'crates/umbratic-engine/src'), p => p.endsWith('.rs'));
   for (const file of rustFiles) {
     const rel = relative(root, file).replace(/\\/g, '/');
@@ -406,9 +406,11 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     // Ignore unit test modules for source-level checks.
     const prod = source.split(/#\[cfg\((?:all\()?test\b/)[0];
 
-    // TcpListener::bind must bind strictly to 127.0.0.1.
+    // TcpListener::bind must bind strictly to 127.0.0.1. The one exception is remote control over Tailscale
+    // (docs/remote.md "Over Tailscale"): remote/direct.rs listens on the Tailscale address, after checking it is one.
+    const tailnet = rel === 'crates/umbratic-engine/src/remote/direct.rs' && prod.includes('if !in_tailnet(tailnet) {');
     for (const m of prod.matchAll(/TcpListener::bind\(([^)]+)\)/g)) {
-      if (!m[1].includes('"127.0.0.1"')) {
+      if (!m[1].includes('"127.0.0.1"') && !(tailnet && m[1] === '(tailnet, port')) {
         errors.push(`${rel}: TcpListener::bind(${m[1]}) must bind only to 127.0.0.1.`);
       }
     }
