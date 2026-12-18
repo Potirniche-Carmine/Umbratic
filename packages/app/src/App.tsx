@@ -31,6 +31,7 @@ import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {FeedbackDialog} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -187,6 +188,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [settings.panelWidth]);
   const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const onFeedback = useCallback(() => setFeedbackOpen(true), []);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -809,7 +812,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onBack={navShown ? onBack : undefined}
       onForward={navShown ? onForward : undefined}
       onSearch={navShown ? onSearch : undefined}
-      searchTip={tip('Jump to a channel', 'channel.switch')} />
+      searchTip={tip('Jump to a channel', 'channel.switch')}
+      onFeedback={hasSettings && snapshot ? onFeedback : undefined} />
+    {feedbackOpen ? <FeedbackDialog onSend={actions.sendFeedback} onClose={() => setFeedbackOpen(false)} /> : null}
     <View style={styles.body}>
       {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
@@ -840,6 +845,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             providerList={snapshot.providers}
             version={snapshot.version}
             dataPath={snapshot.data}
+            readLogs={actions.readLogs}
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}

@@ -9,6 +9,8 @@
 - When a relay of your own reaches its daily limit, the iPhone now says **The relay's daily limit is reached**, with the time it opens again, in place of the old wording about today's time.
 - A relay of your own answers only to your computer. To anyone who has just its address it shows nothing: the address by itself, and everything that is not signed by your computer or part of a pairing the relay made, is answered as not found. When you give Umbratic a relay's address, it checks that the relay answers to this computer before it keeps it.
 - Through a relay, what your team writes now reaches the phone up to four times a second, with the newest of each chat's text, in place of a message for every few words. A phone left open and untouched is sent less, and after ten minutes waits for a touch, as before.
+- The speech bubble at the right of the title bar opens **Send feedback**. Choose **Bug**, **Idea** or **Feedback**, write, and click **Send**. It is sent anonymously: what you write is encrypted on your computer before it leaves, so only Umbratic's maintainer can read it, and nothing else goes with it but your Umbratic version and system. Tick **Include logs** to add Umbratic's recent logs to it, encrypted the same way.
+- Umbratic now keeps a log of its warnings and errors in the `logs` folder of its data folder, so a problem can be looked into later. It sends it nowhere by itself. **Settings › About › Logs** has **Copy**, which copies the end of it with your home folder and account name left out, and **Open folder**.
 
 ## [0.3.0](docs/releases/0.3.0.md)
 

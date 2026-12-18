@@ -1627,6 +1627,19 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
+            // For the window on this computer alone, as remote control below: a phone's session never reaches these.
+            "logs.read" => {
+                let folder = crate::logging::folder(&self.data_dir);
+                let text = crate::logging::tail(&folder, 512 * 1024);
+                return answer(json!({"path": folder.to_string_lossy(), "text": text}));
+            }
+            "feedback.send" => {
+                let kind: String = given(params, "kind")?;
+                let message: String = given(params, "message")?;
+                let logs = params.get("logs").and_then(Value::as_bool).unwrap_or(false);
+                crate::feedback::send(&self.data_dir, &kind, &message, logs).await?;
+                return Ok(Value::Null);
+            }
             // Remote control, for the window on this computer alone: a phone's session never reaches these.
             "remote.get" => return self.remote.call(method, params).await,
             "remote.set" => return self.remote.call(method, params).await,

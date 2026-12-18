@@ -72,12 +72,12 @@ git push origin v0.2.1
 
 The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac and the Windows PC still releases without GitHub's runners.
 
-### Diagnostic logging (opt-in)
+### Logs
 
-The engine runs quietly by default (`error` level only, no log files written, no telemetry). To enable verbose diagnostics when troubleshooting:
+The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two files of at most 2 MiB each) and sends nothing anywhere on its own. **Settings › About › Logs** copies them or opens the folder. For more detail when troubleshooting:
 
 - CLI flags: `--verbose` (`-v`), `--log-level <off|error|warn|info|debug|trace>`, `--log-file <path>`
-- Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=1` (writes size-capped rotating logs to `<data>/logs/engine.log`) or a custom path
+- Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=<path>`, or `UMBRATIC_LOG_FILE=off` for no file
 
 ### Repository layout
 

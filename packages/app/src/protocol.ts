@@ -835,6 +835,8 @@ export type FileView = {
 };
 
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
+export type FeedbackKind = 'bug' | 'idea' | 'feedback';
+
 export type Methods = {
   /** With `fast`, returns immediately using cached CLI status while startup CLI detection finishes in the background. */
   'snapshot': {params: {fast?: boolean}; result: Snapshot};
@@ -1022,6 +1024,10 @@ export type Methods = {
   'tasks.diff': {params: {channelId: string; taskId: string}; result: string};
   /** Stops the agents' work in a channel: its lead and every task. With `taskId`, only that task, and the lead hears of it. */
   'stop': {params: {channelId: string; taskId?: string}; result: null};
+  /** The logs folder, and the end of its logs with the home folder written `~`. For the window on this computer alone. */
+  'logs.read': {params: {}; result: {path: string; text: string}};
+  /** Seals a report on this computer and sends it to feedback.umbratic.ai (feedback/README.md). Rejects with a sentence to show. */
+  'feedback.send': {params: {kind: FeedbackKind; message: string; logs: boolean}; result: null};
   /** Remote control, for the window on this computer alone: each answers with the whole state. */
   'remote.get': {params: {}; result: Remote};
   /** Turns remote on, or off: off closes every connection at once, and phones stay paired. */

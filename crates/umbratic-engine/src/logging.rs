@@ -1,8 +1,10 @@
 //! Production-ready local diagnostics for the Umbratic engine.
 //!
-//! Quiet by default (`Error` only, no files created, no telemetry). More detail is opt-in via CLI flags
-//! (`--verbose`, `--log-level <level>`, `--log-file <path>`) or environment variables (`UMBRATIC_LOG`,
-//! `UMBRATIC_LOG_FILE`). Never logs keys, auth codes, bearer tokens, prompts, or message contents.
+//! Warnings, errors and panics go to `<data>/logs/engine.log` (two files of at most 2 MiB each), so a problem can be
+//! looked into later: Settings › About copies them, and Send feedback can include them. Nothing is sent anywhere on
+//! its own. More detail is opt-in via CLI flags (`--verbose`, `--log-level <level>`, `--log-file <path>`) or
+//! environment variables (`UMBRATIC_LOG`, `UMBRATIC_LOG_FILE`, which `off` turns the file off).
+//! Never logs keys, auth codes, bearer tokens, prompts, or message contents.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -111,21 +113,26 @@ fn open_private_append(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
+/// The folder the engine's log, and the desktop host's, are kept in.
+pub fn folder(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
+}
+
 /// Initializes global engine logging from CLI flags and environment variables.
-/// Default is `Level::Error` with stderr only (quiet in production, no log files).
+/// Default is `Level::Warn` into `<data>/logs/engine.log`, and a panic is written there before the engine ends.
 pub fn init(cli_level: Option<Level>, cli_file: Option<PathBuf>, data_dir: &Path) {
     let env_level = std::env::var("UMBRATIC_LOG").ok().and_then(|v| Level::parse(&v));
-    let level = cli_level.or(env_level).unwrap_or(Level::Error);
+    let level = cli_level.or(env_level).unwrap_or(Level::Warn);
     MAX_LEVEL.store(level as u8, Ordering::Relaxed);
 
     let file_path = cli_file.or_else(|| {
-        let raw = std::env::var("UMBRATIC_LOG_FILE").ok()?;
+        let raw = std::env::var("UMBRATIC_LOG_FILE").unwrap_or_default();
         let trimmed = raw.trim();
-        if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off") {
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none") {
             return None;
         }
-        if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true") {
-            Some(data_dir.join("logs").join("engine.log"))
+        if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true") {
+            Some(folder(data_dir).join("engine.log"))
         } else {
             Some(PathBuf::from(trimmed))
         }
@@ -134,6 +141,66 @@ pub fn init(cli_level: Option<Level>, cli_file: Option<PathBuf>, data_dir: &Path
     if let Some(path) = file_path {
         let _ = FILE_SINK.set(Mutex::new(FileSink::open(path)));
     }
+
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let place = info.location().map(|at| format!(" at {}:{}", at.file(), at.line())).unwrap_or_default();
+        let what = info.payload().downcast_ref::<&str>().map(|text| text.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_owned());
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        record(Level::Error, "panic", format_args!("{what}{place} (thread {thread})"));
+        previous(info);
+    }));
+}
+
+/// The end of the logs in `folder`, oldest first, at most `max` bytes, with this computer's home folder written `~`
+/// so the text names no one: what Copy logs copies, and what Send feedback includes when asked to.
+pub fn tail(folder: &Path, max: usize) -> String {
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(folder)
+        .map(|entries| entries.flatten().map(|entry| entry.path())
+            .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".log") || name.ends_with(".log.1")))
+            .map(|path| (fs::metadata(&path).and_then(|meta| meta.modified()).unwrap_or(UNIX_EPOCH), path))
+            .collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut text = String::new();
+    for (_, path) in files {
+        let Ok(bytes) = fs::read(&path) else { continue };
+        if bytes.is_empty() {
+            continue;
+        }
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        text.push_str(&format!("== {name} ==\n"));
+        text.push_str(&String::from_utf8_lossy(&bytes));
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let text = anonymous(&text);
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let start = text[start..].find('\n').map_or(start, |line| start + line + 1);
+    text[start..].to_owned()
+}
+
+/// `text` with the home folder written `~` and the account's name left out.
+fn anonymous(text: &str) -> String {
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let mut text = if home.len() > 1 { text.replace(&home, "~").replace(&home.replace('\\', "/"), "~") } else { text.to_owned() };
+    for variable in ["USER", "USERNAME"] {
+        if let Ok(name) = std::env::var(variable) {
+            if name.len() > 2 {
+                text = text.replace(&name, "you");
+            }
+        }
+    }
+    text
 }
 
 #[inline]

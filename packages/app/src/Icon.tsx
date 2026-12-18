@@ -21,6 +21,7 @@ import {__iconData as UpIcon} from 'lucide-react-native/icons/corner-left-up';
 import {__iconData as DownloadIcon} from 'lucide-react-native/icons/download';
 import {__iconData as EraserIcon} from 'lucide-react-native/icons/eraser';
 import {__iconData as NotesIcon} from 'lucide-react-native/icons/notebook-text';
+import {__iconData as FeedbackIcon} from 'lucide-react-native/icons/message-square';
 import {__iconData as ExternalIcon} from 'lucide-react-native/icons/external-link';
 import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
 import {__iconData as FolderIcon} from 'lucide-react-native/icons/folder';
@@ -145,7 +146,7 @@ function BoardGlyph({size = 16, color = 'currentColor', strokeWidth, accessible 
 const drawings = {
   archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
-  copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
+  copy: CopyIcon, download: DownloadIcon, feedback: FeedbackIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,

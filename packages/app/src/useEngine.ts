@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -985,6 +985,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     onRemote(heard: (remote: Remote) => void): () => void { return engine ? engine.on('remote', heard) : () => undefined; },
     /** Asks remote control something: every answer is its whole state. */
     remote<M extends RemoteMethod>(method: M, params: Methods[M]['params']): Promise<Remote> { return call(method, params); },
+    /** The logs folder and the end of its logs, for Copy in Settings › About. */
+    readLogs(): Promise<{path: string; text: string}> { return call('logs.read', {}); },
+    /** Sends a report from Send feedback, sealed on this computer. */
+    sendFeedback(kind: FeedbackKind, message: string, logs: boolean): Promise<null> { return call('feedback.send', {kind, message, logs}); },
     /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
     onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
     /** Calls `heard` with each channel the engine changes, and with undefined on full snapshots. Returns what stops it. */
