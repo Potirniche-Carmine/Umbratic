@@ -16,7 +16,8 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
+import {canRestartEngine, keyProps, onEngineStopped, onNotificationClick, restartEngine, setKeepAwake, windowReady} from './host';
+import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
@@ -69,11 +70,12 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 
-function Centered({children, detail}: {children: string; detail?: string}) {
+function Centered({children, detail, action}: {children: string; detail?: string; action?: React.ReactNode}) {
   const styles = useStyles();
   return <View style={styles.centered}>
     <Text style={styles.quiet}>{children}</Text>
     {detail ? <Text selectable style={styles.detail}>{detail}</Text> : null}
+    {action}
   </View>;
 }
 
@@ -102,9 +104,26 @@ function LoadingSpinner({label}: {label: string}) {
 /**
  * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
  * engine. `engineError` is the host's reason there is no engine, where it has one. `settings` is false only in the
- * website's demo, which has no Settings to open.
+ * website's demo, which has no Settings to open. When the engine stops, the host starts it again on the same address
+ * and key, and the socket reconnects by itself; only when it keeps stopping does the window say so, with Try again.
  */
 export default function App(props: {engine?: EngineProps; engineError?: string; settings?: boolean}) {
+  const [engine, setEngine] = useState(props.engine);
+  const [engineError, setEngineError] = useState(props.engineError);
+  const [starting, setStarting] = useState(false);
+  useEffect(() => onEngineStopped(() => {
+    setEngine(undefined);
+    setEngineError('It stopped each time it was started again.');
+  }), []);
+  const tryAgain = useCallback(() => {
+    setStarting(true);
+    void restartEngine().then(started => {
+      setStarting(false);
+      if (!started) return setEngineError('It did not start again.');
+      setEngineError(undefined);
+      setEngine(started as EngineProps);
+    });
+  }, []);
   // Uncloak the Windows host window once the initial themed React frame has committed to XAML.
   useEffect(() => {
     let second = 0;
@@ -116,13 +135,15 @@ export default function App(props: {engine?: EngineProps; engineError?: string; 
       if (second) cancelAnimationFrame(second);
     };
   }, []);
-  if (!props.engine) {
+  if (!engine) {
     return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
       <TitleBar crumbs={[]} />
-      <Centered detail={props.engineError}>The Umbratic engine did not start.</Centered>
+      <Centered detail={engineError} action={canRestartEngine
+        ? <Button label={starting ? 'Starting…' : 'Try again'} labels={['Try again', 'Starting…']} onPress={tryAgain} disabled={starting} />
+        : null}>The Umbratic engine did not start.</Centered>
     </Frame></ThemeProvider>;
   }
-  return <Main engine={props.engine} hasSettings={props.settings !== false} />;
+  return <Main engine={engine} hasSettings={props.settings !== false} />;
 }
 
 /** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */

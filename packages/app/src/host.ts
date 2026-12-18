@@ -24,6 +24,7 @@ type UmbraticWindow = {
   setKeepAwakeLidClosed?(enabled: boolean): Promise<boolean>;
   getKeepAwakeLidClosed?(): Promise<boolean>;
   notify?(notice: SystemNotice): void;
+  restartEngine?(): Promise<{url: string; key: string; theme?: string} | null>;
   getLaunchAtLogin?(): Promise<boolean | null>;
   setLaunchAtLogin?(on: boolean): Promise<boolean>;
   addListener?(name: string): void;
@@ -563,6 +564,25 @@ export function onNotificationClick(open: (target: {channelId?: string; taskId?:
     (event: {channelId?: string; taskId?: string}) => { if (event) open(event); },
   );
   return () => listening.remove();
+}
+
+/**
+ * Calls `stopped` when the host gives up on the engine: it stopped again each time it was started again. Until then the
+ * host restarts it by itself on the same address and key, and the socket's own reconnect finds it.
+ */
+export function onEngineStopped(stopped: () => void): () => void {
+  if (!desktop || !window_) return () => undefined;
+  const listening = windowEmitter().addListener('UmbraticEngineStopped', () => stopped());
+  return () => listening.remove();
+}
+
+/** Whether the host can start the engine again when asked. */
+export const canRestartEngine = desktop && typeof window_?.restartEngine === 'function';
+
+/** Asks the host to start the engine again: its address once it answers, or null. */
+export function restartEngine(): Promise<{url: string; key: string; theme?: string} | null> {
+  if (!canRestartEngine || !window_?.restartEngine) return Promise.resolve(null);
+  return window_.restartEngine().then(engine => (engine && typeof engine.url === 'string' && typeof engine.key === 'string' ? engine : null), () => null);
 }
 
 /** Whether Umbratic opens when the person logs in; null where the host cannot say or change it. */

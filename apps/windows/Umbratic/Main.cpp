@@ -8,7 +8,10 @@
 #include <thread>
 #include <future>
 #include <fstream>
+#include <atomic>
+#include <functional>
 #include <dwmapi.h>
+#include <bcrypt.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -18,6 +21,8 @@ using namespace winrt;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Hosting;
 using namespace Microsoft::ReactNative;
+
+#pragma comment(lib, "bcrypt.lib")
 
 // XAML Islands need the WinUI metadata provider for default control templates.
 struct DesktopApplication : ApplicationT<DesktopApplication, Markup::IXamlMetadataProvider> {
@@ -45,12 +50,17 @@ static constexpr DWORD UMBRATIC_DWMWA_CAPTION_COLOR = 35;
 static bool quitting = false;
 // Without an engine there is no team to keep working: closing the window then quits, so opening Umbratic again
 // starts the engine again instead of bringing back a window that can only say it did not start.
-static bool engineStarted = false;
+static std::atomic<bool> engineStarted{false};
 static HICON trayIcon{};
 static UINT taskbarCreated{};
 static constexpr UINT TRAY_MESSAGE = WM_APP + 1;
 // Sent by a second launch of Umbratic to the one already running.
 static constexpr UINT SHOW_MESSAGE = WM_APP + 2;
+// Posted by the thread that watches the engine when its process ends (wParam: its process id), and by a start
+// again once it is done (wParam: 1 when the engine answered).
+static constexpr UINT ENGINE_ENDED_MESSAGE = WM_APP + 3;
+static constexpr UINT ENGINE_RESTARTED_MESSAGE = WM_APP + 4;
+static constexpr UINT_PTR RESTART_TIMER_ID = 2;
 static constexpr UINT TRAY_OPEN = 1;
 static constexpr UINT TRAY_QUIT = 2;
 
@@ -59,6 +69,17 @@ static constexpr UINT TRAY_QUIT = 2;
 static std::mutex engineMutex;
 static HANDLE engineProcess{};
 static HANDLE engineInWrite{};
+// The key every engine of this launch answers on, chosen here so an engine started again after a crash keeps it, and
+// its port: with both, the interface's own reconnect finds the new engine.
+static std::string engineKey;
+static std::atomic<unsigned> enginePort{0};
+// Set by a quit or an update: the engine ends because it was asked to, and is not started again.
+static std::atomic<bool> engineStopping{false};
+// An engine that stops unexpectedly is started again after 1, 2, 4 … (at most 30) seconds; after this many stops within
+// ENGINE_STOP_WINDOW it is left stopped and the interface says so, with Try again. Only the window's thread uses these.
+static constexpr size_t ENGINE_RESTARTS = 5;
+static constexpr auto ENGINE_STOP_WINDOW = std::chrono::minutes(3);
+static std::vector<std::chrono::steady_clock::time_point> engineStops;
 
 struct EngineConnection {
   std::string url;
@@ -137,7 +158,39 @@ static std::filesystem::path EngineBinaryPath() {
   return std::filesystem::path(executable).parent_path() / L"umbratic-engine.exe";
 }
 
-static EngineConnection StartEngine() {
+static std::string NewEngineKey() {
+  unsigned char bytes[32]{};
+  if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return {};
+  static constexpr char digits[] = "0123456789abcdef";
+  std::string key;
+  for (auto byte : bytes) { key.push_back(digits[byte >> 4]); key.push_back(digits[byte & 15]); }
+  return key;
+}
+
+// This process's environment with UMBRATIC_ENGINE_KEY added: the key goes to the engine there, which only this user
+// can read, and not on its command line, which everyone can.
+static std::wstring EngineEnvironment() {
+  std::wstring block;
+  if (auto strings = GetEnvironmentStringsW()) {
+    for (auto entry = strings; *entry; entry += wcslen(entry) + 1) {
+      if (_wcsnicmp(entry, L"UMBRATIC_ENGINE_KEY=", 20) == 0) continue;
+      block.append(entry);
+      block.push_back(L'\0');
+    }
+    FreeEnvironmentStringsW(strings);
+  }
+  if (!engineKey.empty()) {
+    block.append(L"UMBRATIC_ENGINE_KEY=");
+    block.append(to_hstring(engineKey).c_str());
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
+}
+
+// Starts the engine on `port` (0: any free port). On success it becomes the engine this app holds, watched by a thread
+// that tells the window when its process ends.
+static EngineConnection StartEngine(unsigned port) {
   // Keep the engine on the same data directory Setup or install.ps1 wrote to umbratic-root.txt.
   std::filesystem::path logs;
   try {
@@ -177,7 +230,8 @@ static EngineConnection StartEngine() {
     if (errWrite == INVALID_HANDLE_VALUE) errWrite = nullptr;
   }
 
-  std::wstring command = L"\"" + path.wstring() + L"\" --owned --port 0";
+  std::wstring command = L"\"" + path.wstring() + L"\" --owned --port " + std::to_wstring(port);
+  auto environment = EngineEnvironment();
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES;
@@ -185,7 +239,7 @@ static EngineConnection StartEngine() {
   startup.hStdOutput = outWrite;
   startup.hStdError = errWrite ? errWrite : outWrite;
   PROCESS_INFORMATION info{};
-  BOOL ok = CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &info);
+  BOOL ok = CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, environment.data(), nullptr, &startup, &info);
   DWORD startError = ok ? 0 : GetLastError();
   CloseHandle(inRead);
   CloseHandle(outWrite);
@@ -306,11 +360,28 @@ static EngineConnection StartEngine() {
     return failed(std::move(error));
   }
   RecordEngineStart(logs, {});
+  auto colon = connection.url.rfind(':');
+  if (colon != std::string::npos) enginePort = static_cast<unsigned>(std::strtoul(connection.url.c_str() + colon + 1, nullptr, 10));
 
+  // An engine before this one, if any, goes: its input closes.
+  HANDLE oldProcess{}, oldInWrite{};
   {
     std::lock_guard lock(engineMutex);
+    oldProcess = engineProcess;
+    oldInWrite = engineInWrite;
     engineProcess = info.hProcess;
     engineInWrite = inWrite;
+  }
+  if (oldInWrite) CloseHandle(oldInWrite);
+  if (oldProcess) CloseHandle(oldProcess);
+  HANDLE watched{};
+  if (DuplicateHandle(GetCurrentProcess(), info.hProcess, GetCurrentProcess(), &watched, SYNCHRONIZE, FALSE, 0)) {
+    DWORD id = GetProcessId(info.hProcess);
+    std::thread([watched, id]() {
+      WaitForSingleObject(watched, INFINITE);
+      CloseHandle(watched);
+      if (!engineStopping && umbratic::windows::mainWindow) PostMessageW(umbratic::windows::mainWindow, ENGINE_ENDED_MESSAGE, id, 0);
+    }).detach();
   }
   // Drain any further stdout in the background so the pipe can never stall the engine.
   std::thread([outRead]() {
@@ -323,6 +394,7 @@ static EngineConnection StartEngine() {
 }
 
 static void SignalEngineShutdown() {
+  engineStopping = true;
   HANDLE inWrite{};
   {
     std::lock_guard lock(engineMutex);
@@ -333,6 +405,7 @@ static void SignalEngineShutdown() {
 }
 
 void umbratic::windows::StopEngine() {
+  engineStopping = true;
   HANDLE process{}, inWrite{};
   {
     std::lock_guard lock(engineMutex);
@@ -346,6 +419,37 @@ void umbratic::windows::StopEngine() {
     if (WaitForSingleObject(process, 5000) == WAIT_TIMEOUT) TerminateProcess(process, 0);
     CloseHandle(process);
   }
+}
+
+// Counts a stop, then starts the engine again after a wait that doubles with each recent stop, or, after too many,
+// leaves it stopped and tells the interface. On the window's thread.
+static void EngineFailed(HWND window) {
+  auto now = std::chrono::steady_clock::now();
+  engineStops.erase(std::remove_if(engineStops.begin(), engineStops.end(), [now](auto stop) { return now - stop >= ENGINE_STOP_WINDOW; }), engineStops.end());
+  engineStops.push_back(now);
+  if (engineStops.size() >= ENGINE_RESTARTS) {
+    engineStarted = false;
+    umbratic::windows::NotifyEngineStopped();
+    return;
+  }
+  UINT wait = (std::min)(30000u, 1000u << (engineStops.size() - 1));
+  SetTimer(window, RESTART_TIMER_ID, wait, nullptr);
+}
+
+// The interface's Try again, once the engine was left stopped or did not start: on any free port, so a port taken
+// meanwhile does not stand in the way; the interface connects to the address it is given. On the window's thread.
+void umbratic::windows::RestartEngine(std::function<void(std::string url, std::string key, std::string theme)> done) {
+  if (quitting || engineStopping) {
+    done({}, {}, {});
+    return;
+  }
+  if (mainWindow) KillTimer(mainWindow, RESTART_TIMER_ID);
+  engineStops.clear();
+  std::thread([done = std::move(done)]() {
+    auto engine = StartEngine(0);
+    if (!engine.url.empty()) engineStarted = true;
+    done(engine.url, engine.key, engine.theme);
+  }).detach();
 }
 
 static bool SystemDark() {
@@ -626,6 +730,26 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
     case SHOW_MESSAGE:
       umbratic::windows::OpenWindow();
       return 0;
+    case ENGINE_ENDED_MESSAGE: {
+      // The engine that answered ended without being asked to: a crash, a panic, someone ending it.
+      HANDLE process{}, inWrite{};
+      {
+        std::lock_guard lock(engineMutex);
+        if (!engineProcess || GetProcessId(engineProcess) != static_cast<DWORD>(wParam)) return 0;
+        process = engineProcess;
+        inWrite = engineInWrite;
+        engineProcess = nullptr;
+        engineInWrite = nullptr;
+      }
+      CloseHandle(process);
+      if (inWrite) CloseHandle(inWrite);
+      if (!quitting && !engineStopping) EngineFailed(window);
+      return 0;
+    }
+    case ENGINE_RESTARTED_MESSAGE:
+      // One that answered is found by the interface's reconnect; one that did not counts as another stop.
+      if (!wParam && !quitting && !engineStopping) EngineFailed(window);
+      return 0;
     case WM_GETMINMAXINFO: {
       auto& info = *reinterpret_cast<MINMAXINFO*>(lParam);
       auto dpi = GetDpiForWindow(window);
@@ -641,6 +765,15 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam
     case WM_TIMER:
       if (wParam == REVEAL_TIMER_ID) {
         umbratic::windows::RevealWindow();
+        return 0;
+      }
+      if (wParam == RESTART_TIMER_ID) {
+        KillTimer(window, RESTART_TIMER_ID);
+        if (quitting || engineStopping) return 0;
+        std::thread([window]() {
+          bool answered = !StartEngine(enginePort).url.empty();
+          PostMessageW(window, ENGINE_RESTARTED_MESSAGE, answered ? 1 : 0, 0);
+        }).detach();
         return 0;
       }
       break;
@@ -754,8 +887,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   RegisterInstalledVersion();
   try {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    engineKey = NewEngineKey();
     // Start the engine in parallel with XAML Islands and window initialization.
-    auto engineFuture = std::async(std::launch::async, StartEngine);
+    auto engineFuture = std::async(std::launch::async, StartEngine, 0u);
 
     Windows::System::DispatcherQueueController dispatcher{nullptr};
     if (!Windows::System::DispatcherQueue::GetForCurrentThread()) {

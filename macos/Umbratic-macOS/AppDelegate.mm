@@ -26,6 +26,8 @@ void UmbraticReleaseKeepAwake(void);
 void UmbraticFlushBeforeTerminate(void);
 // native/macos/UmbraticWindow.mm: tells the interface which channel or task a clicked notification is about.
 void UmbraticNotificationClicked(NSDictionary *userInfo);
+// native/macos/UmbraticWindow.mm: tells the interface the engine kept stopping and is not started again by itself.
+void UmbraticEngineStopped(void);
 
 // The interface draws a compact bar of this height across the top of the window;
 // the traffic lights sit in its middle, this far from the left edge.
@@ -35,6 +37,10 @@ static const NSSize UmbraticWindowSize = {1028, 636};
 static const NSSize UmbraticWindowMinimumSize = {720, 480};
 // How long the engine has to print its address.
 static const NSTimeInterval UmbraticEngineTimeout = 10;
+// An engine that stops unexpectedly is started again after 1, 2, 4 … (at most 30) seconds; after this many stops
+// within UmbraticEngineStopWindow it is left stopped and the interface says so, with a way to try again.
+static const NSUInteger UmbraticEngineRestarts = 5;
+static const NSTimeInterval UmbraticEngineStopWindow = 180;
 
 @interface ReactNativeDelegate : RCTDefaultReactNativeFactoryDelegate
 @end
@@ -127,6 +133,16 @@ static NSRect UmbraticSavedFrame(void)
   NSPipe *_engineOutput;
   // Signalled when the engine's process ends.
   dispatch_semaphore_t _engineEnded;
+  // The key every engine of this launch answers on, chosen here so an engine started again after a crash keeps it,
+  // and the port the interface was given; with both, the interface's own reconnect finds the new engine.
+  NSString *_engineKey;
+  NSUInteger _enginePort;
+  // Whether the engine now running gave its address: only such an engine is started again when it stops.
+  BOOL _engineAnswered;
+  // Set by a quit or an update: the engine ends because it was asked to.
+  BOOL _engineStopping;
+  // When the engine stopped unexpectedly, within the last UmbraticEngineStopWindow.
+  NSMutableArray<NSDate *> *_engineStops;
   NSRect _savedFrame;
   NSSize _lastTrafficLightSize;
   // The menu bar item that opens the window again, or quits, while it is closed.
@@ -139,6 +155,14 @@ static __weak AppDelegate *UmbraticDelegate;
 void UmbraticStopEngine(void)
 {
   [UmbraticDelegate stopEngine];
+}
+
+// For native/macos/UmbraticWindow.mm: the interface's Try again. Calls `completion` on the main thread.
+void UmbraticRestartEngine(void (^completion)(NSDictionary *engine))
+{
+  AppDelegate *delegate = UmbraticDelegate;
+  if (delegate) [delegate restartEngine:completion];
+  else completion(nil);
 }
 
 // No saved application state: Umbratic keeps nothing outside its data folder, and opens its one window itself.
@@ -171,6 +195,12 @@ void UmbraticStopEngine(void)
   _reactNativeFactory = [[RCTReactNativeFactory alloc] initWithDelegate:_reactNativeDelegate];
   [self addStatusItem];
   NSDictionary *launchOptions = notification.userInfo;
+  uint8_t key[32];
+  arc4random_buf(key, sizeof key);
+  NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+  for (size_t index = 0; index < sizeof key; index++) [hex appendFormat:@"%02x", key[index]];
+  _engineKey = hex;
+  _engineStops = [NSMutableArray new];
   [self startEngine:^(NSDictionary *engine) {
     // Without an engine the interface gets no `engine` prop and says so on screen.
     self.initialProps = engine ? @{@"engine": engine} : @{};
@@ -196,15 +226,21 @@ void UmbraticStopEngine(void)
   return nil;
 }
 
-// Starts the engine and calls `completion` once, on the main thread, with its address or nil.
+// Starts the engine on `_enginePort` (0: any free port) and calls `completion` once, on the main thread, with its
+// address or nil.
 - (void)startEngine:(void (^)(NSDictionary *engine))completion
 {
+  NSTask *task = [NSTask new];
   __block BOOL finished = NO;
   void (^finish)(NSDictionary *) = ^(NSDictionary *engine) {
     if (finished) return;
     finished = YES;
     // An engine that never answered is of no use; with --owned it would only go when the app does.
-    if (!engine && self->_engine.running) [self->_engine terminate];
+    if (!engine && task.running) [task terminate];
+    if (engine && task == self->_engine) {
+      self->_engineAnswered = YES;
+      self->_enginePort = [NSURL URLWithString:engine[@"url"]].port.unsignedIntegerValue;
+    }
     completion(engine);
   };
 
@@ -213,14 +249,19 @@ void UmbraticStopEngine(void)
     finish(nil);
     return;
   }
-  NSTask *task = [NSTask new];
+  // The input of an engine before this one, if it is still open.
+  [_engineInput.fileHandleForWriting closeFile];
+  _engineInput = nil;
+  _engineAnswered = NO;
   task.executableURL = [NSURL fileURLWithPath:path];
-  task.arguments = @[@"--owned", @"--port", @"0"];
+  task.arguments = @[@"--owned", @"--port", [NSString stringWithFormat:@"%lu", (unsigned long)_enginePort]];
   // Pass the resolved data folder (UMBRATIC_HOME, sibling umbratic-root.txt, or default) to the engine.
   NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
   if (![environment[@"UMBRATIC_HOME"] length]) {
     environment[@"UMBRATIC_HOME"] = UmbraticDataFolder();
   }
+  // In the environment, which only this user can read, and not on the command line, which everyone can.
+  environment[@"UMBRATIC_ENGINE_KEY"] = _engineKey;
   task.environment = environment;
   _engineInput = [NSPipe pipe];
   _engineOutput = [NSPipe pipe];
@@ -262,7 +303,12 @@ void UmbraticStopEngine(void)
 
   dispatch_semaphore_t ended = dispatch_semaphore_create(0);
   _engineEnded = ended;
-  task.terminationHandler = ^(NSTask *finishedTask) { dispatch_semaphore_signal(ended); };
+  __weak AppDelegate *weakSelf = self;
+  task.terminationHandler = ^(NSTask *finishedTask) {
+    dispatch_semaphore_signal(ended);
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf engineEnded:finishedTask]; });
+  };
+  _engine = task;
   NSError *error = nil;
   if (![task launchAndReturnError:&error]) {
     UmbraticLog(@"Umbratic: could not start the engine at %@: %@", path, error.localizedDescription);
@@ -270,18 +316,70 @@ void UmbraticStopEngine(void)
     finish(nil);
     return;
   }
-  _engine = task;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(UmbraticEngineTimeout * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     if (!finished) UmbraticLog(@"Umbratic: the engine did not answer within %.0f seconds.", UmbraticEngineTimeout);
     finish(nil);
   });
 }
 
-// Ends the engine and waits for it, at most a few seconds.
+// An engine that answered and then ended without being asked to (a crash, a panic, someone killing it) is
+// started again, on the same port with the same key.
+- (void)engineEnded:(NSTask *)task
+{
+  if (task != _engine || !_engineAnswered || _engineStopping) return;
+  _engineAnswered = NO;
+  UmbraticLog(@"Umbratic: the engine stopped unexpectedly (status %d).", task.terminationStatus);
+  [self engineFailed];
+}
+
+// Counts a stop, then starts the engine again after a wait that doubles with each recent stop, or, after too many,
+// leaves it stopped and tells the interface.
+- (void)engineFailed
+{
+  NSDate *now = NSDate.date;
+  [_engineStops filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDate *stop, NSDictionary *bindings) {
+    return [now timeIntervalSinceDate:stop] < UmbraticEngineStopWindow;
+  }]];
+  [_engineStops addObject:now];
+  if (_engineStops.count >= UmbraticEngineRestarts) {
+    UmbraticLog(@"Umbratic: the engine stopped %lu times in a few minutes; it is left stopped.", (unsigned long)_engineStops.count);
+    UmbraticEngineStopped();
+    return;
+  }
+  NSTimeInterval wait = MIN(30, pow(2, _engineStops.count - 1));
+  __weak AppDelegate *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    AppDelegate *strongSelf = weakSelf;
+    if (!strongSelf || strongSelf->_engineStopping) return;
+    [strongSelf startEngine:^(NSDictionary *engine) {
+      // One that did not answer counts as another stop; one that did is found by the interface's reconnect.
+      if (!engine && !strongSelf->_engineStopping) [strongSelf engineFailed];
+    }];
+  });
+}
+
+// The interface's Try again, once the engine was left stopped or did not start: on any free port, so a port taken
+// meanwhile does not stand in the way; the interface connects to the address it is given.
+- (void)restartEngine:(void (^)(NSDictionary *engine))completion
+{
+  if (_engineStopping) {
+    completion(nil);
+    return;
+  }
+  if (_engine.running) [self stopEngine];
+  _engineStopping = NO;
+  [_engineStops removeAllObjects];
+  _enginePort = 0;
+  [self startEngine:completion];
+}
+
+// Ends the engine and waits for it, at most a few seconds. Also before an update: the engine is not started again.
 - (void)stopEngine
 {
+  _engineStopping = YES;
   if (!_engine.running) return;
   [_engineInput.fileHandleForWriting closeFile];
+  _engineInput = nil;
   [_engine terminate];
   dispatch_semaphore_wait(_engineEnded, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
 }

@@ -147,6 +147,13 @@ impl Key {
         Key(random())
     }
 
+    /// The key the app that starts the engine chose, as 64 hex digits, so an engine it starts again after a crash
+    /// answers its interface on the same key. `None` for anything else.
+    pub fn from_hex(text: &str) -> Option<Key> {
+        let bytes: [u8; 32] = unhex(text)?.try_into().ok()?;
+        Some(Key(bytes))
+    }
+
     /// As the app that started the engine passes it to its interface.
     pub fn hex(&self) -> String {
         hex(&self.0)
@@ -273,6 +280,16 @@ mod tests {
     fn interface(key: &Key, salt: &[u8; 32], reply: &str) -> (Aes256Gcm, Aes256Gcm) {
         let reply: Value = serde_json::from_str(reply).unwrap();
         key.derive(salt, &unhex(reply["salt"].as_str().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_chosen_key_is_read_back_and_nothing_else_is() {
+        let key = Key::new();
+        assert_eq!(Key::from_hex(&key.hex()).map(|again| again.0), Some(key.0));
+        assert!(Key::from_hex(&key.hex()[2..]).is_none());
+        assert!(Key::from_hex(&format!("{}00", key.hex())).is_none());
+        assert!(Key::from_hex(&"g".repeat(64)).is_none());
+        assert!(Key::from_hex("").is_none());
     }
 
     #[test]
