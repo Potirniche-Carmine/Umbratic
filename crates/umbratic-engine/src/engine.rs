@@ -7163,8 +7163,9 @@ mod tests {
         let ch2 = snap["channels"].as_array().unwrap().iter().find(|c| c["id"] == two).unwrap();
         assert_eq!(ch1["team"]["agents"][0]["provider"], "codex");
         assert_eq!(ch1["team"]["agents"].as_array().unwrap().len(), 3);
-        assert_eq!(ch2["team"]["agents"][0]["provider"], "claude");
-        assert_eq!(ch2["team"]["agents"].as_array().unwrap().len(), 3);
+        // The other channel keeps the usual team, whichever CLIs this computer has.
+        assert_eq!(ch2["team"]["agents"], snap["team"]["agents"]);
+        assert_ne!(ch2["team"]["agents"], ch1["team"]["agents"]);
         // Changing global access propagates to channels with custom teams without overwriting their roster.
         engine.call("team.set", &json!({"lead": null, "workers": [null], "reviewer": null, "review": true, "access": "read"})).await.unwrap();
         let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
