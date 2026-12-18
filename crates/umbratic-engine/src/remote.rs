@@ -1,12 +1,13 @@
-//! Remote control, the computer's half (`docs/remote.md`): the account's sign-in, pairing a phone with a QR, and one
-//! connection to the relay for each paired phone, in which the phone's sessions run sealed end to end
-//! (`remote/noise.rs`) through the same session as a window's (`server::converse`), as the phone role
-//! (`remote/role.rs`).
+//! Remote control, the computer's half (`docs/remote.md`): the person's own relay, set up on their Cloudflare account
+//! (`remote/cloudflare.rs`) or named by its address, pairing a phone with a QR, and one connection to the relay for
+//! each paired phone, in which the phone's sessions run sealed end to end (`remote/noise.rs`) through the same session
+//! as a window's (`server::converse`), as the phone role (`remote/role.rs`).
 //!
 //! Off until the person turns it on: with it off nothing connects, nothing is looked up and no file is made. What it
-//! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`) and
-//! the account's token with the paired phones (`state.json`). Nothing it holds is logged.
+//! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`), and
+//! the relay with the paired phones (`state.json`). There is no account and no token. Nothing it holds is logged.
 
+pub mod cloudflare;
 pub mod noise;
 pub mod relay;
 pub mod role;
@@ -30,7 +31,7 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use crate::engine::Engine;
-use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteSignIn, RemoteStatus};
+use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteRelay, RemoteSetup, RemoteStatus};
 use crate::server::{Inbound, Outbound, Outgoing, Role};
 use noise::{Channel, CHUNK, HELLO_PAIRING, HELLO_SESSION};
 use relay::{Api, Failure};
@@ -46,8 +47,6 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 const SILENT_AT_MOST: Duration = Duration::from_secs(90);
 /// How often revocations the relay did not hear are told again.
 const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
-/// How often the account is asked for, so that its sign-in, which ends after 30 days unused, lasts on a computer left on.
-const STAY_SIGNED_IN: Duration = Duration::from_secs(24 * 60 * 60);
 /// Failed pairing handshakes after which the pairing ends.
 const MOST_FAILURES: u32 = 3;
 
@@ -63,7 +62,7 @@ fn key32(text: &str) -> Option<[u8; 32]> {
     unb64(text)?.try_into().ok()
 }
 
-fn random32() -> Zeroizing<[u8; 32]> {
+pub(crate) fn random32() -> Zeroizing<[u8; 32]> {
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(bytes.as_mut()).expect("the system has no source of random numbers");
     bytes
@@ -112,6 +111,11 @@ impl Identity {
 
     pub fn session_public(&self) -> [u8; 32] {
         noise::public_key(&self.session)
+    }
+
+    /// The device key and its code, as Settings shows them.
+    fn shown(&self) -> (String, String) {
+        (b64(&self.device_public()), relay::code(&self.device_public()))
     }
 }
 
@@ -198,14 +202,24 @@ struct Phone {
     seen_at: Option<i64>,
 }
 
+/// The relay this computer uses, as it is kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Relay {
+    origin: String,
+    /// Where Umbratic set it up on Cloudflare: the account and the Worker's name. None for one named by its address.
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    worker: Option<String>,
+}
+
 /// What `state.json` keeps.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Kept {
     on: bool,
-    token: Option<String>,
-    email: Option<String>,
-    device_id: Option<String>,
+    relay: Option<Relay>,
     phones: Vec<Phone>,
     /// Pairings forgotten here that the relay has not heard of yet.
     revoking: Vec<String>,
@@ -225,9 +239,9 @@ struct Link {
     _task: Task,
 }
 
-struct SignIn {
-    code: String,
-    url: String,
+/// A relay being set up on Cloudflare.
+struct Setup {
+    step: RemoteSetup,
     _task: Task,
 }
 
@@ -244,19 +258,19 @@ struct Pairing {
 #[derive(Default)]
 struct Inner {
     kept: Kept,
-    sign_in: Option<SignIn>,
+    /// This computer's device key and its code, read once remote is on.
+    key: Option<(String, String)>,
+    setup: Option<Setup>,
     pairing: Option<Pairing>,
     links: HashMap<String, Link>,
     keeper: Option<Task>,
-    /// Signing in or connecting has begun and not got as far as the rooms.
+    /// Connecting has begun and not got as far as the rooms.
     starting: bool,
-    live_left: Option<u64>,
     error: Option<String>,
 }
 
 pub struct Remote {
     folder: PathBuf,
-    api: Api,
     inner: Mutex<Inner>,
     engine: OnceLock<Weak<Engine>>,
     me: Weak<Remote>,
@@ -327,11 +341,17 @@ fn jittered(wait: Duration) -> Duration {
 impl Remote {
     pub fn new(data: &Path) -> Arc<Remote> {
         let folder = data.join("remote");
-        let kept = std::fs::read_to_string(folder.join("state.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let mut kept: Kept = std::fs::read_to_string(folder.join("state.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        kept.relay = kept.relay.filter(|relay| relay::usable(&relay.origin).as_deref() == Some(relay.origin.as_str()));
+        if kept.relay.is_none() {
+            // Phones are a relay's: without one, as after an Umbratic that had a relay of its own, none is paired.
+            kept.phones.clear();
+            kept.revoking.clear();
+        }
+        let key = if kept.on { identity(&folder).ok().map(|identity| identity.shown()) } else { None };
         Arc::new_cyclic(|me| Remote {
             folder,
-            api: Api::new(&relay::origin()),
-            inner: Mutex::new(Inner { kept, ..Inner::default() }),
+            inner: Mutex::new(Inner { kept, key, ..Inner::default() }),
             engine: OnceLock::new(),
             me: me.clone(),
         })
@@ -350,7 +370,7 @@ impl Remote {
         let _ = self.engine.set(engine);
         let resume = {
             let inner = held(&self.inner);
-            inner.kept.on && inner.kept.token.is_some()
+            inner.kept.on && inner.kept.relay.is_some()
         };
         if resume {
             self.start();
@@ -363,7 +383,7 @@ impl Remote {
         let kept = &inner.kept;
         let status = if !kept.on {
             RemoteStatus::Off
-        } else if kept.token.is_none() || inner.links.values().any(|link| link.state == LinkState::Waiting) {
+        } else if kept.relay.is_none() || inner.links.values().any(|link| link.state == LinkState::Waiting) {
             RemoteStatus::Offline
         } else if inner.starting || inner.links.values().any(|link| link.state == LinkState::Connecting) {
             RemoteStatus::Connecting
@@ -372,8 +392,10 @@ impl Remote {
         };
         State {
             on: kept.on,
-            email: kept.email.clone(),
-            sign_in: inner.sign_in.as_ref().map(|sign_in| RemoteSignIn { code: sign_in.code.clone(), url: sign_in.url.clone() }),
+            key: inner.key.as_ref().filter(|_| kept.on).map(|(key, _)| key.clone()),
+            code: inner.key.as_ref().filter(|_| kept.on).map(|(_, code)| code.clone()),
+            relay: kept.relay.as_ref().map(|relay| RemoteRelay { origin: relay.origin.clone(), cloudflare: relay.worker.is_some() }),
+            setup: inner.setup.as_ref().map(|setup| setup.step),
             pairing: inner.pairing.as_ref().map(|pairing| RemotePairing { rows: pairing.rows.clone(), link: pairing.link.clone(), expires_at: pairing.expires_at }),
             phones: kept
                 .phones
@@ -387,7 +409,6 @@ impl Remote {
                 })
                 .collect(),
             status,
-            live_left: inner.live_left,
             error: inner.error.clone(),
         }
     }
@@ -418,14 +439,21 @@ impl Remote {
                 self.set(on);
                 Ok(())
             }
-            "remote.signIn" => self.sign_in().await,
-            "remote.cancelSignIn" => {
-                let gone = held(&self.inner).sign_in.take();
+            "remote.cloudflare" => {
+                let token = params["token"].as_str().map(str::trim).filter(|token| !token.is_empty()).ok_or("That `token` value is not the right shape.")?;
+                self.cloudflare(Zeroizing::new(token.to_owned()))
+            }
+            "remote.cancelSetup" => {
+                let gone = held(&self.inner).setup.take();
                 drop(gone);
                 Ok(())
             }
-            "remote.signOut" => {
-                self.sign_out().await;
+            "remote.relay" => {
+                let origin = params["origin"].as_str().ok_or("That `origin` value is not the right shape.")?;
+                self.use_relay(origin).await
+            }
+            "remote.forget" => {
+                self.forget_relay().await;
                 Ok(())
             }
             "remote.pair" => self.pair().await,
@@ -450,22 +478,31 @@ impl Remote {
 
     /// Turns remote on, or off: off closes every connection at once, and phones stay paired.
     fn set(&self, on: bool) {
+        // The keys are made when remote is first turned on: Settings shows the device key and its code.
+        let key = if on { identity(&self.folder).map(|identity| identity.shown()) } else { Err(String::new()) };
         let (gone, start) = {
             let mut inner = held(&self.inner);
             if inner.kept.on == on && on {
                 return;
             }
-            inner.kept.on = on;
             inner.error = None;
+            match key {
+                Ok(key) => inner.key = Some(key),
+                Err(error) if on => {
+                    inner.error = Some(error);
+                    return;
+                }
+                Err(_) => {}
+            }
+            inner.kept.on = on;
             self.save(&inner.kept);
             let gone = if on {
                 Vec::new()
             } else {
                 inner.starting = false;
-                inner.live_left = None;
-                vec![(inner.sign_in.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
+                vec![(inner.setup.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
             };
-            (gone, on && inner.kept.token.is_some())
+            (gone, on && inner.kept.relay.is_some())
         };
         // Dropped, each task stops where it is, and its connection with it.
         drop(gone);
@@ -474,7 +511,7 @@ impl Remote {
         }
     }
 
-    /// Connects: says who this computer is, learns which phones are still paired, and joins each one's room.
+    /// Connects: learns from the relay which phones are still paired, and joins each one's room.
     fn start(&self) {
         let remote = self.me();
         let mut inner = held(&self.inner);
@@ -487,8 +524,14 @@ impl Remote {
         loop {
             match self.connect().await {
                 Ok(()) => break,
-                Err(Failure::Said { status: 401, .. }) => {
-                    self.forget_account("The account signed this computer out. Sign in again.");
+                Err(failure @ Failure::Said { status: 401, .. }) => {
+                    // The relay answers to other computers, or this one's clock is off: asking again changes nothing.
+                    {
+                        let mut inner = held(&self.inner);
+                        inner.starting = false;
+                        inner.error = Some(failure.shown());
+                    }
+                    self.changed();
                     return;
                 }
                 Err(failure) => {
@@ -502,49 +545,27 @@ impl Remote {
                 }
             }
         }
-        let mut asked = SystemTime::now();
         loop {
             nap(REVOKE_AGAIN).await;
             self.tell_revoked().await;
-            if asked.elapsed().unwrap_or(STAY_SIGNED_IN) >= STAY_SIGNED_IN {
-                if let Some(token) = self.token() {
-                    if self.api.ask("GET", "/api/me", Some(&token), None).await.is_ok() {
-                        asked = SystemTime::now();
-                    }
-                }
-            }
         }
     }
 
-    fn token(&self) -> Option<String> {
-        held(&self.inner).kept.token.clone()
-    }
-
-    /// Registers this computer with the account, once for each sign-in.
-    async fn desktop(&self) -> Result<String, Failure> {
-        if let Some(id) = held(&self.inner).kept.device_id.clone() {
-            return Ok(id);
-        }
-        let identity = identity(&self.folder).map_err(Failure::Network)?;
-        let token = self.token().ok_or_else(|| Failure::Network("signed out".into()))?;
-        let answer = self.api.ask("PUT", "/api/desktop", Some(&token), Some(&json!({"publicKey": b64(&identity.device_public()), "name": computer_name()}))).await?;
-        let id = answer["deviceId"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| Failure::Network("no device id".into()))?.to_owned();
-        let mut inner = held(&self.inner);
-        inner.kept.device_id = Some(id.clone());
-        self.save(&inner.kept);
-        Ok(id)
+    /// The relay's API as this computer asks it, when it has a relay.
+    fn api(&self) -> Option<Api> {
+        let origin = held(&self.inner).kept.relay.as_ref()?.origin.clone();
+        Some(Api::new(&origin, &identity(&self.folder).ok()?.device))
     }
 
     async fn connect(&self) -> Result<(), Failure> {
-        self.desktop().await?;
+        let api = self.api().ok_or_else(|| Failure::Network("no relay".into()))?;
         self.tell_revoked().await;
-        let token = self.token().ok_or_else(|| Failure::Network("signed out".into()))?;
-        let listed = self.api.ask("GET", "/api/pairings", Some(&token), None).await?;
+        let listed = api.ask("GET", "/api/pairings", None).await?;
         let claimed: Vec<String> = listed["pairings"].as_array().map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
         let remote = self.me();
         {
             let mut inner = held(&self.inner);
-            // A phone the account no longer has was removed elsewhere: it is forgotten here too.
+            // A phone the relay no longer has was removed there: it is forgotten here too.
             let before = inner.kept.phones.len();
             inner.kept.phones.retain(|phone| claimed.contains(&phone.id));
             if inner.kept.phones.len() != before {
@@ -569,13 +590,13 @@ impl Remote {
 
     /// Tells the relay of the phones forgotten here that it has not heard of.
     async fn tell_revoked(&self) {
-        let (token, ids) = {
-            let inner = held(&self.inner);
-            (inner.kept.token.clone(), inner.kept.revoking.clone())
-        };
-        let Some(token) = token else { return };
+        let ids = held(&self.inner).kept.revoking.clone();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(api) = self.api() else { return };
         for id in ids {
-            match self.api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), Some(&token), None).await {
+            match api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), None).await {
                 Ok(_) | Err(Failure::Said { status: 404, .. }) => {
                     let mut inner = held(&self.inner);
                     inner.kept.revoking.retain(|kept| *kept != id);
@@ -586,71 +607,51 @@ impl Remote {
         }
     }
 
-    /// The account's device flow: the code to compare, and the page the window opens.
-    async fn sign_in(&self) -> Answer<()> {
-        {
-            let inner = held(&self.inner);
-            if !inner.kept.on {
-                return Err("Turn on remote control first.".to_owned());
-            }
-            if inner.kept.token.is_some() || inner.sign_in.is_some() {
-                return Ok(());
-            }
-        }
-        let asked = self.api.ask("POST", "/api/app/device/code", None, Some(&json!({}))).await.map_err(|failure| failure.shown())?;
-        let text = |name: &str| asked[name].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
-        let (Some(device_code), Some(code), Some(url)) = (text("deviceCode"), text("userCode"), text("verificationUrl")) else {
-            return Err("The relay's answer could not be read.".to_owned());
-        };
-        let shown_page = url.starts_with("https://") || (cfg!(debug_assertions) && url.starts_with("http://"));
-        if !shown_page {
-            return Err("The relay's answer could not be read.".to_owned());
-        }
-        let lasts = Duration::from_secs(asked["expiresIn"].as_u64().unwrap_or(600).min(3600));
-        let every = Duration::from_secs(asked["interval"].as_u64().unwrap_or(5).clamp(1, 60));
-        let remote = self.me();
-        let device_code = Zeroizing::new(device_code);
-        let task = Task::spawn(async move { remote.wait_for_sign_in(device_code, lasts, every).await });
+    /// Sets a relay up on the person's Cloudflare account, with a token that is dropped when this ends.
+    fn cloudflare(&self, token: Zeroizing<String>) -> Answer<()> {
         let mut inner = held(&self.inner);
+        if !inner.kept.on {
+            return Err("Turn on remote control first.".to_owned());
+        }
+        if inner.kept.relay.is_some() {
+            return Err("Remove the relay first.".to_owned());
+        }
+        if inner.setup.is_some() {
+            return Ok(());
+        }
+        let remote = self.me();
+        let task = Task::spawn(async move { remote.set_up(token).await });
         inner.error = None;
-        inner.sign_in = Some(SignIn { code, url, _task: task });
+        inner.setup = Some(Setup { step: RemoteSetup::Account, _task: task });
         Ok(())
     }
 
-    async fn wait_for_sign_in(self: Arc<Self>, device_code: Zeroizing<String>, lasts: Duration, mut every: Duration) {
-        let started = Instant::now();
-        let ended = loop {
-            tokio::time::sleep(every).await;
-            if started.elapsed() > lasts {
-                break Err("The sign-in took too long. Try again.".to_owned());
+    async fn set_up(self: Arc<Self>, token: Zeroizing<String>) {
+        let step = |step: cloudflare::Step| {
+            let step = match step {
+                cloudflare::Step::Account => RemoteSetup::Account,
+                cloudflare::Step::Upload => RemoteSetup::Upload,
+                cloudflare::Step::Wait => RemoteSetup::Wait,
+            };
+            if let Some(setup) = held(&self.inner).setup.as_mut() {
+                setup.step = step;
             }
-            match self.api.ask("POST", "/api/app/device/token", None, Some(&json!({"deviceCode": device_code.as_str()}))).await {
-                Ok(answer) => match (answer["token"].as_str(), answer["email"].as_str()) {
-                    (Some(token), Some(email)) if !token.is_empty() => break Ok((token.to_owned(), email.to_owned())),
-                    _ => break Err("The relay's answer could not be read.".to_owned()),
-                },
-                Err(failure) => match failure.code() {
-                    "authorization_pending" => {}
-                    "slow_down" => every += Duration::from_secs(5),
-                    "access_denied" => break Err("The sign-in was declined.".to_owned()),
-                    "expired_token" => break Err("The sign-in took too long. Try again.".to_owned()),
-                    _ if matches!(failure, Failure::Network(_)) => {}
-                    _ => break Err(failure.shown()),
-                },
-            }
+            self.changed();
+        };
+        let deployed = match identity(&self.folder) {
+            Ok(identity) => cloudflare::Cloudflare::new(token).deploy(&identity.device, step).await,
+            Err(error) => Err(error),
         };
         let start = {
             let mut inner = held(&self.inner);
-            // This task is the sign-in's: it lets itself go on rather than stop as it is dropped.
-            if let Some(sign_in) = inner.sign_in.take() {
-                let SignIn { _task, .. } = sign_in;
+            // This task is the setting up's: it lets itself go on rather than stop as it is dropped.
+            if let Some(setup) = inner.setup.take() {
+                let Setup { _task, .. } = setup;
                 _task.detach();
             }
-            match ended {
-                Ok((token, email)) => {
-                    inner.kept.token = Some(token);
-                    inner.kept.email = Some(cut(&email));
-                    inner.kept.device_id = None;
+            match deployed {
+                Ok(deployed) => {
+                    inner.kept.relay = Some(Relay { origin: deployed.origin, account: Some(deployed.account), worker: Some(deployed.worker) });
                     inner.error = None;
                     self.save(&inner.kept);
                     inner.kept.on
@@ -667,34 +668,60 @@ impl Remote {
         self.changed();
     }
 
-    /// Forgets the account here: every phone is revoked first.
-    async fn sign_out(&self) {
+    /// Takes the relay at an address the person gives, once it answers this computer.
+    async fn use_relay(&self, origin: &str) -> Answer<()> {
+        {
+            let inner = held(&self.inner);
+            if !inner.kept.on {
+                return Err("Turn on remote control first.".to_owned());
+            }
+            if inner.kept.relay.is_some() || inner.setup.is_some() {
+                return Err("Remove the relay first.".to_owned());
+            }
+        }
+        let origin = relay::usable(origin).ok_or("A relay's address begins with https:// and has nothing after its name.")?;
+        let identity = identity(&self.folder)?;
+        match Api::new(&origin, &identity.device).ask("GET", "/api/relay", None).await {
+            Ok(_) => {}
+            Err(Failure::Network(_)) => return Err("No relay answered at that address.".to_owned()),
+            Err(failure) if failure.code() == "unauthorized" => return Err("That relay does not answer to this computer. Set its OWNER to this computer's key.".to_owned()),
+            Err(failure) if failure.code().is_empty() => return Err("No relay answered at that address.".to_owned()),
+            Err(failure) => return Err(failure.shown()),
+        }
+        let start = {
+            let mut inner = held(&self.inner);
+            if inner.kept.relay.is_some() {
+                return Ok(());
+            }
+            inner.kept.relay = Some(Relay { origin, account: None, worker: None });
+            inner.error = None;
+            self.save(&inner.kept);
+            inner.kept.on
+        };
+        if start {
+            self.start();
+        }
+        Ok(())
+    }
+
+    /// Forgets the relay: every phone is revoked first, and the relay told while it is still known.
+    async fn forget_relay(&self) {
         let ids: Vec<String> = held(&self.inner).kept.phones.iter().map(|phone| phone.id.clone()).collect();
         for id in &ids {
             self.forget(id, true);
         }
         self.cancel_pair();
         self.tell_revoked().await;
-        if let Some(token) = self.token() {
-            let _ = self.api.ask("POST", "/api/app/sign-out", Some(&token), Some(&json!({}))).await;
-        }
-        self.forget_account("");
-    }
-
-    fn forget_account(&self, why: &str) {
         let gone = {
             let mut inner = held(&self.inner);
-            inner.kept.token = None;
-            inner.kept.email = None;
-            inner.kept.device_id = None;
-            // Without the account the relay cannot be told any more; the phones are out all the same.
+            inner.kept.relay = None;
+            // Without the relay it cannot be told any more; the phones are out all the same.
             inner.kept.revoking.clear();
             inner.kept.phones.clear();
             inner.starting = false;
-            inner.live_left = None;
-            inner.error = (!why.is_empty()).then(|| why.to_owned());
+            inner.error = None;
             self.save(&inner.kept);
-            (inner.sign_in.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
+            (inner.setup.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
         };
         drop(gone);
         self.changed();
@@ -707,24 +734,19 @@ impl Remote {
             if !inner.kept.on {
                 return Err("Turn on remote control first.".to_owned());
             }
-            if inner.kept.token.is_none() {
-                return Err("Sign in first.".to_owned());
+            if inner.kept.relay.is_none() {
+                return Err("Set a relay up first.".to_owned());
             }
         }
         self.cancel_pair();
         let identity = identity(&self.folder)?;
-        let device_id = self.desktop().await.map_err(|failure| failure.shown())?;
-        let token = self.token().ok_or("Sign in first.")?;
+        let api = self.api().ok_or("Set a relay up first.")?;
         let secret = random32();
         let claim = Zeroizing::new(noise::claim(&secret));
-        let answer = self
-            .api
-            .ask("POST", "/api/pairings", Some(&token), Some(&json!({"deviceId": device_id, "claimHash": b64(&noise::claim_hash(&claim))})))
-            .await
-            .map_err(|failure| failure.shown())?;
+        let answer = api.ask("POST", "/api/pairings", Some(&json!({"claimHash": b64(&noise::claim_hash(&claim))}))).await.map_err(|failure| failure.shown())?;
         let id = answer["pairingId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("The relay's answer could not be read.")?.to_owned();
         let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
-        let link = pairing_link(self.api.origin(), &id, &identity.session_public(), &secret);
+        let link = pairing_link(api.origin(), &id, &identity.session_public(), &secret);
         let rows = qr_rows(&link);
         let remote = self.me();
         let (pairing_id, secret) = (id.clone(), Some(secret));
@@ -760,10 +782,10 @@ impl Remote {
             }
             inner.pairing.take()
         };
-        if let Some(token) = self.token() {
-            let (api, id) = (self.api.clone(), id.to_owned());
+        if let Some(api) = self.api() {
+            let id = id.to_owned();
             Task::spawn(async move {
-                let _ = api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), Some(&token), None).await;
+                let _ = api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), None).await;
             })
             .detach();
         }
@@ -824,12 +846,9 @@ impl Remote {
         }
     }
 
-    fn joined(&self, id: &str, here: bool, live_left: Option<u64>) {
+    fn joined(&self, id: &str, here: bool) {
         {
             let mut inner = held(&self.inner);
-            if live_left.is_some() {
-                inner.live_left = live_left;
-            }
             if let Some(link) = inner.links.get_mut(id) {
                 link.state = LinkState::Joined;
                 link.here = here;
@@ -914,7 +933,8 @@ impl Remote {
 
     async fn room(&self, id: &str, phone: &mut Option<[u8; 32]>, secret: &mut Option<Zeroizing<[u8; 32]>>, failures: &mut u32, wait: &mut Duration) -> Ended {
         let Ok(identity) = identity(&self.folder) else { return Ended::Stop("This computer's remote keys cannot be read.") };
-        let url = relay::room(self.api.origin(), id);
+        let Some(origin) = held(&self.inner).kept.relay.as_ref().map(|relay| relay.origin.clone()) else { return Ended::Stop("The relay was removed.") };
+        let url = relay::room(&origin, id);
         let connector = if url.starts_with("wss://") { tokio_tungstenite::Connector::Rustls(relay::tls()) } else { tokio_tungstenite::Connector::Plain };
         let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
         let connected = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), false, Some(connector))).await;
@@ -951,13 +971,7 @@ impl Remote {
         }
         *wait = Duration::from_secs(1);
         if phone.is_some() {
-            self.joined(id, joined["peer"] == true, joined["liveLeft"].as_u64());
-        } else {
-            let live_left = joined["liveLeft"].as_u64();
-            if live_left.is_some() {
-                held(&self.inner).live_left = live_left;
-                self.changed();
-            }
+            self.joined(id, joined["peer"] == true);
         }
 
         let mut session: Option<Session> = None;
@@ -987,8 +1001,8 @@ impl Remote {
                     }
                 }
                 Next::Flush => {
-                    let Some(Session::Live { channel, .. }) = session.as_mut() else { continue };
-                    for line in held_back.take() {
+                    let Some(Session::Live { channel, batch, .. }) = session.as_mut() else { continue };
+                    for line in held_back.take(*batch) {
                         if send(&mut sink, channel, &line).await.is_err() {
                             return Ended::Network;
                         }
@@ -1002,6 +1016,10 @@ impl Remote {
                             return Ended::Network;
                         }
                     } else {
+                        if held_back.is_empty() {
+                            // The first held after a quiet time waits one interval from now, not from the last tick.
+                            flush.reset();
+                        }
                         held_back.hold(said.line, said.subject);
                     }
                 }
@@ -1029,8 +1047,8 @@ impl Remote {
                                 Some("pace") => {
                                     pace = Duration::from_millis(said["everyMs"].as_u64().unwrap_or(0).min(60_000));
                                     if pace.is_zero() {
-                                        if let Some(Session::Live { channel, .. }) = session.as_mut() {
-                                            for line in held_back.take() {
+                                        if let Some(Session::Live { channel, batch, .. }) = session.as_mut() {
+                                            for line in held_back.take(*batch) {
                                                 if send(&mut sink, channel, &line).await.is_err() {
                                                     return Ended::Network;
                                                 }
@@ -1038,6 +1056,9 @@ impl Remote {
                                         }
                                     } else {
                                         flush = tokio::time::interval(pace);
+                                        // A tick that passed while nothing was held is not made up for: what is
+                                        // held next waits a whole interval, and so does all that follows it.
+                                        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                                         flush.reset();
                                     }
                                 }
@@ -1067,11 +1088,12 @@ impl Remote {
                                     }
                                     let said: Value = serde_json::from_slice(&answering.payload).unwrap_or_default();
                                     let name = said["name"].as_str().unwrap_or("Phone").to_owned();
+                                    let batch = said["batch"] == true;
                                     let key = answering.phone;
                                     let reply = json!({"v": 1, "name": computer_name(), "version": env!("CARGO_PKG_VERSION")}).to_string();
                                     let Some((frame, channel)) = answering.reply(reply.as_bytes()) else { continue };
                                     // A message 1 begins the session again, whatever went before.
-                                    session = Some(Session::Opening { channel, pairing: kind == HELLO_PAIRING, phone: key, name });
+                                    session = Some(Session::Opening { channel, pairing: kind == HELLO_PAIRING, phone: key, name, batch });
                                     held_back = Held::default();
                                     if sink.send(Message::Binary(frame.into())).await.is_err() {
                                         return Ended::Network;
@@ -1107,11 +1129,11 @@ impl Remote {
                                             self.here(id, true);
                                         }
                                         let Some(engine) = self.engine() else { return Ended::Stop("Umbratic is closing.") };
-                                        let Some(Session::Opening { channel, .. }) = session.take() else { unreachable!() };
+                                        let Some(Session::Opening { channel, batch, .. }) = session.take() else { unreachable!() };
                                         let (to, requests) = mpsc::channel(256);
                                         let (said, from) = mpsc::channel(256);
                                         let task = Task::spawn(crate::server::converse(engine, Role::Phone, PhoneIn(requests), PhoneOut(said)));
-                                        session = Some(Session::Live { channel, to, from, _task: task });
+                                        session = Some(Session::Live { channel, batch, to, from, _task: task });
                                     }
                                     if let (Some(message), Some(Session::Live { to, .. })) = (message, session.as_ref()) {
                                         // Never waited for: the session may itself be waiting for what it says to be sent.
@@ -1191,8 +1213,9 @@ enum Next {
 
 enum Session {
     /// The handshake is done, and the phone's first chunk is still to open.
-    Opening { channel: Channel, pairing: bool, phone: [u8; 32], name: String },
-    Live { channel: Channel, to: mpsc::Sender<Vec<u8>>, from: mpsc::Receiver<Said>, _task: Task },
+    Opening { channel: Channel, pairing: bool, phone: [u8; 32], name: String, batch: bool },
+    /// `batch`: the phone reads what was held back as one message.
+    Live { channel: Channel, batch: bool, to: mpsc::Sender<Vec<u8>>, from: mpsc::Receiver<Said>, _task: Task },
 }
 
 /// What a phone's session says.
@@ -1222,7 +1245,7 @@ impl Outbound for PhoneOut {
     }
 }
 
-/// Events held back while the room asks the computer to slow down: of each subject only the newest is kept.
+/// Events held back between two sends at the computer's pace: of each subject only the newest is kept.
 #[derive(Default)]
 struct Held(Vec<(Option<String>, String)>);
 
@@ -1238,8 +1261,15 @@ impl Held {
         self.0.is_empty()
     }
 
-    fn take(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.0).into_iter().map(|(_, line)| line).collect()
+    /// What is held, to send: as one batch to a phone that reads one, else each as it is.
+    fn take(&mut self, batch: bool) -> Vec<String> {
+        let lines: Vec<String> = std::mem::take(&mut self.0).into_iter().map(|(_, line)| line).collect();
+        if batch && lines.len() > 1 {
+            // Each line is an event's JSON: the batch is made of them as they are.
+            vec![format!("{{\"batch\":[{}]}}", lines.join(","))]
+        } else {
+            lines
+        }
     }
 }
 
@@ -1257,8 +1287,17 @@ mod tests {
         held.hold("stream a 2".into(), Some("stream\nc\na".into()));
         held.hold("snapshot 1".into(), Some("snapshot".into()));
         held.hold("snapshot 2".into(), Some("snapshot".into()));
-        assert_eq!(held.take(), ["message 1", "stream b 1", "message 2", "stream a 2", "snapshot 2"]);
+        assert_eq!(held.take(false), ["message 1", "stream b 1", "message 2", "stream a 2", "snapshot 2"]);
         assert!(held.is_empty());
+        // To a phone that reads a batch, what was held is one message, of the events as they were.
+        held.hold(r#"{"event":"message","data":{"id":1}}"#.into(), None);
+        held.hold(r#"{"event":"stream","data":"a"}"#.into(), Some("stream".into()));
+        let batch = held.take(true);
+        assert_eq!(batch, [r#"{"batch":[{"event":"message","data":{"id":1}},{"event":"stream","data":"a"}]}"#]);
+        assert_eq!(serde_json::from_str::<Value>(&batch[0]).unwrap()["batch"][1]["data"], "a");
+        // One event alone goes as itself.
+        held.hold(r#"{"event":"stream","data":"b"}"#.into(), Some("stream".into()));
+        assert_eq!(held.take(true), [r#"{"event":"stream","data":"b"}"#]);
     }
 
     #[test]
@@ -1283,8 +1322,8 @@ mod tests {
 
     #[test]
     fn the_qr_holds_the_link() {
-        let link = pairing_link("https://relay.umbratic.ai", "AAAAAAAAAAAAAAAAAAAAAA", &[1; 32], &[2; 32]);
-        assert!(link.starts_with("umbratic://pair?v=1&r=https%3A%2F%2Frelay.umbratic.ai&p=AAAAAAAAAAAAAAAAAAAAAA&k="));
+        let link = pairing_link("https://relay.example", "AAAAAAAAAAAAAAAAAAAAAA", &[1; 32], &[2; 32]);
+        assert!(link.starts_with("umbratic://pair?v=1&r=https%3A%2F%2Frelay.example&p=AAAAAAAAAAAAAAAAAAAAAA&k="));
         assert!(link.ends_with(&format!("&s={}", b64(&[2; 32]))));
         let rows = qr_rows(&link);
         assert!(rows.len() >= 21 && rows.iter().all(|row| row.len() == rows.len() && row.bytes().all(|b| b == b'0' || b == b'1')));
@@ -1297,6 +1336,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let remote = Remote::new(data.path());
         assert_eq!(remote.state().status, RemoteStatus::Off);
+        assert!(remote.state().key.is_none() && remote.state().code.is_none());
         assert!(!data.path().join("remote").exists());
     }
 

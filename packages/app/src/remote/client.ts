@@ -62,8 +62,6 @@ export type RemoteKind = 'connecting' | 'offline' | 'ready' | 'paused' | 'replac
 export type RemoteState = {
   kind: RemoteKind;
   until?: number | null;
-  /** Seconds of today's live time left, as the room said on joining. */
-  liveLeft?: number | null;
   computer?: {name: string; version: string} | null;
   message?: string;
 };
@@ -121,7 +119,7 @@ const defaultTimers: Timers = {
 
 export class RemoteEngine implements EngineLink {
   status: EngineStatus = 'connecting';
-  state: RemoteState = {kind: 'connecting', liveLeft: null, computer: null};
+  state: RemoteState = {kind: 'connecting', computer: null};
   private pairing: StoredPairing;
   private socket: WebSocketLike | null = null;
   private joined = false;
@@ -301,7 +299,7 @@ export class RemoteEngine implements EngineLink {
   /** The room's text frames. */
   private control(socket: WebSocketLike, text: string) {
     if (text === 'pong') { this.clearPong(); return; }
-    let said: {type?: unknown; nonce?: unknown; peer?: unknown; here?: unknown; liveLeft?: unknown};
+    let said: {type?: unknown; nonce?: unknown; peer?: unknown; here?: unknown};
     try { said = JSON.parse(text); } catch { return; }
     if (said.type === 'challenge' && typeof said.nonce === 'string' && !this.joined) {
       const proof = `umbratic-relay-v1\n${this.pairing.pairingId}\nphone\n${said.nonce}`;
@@ -311,9 +309,8 @@ export class RemoteEngine implements EngineLink {
       this.joined = true;
       this.attempt = 0;
       this.startPing(socket);
-      const liveLeft = typeof said.liveLeft === 'number' ? said.liveLeft : null;
-      if (said.peer === true) { this.state = {...this.state, liveLeft}; this.begin(socket); }
-      else this.setState({kind: 'offline', liveLeft});
+      if (said.peer === true) this.begin(socket);
+      else this.setState({kind: 'offline'});
     } else if (said.type === 'peer' && this.joined) {
       if (said.here === true) this.begin(socket);
       else { this.end(); this.setState({kind: 'offline'}); }
@@ -332,7 +329,7 @@ export class RemoteEngine implements EngineLink {
     });
     this.session = {handshake, pairing: !!psk, assembler: new Assembler(MAX_FROM_COMPUTER)};
     this.setState({kind: 'connecting'});
-    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify({v: 1, name: this.options.name}))));
+    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify({v: 1, name: this.options.name, batch: true}))));
   }
 
   private binary(kind: number, body: Uint8Array) {
@@ -362,6 +359,14 @@ export class RemoteEngine implements EngineLink {
 
   private deliver(frame: unknown) {
     if (!frame || typeof frame !== 'object') return;
+    // Events the computer held back at its pace, sent as one message: each is taken as if it came alone.
+    const batch = (frame as {batch?: unknown}).batch;
+    if (Array.isArray(batch)) {
+      for (const item of batch) {
+        if (item && typeof item === 'object' && typeof (item as {event?: unknown}).event === 'string') this.deliver(item);
+      }
+      return;
+    }
     const said = frame as {event?: unknown; data?: unknown; id?: unknown; ok?: unknown; result?: unknown; error?: unknown};
     if (typeof said.event === 'string') {
       if (said.event === 'behind') { this.behindListeners.forEach(listener => listener()); return; }
@@ -498,7 +503,6 @@ export class RemoteEngine implements EngineLink {
     const next: RemoteState = {
       kind: change.kind,
       until: change.kind === 'limited' ? change.until ?? null : null,
-      liveLeft: change.liveLeft !== undefined ? change.liveLeft : this.state.liveLeft ?? null,
       computer: change.computer !== undefined ? change.computer : this.state.computer ?? null,
       ...(change.message ? {message: change.message} : null),
     };

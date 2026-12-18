@@ -1318,23 +1318,33 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
 #[serde(rename_all = "camelCase")]
 pub struct Remote {
     pub on: bool,
-    /// The account it is signed in to.
-    pub email: Option<String>,
-    /// A sign-in under way: the code to compare and the page it opens.
-    pub sign_in: Option<RemoteSignIn>,
+    /// This computer's device key, for a relay's `OWNER`, and its code. None while remote is off.
+    pub key: Option<String>,
+    pub code: Option<String>,
+    /// The relay it uses.
+    pub relay: Option<RemoteRelay>,
+    /// A relay being set up on Cloudflare, and how far it is.
+    pub setup: Option<RemoteSetup>,
     /// A pairing under way: the QR's modules by row, "1" dark, and the link it holds.
     pub pairing: Option<RemotePairing>,
     pub phones: Vec<RemotePhone>,
     pub status: RemoteStatus,
-    /// Seconds of today's live time left on the free plan, once the relay said.
-    pub live_left: Option<u64>,
     pub error: Option<String>,
 }
 
+/// A relay: its address, and whether Umbratic set it up on Cloudflare.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RemoteSignIn {
-    pub code: String,
-    pub url: String,
+pub struct RemoteRelay {
+    pub origin: String,
+    pub cloudflare: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteSetup {
+    Account,
+    Upload,
+    Wait,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

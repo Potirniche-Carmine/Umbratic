@@ -1,7 +1,7 @@
-// `npm test`: checks that the deployed bundle holds none of the test routes, then serves the relay locally
-// (scripts/dev-test.mjs, a fresh database) and runs test/e2e.mjs against it.
+// `npm test`: checks that what is deployed holds none of the test routes, then serves the relay locally
+// (scripts/dev-test.mjs, fresh storage) and runs test/e2e.mjs against it.
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,28 +12,26 @@ const WRANGLER = join(ROOT, "node_modules", "wrangler", "bin", "wrangler.js");
 const scratch = mkdtempSync(join(tmpdir(), "umbratic-relay-test-"));
 const env = { ...process.env, WRANGLER_LOG_PATH: join(scratch, "logs"), WRANGLER_SEND_METRICS: "false", WRANGLER_HIDE_BANNER: "true" };
 
-// 1. What `wrangler deploy` would upload (wrangler.jsonc) has no way to read codes, run SQL or move a clock.
-const out = join(scratch, "bundle");
-const dry = spawnSync(process.execPath, [WRANGLER, "deploy", "--dry-run", "--outdir", out, "--config", join(ROOT, "wrangler.jsonc")], {
+// 1. What is deployed is src/relay.js as it is written (wrangler.jsonc, and the engine uploads the same file): it imports
+// nothing but cloudflare:workers and has no way to move a clock or set a count. wrangler.jsonc must also build.
+const source = readFileSync(join(ROOT, "src", "relay.js"), "utf8");
+const imports = [...source.matchAll(/^\s*import\b[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]);
+const leaks = ["/test/", "testClock", "testFrames", "testCount", "test:clock"].filter((s) => source.includes(s));
+if (leaks.length > 0 || imports.some((i) => i !== "cloudflare:workers") || !source.includes("umbratic-relay-v1")) {
+  console.log(`FAIL  src/relay.js holds test routes or imports: ${[...leaks, ...imports.filter((i) => i !== "cloudflare:workers")].join(", ")}`);
+  process.exit(1);
+}
+const dry = spawnSync(process.execPath, [WRANGLER, "deploy", "--dry-run", "--outdir", join(scratch, "bundle"), "--config", join(ROOT, "wrangler.jsonc")], {
   cwd: ROOT,
   env,
   encoding: "utf8",
 });
 if (dry.status !== 0) {
   console.log(dry.stdout, dry.stderr);
-  console.log("FAIL  the production bundle builds");
+  console.log("FAIL  wrangler.jsonc builds");
   process.exit(1);
 }
-const bundle = readdirSync(out)
-  .filter((f) => f.endsWith(".js"))
-  .map((f) => readFileSync(join(out, f), "utf8"))
-  .join("\n");
-const leaks = ["/test/code", "/test/sql", "advanceClock", "test:clock", "/test/cron"].filter((s) => bundle.includes(s));
-if (leaks.length > 0 || !bundle.includes("umbratic-relay-v1")) {
-  console.log(`FAIL  the production bundle holds test routes: ${leaks.join(", ")}`);
-  process.exit(1);
-}
-console.log("PASS  the production bundle holds none of the test routes");
+console.log("PASS  what is deployed holds none of the test routes, and imports only cloudflare:workers");
 
 // 2. The relay on a free port, then the tests.
 const port = await new Promise((resolve) => {

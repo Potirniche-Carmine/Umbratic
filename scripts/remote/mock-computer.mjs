@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Plays the relay and a computer together, from docs/remote.md, so the iPhone app can be run before a real relay
 // exists: the claim, the room (challenge, hello, joined, peer, close codes), the Noise sessions and sealed chunks, and
-// an engine with a canned state (mock-snapshot.mjs) that answers what a phone may call.
+// an engine with a canned state (mock-snapshot.mjs) that answers what a phone may call. To a phone that said `batch`,
+// events go as batches at the relay's fast pace.
 //   node scripts/remote/mock-computer.mjs [--port 8787] [--host 127.0.0.1] [--link-file <path>]
 // It prints a pairing link; open it in the Simulator: xcrun simctl openurl booted "<link>". Type `help` for commands.
 import {createServer} from 'node:http';
@@ -37,7 +38,10 @@ const {responder, Assembler, chunksOf, MAX_FROM_PHONE, MAX_FROM_COMPUTER, claimO
   toBase64url, fromBase64url, utf8, fromUtf8, equal, randomBytes} = await import(pathToFileURL(out).href);
 
 const NO_AD = new Uint8Array(0);
-const LIMITS = {dailyLiveSeconds: 3600, slowAfterSeconds: 120, slowEveryMs: 2000, pauseAfterSeconds: 600, maxFrameBytes: 1048576, maxPhones: 1};
+const LIMITS = {maxFrameBytes: 65536, maxPhones: 3, dailyFrames: 1_600_000, fastFrames: 800_000, fastEveryMs: 250, slowFrames: 1_400_000,
+  slowEveryMs: 1000, lastEveryMs: 5000, idleAfterSeconds: 120, idleEveryMs: 5000, pauseAfterSeconds: 600};
+/** Events of which a batch keeps only the newest of each subject. */
+const LATEST = new Set(['stream', 'activity', 'snapshot', 'channel', 'context']);
 const ALLOWED = new Set(['snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps',
   'steps.watch', 'dms.open', 'dms.newSession', 'dms.past', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow',
   'images.read', 'tasks.diff']);
@@ -118,7 +122,7 @@ function enter(ws) {
       conn.joined = true;
       if (phone && phone.ws !== ws) { log('joined again: the earlier socket closes with 4409'); phone.ws.close(4409); }
       phone = conn;
-      say(ws, {type: 'joined', peer: computerHere, limits: LIMITS, liveLeft: 3000});
+      say(ws, {type: 'joined', peer: computerHere, limits: LIMITS, framesLeft: LIMITS.dailyFrames});
       log('phone joined');
       return;
     }
@@ -143,9 +147,11 @@ function computer(conn, frame) {
       if (kind === 2 && !(phoneStatic && equal(handshake.remoteStatic, phoneStatic))) { log('a session from an unknown key: refused'); conn.ws.close(1008); return; }
       const answer = handshake.writeMessage(utf8(JSON.stringify({v: 1, name: 'Studio Mac', version: '0.3.0'})));
       const {send, receive} = handshake.split();
-      conn.session = {send, receive, assembler: new Assembler(MAX_FROM_PHONE), open: false, pairing: kind === 1, key: handshake.remoteStatic, watch: []};
+      if (conn.session?.flush) clearTimeout(conn.session.flush);
+      conn.session = {send, receive, assembler: new Assembler(MAX_FROM_PHONE), open: false, pairing: kind === 1, key: handshake.remoteStatic, watch: [],
+        batch: hello.batch === true, held: [], flush: null};
       conn.ws.send(Buffer.from([3, ...answer]));
-      log(`${kind === 1 ? 'pairing' : 'session'} handshake from "${hello.name}"`);
+      log(`${kind === 1 ? 'pairing' : 'session'} handshake from "${hello.name}"${hello.batch === true ? ', in batches' : ''}`);
     } catch (error) {
       log('handshake failed:', error.message);
       conn.ws.close(1008);
@@ -174,7 +180,22 @@ function sendTo(value) {
     phone.ws.send(Buffer.from([4, ...session.send.encryptWithAd(NO_AD, chunk)]));
   }
 }
-const event = (name, data) => sendTo({event: name, data});
+/** An event: as a message of its own, or, to a phone that reads batches, held and sent with the others at the pace. */
+function event(name, data) {
+  const session = phone?.session;
+  if (!session?.open || !session.batch) { sendTo({event: name, data}); return; }
+  if (LATEST.has(name)) {
+    const subject = `${name}\n${data?.channelId ?? data?.id ?? ''}\n${data?.handle ?? ''}`;
+    session.held = session.held.filter(item => item.subject !== subject);
+    session.held.push({subject, value: {event: name, data}});
+  } else session.held.push({subject: null, value: {event: name, data}});
+  session.flush ??= setTimeout(() => {
+    session.flush = null;
+    const held = session.held;
+    session.held = [];
+    if (phone?.session === session && held.length) sendTo({batch: held.map(item => item.value)});
+  }, LIMITS.fastEveryMs);
+}
 
 // ---- Engine: what a phone may call, over the canned state ----
 
@@ -348,7 +369,7 @@ const commands = {
   revoke() { phone?.ws.close(4403); },
   replace() { phone?.ws.close(4409); },
   unpair() { phone?.ws.close(4401); },
-  behind() { sendTo({event: 'behind', data: null}); },
+  behind() { event('behind', null); },
   link() { console.log(link); },
   help() { console.log(HELP); },
 };

@@ -119,12 +119,10 @@ export const NewChat = memo(function NewChat({providers, onPick}: {providers: Pr
 /** The computer, how the phone reaches it, and Unpair. */
 export function PhoneSettings({computer, state, onUnpair}: {computer: string; state: RemoteState; onUnpair: () => void}) {
   const styles = useStyles();
-  const left = state.liveLeft;
   const rows: [string, string][] = [
     ['Computer', computer],
     ['Connection', stateWords(state, computer) ?? 'Connected'],
   ];
-  if (typeof left === 'number') rows.push(['Left today', left >= 3600 ? `${Math.floor(left / 3600)} h ${Math.floor((left % 3600) / 60)} min` : `${Math.ceil(left / 60)} min`]);
   if (state.computer?.version) rows.push(['Version', state.computer.version]);
   return <View style={styles.screen}>
     <Bar back title="Settings" />

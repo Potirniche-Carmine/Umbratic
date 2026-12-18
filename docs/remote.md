@@ -7,10 +7,17 @@ page: the relay (`relay/`), the engine (`crates/umbratic-engine/src/remote*`) an
 ## What holds
 
 - Remote is off until the person turns it on. With it off the engine makes no connection, and Umbratic needs no account.
-- The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device.
-- The account decides limits and which devices may meet. Taking over the account does not give access to the computer:
+- There is no relay of Umbratic's. Each person runs their own, on their own Cloudflare account, and no one else's
+  computer can use it. Umbratic has no account, no sign-in and no server.
+- The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device:
+  what it is set up with is a public key.
+- A relay's address shows nothing to someone who only found it. Without a computer's signature, a pairing id the relay
+  made, or a computer's code, every request is answered 404 by the Worker and never reaches the Durable Object.
+- A relay answers to the computers whose keys it was set up with. Reaching a relay does not give access to a computer:
   a phone must also hold a key the computer took during pairing.
 - A phone may call only what the engine lists for it. What can harm the computer is not on the list.
+- A relay's limits keep one person's use inside Cloudflare's free plan, where going over a limit is refused and never
+  billed.
 - The link between the interface and the engine on one computer (`link.rs`, `link.ts`) is not part of this and stays as it is.
 
 ## Keys
@@ -19,7 +26,7 @@ Every key is 32 bytes. In JSON and links bytes are base64url without padding.
 
 | Key | Held by | For |
 | --- | --- | --- |
-| Device key, Ed25519 | each device | proving to the relay which device joins |
+| Device key, Ed25519 | each device | proving to the relay which device joins; a computer's also signs what it asks of the relay |
 | Session key, X25519 | each device | the static key of the Noise handshake, end to end |
 | Pairing secret | the computer and the QR | once: the `psk` of the first handshake |
 
@@ -30,81 +37,172 @@ Each end also keeps the other's X25519 public key from pairing on.
 From the pairing secret both ends take the **claim**, the 32 bytes the relay may see:
 `HKDF-SHA256(salt = empty, ikm = secret, info = "umbratic relay claim", 32)`.
 
-## Accounts
+A computer's **code** is twelve digits of its Ed25519 public key, written `0000-0000-0000`: the first five bytes of
+`SHA-256("umbratic relay code\n" ‖ key)` as a big-endian number, modulo 10^12, with leading zeros. Settings shows it,
+and a relay that answers to that computer has a page at that code, `https://<relay>/0000-0000-0000`, and at no other:
+opening it shows that the relay is that computer's. The code opens nothing else.
 
-Better Auth on D1: an email with a six-digit code, as Relua does it, and the device flow for the computer. The phone
-has no account: it belongs to the pairing.
+## The relay
 
-All paths are on the relay's origin, `https://relay.umbratic.ai`. Bodies are JSON. An error is
-`{"error": {"code": "...", "message": "..."}}` with a fitting status; `message` can be shown to the person.
+One Cloudflare Worker and one Durable Object, `Relay`, of which there is a single instance; no database, no email and
+nothing else. The whole of it is `relay/src/relay.js`, which is deployed as it is written, with no build.
+
+Its settings are plain variables:
+
+| Variable | What |
+| --- | --- |
+| `OWNER` | The Ed25519 public keys of the computers it answers to, base64url, separated by spaces or commas. Without one that reads, it answers 503 to everything |
+
+A relay is reached at an `https` origin with no path: its `workers.dev` address, or a domain of the person's.
+
+### What a computer asks of it
+
+Bodies are JSON. An error is `{"error": {"code": "...", "message": "..."}}` with a fitting status; `message` can be
+shown to the person.
+
+A computer signs each request. It sends
+
+`Authorization: Umbratic <its Ed25519 public key>.<the time, ms since 1970>.<signature>`
+
+where the signature is over the UTF-8 text
+`umbratic-relay-api-v1\n<METHOD>\n<path, with its query>\n<the time>\n<SHA-256 of the body, base64url>` (of no bytes,
+for a request without a body). The relay answers 404 to a request without that header, as to anything a stranger asks,
+`unauthorized` (401) to a key that is not in `OWNER` or a signature that does not hold, and `clock` (401) to a time more than five minutes from its own, with its own time as `now` beside
+`error`. Nothing a computer sends is a secret, so a request sent to the wrong address gives nothing away; one that is
+recorded can be sent again only within those minutes, and only to repeat what it already did. Only a request whose
+signature holds is told `clock`, so no one else learns the relay's time. A body of more than 16 KiB is refused as
+`too_large` (413), and one that does not read as `invalid` (400).
 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
-| `POST /api/app/device/code` | engine | `{}` | `{deviceCode, userCode, verificationUrl, expiresIn, interval}`; the page is `/device?code=<userCode>` |
-| `POST /api/app/device/token` | engine | `{deviceCode}` | `{token, email}`, or the error `authorization_pending` (400), `slow_down` (429), `access_denied` (403), `expired_token` (410) |
-| `POST /api/app/sign-out` | engine, bearer | `{}` | `{}`; ends the session |
-| `GET /api/me` | bearer or cookie | | `{email, plan: "free", limits: Limits}` |
-| `PUT /api/desktop` | engine, bearer | `{publicKey, name}` | `{deviceId}`; the same key again gives the same device |
-| `POST /api/pairings` | engine, bearer | `{deviceId, claimHash}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `expiresAt` is in ms, five minutes on |
-| `GET /api/pairings` | engine (bearer) or cookie | | `{pairings: [{pairingId, deviceId, phoneName, pairedAt, deviceName}]}`, the claimed ones |
-| `DELETE /api/pairings/:id` | engine (bearer) or cookie | | `{}`; both ends are cut off at once. `503` if the room could not be told yet: ask again |
-| `POST /api/pairings/:id/claim` | phone, no account | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
-| `DELETE /api/account` | cookie | | `{}`; every session, device and pairing goes with it |
+| `GET /api/relay` | computer | | `{version, limits: Limits, frames}`: the relay's version, a string, and the frames counted today |
+| `POST /api/pairings` | computer | `{claimHash}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `expiresAt` is in ms, five minutes on |
+| `GET /api/pairings` | computer | | `{pairings: [{pairingId, phoneName, pairedAt}]}`, this computer's claimed ones |
+| `DELETE /api/pairings/:id` | computer | | `{}`; both ends are cut off at once. Asked again for one it removed, `{}` again |
+| `POST /api/pairings/:id/claim` | phone, unsigned | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
 | `GET /v1/rooms/:id?role=desktop` or `phone` | both | WebSocket | below |
+| `GET /<a computer's code>` | who knows the code | | the relay's page |
 
-`Limits` is `{dailyLiveSeconds, slowAfterSeconds, slowEveryMs, pauseAfterSeconds, maxFrameBytes, maxPhones}`.
+A computer sees and removes only the pairings it made. A claim that does not match, or names no pairing, is the error
+`not_found` (404); the right claim past its time is `expired` (410), one another phone took is `taken` (409), and one
+past `maxPhones` is `too_many_phones` (409), which `POST /api/pairings` answers too. At most eight pairings wait to be
+claimed at once; the oldest makes way.
 
-A claim that does not match, or names no pairing, is the error `not_found` (404); the right claim past its time is
-`expired` (410), one another phone took is `taken` (409), and one past `maxPhones` is `too_many_phones` (409), which
-`POST /api/pairings` answers too.
+A pairing id is 16 bytes in base64url: ten at random, then the first six bytes of their HMAC-SHA256 under the relay's
+**mark key**, 32 random bytes the relay makes for itself and keeps in its storage. The Worker asks the object for that
+key once and checks the mark of every id in a claim or a room's address, so an id the relay did not make is answered
+404 without reaching the object. The mark key opens nothing and speaks for no one: with it, a made-up id would reach
+the object and be refused there. Names are cut to 60 characters and shown as plain text.
 
-A pairing id is 16 random bytes in base64url. Names are cut to 60 characters and shown as plain text.
+Anything else is answered 404 by the Worker, `GET /` among it, and the Worker also checks a computer's signature, so
+that none of it reaches the Durable Object.
 
-## The room
+### The page
 
-One Durable Object for each pairing. It uses the hibernation API and sets no timer and no alarm: everything it decides,
-it decides when a frame or a request arrives. Text frames are between a device and the room, in JSON; binary frames are
-the devices' own, and the room passes each on as it came.
+`GET /0000-0000-0000`, with the code of a computer the relay answers to, answers a page with no script, no form and no
+link: the words "Umbratic relay" and that code. Any other code is 404. It is sent with `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy:
+no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`.
+
+### The room
+
+Each pairing has a room: the sockets of its computer and its phone, in the one Durable Object. It uses the hibernation
+API and sets no timer and no alarm: everything it decides, it decides when a frame or a request arrives. Text frames
+are between a device and the room, in JSON; binary frames are the devices' own, and the room passes each on as it came.
+
+A socket for a pairing that was removed is accepted and closed with 4403, for as long as the relay remembers it (the
+last 256 removed); one for an id the relay made and has no more is answered 404, and so is one for a pairing whose
+computer is no longer in `OWNER`. A phone's socket for a pairing no phone has claimed is accepted and closed with 4401.
 
 1. The room accepts the socket and sends `{"type":"challenge","nonce":"<32 bytes>"}`.
 2. The device answers `{"type":"hello","signature":"<64 bytes>"}`, an Ed25519 signature with its device key over the
    UTF-8 text `umbratic-relay-v1\n<pairing id>\n<role>\n<nonce>`.
-3. The room checks it against the key it has for that role and sends
-   `{"type":"joined","peer":<whether the other end is here>,"limits":Limits,"liveLeft":<seconds left today>}`.
+3. The room checks it against the key it has for that role (the computer that made the pairing; the phone that claimed
+   it) and sends `{"type":"joined","peer":<whether the other end is here>,"limits":Limits,"framesLeft":<frames left today>}`.
 
 Until then nothing is passed on, the peer hears nothing, and any other frame closes the socket with 4401. At most four
-sockets wait to be proved; a fifth closes the oldest with 4401. A device that joins again takes the place of its earlier
-socket, which closes with 4409. After joining, text other than `ping` closes the socket with 1008.
+sockets of a pairing wait to be proved; a fifth closes the oldest with 4401. A device that joins again takes the place
+of its earlier socket, which closes with 4409. After joining, text other than `ping` closes the socket with 1008.
 
 Then the room says `{"type":"peer","here":true}` or `false` as the other end joins and leaves, and
-`{"type":"pace","everyMs":<n>}` when the computer should send no more often than that (0: as it likes). Either end may send
-the text `ping`, which is answered `pong` without waking the room.
+`{"type":"pace","everyMs":<n>}` to the computer whenever its pace changes, the first time as soon as both ends are
+here. Either end may send the text `ping`, which is answered `pong` without waking the relay.
 
 A binary frame longer than `maxFrameBytes` closes its sender with 4413. A binary frame when the other end is not here is
 dropped, and the sender told `{"type":"peer","here":false}`, at most once a second. A socket that sends more than 2048
 frames at once, or more than 512 a second after that, is closed with 4429.
 
-### Limits on the free plan
+### Limits
 
-Time is **live** while both ends are joined, and counts between one binary frame and the next, at most 30 seconds for a gap.
+`Limits` is `{maxFrameBytes, maxPhones, dailyFrames, fastFrames, fastEveryMs, slowFrames, slowEveryMs, lastEveryMs,
+idleAfterSeconds, idleEveryMs, pauseAfterSeconds}`. They are constants of the relay:
 
-- `dailyLiveSeconds`: past it in one UTC day, counted for the account with all its phones together, the phone's socket
-  closes with 4429 and cannot join until the day ends.
-- After `slowAfterSeconds` without a frame from the phone, the room tells the computer to slow to `slowEveryMs`. The
-  phone's next frame, or a phone joining, ends that. A computer that sends far more often than it was told is closed
-  with 4429: more than three sends in one interval, a send being frames less than 250 ms apart within one second.
+| Limit | Value | |
+| --- | --- | --- |
+| `maxFrameBytes` | 65536 | |
+| `maxPhones` | 3 | paired with one computer |
+| `dailyFrames` | 1 600 000 | frames a day, from every device together |
+| `fastFrames`, `fastEveryMs` | 800 000, 250 | below `fastFrames`, the computer's pace |
+| `slowFrames`, `slowEveryMs` | 1 400 000, 1000 | from `fastFrames` to `slowFrames` |
+| `lastEveryMs` | 5000 | from `slowFrames` to `dailyFrames` |
+| `idleAfterSeconds`, `idleEveryMs` | 120, 5000 | the phone sent nothing for that long |
+| `pauseAfterSeconds` | 600 | the phone sent nothing for that long |
+
+A **frame** is anything a device sends the relay on a socket but `ping`: Cloudflare counts those, twenty of them as one
+request. A request that reaches the Durable Object (a socket opening, a pairing made, listed, removed or claimed) is
+counted as twenty frames. The count is for one UTC day and begins again with the next.
+
+- The computer's **pace** is how often it may send what it holds back (Pace and resync): the greater of the day's
+  pace, by the frames counted so far, and `idleEveryMs` once the phone has sent nothing for `idleAfterSeconds`. The
+  phone's next frame, or a phone joining, ends the idle pace.
+- At `dailyFrames` every phone's socket closes with 4429 and the reason `{"until": <the next UTC day, ms>}`, and none
+  joins until then. The computers stay.
 - After `pauseAfterSeconds` without a frame from the phone, the next frame from the computer closes the phone's socket
   with 4408. The phone shows that it is paused and joins again when touched.
+
+Why these fit Cloudflare's free plan, whose limits are for one UTC day and are refused past, never billed:
+
+| Cloudflare's limit a day | What uses it | The most a relay uses |
+| --- | --- | --- |
+| 100 000 Durable Object requests | frames, 20 to a request, and requests | 80 000, at `dailyFrames` |
+| 13 000 GB-s of Durable Object duration | the one object while it runs, at 128 MB | 11 060 were it awake every second of the day; it sleeps between frames |
+| 100 000 Worker requests | sockets opening and the requests above | a few hundred |
+| 100 000 rows written | the day's count, kept once every 2000 frames and when a socket closes | under 2000 |
+
+A phone joined all day beside a computer that sends at `fastEveryMs` without a break makes 345 600 frames, a fifth of
+`dailyFrames`: the slower paces are for a day of long answers and pictures on top of that. Two relays on one Cloudflare
+account share its free plan.
 
 | Close code | Meaning | What the device does |
 | --- | --- | --- |
 | 4401 | not proved | stops; a phone says it is no longer paired |
-| 4403 | the pairing was revoked | forgets the pairing |
+| 4403 | the pairing was removed | forgets the pairing |
 | 4408 | idle pause | the phone waits for a touch |
 | 4409 | joined from elsewhere | stops; does not join again by itself |
 | 4413 | frame too long | a fault: reconnects |
 | 4429 | over a limit | waits; the reason is JSON `{"until": <ms>}` where there is a time |
 | others | network | reconnects, 1 s doubling to 60 s with jitter, at once when the app opens or the computer wakes |
+
+## Setting a relay up
+
+Two ways, both from Settings › Remote on the computer.
+
+**With Cloudflare.** The person makes an API token that may edit Workers scripts on their account, and gives it to
+Umbratic once. The engine, with that token, through Cloudflare's API (`https://api.cloudflare.com/client/v4`):
+
+1. finds the one account the token reaches, and its `workers.dev` subdomain, which it makes if the account has none;
+2. uploads `relay.js` as a Worker named `umbratic-relay-<8 random letters and digits>`, with `OWNER` set to this
+   computer's device key, the `Relay` class and its first migration;
+3. turns the Worker's `workers.dev` address on, and waits until `GET /api/relay` there answers this computer.
+
+The token is used for those requests and then dropped: it is never written down, logged or sent anywhere but
+Cloudflare. The relay's address is not secret, but it is not listed anywhere either, its random name keeps it from
+being guessed, and to someone who has it and nothing else it answers 404.
+
+**With an address.** The person deploys `relay/` themselves, with `OWNER` set to the key Settings shows, and gives
+Umbratic the address. The engine keeps it once `GET /api/relay` there answers this computer.
+
+An address is only kept as an `https` origin, except `http://127.0.0.1` and `http://localhost` in a debug build.
 
 ## Pairing
 
@@ -125,7 +223,9 @@ Every time both ends are in the room, the phone begins a new session, and all ea
 - After that: `Noise_IK_25519_AESGCM_SHA256`.
 
 The phone is the initiator. The prologue is `umbratic-remote-v1\n<pairing id>`. The payload of message 1 is
-`{"v":1,"name":"<phone's name>"}`, that of message 2 is `{"v":1,"name":"<computer's name>","version":"<engine's version>"}`.
+`{"v":1,"name":"<phone's name>","batch":true}`, that of message 2 is
+`{"v":1,"name":"<computer's name>","version":"<engine's version>"}`. `batch` says the phone reads a batch (Pace and
+resync); a phone that leaves it out is sent none.
 
 Each binary frame starts with one byte: `1` handshake message 1 for pairing, `2` handshake message 1 for a later
 session, `3` handshake message 2, `4` a sealed chunk. The rest is the Noise message.
@@ -147,8 +247,12 @@ over was sealed for the session before, and is dropped.
 
 ### Pace and resync
 
-When told to slow down the computer holds events back, keeps of `stream`, `activity`, `snapshot`, `channel` and
-`context` only the newest of each subject, and sends what it holds together at the interval. Answers are never held.
+The computer sends events no more often than its pace. Between two sends it holds them back, keeps of `stream`,
+`activity`, `snapshot`, `channel` and `context` only the newest of each subject, and then sends what it holds as one
+message, a **batch**: `{"batch": [<event>, ...]}`, the events in the order they were held, which the phone takes one
+after another. To a phone that did not say `batch` it sends them as messages of their own. Answers are never held.
+Until it is told a pace, the computer holds nothing.
+
 A session always begins with no events; they start with its first request, and the phone asks for all it shows again, as
 the interface does after any reconnect. The engine sends `behind` when it dropped events.
 
@@ -178,25 +282,30 @@ Methods for the interface on the computer alone. Each answers with, and every ch
 ```ts
 type Remote = {
   on: boolean;
-  /** The account it is signed in to. */
-  email: string | null;
-  /** A sign-in under way: the code to compare and the page it opens. */
-  signIn: {code: string; url: string} | null;
+  /** This computer's device key, for a relay's `OWNER`, and its code. Null while remote is off. */
+  key: string | null;
+  code: string | null;
+  /** The relay it uses: its address, and whether Umbratic set it up on Cloudflare. */
+  relay: {origin: string; cloudflare: boolean} | null;
+  /** A relay being set up on Cloudflare, and how far it is. */
+  setup: 'account' | 'upload' | 'wait' | null;
   /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
   pairing: {rows: string[]; link: string; expiresAt: number} | null;
   phones: {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null}[];
   status: 'off' | 'connecting' | 'ready' | 'offline';
-  /** Seconds of today's live time left on the free plan, once the relay said. */
-  liveLeft: number | null;
   error: string | null;
 };
 ```
 
-`remote.get`, `remote.set {on}`, `remote.signIn`, `remote.cancelSignIn`, `remote.signOut`, `remote.pair`,
-`remote.cancelPair`, `remote.revoke {id}`.
+`remote.get`, `remote.set {on}`, `remote.cloudflare {token}`, `remote.cancelSetup`, `remote.relay {origin}`,
+`remote.forget`, `remote.pair`, `remote.cancelPair`, `remote.revoke {id}`.
+
+`remote.cloudflare` answers at once with `setup` set; the state that follows has the relay, or the error.
+`remote.forget` removes every phone and then forgets the relay; the Worker stays on Cloudflare until the person
+deletes it there.
 
 Turning remote off closes every connection at once, whatever the network does; phones stay paired and can return when
 it is on again. Revoking forgets the phone's key on the computer first and tells the relay after, so a phone is out even
-when the relay cannot be reached; the relay is told again later. Signing out revokes every phone.
+when the relay cannot be reached; the relay is told again later.
 
-`UMBRATIC_RELAY` names another relay, for development and tests. Only a debug build reads it.
+`remote/state.json` keeps whether remote is on, the relay and the phones. It holds no token.
