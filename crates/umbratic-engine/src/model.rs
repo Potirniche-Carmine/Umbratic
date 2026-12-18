@@ -933,6 +933,8 @@ pub struct Snapshot {
     /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
     #[serde(rename = "draftImages")]
     pub draft_images: Vec<String>,
+    /// The data could not be read when the engine started: it was moved to `backups/` and Umbratic started afresh.
+    pub recovered: bool,
     pub home: String,
     pub data: String,
     pub version: String,

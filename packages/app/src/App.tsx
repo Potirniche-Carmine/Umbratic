@@ -320,7 +320,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   // changes: an open log asks for its steps again.
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
-  const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
+  const notice = status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {

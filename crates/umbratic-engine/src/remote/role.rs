@@ -38,7 +38,7 @@ const METHODS: &[(&str, &[&str])] = &[
 const EVENTS: &[&str] = &["snapshot", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "recovered", "home", "data", "version"];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
@@ -242,6 +242,7 @@ mod tests {
             browser: BrowserState { current: Browser::Chromium, installed: Vec::new(), downloaded: false, download: Download::default(), megabytes: 0 },
             drafts: BTreeMap::from([("c1".to_owned(), "my unsent password idea".to_owned())]),
             draft_images: vec!["c1".to_owned()],
+            recovered: false,
             home: "/Users/ada".into(),
             data: "/Users/ada/data".into(),
             version: "0.3.0".into(),

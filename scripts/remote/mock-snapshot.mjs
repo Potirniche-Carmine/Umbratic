@@ -124,7 +124,7 @@ export function mockState(now = Date.now()) {
     snapshot: () => ({
       providers, looked: true, channels, team, current: 'c-umbratic', settings,
       browser: {current: 'chromium', installed: [], downloaded: false, download: {progress: null, error: null}, megabytes: 150},
-      drafts: {}, draftImages: [], home: '/Users/you', data: '/Users/you/Library/Application Support/Umbratic-Dev', version: '0.3.0',
+      drafts: {}, draftImages: [], recovered: false, home: '/Users/you', data: '/Users/you/Library/Application Support/Umbratic-Dev', version: '0.3.0',
     }),
     lead, worker2,
   };

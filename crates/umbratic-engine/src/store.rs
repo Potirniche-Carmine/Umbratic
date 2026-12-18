@@ -16,103 +16,63 @@ use crate::model::{
 use crate::providers::{Did, Seen, STEP_PICTURE_BYTES};
 use crate::team;
 
-const SCHEMA_VERSION: i64 = 27;
+/// The schema 0.3.1 started from. A database older than it is backed up and replaced by a fresh one; from it on,
+/// upgrades keep what a database has.
+const BASELINE: i64 = 28;
 const MAX_SCHEMA_BACKUPS: usize = 3;
 const MAX_READERS: usize = 4;
 
-/// The tables of a fresh database. A database of an earlier schema is backed up and replaced by these.
+/// The tables of the baseline schema, v28. Never change it: a change to the schema is a new entry in `MIGRATIONS`,
+/// which a fresh database runs after it as an upgraded one does.
 const SCHEMA: &str = "
 create table channels (id text primary key, kind text not null, name text not null, folder text, model text,
   worktree integer not null default 0, draft text, draft_images text, read_seq integer not null default 0, last_seq integer not null default 0,
   unread_count integer not null default 0, replied_at integer, waiting text, question text, branch text, base_branch text, base_commit text,
   landing text, session_boundary_seq integer not null default 0, notes text not null default '', paused_until integer,
   paused_by text, paused_items text, archived integer not null default 0, extra_folders text not null default '[]',
-  team text, created_at integer not null);
+  team text, created_at integer not null) strict;
 create table messages (id text primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, seq integer not null, sender text not null, recipients text not null, kind text not null,
-  main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text);
-create index messages_by_channel on messages (channel_id, seq);
+  main integer not null, body text not null, verdict text, author text, at integer not null, images text, thread text) strict;
+create unique index messages_by_channel on messages (channel_id, seq);
 create index messages_main on messages (channel_id, seq, sender) where main = 1;
 create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;
 create table tasks (channel_id text not null references channels(id) on delete cascade, id text not null,
   handle text not null, title text not null, status text not null, writes integer not null, request text not null,
   author text not null, replies integer not null default 0, root_seq integer not null default 0, session text,
   worktree text, base text, reviews integer not null default 0, land_from text, land_to text, landing text,
-  resumes_at integer, seat text, skills text, created_at integer not null, updated_at integer not null, primary key (channel_id, id));
+  resumes_at integer, seat text, skills text, created_at integer not null, updated_at integer not null,
+  primary key (channel_id, id)) strict;
 create index tasks_by_channel_created on tasks (channel_id, created_at);
 create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');
 create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');
 create index tasks_by_status on tasks (status) where status in ('working', 'paused');
 create table sessions (channel_id text not null references channels(id) on delete cascade, handle text not null,
   provider text not null, session text not null, model text not null default '', roster text,
-  primary key (channel_id, handle, provider));
+  primary key (channel_id, handle, provider)) strict;
 create index sessions_lead on sessions (channel_id, provider) where handle = 'lead';
 create table steps (id integer primary key, channel_id text not null references channels(id) on delete cascade,
   run_id text not null, handle text not null, after_seq integer not null, kind text not null, body text not null,
-  detail text, at integer not null, call_id text, within_call text, act text, images text);
+  detail text, at integer not null, call_id text, within_call text, act text, images text) strict;
 create index steps_by_agent on steps (channel_id, run_id, handle, id);
 create index steps_by_channel_id on steps (channel_id, id);
 create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
 create table worktree_seats (channel_id text not null references channels(id) on delete cascade, handle text not null,
-  state text not null, last_commit text, primary key (channel_id, handle));
+  state text not null, last_commit text, primary key (channel_id, handle)) strict;
 create table automations (id text primary key, channel_id text not null references channels(id) on delete cascade,
   title text not null, prompt text not null, schedule text not null, skills text not null, next_run integer not null,
-  last_run integer, paused integer not null default 0, created_at integer not null);
+  last_run integer, paused integer not null default 0, created_at integer not null) strict;
 create index automations_by_channel on automations (channel_id);
-create table settings (key text primary key, value text not null);
+create table settings (key text primary key, value text not null) strict;
 ";
 
-/// Brings a v19 database to v20 in place: a step can say which call started a CLI's own sub-agent, and which call a
-/// sub-agent's step belongs to.
-const MIGRATE_19_TO_20: &str = "
-alter table steps add column call_id text;
-alter table steps add column within_call text;
-";
+/// One step of the schema: brings a database from the version before it to the one after, inside the transaction
+/// all the pending steps share.
+type Migration = fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>;
 
-/// Brings a v20 database to v21 in place: denormalizes `channels.question` so channel listing never runs a correlated
-/// subquery on `messages`, and adds covering/partial indexes for Board, last tool steps, step pruning, thread queries,
-/// and FK cascades.
-const MIGRATE_20_TO_21: &str = "
-alter table channels add column question text;
-create index if not exists messages_by_thread on messages (channel_id, thread, seq) where thread is not null;
-create index if not exists tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');
-create index if not exists tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');
-create index if not exists tasks_by_status on tasks (status) where status in ('working', 'paused');
-create index if not exists steps_by_channel_id on steps (channel_id, id);
-create index if not exists steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';
-create index if not exists automations_by_channel on automations (channel_id);
-";
-
-/// Brings a v21 database to v22 in place: a channel keeps the images pasted into its unsent draft, as a JSON list of
-/// `data:` URLs.
-const MIGRATE_21_TO_22: &str = "
-alter table channels add column draft_images text;
-";
-
-/// Brings a v22 database to v23 in place: a tool step says what kind of thing it did.
-const MIGRATE_22_TO_23: &str = "
-alter table steps add column act text;
-";
-
-/// Brings a v23 database to v24 in place: a DM chat can be archived.
-const MIGRATE_23_TO_24: &str = "
-alter table channels add column archived integer not null default 0;
-";
-
-/// Brings a v24 database to v25 in place: a channel can have folders besides the one it works in, as a JSON list.
-const MIGRATE_24_TO_25: &str = "
-alter table channels add column extra_folders text not null default '[]';
-";
-
-/// Brings a v25 database to v26 in place: a tool step keeps the pictures it looked at, as a JSON list like a message's.
-const MIGRATE_25_TO_26: &str = "
-alter table steps add column images text;
-";
-
-/// Brings a v26 database to v27 in place: each channel can keep its own team setup (lead, workers, reviewer, review).
-const MIGRATE_26_TO_27: &str = "
-alter table channels add column team text;
-";
+/// The steps after the baseline, in order: the first brings v28 to v29, the next v29 to v30. Only ever append. Before
+/// any of them runs on a database that has data, it is copied whole to `backups/`.
+const MIGRATIONS: &[Migration] = &[];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
@@ -306,6 +266,8 @@ pub struct Store {
     /// When `open` began. The orphan sweep only takes folders last changed before then, so a channel, run or image
     /// made while it runs in the background is never taken for an orphan.
     opened_at: SystemTime,
+    /// Where the database went when it could not be read at open and a fresh one took its place.
+    recovered: Option<PathBuf>,
 }
 
 /// How long before `opened_at` a folder must have last changed to be swept, for file systems with coarse times.
@@ -687,14 +649,19 @@ fn channel_kind_from_str(text: &str) -> ChannelKind {
     }
 }
 
+/// `file` with `suffix` after its name: its `-wal` or `-shm` file.
+fn companion(file: &Path, suffix: &str) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 /// Deletes a backed-up old database file with its WAL and shared-memory files, so a fresh one can be made in its
 /// place. One that cannot be deleted (on Windows, another process has it open) is a plain error rather than a fresh
 /// schema run against the old file.
 fn remove_old_database(file: &Path) -> Result<()> {
     for suffix in ["", "-wal", "-shm"] {
-        let mut name = file.as_os_str().to_owned();
-        name.push(suffix);
-        let path = PathBuf::from(name);
+        let path = companion(file, suffix);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -706,101 +673,130 @@ fn remove_old_database(file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies an existing database to `<data_dir>/backups/umbratic-v<version>-<ms>.sqlite` before it gives way to a
-/// fresh one, retaining only the `MAX_SCHEMA_BACKUPS` newest snapshots so backups never accumulate unboundedly.
-/// False when it could not be copied, and the database must stay as it is.
-fn backup_before_migration(db: &Connection, file: &Path, from_version: i64) -> bool {
-    let Ok(meta) = std::fs::metadata(file) else { return false };
-    if meta.len() == 0 {
-        return true;
-    }
-    let Some(parent) = file.parent() else { return false };
-    let _ = db.execute_batch("pragma wal_checkpoint(truncate);");
-    let backups_dir = parent.join("backups");
-    if std::fs::create_dir_all(&backups_dir).is_err() {
-        return false;
-    }
+/// `backups/` beside the database `file`, made if need be and private to the person. None when it cannot be made.
+fn backups_dir(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent()?.join("backups");
+    std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&backups_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let dest = backups_dir.join(format!("umbratic-v{from_version}-{}.sqlite", now()));
-    if let Err(error) = std::fs::copy(file, &dest) {
-        crate::log_warn!("store", "could not back up the schema v{from_version} database: {error}");
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
-    }
-    crate::log_info!("store", "backed up the schema v{from_version} database to {}", dest.display());
+    Some(dir)
+}
 
-    // Prune older schema backups beyond MAX_SCHEMA_BACKUPS.
-    if let Ok(entries) = std::fs::read_dir(&backups_dir) {
-        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                if !(name.starts_with("umbratic-v") && name.ends_with(".sqlite")) {
-                    return None;
-                }
-                let modified = entry.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
-                Some((modified, path))
-            })
-            .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, stale) in files.into_iter().skip(MAX_SCHEMA_BACKUPS) {
-            let _ = std::fs::remove_file(stale);
+fn make_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Keeps the `MAX_SCHEMA_BACKUPS` newest `<prefix>….sqlite` files in `dir`, with their WAL and shared-memory files,
+/// so backups never pile up.
+fn prune_backups(dir: &Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !(name.starts_with(prefix) && name.ends_with(".sqlite")) {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, stale) in files.into_iter().skip(MAX_SCHEMA_BACKUPS) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(companion(&stale, suffix));
         }
     }
+}
+
+/// Copies the database `db` has open, whole and with what its WAL holds, to `backups/umbratic-v<version>-<ms>.sqlite`
+/// before its schema changes or it gives way to a fresh one. False when it could not be copied, and the database must
+/// stay as it is.
+fn back_up(db: &Connection, file: &Path, version: i64) -> bool {
+    let Some(dir) = backups_dir(file) else { return false };
+    let dest = dir.join(format!("umbratic-v{version}-{}.sqlite", now()));
+    let Some(target) = dest.to_str() else { return false };
+    if let Err(error) = db.execute("vacuum into ?1", [target]) {
+        crate::log_warn!("store", "could not back up the schema v{version} database: {error}");
+        let _ = std::fs::remove_file(&dest);
+        return false;
+    }
+    make_private(&dest);
+    crate::log_info!("store", "backed up the schema v{version} database to {}", dest.display());
+    prune_backups(&dir, "umbratic-v");
     true
 }
 
-/// Populates the denormalized `channels.question` column for any channel currently waiting on a question during a
-/// schema v19/v20 -> v21 in-place migration.
-fn backfill_channel_questions(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    let pending: Vec<(String, String)> = {
-        let mut stmt = tx
-            .prepare(
-                "select c.id, (select m.body from messages m
-                   where m.channel_id = c.id and m.main = 1 and m.sender not in ('user', 'automation') and m.kind <> 'skill'
-                   order by m.seq desc limit 1)
-                 from channels c where c.waiting = 'question'",
-            )
-            .map_err(failed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))
-            .map_err(failed)?;
-        rows.filter_map(|r| match r {
-            Ok((id, Some(body))) => Some(Ok((id, team::question_line(&body)))),
-            Ok((_, None)) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .collect::<rusqlite::Result<_>>()
-        .map_err(failed)?
+/// Moves a database that cannot be read, with its WAL and shared-memory files, to `backups/corrupt-<ms>.sqlite`, so a
+/// fresh one can be made in its place and the old one is still there to look at. Where it went.
+fn move_aside(file: &Path) -> Result<PathBuf> {
+    let stuck = |error: &dyn std::fmt::Display| {
+        format!("Umbratic could not read its data at {} and could not move it aside: {error}. Quit any other Umbratic and try again.", file.display())
     };
-    if !pending.is_empty() {
-        let mut update = tx.prepare("update channels set question = ?2 where id = ?1").map_err(failed)?;
-        for (id, question) in pending {
-            update.execute(params![id, question]).map_err(failed)?;
+    let dir = backups_dir(file).ok_or_else(|| stuck(&"the backups folder could not be made"))?;
+    let dest = dir.join(format!("corrupt-{}.sqlite", now()));
+    // The WAL first: a database file left without it is whole, one left with a WAL that is not its own is not.
+    for suffix in ["-wal", "-shm", ""] {
+        let to = companion(&dest, suffix);
+        match std::fs::rename(companion(file, suffix), &to) {
+            Ok(()) => make_private(&to),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(stuck(&error)),
         }
     }
-    Ok(())
+    prune_backups(&dir, "corrupt-");
+    Ok(dest)
+}
+
+/// Whether SQLite says the file is no database, or a damaged one.
+fn unreadable(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(failure, _)
+        if matches!(failure.code, rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt))
+}
+
+/// Why a database could not be made ready.
+enum Opening {
+    /// It cannot be read as a database: it is moved aside and a fresh one made.
+    Unreadable(rusqlite::Error),
+    /// Anything else, said to the person as it is.
+    Failed(String),
+}
+
+impl From<rusqlite::Error> for Opening {
+    fn from(error: rusqlite::Error) -> Self {
+        if unreadable(&error) {
+            Opening::Unreadable(error)
+        } else {
+            Opening::Failed(failed(error))
+        }
+    }
+}
+
+impl From<String> for Opening {
+    fn from(error: String) -> Self {
+        Opening::Failed(error)
+    }
 }
 
 impl Store {
-    fn connect(file: &Path) -> Result<Connection> {
+    fn connect(file: &Path) -> rusqlite::Result<Connection> {
         let existed = std::fs::metadata(file).is_ok_and(|meta| meta.len() > 0);
-        let db = Connection::open(file).map_err(failed)?;
+        let db = Connection::open(file)?;
         // Per-connection pragmas: WAL + synchronous=NORMAL + 32 MiB cache & 256 MiB mmap keeps hot reads, indexes,
-        // and cascade deletes in memory without disk thrashing. Skip persistent header pragmas on existing WAL files
-        // to avoid an unnecessary write-lock acquisition on every cold open.
+        // and cascade deletes in memory without disk thrashing. `auto_vacuum` only takes on a file with no tables yet,
+        // so it is set when the file is new.
         if !existed {
-            db.execute_batch("pragma auto_vacuum = incremental; pragma journal_mode = wal;").map_err(failed)?;
+            db.execute_batch("pragma auto_vacuum = incremental; pragma journal_mode = wal;")?;
         }
         db.execute_batch(
             "pragma synchronous = normal;
@@ -811,99 +807,49 @@ impl Store {
              pragma mmap_size = 268435456;
              pragma wal_autocheckpoint = 4000;
              pragma journal_size_limit = 16777216;",
-        )
-        .map_err(failed)?;
+        )?;
         if existed {
-            let mode: String = db.query_row("pragma journal_mode", [], |row| row.get(0)).unwrap_or_default();
+            // Reads the file's header: one that is no database fails here.
+            let mode: String = db.query_row("pragma journal_mode", [], |row| row.get(0))?;
             if !mode.eq_ignore_ascii_case("wal") {
-                db.execute_batch("pragma auto_vacuum = incremental; pragma journal_mode = wal;").map_err(failed)?;
+                db.execute_batch("pragma journal_mode = wal;")?;
             }
         }
         Ok(db)
     }
 
-    /// Opens the database in `file`. One of v19 to v24 is brought to v25 in place. One of an earlier schema is
-    /// backed up to `backups/` and replaced by a fresh one: nothing of it carries over, and the worktrees its channels
-    /// had are left to the background `cleanup_orphans`. A fresh database, brand-new or in place of an earlier one, is
-    /// marked as due its first channel, which the app's engine makes with `add_first_channel`. A database of a newer
-    /// schema is refused.
+    /// Opens the database in `file`.
+    ///
+    /// - A brand-new one gets the baseline schema and every migration after it, and is marked as due its first
+    ///   channel, which the app's engine makes with `add_first_channel`.
+    /// - One at the baseline or after it is upgraded in place by the migrations it has not had, after a copy of it is
+    ///   made in `backups/`; what it has is kept.
+    /// - One from before the baseline is copied to `backups/` and replaced by a fresh one: nothing of it carries over,
+    ///   and the worktrees its channels had are left to the background `cleanup_orphans`.
+    /// - One that cannot be read as a database is moved to `backups/corrupt-<ms>.sqlite` and replaced by a fresh one;
+    ///   `recovered` says so.
+    /// - One of a newer schema is refused.
     pub fn open(file: &Path) -> Result<Store> {
-        let opened_at = SystemTime::now();
-        let mut db = Self::connect(file)?;
-        let version: i64 = db.query_row("pragma user_version", [], |row| row.get(0)).map_err(failed)?;
-        if version > SCHEMA_VERSION {
-            return Err(format!(
-                "This data was saved by a newer version of Umbratic (schema v{version}). Update Umbratic to open it."
-            ));
-        }
-        let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        if version < SCHEMA_VERSION {
-            let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0)).map_err(failed)?;
-            if (19..=26).contains(&version) && tables > 0 {
-                let tx = db.unchecked_transaction().map_err(failed)?;
-                if version == 19 {
-                    tx.execute_batch(MIGRATE_19_TO_20).map_err(failed)?;
-                }
-                if version <= 20 {
-                    tx.execute_batch(MIGRATE_20_TO_21).map_err(failed)?;
-                    backfill_channel_questions(&tx)?;
-                }
-                if version <= 21 {
-                    tx.execute_batch(MIGRATE_21_TO_22).map_err(failed)?;
-                }
-                if version <= 22 {
-                    tx.execute_batch(MIGRATE_22_TO_23).map_err(failed)?;
-                }
-                if version <= 23 {
-                    tx.execute_batch(MIGRATE_23_TO_24).map_err(failed)?;
-                }
-                if version <= 24 {
-                    tx.execute_batch(MIGRATE_24_TO_25).map_err(failed)?;
-                }
-                if version <= 25 {
-                    tx.execute_batch(MIGRATE_25_TO_26).map_err(failed)?;
-                }
-                tx.execute_batch(MIGRATE_26_TO_27).map_err(failed)?;
-                tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
-                tx.commit().map_err(failed)?;
-                crate::log_info!("store", "brought the schema v{version} database to v{SCHEMA_VERSION}");
-            } else {
-                if tables > 0 {
-                    if !backup_before_migration(&db, file, version) {
-                        return Err(format!(
-                            "Umbratic could not back up its data from an earlier version (schema v{version}) before replacing it."
-                        ));
-                    }
-                    drop(db);
-                    remove_old_database(file)?;
-                    // The worktrees its channels had are orphans now: the background sweep after the engine
-                    // listens (`cleanup_orphans`) removes them, so a large folder never delays the start.
-                    crate::log_info!("store", "replaced the schema v{version} database with a fresh v{SCHEMA_VERSION} one");
-                    db = Self::connect(file)?;
-                }
-                let tx = db.unchecked_transaction().map_err(failed)?;
-                tx.execute_batch(SCHEMA).map_err(failed)?;
-                // A fresh database starts with nothing in it, so it is due a first channel.
-                tx.execute("insert into settings (key, value) values (?1, 'due')", [FIRST_CHANNEL]).map_err(failed)?;
-                tx.execute_batch(&format!("pragma user_version = {SCHEMA_VERSION};")).map_err(failed)?;
-                tx.commit().map_err(failed)?;
-            }
-        }
-        // Ensure index for ordered channel task listing exists on pre-existing v26 DBs without write lock when present.
-        let has_task_idx: bool = db
-            .query_row("select exists(select 1 from sqlite_master where type = 'index' and name = 'tasks_by_channel_created')", [], |row| row.get(0))
-            .unwrap_or(true);
-        if !has_task_idx {
-            let _ = db.execute("create index if not exists tasks_by_channel_created on tasks (channel_id, created_at)", []);
-        }
-        // No worker survives a restart: only acquire a write transaction if any task was left `working`.
-        let has_working: bool = db
-            .query_row("select exists(select 1 from tasks where status = 'working')", [], |row| row.get(0))
-            .map_err(failed)?;
-        if has_working {
-            db.execute("update tasks set status = 'stopped' where status = 'working'", []).map_err(failed)?;
-        }
+        Self::open_with(file, MIGRATIONS)
+    }
 
+    /// `open`, with the migrations after the baseline given.
+    fn open_with(file: &Path, migrations: &[Migration]) -> Result<Store> {
+        let opened_at = SystemTime::now();
+        let (db, recovered) = match Self::ready(file, migrations) {
+            Ok(db) => (db, None),
+            Err(Opening::Failed(error)) => return Err(error),
+            Err(Opening::Unreadable(error)) => {
+                let aside = move_aside(file)?;
+                crate::log_warn!("store", "could not read the database ({error}); moved it to {} and started afresh", aside.display());
+                match Self::ready(file, migrations) {
+                    Ok(db) => (db, Some(aside)),
+                    Err(Opening::Failed(error)) => return Err(error),
+                    Err(Opening::Unreadable(error)) => return Err(failed(error)),
+                }
+            }
+        };
+        let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let first_reader = ReaderPool::open_one(file)?;
         let images_dir = data_dir.join("images");
         Ok(Store {
@@ -915,7 +861,76 @@ impl Store {
             data_dir,
             images_dir,
             opened_at,
+            recovered,
         })
+    }
+
+    /// Connects to `file` and brings what it holds to the newest schema.
+    fn ready(file: &Path, migrations: &[Migration]) -> std::result::Result<Connection, Opening> {
+        let target = BASELINE + migrations.len() as i64;
+        let mut db = Self::connect(file)?;
+        let version: i64 = db.query_row("pragma user_version", [], |row| row.get(0))?;
+        if version > target {
+            return Err(Opening::Failed(format!(
+                "This data was saved by a newer version of Umbratic (schema v{version}). Update Umbratic to open it."
+            )));
+        }
+        // Reads the schema's pages: a file whose schema is damaged fails here.
+        let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0))?;
+        if version < BASELINE {
+            if tables > 0 {
+                if !back_up(&db, file, version) {
+                    return Err(Opening::Failed(format!(
+                        "Umbratic could not back up its data from an earlier version (schema v{version}) before replacing it."
+                    )));
+                }
+                drop(db);
+                remove_old_database(file)?;
+                // The worktrees its channels had are orphans now: the background sweep after the engine
+                // listens (`cleanup_orphans`) removes them, so a large folder never delays the start.
+                crate::log_info!("store", "replaced the schema v{version} database with a fresh v{target} one");
+                db = Self::connect(file)?;
+            }
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            // A fresh database starts with nothing in it, so it is due a first channel.
+            tx.execute("insert into settings (key, value) values (?1, 'due')", [FIRST_CHANNEL])?;
+            for migration in migrations {
+                migration(&tx)?;
+            }
+            tx.execute_batch(&format!("pragma user_version = {target};"))?;
+            tx.commit()?;
+        } else if version < target {
+            Self::upgrade(&db, file, version, migrations)?;
+        }
+        // No worker survives a restart: only take the write lock if a task was left `working`.
+        let has_working: bool = db.query_row("select exists(select 1 from tasks where status = 'working')", [], |row| row.get(0))?;
+        if has_working {
+            db.execute("update tasks set status = 'stopped' where status = 'working'", [])?;
+        }
+        Ok(db)
+    }
+
+    /// Brings a database at `version`, the baseline or after it, to the newest schema, keeping what it has: copies it
+    /// to `backups/` first, then runs the migrations after `version` in one transaction, so they all take or none do.
+    fn upgrade(db: &Connection, file: &Path, version: i64, migrations: &[Migration]) -> std::result::Result<(), Opening> {
+        let target = BASELINE + migrations.len() as i64;
+        if !back_up(db, file, version) {
+            return Err(Opening::Failed(format!("Umbratic could not back up its data (schema v{version}) before upgrading it.")));
+        }
+        let tx = db.unchecked_transaction()?;
+        for migration in &migrations[(version - BASELINE) as usize..] {
+            migration(&tx)?;
+        }
+        tx.execute_batch(&format!("pragma user_version = {target};"))?;
+        tx.commit()?;
+        crate::log_info!("store", "brought the schema v{version} database to v{target}");
+        Ok(())
+    }
+
+    /// Where the database went when it could not be read at open and a fresh one took its place.
+    pub fn recovered(&self) -> Option<&Path> {
+        self.recovered.as_deref()
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -3137,40 +3152,19 @@ pub(crate) fn remove_own_folder(root: &Path, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The schema this build writes: the baseline and every migration after it.
+    const SCHEMA_VERSION: i64 = BASELINE + MIGRATIONS.len() as i64;
     use crate::model::{ChannelKind, LEAD};
 
-    /// The schema as it was at v26, before channels kept a team setup of their own.
-    fn v26() -> String {
-        let v26 = SCHEMA.replace("team text, created_at integer not null);", "created_at integer not null);");
-        assert_ne!(v26, SCHEMA);
-        v26
-    }
-
-    /// The schema as it was at v25, before steps kept the pictures they looked at.
-    fn v25() -> String {
-        let v25 = v26().replace(", act text, images text);", ", act text);");
-        assert_ne!(v25, v26());
-        v25
-    }
-
-    /// A v25 database is kept and brought to v26 in place; a step keeps a copy of each picture it looked at that can
-    /// be shown, a missing or unreadable one is left out, and a pruned step's copies go with it.
+    /// A step keeps a copy of each picture it looked at that can be shown, a missing or unreadable one is left out, and
+    /// a pruned step's copies go with it.
     #[test]
     fn steps_keep_copies_of_the_pictures_they_looked_at() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            db.execute_batch(&v25()).unwrap();
-            db.execute_batch(
-                "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'general', '/tmp/repo', 1);
-                 pragma user_version = 25;",
-            )
-            .unwrap();
-        }
         let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        store.lock().execute_batch("insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'general', '/tmp/repo', 1);").unwrap();
 
         let png = decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==").unwrap();
         let file = data.path().join("shot.png");
@@ -3304,108 +3298,6 @@ mod tests {
         assert!(!file.exists());
     }
 
-    /// A v19 database is kept and brought to v22 in place: what it had stays, and a step can say which call started a
-    /// CLI's own sub-agent and which call it belongs to.
-    #[test]
-    fn a_v19_database_is_kept_and_steps_say_their_sub_agent_call() {
-        let data = tempfile::tempdir().unwrap();
-        let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v19 = v25()
-                .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "").replace(", act text", "")
-                .replace(", call_id text, within_call text", "")
-                .replace(", question text", "")
-                .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
-                .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
-                .replace("create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');\n", "")
-                .replace("create index tasks_by_status on tasks (status) where status in ('working', 'paused');\n", "")
-                .replace("create index steps_by_channel_id on steps (channel_id, id);\n", "")
-                .replace("create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';\n", "")
-                .replace("create index automations_by_channel on automations (channel_id);\n", "");
-            assert_ne!(v19, SCHEMA);
-            db.execute_batch(&v19).unwrap();
-            db.execute_batch(
-                "insert into channels (id, kind, name, created_at) values ('c1', 'dm', 'Claude', 1);
-                 insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at) values ('c1', 'r1', 'lead', 1, 'tool', 'Reading a.rs', null, 5);
-                 pragma user_version = 19;",
-            )
-            .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert!(!data.path().join("backups").exists());
-        assert_eq!(store.channels().unwrap().iter().map(|kept| kept.id.as_str()).collect::<Vec<_>>(), ["c1"]);
-        let kept = store.steps("c1", "r1", "lead").unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!((kept[0].body.as_str(), kept[0].call.as_deref(), kept[0].within.as_deref()), ("Reading a.rs", None, None));
-
-        let did = |body: &str, call: Option<&str>, within: Option<&str>| Did {
-            kind: StepKind::Tool,
-            body: body.to_owned(),
-            detail: None,
-            call: call.map(str::to_owned),
-            within: within.map(str::to_owned),
-            act: None,
-            seen: Vec::new(),
-        };
-        let added = store
-            .add_steps_batch("c1", "r1", "lead", 2, vec![did("Working with a sub-agent", Some("toolu_1"), None), did("Running ls", None, Some("toolu_1"))])
-            .unwrap();
-        assert_eq!(added[0].call.as_deref(), Some("toolu_1"));
-        assert_eq!(added[1].within.as_deref(), Some("toolu_1"));
-        let single = store.add_step("c1", "r1", "lead", 2, did("Reading b.rs", None, Some("toolu_1"))).unwrap();
-        drop(store);
-        let store = Store::open(&db_path).unwrap();
-        let read: Vec<(i64, Option<String>, Option<String>)> =
-            store.steps_page("c1", "r1", "lead", Some(3), None).unwrap().into_iter().map(|step| (step.id, step.call, step.within)).collect();
-        assert_eq!(
-            read,
-            [
-                (added[0].id, Some("toolu_1".to_owned()), None),
-                (added[1].id, None, Some("toolu_1".to_owned())),
-                (single.id, None, Some("toolu_1".to_owned())),
-            ]
-        );
-    }
-
-    /// A v20 database is brought to v22 in place: `channels.question` is backfilled from existing messages and all v21
-    /// indexes are created without touching existing data.
-    #[test]
-    fn a_v20_database_is_migrated_in_place_to_v21_with_question_backfill() {
-        let data = tempfile::tempdir().unwrap();
-        let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v20 = v25()
-                .replace(" draft_images text,", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "").replace(", act text", "")
-                .replace(", question text", "")
-                .replace("create index messages_by_thread on messages (channel_id, thread, seq) where thread is not null;\n", "")
-                .replace("create index tasks_board_open on tasks (updated_at desc) where status in ('working', 'waiting', 'paused');\n", "")
-                .replace("create index tasks_board_done on tasks (updated_at desc) where status in ('done', 'failed', 'stopped');\n", "")
-                .replace("create index tasks_by_status on tasks (status) where status in ('working', 'paused');\n", "")
-                .replace("create index steps_by_channel_id on steps (channel_id, id);\n", "")
-                .replace("create index steps_last_tool on steps (channel_id, handle, id) where kind = 'tool';\n", "")
-                .replace("create index automations_by_channel on automations (channel_id);\n", "");
-            assert_ne!(v20, SCHEMA);
-            db.execute_batch(&v20).unwrap();
-            db.execute_batch(
-                "insert into channels (id, kind, name, waiting, last_seq, created_at) values ('c1', 'channel', 'General', 'question', 1, 1);
-                 insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, at)
-                   values ('m1', 'c1', 'r1', 1, 'lead', '[\"user\"]', 'message', 1, 'Details.\n\nQUESTION: Proceed with v21?\n- Yes', 2);
-                 pragma user_version = 20;",
-            )
-            .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert!(!data.path().join("backups").exists());
-        let ch = store.channel("c1").unwrap();
-        assert_eq!((ch.waiting, ch.question.as_deref()), (Some(Waiting::Question), Some("Proceed with v21?")));
-    }
-
     #[test]
     fn refuses_database_from_newer_schema_version() {
         let data = tempfile::tempdir().unwrap();
@@ -3416,6 +3308,184 @@ mod tests {
         }
         let err = Store::open(&db_path).err().expect("newer schema version should fail");
         assert!(err.contains("newer version"), "unexpected error: {err}");
+    }
+
+    /// A brand-new database has the baseline schema, its tables strict, and makes no backup.
+    #[test]
+    fn a_fresh_database_has_the_baseline_and_no_backup() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        assert!(store.recovered().is_none());
+        let reader = store.read_lock();
+        let version: i64 = reader.query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let loose: i64 = reader
+            .query_row("select count(*) from pragma_table_list where schema = 'main' and name not like 'sqlite_%' and strict = 0", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(loose, 0);
+        drop(reader);
+        assert!(!data.path().join("backups").exists());
+    }
+
+    /// 0.3.0's database (schema v27) is from before the baseline: it is backed up whole and replaced.
+    #[test]
+    fn a_database_from_before_the_baseline_is_backed_up_and_replaced() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma journal_mode = wal;
+                 create table channels (id text primary key, name text not null);
+                 insert into channels values ('c1', 'general');
+                 pragma user_version = 27;",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.channels().unwrap().is_empty());
+        assert!(store.recovered().is_none());
+        let backups: Vec<_> = std::fs::read_dir(data.path().join("backups")).unwrap().flatten().collect();
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0].file_name().to_str().unwrap().starts_with("umbratic-v27-"));
+        let old = Connection::open(backups[0].path()).unwrap();
+        assert_eq!(old.query_row("select name from channels", [], |row| row.get::<_, String>(0)).unwrap(), "general");
+    }
+
+    /// An upgrade from the baseline keeps what the database has, and copies it to `backups/` first; reopened, it is
+    /// not upgraded or backed up again. A migration that fails leaves the database as it was.
+    #[test]
+    fn an_upgrade_backs_up_first_and_keeps_the_data() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        let channel = {
+            let store = Store::open(&db_path).unwrap();
+            store.add_first_channel("general").unwrap();
+            store.add_channel(ChannelKind::Channel, "work", Some("/tmp/repo"), None, false).unwrap().id
+        };
+
+        // A failing step changes nothing, and says so.
+        let failing: [Migration; 2] = [|tx| tx.execute_batch("alter table channels add column color text"), |tx| tx.execute_batch("select * from nowhere")];
+        let error = Store::open_with(&db_path, &failing).err().expect("a failing migration is an error");
+        assert!(error.starts_with("Umbratic could not read or write its data"), "{error}");
+        {
+            let store = Store::open(&db_path).unwrap();
+            let columns: i64 = store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
+            assert_eq!(columns, 0);
+        }
+
+        let migrations: [Migration; 1] = [|tx| {
+            tx.execute_batch("alter table channels add column color text; update channels set color = 'blue';")
+        }];
+        let store = Store::open_with(&db_path, &migrations).unwrap();
+        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, BASELINE + 1);
+        assert_eq!(store.channels().unwrap().len(), 2);
+        assert_eq!(store.channel(&channel).unwrap().folder.as_deref(), Some("/tmp/repo"));
+        let color: String = store.read_lock().query_row("select color from channels where id = ?1", [&channel], |row| row.get(0)).unwrap();
+        assert_eq!(color, "blue");
+        // An upgraded database is not due a first channel again.
+        assert!(store.add_first_channel("general").unwrap().is_none());
+        drop(store);
+
+        let backups = || -> Vec<PathBuf> {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(data.path().join("backups")).unwrap().flatten().map(|entry| entry.path()).collect();
+            found.sort();
+            found
+        };
+        // One for the failed attempt, one for the upgrade: both v28, both whole.
+        let taken = backups();
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        for backup in &taken {
+            assert!(backup.file_name().unwrap().to_str().unwrap().starts_with(&format!("umbratic-v{BASELINE}-")));
+            let old = Connection::open(backup).unwrap();
+            assert_eq!(old.query_row("pragma user_version", [], |row| row.get::<_, i64>(0)).unwrap(), BASELINE);
+            assert_eq!(old.query_row("select count(*) from channels", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(backup).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        // At the newest schema already: nothing to do.
+        drop(Store::open_with(&db_path, &migrations).unwrap());
+        assert_eq!(backups().len(), 2);
+        // A fresh database runs the migrations after the baseline too, and has nothing to back up.
+        let fresh = tempfile::tempdir().unwrap();
+        let store = Store::open_with(&fresh.path().join("umbratic.sqlite"), &migrations).unwrap();
+        let columns: i64 = store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
+        assert_eq!(columns, 1);
+        assert!(!fresh.path().join("backups").exists());
+    }
+
+    /// Only the newest few backups of each kind are kept.
+    #[test]
+    fn old_backups_are_pruned() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        for at in 0..5 {
+            std::fs::write(dir.join(format!("umbratic-v27-{at}.sqlite")), b"x").unwrap();
+            std::fs::write(dir.join(format!("corrupt-{at}.sqlite")), b"x").unwrap();
+            std::fs::write(dir.join(format!("corrupt-{at}.sqlite-wal")), b"x").unwrap();
+        }
+        prune_backups(&dir, "corrupt-");
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let left = names();
+        assert_eq!(left.iter().filter(|name| name.starts_with("corrupt-") && name.ends_with(".sqlite")).count(), MAX_SCHEMA_BACKUPS);
+        assert_eq!(left.iter().filter(|name| name.ends_with("-wal")).count(), MAX_SCHEMA_BACKUPS);
+        assert_eq!(left.iter().filter(|name| name.starts_with("umbratic-v")).count(), 5);
+    }
+
+    /// A file that is no database, or a damaged one, is moved aside to `backups/corrupt-<ms>.sqlite`, and a fresh
+    /// database takes its place and says so.
+    #[test]
+    fn an_unreadable_database_is_moved_aside_and_a_fresh_one_made() {
+        // Not a database at all.
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        let junk = vec![0x5au8; 8192];
+        std::fs::write(&db_path, &junk).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let aside = store.recovered().expect("the unreadable file was moved aside").to_path_buf();
+        assert!(aside.starts_with(data.path().join("backups")));
+        assert!(aside.file_name().unwrap().to_str().unwrap().starts_with("corrupt-"));
+        assert_eq!(std::fs::read(&aside).unwrap(), junk);
+        assert!(store.channels().unwrap().is_empty());
+        assert!(store.add_first_channel("general").unwrap().is_some());
+        drop(store);
+        // Opened again, the fresh one is read as it is.
+        assert!(Store::open(&db_path).unwrap().recovered().is_none());
+
+        // A database whose first page is damaged.
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.add_channel(ChannelKind::Channel, "work", None, None, false).unwrap();
+            store.close_cleanly();
+        }
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        for byte in &mut bytes[100..4096] {
+            *byte = 0xff;
+        }
+        std::fs::write(&db_path, &bytes).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.recovered().is_some());
+        assert!(store.channels().unwrap().is_empty());
+
+        // A newer schema is no damage: it is refused and left where it is.
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        drop(Store::open(&db_path).unwrap());
+        Connection::open(&db_path).unwrap().execute_batch(&format!("pragma user_version = {};", SCHEMA_VERSION + 1)).unwrap();
+        assert!(Store::open(&db_path).is_err());
+        assert!(!data.path().join("backups").exists());
     }
 
     /// A chat is from its first message: one made and left empty is dated anew when it begins, and named then.
@@ -3814,7 +3884,7 @@ mod tests {
     }
 
     /// A fresh database is due one first channel, `general` with no folder; once made, or once removed, it is not
-    /// made again. So is one that replaced an earlier version's data. A database that was kept is not due one.
+    /// made again. So is one that replaced an earlier version's data.
     #[test]
     fn only_a_fresh_database_gets_a_first_channel_once() {
         let data = tempfile::tempdir().unwrap();
@@ -3842,75 +3912,34 @@ mod tests {
         // No scratch folder is left behind by the refused attempt.
         assert_eq!(std::fs::read_dir(data.path().join("scratch")).unwrap().count(), 0);
 
-        // A database of an earlier version that is kept is not due one; one that is replaced starts afresh, and is.
-        for (version, schema, due) in [
-            (21, v25().replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", ""), false),
-            (13, "create table folders (id text primary key);".to_owned(), true),
-        ] {
+        // A database from before the baseline is replaced and starts afresh, so it is due one.
+        for (version, schema) in [(27, "create table channels (id text primary key);"), (13, "create table folders (id text primary key);")] {
             let older = tempfile::tempdir().unwrap();
             let older_path = older.path().join("umbratic.sqlite");
             {
                 let db = Connection::open(&older_path).unwrap();
-                db.execute_batch(&schema).unwrap();
+                db.execute_batch(schema).unwrap();
                 db.execute_batch(&format!("pragma user_version = {version};")).unwrap();
             }
             let store = Store::open(&older_path).unwrap();
-            assert_eq!(store.add_first_channel("general").unwrap().is_some(), due, "schema v{version}");
-            assert_eq!(store.channels().unwrap().len(), usize::from(due), "schema v{version}");
+            assert!(store.add_first_channel("general").unwrap().is_some(), "schema v{version}");
+            assert_eq!(store.channels().unwrap().len(), 1, "schema v{version}");
         }
     }
 
-    /// A v21 database is kept and brought to v22 in place: its channels have no draft images yet and can keep some.
+    /// A step kept with no act says none, and a new tool step keeps its own.
     #[test]
-    fn a_v21_database_is_kept_and_channels_can_keep_draft_images() {
+    fn steps_say_what_they_did() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v21 = v25().replace(" draft_images text,", "").replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
-            assert_ne!(v21, SCHEMA);
-            db.execute_batch(&v21).unwrap();
-            db.execute_batch(
-                "insert into channels (id, kind, name, draft, created_at) values ('c1', 'channel', 'general', 'half a thought', 1);
-                 pragma user_version = 21;",
-            )
-            .unwrap();
-        }
         let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert!(!data.path().join("backups").exists());
-        let kept = store.channel("c1").unwrap();
-        assert_eq!((kept.draft.as_deref(), kept.draft_images), (Some("half a thought"), false));
-        let png = ImageAttachment { uri: format!("data:image/png;base64,{}", encode_base64(b"\x89PNG\r\n\x1a\nx")), media_type: None };
-        store.set_draft_images("c1", &[png]).unwrap();
-        assert_eq!(store.draft_images("c1").unwrap().len(), 1);
-        drop(store);
-        // Opened again it stays v22 with what it kept.
-        let store = Store::open(&db_path).unwrap();
-        assert_eq!(store.draft_images("c1").unwrap().len(), 1);
-    }
-
-    /// A v22 database is kept and brought to v23 in place: its steps say no act, and a new tool step keeps its own.
-    #[test]
-    fn a_v22_database_is_kept_and_steps_say_what_they_did() {
-        let data = tempfile::tempdir().unwrap();
-        let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v22 = v25().replace(", act text", "").replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
-            assert_ne!(v22, SCHEMA);
-            db.execute_batch(&v22).unwrap();
-            db.execute_batch(
+        store
+            .lock()
+            .execute_batch(
                 "insert into channels (id, kind, name, created_at) values ('c1', 'dm', 'Claude', 1);
-                 insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at) values ('c1', 'r1', 'lead', 1, 'tool', 'Reading a.rs', null, 5);
-                 pragma user_version = 22;",
+                 insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at) values ('c1', 'r1', 'lead', 1, 'tool', 'Reading a.rs', null, 5);",
             )
             .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(store.steps("c1", "r1", "lead").unwrap()[0].act, None);
         let did = |act| Did { kind: StepKind::Tool, body: "Added task Ship it".to_owned(), detail: None, call: None, within: None, act, seen: Vec::new() };
         store.add_steps_batch("c1", "r1", "lead", 2, vec![did(Some(StepAct::TaskAdded)), did(Some(StepAct::TaskStarted))]).unwrap();
@@ -3921,30 +3950,23 @@ mod tests {
         assert_eq!(acts, [None, Some(StepAct::TaskAdded), Some(StepAct::TaskStarted), Some(StepAct::Run)]);
     }
 
-    /// A v23 database is kept and brought to v24 in place: its chats are not archived, and one can be archived and
-    /// brought back, which outlasts a restart. A channel cannot be archived.
+    /// A chat is not archived until it is, and can be brought back, which outlasts a restart. A channel cannot be
+    /// archived.
     #[test]
-    fn a_v23_database_is_kept_and_chats_can_be_archived() {
+    fn chats_can_be_archived() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v23 = v25().replace(" archived integer not null default 0,", "").replace(" extra_folders text not null default '[]',\n ", "");
-            assert_ne!(v23, SCHEMA);
-            db.execute_batch(&v23).unwrap();
-            db.execute_batch(
+        let store = Store::open(&db_path).unwrap();
+        store
+            .lock()
+            .execute_batch(
                 "insert into channels (id, kind, name, created_at) values ('d1', 'dm', 'Fix the build', 1);
                  insert into channels (id, kind, name, created_at) values ('d2', 'dm', 'Write the docs', 2);
                  insert into channels (id, kind, name, created_at) values ('c1', 'channel', 'general', 3);
                  insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, at)
-                   values ('m1', 'd1', 'r1', 1, 'user', '[\"lead\"]', 'message', 1, 'Fix it', 2);
-                 pragma user_version = 23;",
+                   values ('m1', 'd1', 'r1', 1, 'user', '[\"lead\"]', 'message', 1, 'Fix it', 2);",
             )
             .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
         assert!(!data.path().join("backups").exists());
         assert!(store.channels().unwrap().iter().all(|kept| !kept.archived));
         let warm = store.snapshot_data("settings", "current").unwrap();
@@ -3971,26 +3993,18 @@ mod tests {
         assert!(!store.snapshot_data("settings", "current").unwrap().channels.iter().any(|kept| kept.archived));
     }
 
-    /// A v24 database is kept and brought to v25 in place: its channels have no extra folders, and the ones a channel
-    /// is given outlast a restart.
+    /// A channel has no extra folders until it is given some, and those outlast a restart.
     #[test]
-    fn a_v24_database_is_kept_and_channels_keep_extra_folders() {
+    fn channels_keep_extra_folders() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            let v24 = v25().replace(" extra_folders text not null default '[]',\n ", "");
-            assert_ne!(v24, SCHEMA);
-            db.execute_batch(&v24).unwrap();
-            db.execute_batch(
-                "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'general', '/tmp/repo', 1);
-                 pragma user_version = 24;",
+        let store = Store::open(&db_path).unwrap();
+        store
+            .lock()
+            .execute_batch(
+                "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'general', '/tmp/repo', 1);",
             )
             .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
         assert!(!data.path().join("backups").exists());
         assert!(store.channel("c1").unwrap().extra_folders.is_empty());
 
@@ -4005,24 +4019,19 @@ mod tests {
         assert_eq!((kept.folder.as_deref(), kept.extra_folders.as_slice()), (Some("/tmp/repo"), extra.as_slice()));
     }
 
-    /// A v26 database is brought to v27 in place and keeps per-channel team setups across restarts.
+    /// Channels keep their own team setups across restarts.
     #[test]
-    fn a_v26_database_is_kept_and_channels_keep_their_own_team() {
+    fn channels_keep_their_own_team() {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
-        {
-            let db = Connection::open(&db_path).unwrap();
-            db.execute_batch(&v26()).unwrap();
-            db.execute_batch(
+        let store = Store::open(&db_path).unwrap();
+        store
+            .lock()
+            .execute_batch(
                 "insert into channels (id, kind, name, folder, created_at) values ('c1', 'channel', 'one', '/tmp/one', 1);
-                 insert into channels (id, kind, name, folder, created_at) values ('c2', 'channel', 'two', '/tmp/two', 2);
-                 pragma user_version = 26;",
+                 insert into channels (id, kind, name, folder, created_at) values ('c2', 'channel', 'two', '/tmp/two', 2);",
             )
             .unwrap();
-        }
-        let store = Store::open(&db_path).unwrap();
-        let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
         assert!(!data.path().join("backups").exists());
         assert_eq!(store.channel("c1").unwrap().team, None);
 
