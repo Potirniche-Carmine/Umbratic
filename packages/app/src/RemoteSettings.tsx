@@ -149,10 +149,11 @@ function CloudflareDialog({onConnect, onClose}: {onConnect: (token: string) => v
 
 /** This computer's key, to set as a relay's `OWNER`, and the address of that relay. */
 function AddressDialog({computerKey, onUse, onClose}: {computerKey: string | null; onUse: (origin: string) => void; onClose: () => void}) {
+  const styles = useStyles();
   const [origin, setOrigin] = useState('');
   const given = origin.trim();
   const use = () => { if (given) { onClose(); onUse(given); } };
-  return <DialogSheet title="Relay address" onClose={onClose} actions={<>
+  return <DialogSheet title="Relay address" onClose={onClose} style={styles.keyed} actions={<>
     <Button label="Cancel" onPress={onClose} />
     <Button label="Use" primary disabled={!given} onPress={use} />
   </>}>
@@ -202,6 +203,8 @@ function Qr({rows}: {rows: string[]}) {
 
 const useStyles = themed(colors => StyleSheet.create({
   body: {fontSize: 14, lineHeight: 20, color: colors.secondary},
+  // Wide enough for a key, 43 characters, beside its Copy button.
+  keyed: {width: 480},
   qrBox: {alignItems: 'center'},
   footer: {flexDirection: 'row', justifyContent: 'flex-end'},
 }));
