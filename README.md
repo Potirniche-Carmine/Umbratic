@@ -17,6 +17,8 @@ Talk in a channel: the lead answers, hands the work to workers, a reviewer check
 - **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
 - **Local-first, private, no telemetry.** Umbratic has no account and no server, and collects no telemetry. Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database with automatic pre-migration backups (`backups/`) and automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
+The Docs, at [umbratic.ai/docs](https://umbratic.ai/docs/), cover every part of it, page by page.
+
 ## Install
 
 Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
