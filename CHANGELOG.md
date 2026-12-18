@@ -11,6 +11,7 @@
 - Through a relay, what your team writes now reaches the phone up to four times a second, with the newest of each chat's text, in place of a message for every few words. A phone left open and untouched is sent less, and after ten minutes waits for a touch, as before.
 - The speech bubble at the right of the title bar opens **Send feedback**. Choose **Bug**, **Idea** or **Feedback**, write, and click **Send**. It is sent anonymously: what you write is encrypted on your computer before it leaves, so only Umbratic's maintainer can read it, and nothing else goes with it but your Umbratic version and system. Tick **Include logs** to add Umbratic's recent logs to it, encrypted the same way.
 - Umbratic now keeps a log of its warnings and errors in the `logs` folder of its data folder, so a problem can be looked into later. It sends it nowhere by itself. **Settings › About › Logs** has **Copy**, which copies the end of it with your home folder and account name left out, and **Open folder**.
+- Updating from 0.3.0 starts Umbratic with a fresh database, so your channels and chats start over. The old database is kept whole in the `backups` folder of Umbratic's data folder. From this version on, updates keep your data, and Umbratic saves a copy in `backups` before each change to it. If the database can no longer be read, Umbratic moves it to `backups`, starts afresh, and says so at the top of the window.
 
 ## [0.3.0](docs/releases/0.3.0.md)
 
