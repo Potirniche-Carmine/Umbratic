@@ -16,11 +16,13 @@ type KeychainModule = {
   deviceName?: string;
 };
 type PhotosModule = {pick(limit: number): Promise<(ImageAttachment & {width: number; height: number})[]>};
+type AudioModule = {start(): Promise<boolean>; stop(): Promise<string>; cancel(): Promise<void>};
 
 const random = NativeModules.UmbraticRandom as RandomModule | undefined;
 const keychain = NativeModules.UmbraticKeychain as KeychainModule | undefined;
 const photos = NativeModules.UmbraticPhotos as PhotosModule | undefined;
 const scanner = NativeModules.UmbraticScanner as {available?: boolean} | undefined;
+const audioRecorder = NativeModules.UmbraticAudio as AudioModule | undefined;
 
 /**
  * Hands the remote link the system's secure random numbers. Throws when the app was built without them: a phone with
@@ -72,3 +74,19 @@ type ScannerProps = ViewProps & {
 
 /** The camera, reading QR codes. */
 export const ScannerView = scanner ? requireNativeComponent<ScannerProps>('UmbraticScanner') : null;
+
+export const canRecord = !!audioRecorder;
+
+export function startRecording(): Promise<boolean> {
+  if (!audioRecorder) return Promise.reject(new Error('Voice dictation is not available on this device.'));
+  return audioRecorder.start();
+}
+
+export function stopRecording(): Promise<string> {
+  if (!audioRecorder) return Promise.resolve('');
+  return audioRecorder.stop();
+}
+
+export function cancelRecording(): Promise<void> {
+  return audioRecorder ? audioRecorder.cancel() : Promise.resolve();
+}

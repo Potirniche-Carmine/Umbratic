@@ -92,7 +92,8 @@ export class Engine {
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {}, ...shown};
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
+    dictationEngine: 'local', dictationDevice: null, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
   private browsers: Browser[] = ['chrome'];
   private chromium: Pick<BrowserState, 'downloaded' | 'download'> = {downloaded: false, download: {progress: null, error: null}};
@@ -311,7 +312,7 @@ export class Engine {
     this.emit('message', message);
     if (thread) {
       const task = this.task(kept, thread);
-      if (kind !== 'moved') task.replies += 1;
+      if (kind !== 'moved' && kind !== 'task' && from !== 'lead' && from !== 'user') task.replies += 1;
       this.taskChanged(kept, task, at);
     }
     // What the lead says as its turn ends is where the tasks it started in that turn hang.
@@ -623,7 +624,7 @@ export class Engine {
     clearInterval(dictated.going);
     this.dictated = null;
     const text = DICTATED.split(' ').slice(0, dictated.words).join(' ');
-    this.emit('dictation', {id: dictated.id, text, done: true, error: null});
+    this.emit('dictation', {id: dictated.id, text, loading: false, done: true, error: null});
     return text;
   }
 
@@ -743,13 +744,15 @@ export class Engine {
         const id = ++this.dictations;
         const dictated = {id, words: 0, going: setInterval(() => {
           dictated.words = Math.min(all.length, dictated.words + 3);
-          this.emit('dictation', {id, text: all.slice(0, dictated.words).join(' '), done: false, error: null});
+          this.emit('dictation', {id, text: all.slice(0, dictated.words).join(' '), loading: false, done: false, error: null});
           if (dictated.words >= all.length) clearInterval(dictated.going);
         }, 500)};
         this.dictated = dictated;
         return {id};
       }
       case 'dictation.stop': return {text: this.dictated?.id === (params as Methods['dictation.stop']['params']).id ? this.stopDictation() : ''};
+      case 'dictation.devices': return [{id: 'Built-in Microphone', name: 'Built-in Microphone', default: true}];
+      case 'dictation.transcribe': return {text: 'This is a demo transcription from Remote Control.'};
       case 'local.remove': {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);

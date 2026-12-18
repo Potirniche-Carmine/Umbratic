@@ -144,14 +144,16 @@ test('what runs in a chat: agents at work but the lead, tasks being worked on, a
     seen: new Map([['subagent-2', 40]]), agents: [], providers, now,
   });
   assert.deepEqual(names(items),
-    ['subagent Subagent 2', 'subagent Explore', 'subagent Subagent 1', 'command Poll the release', 'task Fix it', 'task Task 1', 'task Task 2']);
-  assert.match(items[0].model, /6/);
-  assert.equal(items[2].model, undefined);
-  assert.deepEqual(items[0].open, {handle: 'subagent-2'});
-  assert.equal(items[2].at, now);
-  assert.deepEqual(items[5].open, {task: '1'});
-  assert.deepEqual(items[3].open, {handle: 'lead', runId: 'r', call: 'b'});
-  assert.deepEqual(items[1].open, {handle: 'lead', runId: 'r', call: 't'});
+    ['subagent Worker 1', 'subagent Worker 1', 'subagent Subagent 2', 'subagent Explore', 'subagent Subagent 1', 'command Poll the release', 'task Fix it']);
+  assert.equal(items[0].model, 'Codex');
+  assert.match(items[2].model, /6/);
+  assert.equal(items[4].model, undefined);
+  assert.deepEqual(items[0].open, {task: '1'});
+  assert.deepEqual(items[1].open, {task: '2'});
+  assert.deepEqual(items[2].open, {handle: 'subagent-2'});
+  assert.equal(items[4].at, now);
+  assert.deepEqual(items[5].open, {handle: 'lead', runId: 'r', call: 'b'});
+  assert.deepEqual(items[3].open, {handle: 'lead', runId: 'r', call: 't'});
   assert.deepEqual(running({activity: {}, tasks: [], logs: [], seen: new Map(), agents: [], providers, now}), []);
 });
 
@@ -184,8 +186,10 @@ test('a worker running an active task is shown once as that task row instead of 
     providers,
     now: 1000,
   });
-  assert.deepEqual(names(items), ['subagent Reviewer', 'task Deep read: installer', 'task Deep read: core']);
-  assert.match(items[1].tip, /Worker 1.*Deep read: installer/);
+  assert.deepEqual(names(items), ['subagent Worker 1', 'subagent Worker 2', 'subagent Reviewer']);
+  assert.match(items[0].tip, /Worker 1.*Deep read: installer/);
+  assert.deepEqual(items[0].open, {task: '1'});
+  assert.deepEqual(items[1].open, {task: '2'});
 });
 
 test('open browsers appear first, labeled Browser when alone and by agent when several are open', () => {
@@ -200,7 +204,8 @@ test('open browsers appear first, labeled Browser when alone and by agent when s
     now: 1000,
     browsers: [browser('b1', 'lead', 'https://localhost:3000/login/', 200)],
   });
-  assert.deepEqual(names(single), ['browser Browser', 'task Task 1']);
+  assert.deepEqual(names(single), ['browser Browser', 'subagent Worker 1']);
+  assert.deepEqual(single[1].open, {task: '1'});
   assert.deepEqual(single[0].open, {browser: 'b1'});
   assert.equal(single[0].tip, 'Browser \u2014 localhost:3000/login');
 

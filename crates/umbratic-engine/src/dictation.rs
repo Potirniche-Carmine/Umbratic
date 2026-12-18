@@ -21,7 +21,7 @@ use cpal::FromSample;
 use tokio::sync::Notify;
 
 use crate::local::Local;
-use crate::model::Dictated;
+use crate::model::{Dictated, DictationDevice};
 
 /// What the model hears: one channel, this many samples a second.
 const RATE: usize = 16_000;
@@ -72,11 +72,39 @@ struct Microphone {
     failed: Arc<Mutex<Option<String>>>,
 }
 
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|desc| desc.name().to_owned()).filter(|name| !name.trim().is_empty())
+}
+
+/// Lists available microphone input devices on this computer, marking the system default.
+pub fn devices() -> Vec<DictationDevice> {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|dev| device_name(&dev));
+    let Ok(list) = host.input_devices() else {
+        return default_name.into_iter().map(|name| DictationDevice { id: name.clone(), name, default: true }).collect();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dev in list {
+        let Some(name) = device_name(&dev) else { continue };
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let default = default_name.as_deref() == Some(name.as_str());
+        out.push(DictationDevice { id: name.clone(), name, default });
+    }
+    out
+}
+
 impl Microphone {
-    /// Opens the microphone the system gives by default, as it gives its sound.
-    fn open() -> Result<Microphone, String> {
+    /// Opens the named microphone input device when present, or the system default otherwise.
+    fn open(preferred: Option<&str>) -> Result<Microphone, String> {
         let cannot = |error: cpal::Error| format!("The microphone could not be used: {error}.");
-        let device = cpal::default_host().default_input_device().ok_or("This computer has no microphone to dictate with.")?;
+        let host = cpal::default_host();
+        let device = preferred
+            .and_then(|wanted| host.input_devices().ok().and_then(|mut list| list.find(|dev| device_name(dev).as_deref() == Some(wanted))))
+            .or_else(|| host.default_input_device())
+            .ok_or("This computer has no microphone to dictate with.")?;
         let supported = device.default_input_config().map_err(cannot)?;
         let format = supported.sample_format();
         let config = supported.config();
@@ -242,12 +270,39 @@ const LIMITS: Limits = Limits { every: EVERY, deaf_after: DEAF_AFTER, limit: LIM
 /// Writes what `source` hears, as dictation `id`, until `stop` is told: `ask` is what a recording says, `tell` is told
 /// the words so far as they come, and all of them with how it ended when it ends, and `listened` says whether any
 /// window is left to tell. Gives all that was written.
-async fn write<S, A, F>(id: u64, mut source: S, stop: Arc<Notify>, ask: A, tell: impl Fn(Dictated), listened: impl Fn() -> bool, limits: Limits) -> String
+async fn write<S, W, WF, A, F>(
+    id: u64,
+    mut source: S,
+    stop: Arc<Notify>,
+    warm: Option<W>,
+    ask: A,
+    tell: impl Fn(Dictated),
+    listened: impl Fn() -> bool,
+    limits: Limits,
+) -> String
 where
     S: Hears,
+    W: FnOnce() -> WF,
+    WF: Future<Output = Result<(), String>>,
     A: Fn(Vec<u8>) -> F,
     F: Future<Output = Result<String, String>>,
 {
+    if let Some(warm) = warm {
+        tell(Dictated { id, text: String::new(), loading: true, done: false, error: None });
+        let warmed = tokio::select! {
+            biased;
+            () = stop.notified() => {
+                tell(Dictated { id, text: String::new(), loading: false, done: true, error: None });
+                return String::new();
+            }
+            res = warm() => res,
+        };
+        if let Err(why) = warmed {
+            tell(Dictated { id, text: String::new(), loading: false, done: true, error: Some(why) });
+            return String::new();
+        }
+        tell(Dictated { id, text: String::new(), loading: false, done: false, error: None });
+    }
     let started = Instant::now();
     // What is written for good, of the recordings before the last cut; the recording since; what the model wrote of
     // it when last asked, and how long it was then.
@@ -302,11 +357,11 @@ where
         // Stopped, it ends with nothing wrong.
         let ended = if stopping { Some(None) } else { failed.map(Some).or(ends) };
         if let Some(error) = ended {
-            tell(Dictated { id, text: text.clone(), done: true, error });
+            tell(Dictated { id, text: text.clone(), loading: false, done: true, error });
             return text;
         }
         if wrote {
-            tell(Dictated { id, text, done: false, error: None });
+            tell(Dictated { id, text, loading: false, done: false, error: None });
         }
     }
 }
@@ -341,20 +396,27 @@ impl Dictation {
     pub async fn start(
         &self,
         local: Arc<Local>,
+        device: Option<String>,
         tell: impl Fn(Dictated) + Send + Sync + 'static,
         listened: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<u64, String> {
         if !local.dictation_ready() {
             return Err("Dictation's model is not on this computer. Turn it on in Settings.".to_owned());
         }
+        let loaded = local.dictation_loaded().await;
+        let warm_local = local.clone();
+        let warm = (!loaded).then(move || {
+            move || async move { warm_local.warm_dictation().await }
+        });
         let ask = move |recording: Vec<u8>| {
             let local = local.clone();
             async move { local.transcribe(&recording).await }
         };
-        self.begin(Microphone::open, ask, tell, listened, LIMITS).await
+        self.begin_with(move || Microphone::open(device.as_deref()), warm, ask, tell, listened, LIMITS).await
     }
 
     /// Starts a dictation of what `open` gives to hear, once the one going has ended, with `ask` to write it.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn begin<S, A, F>(
         &self,
         open: impl FnOnce() -> Result<S, String>,
@@ -368,6 +430,25 @@ impl Dictation {
         A: Fn(Vec<u8>) -> F + Send + Sync + 'static,
         F: Future<Output = Result<String, String>> + Send + 'static,
     {
+        self.begin_with(open, None::<fn() -> std::future::Ready<Result<(), String>>>, ask, tell, listened, limits).await
+    }
+
+    async fn begin_with<S, W, WF, A, F>(
+        &self,
+        open: impl FnOnce() -> Result<S, String>,
+        warm: Option<W>,
+        ask: A,
+        tell: impl Fn(Dictated) + Send + Sync + 'static,
+        listened: impl Fn() -> bool + Send + Sync + 'static,
+        limits: Limits,
+    ) -> Result<u64, String>
+    where
+        S: Hears,
+        W: FnOnce() -> WF + Send + 'static,
+        WF: Future<Output = Result<(), String>> + Send + 'static,
+        A: Fn(Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<String, String>> + Send + 'static,
+    {
         let mut going = self.going.lock().await;
         if let Some(before) = going.take() {
             before.stopped().await;
@@ -375,7 +456,7 @@ impl Dictation {
         let source = open()?;
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let stop = Arc::new(Notify::new());
-        let task = tokio::spawn(write(id, source, stop.clone(), ask, tell, listened, limits));
+        let task = tokio::spawn(write(id, source, stop.clone(), warm, ask, tell, listened, limits));
         *going = Some(Going { id, stop, task });
         Ok(id)
     }
@@ -497,7 +578,7 @@ mod tests {
             }
         };
         let source = Played { pieces: pieces.into(), fails };
-        let task = tokio::spawn(write(7, source, stop.clone(), ask, move |dictated| held(&telling).push(dictated), move || listened, QUICK));
+        let task = tokio::spawn(write(7, source, stop.clone(), None::<fn() -> std::future::Ready<Result<(), String>>>, ask, move |dictated| held(&telling).push(dictated), move || listened, QUICK));
         let began = Instant::now();
         while !task.is_finished() && !until(&held(&told)) && began.elapsed() < Duration::from_secs(10) {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -512,8 +593,8 @@ mod tests {
     /// with what came since the last time, which is told too, as its end.
     #[tokio::test]
     async fn the_words_so_far_are_told_as_the_recording_grows() {
-        let live = |text: &str| Dictated { id: 7, text: text.into(), done: false, error: None };
-        let end = |text: &str| Dictated { id: 7, text: text.into(), done: true, error: None };
+        let live = |text: &str| Dictated { id: 7, text: text.into(), loading: false, done: false, error: None };
+        let end = |text: &str| Dictated { id: 7, text: text.into(), loading: false, done: true, error: None };
         let pieces = vec![tone(0.5, 0.2), tone(0.5, 0.2), Vec::new(), tone(1.0, 0.2)];
         let (text, told, asked) = dictate(pieces, None, true, |told| told.len() == 3).await;
         assert_eq!(told, [live("5 tenths."), live("10 tenths."), live("20 tenths."), end("20 tenths.")]);
@@ -554,7 +635,7 @@ mod tests {
         let silence = || vec![vec![0.0; RATE / 2]; 40];
         let (text, told, asked) = dictate(silence(), None, true, |_| false).await;
         assert_eq!((text.as_str(), asked.len()), ("", 0));
-        assert_eq!(told, [Dictated { id: 7, text: String::new(), done: true, error: Some(deaf()) }]);
+        assert_eq!(told, [Dictated { id: 7, text: String::new(), loading: false, done: true, error: Some(deaf()) }]);
         assert!(deaf().contains("Microphone"));
         // Sound that came before a silence stays written, and the silence after it is not the microphone's fault.
         let mut pieces = vec![tone(0.5, 0.2)];
@@ -567,14 +648,14 @@ mod tests {
 
         let (text, told, _) = dictate(vec![tone(0.5, 0.2)], Some("The microphone stopped: unplugged.".into()), true, |_| false).await;
         assert_eq!(text, "5 tenths.");
-        assert_eq!(told.last(), Some(&Dictated { id: 7, text: "5 tenths.".into(), done: true, error: Some("The microphone stopped: unplugged.".into()) }));
+        assert_eq!(told.last(), Some(&Dictated { id: 7, text: "5 tenths.".into(), loading: false, done: true, error: Some("The microphone stopped: unplugged.".into()) }));
 
         let (text, told, asked) = dictate(vec![tone(0.5, 0.2), tone(0.8, 0.2)], None, true, |_| false).await;
         assert_eq!((text.as_str(), asked), ("5 tenths.", vec![5, 13]));
-        assert_eq!(told.last(), Some(&Dictated { id: 7, text: "5 tenths.".into(), done: true, error: Some("The model is unwell.".into()) }));
+        assert_eq!(told.last(), Some(&Dictated { id: 7, text: "5 tenths.".into(), loading: false, done: true, error: Some("The model is unwell.".into()) }));
 
         let (text, told, _) = dictate(vec![tone(0.5, 0.2)], None, false, |_| false).await;
-        assert_eq!((text.as_str(), told), ("5 tenths.", vec![Dictated { id: 7, text: "5 tenths.".into(), done: true, error: None }]));
+        assert_eq!((text.as_str(), told), ("5 tenths.", vec![Dictated { id: 7, text: "5 tenths.".into(), loading: false, done: true, error: None }]));
     }
 
     /// One dictation goes at a time: another that starts ends it, which is told, and from then on only the new
@@ -588,7 +669,7 @@ mod tests {
             let ask = |recording: Vec<u8>| async move { Ok(format!("{} tenths.", (recording.len() - 44) / 2 / TENTH)) };
             dictation.begin(move || Ok(Played { pieces: pieces.into(), fails: None }), ask, move |dictated| held(&telling).push(dictated), || true, QUICK)
         };
-        let end = |id: u64, text: &str| Dictated { id, text: text.into(), done: true, error: None };
+        let end = |id: u64, text: &str| Dictated { id, text: text.into(), loading: false, done: true, error: None };
 
         let first = begin(vec![tone(0.5, 0.2)]).await.unwrap();
         let second = begin(vec![tone(0.7, 0.2)]).await.unwrap();
@@ -613,5 +694,32 @@ mod tests {
         let none = dictation.begin(|| Err::<Played, _>("This computer has no microphone to dictate with.".to_owned()), ask, |_| (), || true, QUICK).await;
         assert_eq!(none.unwrap_err(), "This computer has no microphone to dictate with.");
         assert_eq!(dictation.stop(None).await, "");
+    }
+
+    /// Cold-warming the dictation model emits `loading: true` then `false`, and only starts the silence timeout once loaded.
+    #[tokio::test]
+    async fn warming_emits_loading_and_starts_deaf_timer_afterward() {
+        let told: Told = Default::default();
+        let telling = told.clone();
+        let stop = Arc::new(Notify::new());
+        let limits = Limits { every: Duration::from_millis(5), deaf_after: Duration::from_millis(40), limit: Duration::from_secs(5) };
+        let source = Played { pieces: vec![tone(0.5, 0.2)].into(), fails: None };
+        let warm = || async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok::<_, String>(())
+        };
+        let ask = |_wav: Vec<u8>| async { Ok("hello".to_owned()) };
+        let stop_handle = stop.clone();
+        let task = tokio::spawn(write(9, source, stop_handle, Some(warm), ask, move |dictated| held(&telling).push(dictated), || true, limits));
+        while !task.is_finished() && !held(&told).iter().any(|d| !d.text.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        stop.notify_one();
+        let text = task.await.unwrap();
+        assert_eq!(text, "hello");
+        let events = held(&told).clone();
+        assert_eq!(events[0], Dictated { id: 9, text: String::new(), loading: true, done: false, error: None });
+        assert_eq!(events[1], Dictated { id: 9, text: String::new(), loading: false, done: false, error: None });
+        assert!(events.iter().all(|e| e.error.is_none()), "{events:?}");
     }
 }

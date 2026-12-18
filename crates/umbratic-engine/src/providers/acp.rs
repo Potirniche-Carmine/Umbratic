@@ -52,6 +52,8 @@ pub(super) struct Launch<'a> {
     pub sandboxed_commands: bool,
     /// Allows an empty reply text (used for `/compact`).
     pub allow_empty_reply: bool,
+    /// Optional local model lease for live generation speed telemetry.
+    pub local: Option<&'a crate::local::Lease>,
 }
 
 #[derive(Default, Debug)]
@@ -384,10 +386,14 @@ where
                         "params": {"sessionId": &session_id, "configId": config_id, "value": value_id}
                     }),
                 )?;
-                if let Ok(res) = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
-                    if let Some(updated) = res["configOptions"].as_array() {
-                        config_options = updated.clone();
+                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
+                    Ok(res) => {
+                        crate::log_info!("acp", "{}: set model config `{}` -> `{}`", launch.name, config_id, value_id);
+                        if let Some(updated) = res["configOptions"].as_array() {
+                            config_options = updated.clone();
+                        }
                     }
+                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, value_id),
                 }
             }
         } else if let Some(models) = session_res.get("models").filter(|v| v.is_object()) {
@@ -403,7 +409,10 @@ where
                         "params": {"sessionId": &session_id, "modelId": wanted_model}
                     }),
                 )?;
-                let _ = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await;
+                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
+                    Ok(_) => crate::log_info!("acp", "{}: set model -> `{}`", launch.name, wanted_model),
+                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, wanted_model),
+                }
             }
         }
     }
@@ -422,8 +431,15 @@ where
                         "params": {"sessionId": &session_id, "configId": config_id, "value": value_id}
                     }),
                 )?;
-                let _ = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await;
+                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
+                    Ok(_) => crate::log_info!("acp", "{}: set effort `{}` (`{}`) = `{}`", launch.name, config_id, wanted_effort, value_id),
+                    Err(err) => crate::log_warn!("acp", "{}: rejected effort `{}` (`{}`): {err}", launch.name, wanted_effort, value_id),
+                }
+            } else {
+                crate::log_info!("acp", "{}: effort `{}` already `{}`", launch.name, config_id, value_id);
             }
+        } else {
+            crate::log_warn!("acp", "{}: requested effort `{}` not found in session configOptions", launch.name, wanted_effort);
         }
     }
 
@@ -460,8 +476,12 @@ where
     let mut last_doing: Option<String> = None;
     let mut last_stream_at: Option<std::time::Instant> = None;
     let mut last_stream_len: usize = 0;
+    let mut last_speed: Option<f64> = None;
     let mut prompt_done = false;
     const STREAM_INTERVAL: Duration = Duration::from_millis(60);
+    let mut speed_tick = tokio::time::interval(Duration::from_secs(1));
+    speed_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    speed_tick.tick().await;
 
     loop {
         if prompt_done {
@@ -469,19 +489,13 @@ where
         }
         line_buf.clear();
 
-        let next_event = if pending_perms.is_empty() {
-            match reader.read_until(b'\n', &mut line_buf).await {
+        let next_event = tokio::select! {
+            read = reader.read_until(b'\n', &mut line_buf) => match read {
                 Ok(0) | Err(_) => break,
                 Ok(_) => LoopEvent::Line,
-            }
-        } else {
-            tokio::select! {
-                read = reader.read_until(b'\n', &mut line_buf) => match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => LoopEvent::Line,
-                },
-                (idx, answer) = wait_any_permission(&mut pending_perms) => LoopEvent::Answered(idx, answer),
-            }
+            },
+            (idx, answer) = wait_any_permission(&mut pending_perms), if !pending_perms.is_empty() => LoopEvent::Answered(idx, answer),
+            _ = speed_tick.tick(), if launch.local.is_some() => LoopEvent::SpeedTick,
         };
 
         match next_event {
@@ -490,6 +504,15 @@ where
                 remove_pending_cancel(&cancel_state, &perm.rpc_id);
                 let reply = permission_response(&perm.rpc_id, &perm.options, answer);
                 let _ = send(&write_tx, &reply);
+                continue;
+            }
+            LoopEvent::SpeedTick => {
+                if let Some(rate) = launch.local.and_then(crate::local::Lease::live_speed) {
+                    if last_speed.is_none_or(|prev| (prev - rate).abs() >= 0.1) {
+                        last_speed = Some(rate);
+                        heard(Heard::Speed(rate));
+                    }
+                }
                 continue;
             }
             LoopEvent::Line => {}
@@ -654,6 +677,7 @@ where
 enum LoopEvent {
     Line,
     Answered(usize, Result<bool, oneshot::error::RecvError>),
+    SpeedTick,
 }
 
 /// Polls all pending permission oneshot channels and returns the first one that resolves.
@@ -961,7 +985,7 @@ fn handle_permission_request(
 
     let (auto_decision, prefer_always) = if is_bridge_tool || launch.access == Access::Full {
         (Some(true), true)
-    } else if lead || launch.access == Access::Read {
+    } else if launch.access == Access::Read {
         (Some(is_read_only), false)
     } else if launch.access == Access::Auto {
         let auto_allow = is_browser_tool
@@ -1790,6 +1814,7 @@ mod tests {
             asks: true,
             sandboxed_commands: true,
             allow_empty_reply: false,
+            local: None,
         }
     }
 
@@ -2241,5 +2266,73 @@ mod tests {
         );
         assert_eq!(opt.as_deref(), Some("reject"));
         assert!(asked.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_load_applies_model_and_effort_config_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            let mut applied = Vec::new();
+
+            while let Some(line) = reader.next_line().await.unwrap() {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg.get("id").cloned();
+                match msg["method"].as_str() {
+                    Some("initialize") => {
+                        let r = json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": true}}});
+                        writer.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("session/load") => {
+                        let r = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "old-2",
+                                "configOptions": [
+                                    {"id": "model", "category": "model", "currentValue": "other", "options": [{"value": "gemini-4-neon"}]},
+                                    {"id": "variant", "category": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "high"}]}
+                                ]
+                            }
+                        });
+                        writer.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("session/set_config_option") => {
+                        applied.push((msg["params"]["configId"].as_str().unwrap_or("").to_owned(), msg["params"]["value"].as_str().unwrap_or("").to_owned()));
+                        let r = json!({"jsonrpc": "2.0", "id": id, "result": {}});
+                        writer.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                    }
+                    Some("session/prompt") => {
+                        let chunk = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "old-2", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}});
+                        let r = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}});
+                        writer.write_all(format!("{chunk}\n{r}\n").as_bytes()).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            applied
+        });
+
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+        let _writer_task = tokio::spawn(async move {
+            let mut w = client_out;
+            while let Some(line) = write_rx.recv().await {
+                if w.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut launch = test_launch(dir.path());
+        launch.session = Some("old-2");
+        launch.effort = Some("low".to_owned());
+        run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |_| {}).await.unwrap();
+        let applied = server.await.unwrap();
+        assert_eq!(applied, [("model".to_owned(), "gemini-4-neon".to_owned()), ("variant".to_owned(), "low".to_owned())]);
     }
 }

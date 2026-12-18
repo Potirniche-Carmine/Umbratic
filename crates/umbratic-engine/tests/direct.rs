@@ -471,31 +471,33 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
     assert!(first.prompt.contains("You are lead, the front desk"), "{}", first.prompt);
     assert!(first.prompt.contains("Notes:\nRetries back off from 250 ms."), "{}", first.prompt);
     assert!(first.prompt.ends_with(&format!("You (in #handoff): {ANALYZE}")), "{}", first.prompt);
-    // It edits nothing, uses Umbratic's tools without a yes, and its CLI's own sub-agents are off.
+    // With access: "auto", the channel lead can edit directly (`--permission-mode auto`), while Umbratic's tools stay allowed and CLI-internal subagents stay off.
     let call = last_call(state, "claude");
-    assert!(call.contains("--permission-mode dontAsk") && call.contains("--allowedTools mcp__umbratic"), "{call}");
-    assert!(call.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit") && call.contains("--mcp-config"), "{call}");
+    assert!(call.contains("--permission-mode auto") && call.contains("--allowedTools mcp__umbratic"), "{call}");
+    assert!(call.contains("--disallowedTools Task,Agent,Workflow") && !call.contains("Edit,Write,NotebookEdit") && call.contains("--mcp-config"), "{call}");
 
     let again = turn(engine, state, channel, SUMMARIZE).await;
     assert!(again.resumed);
     assert_eq!(again.session, first.session);
     assert!(!again.prompt.contains("You are lead"));
 
-    // Another CLI starts fresh, from the brief.
+    // Another CLI starts fresh, from the brief, and also follows channel access.
     ask(engine, "team.set", team(seat("codex", "gpt-stand-in"))).await;
     let codex = turn(engine, state, channel, IMPLEMENT).await;
     assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
     assert!(codex.prompt.contains("The conversation so far"), "{}", codex.prompt);
     assert!(codex.prompt.contains(ANALYZED) && codex.prompt.contains("Retries back off from 250 ms."), "{}", codex.prompt);
     let call = last_call(state, "codex");
-    assert!(call.contains("--sandbox read-only") && call.contains("mcp_servers.umbratic.tool_timeout_sec=3600"), "{call}");
+    assert!(call.contains("--sandbox workspace-write") && call.contains("mcp_servers.umbratic.tool_timeout_sec=3600"), "{call}");
 
-    // So does the CLI it left, coming back: its old session is not the channel's any more.
-    ask(engine, "team.set", team(seat("claude", "opus"))).await;
+    // Switching back to Claude keeps the session fresh, and switching channel access to "read" locks down edits.
+    ask(engine, "team.set", json!({"lead": seat("claude", "opus"), "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "read"})).await;
     let back = turn(engine, state, channel, DOCUMENT).await;
     assert_eq!((back.provider.as_str(), back.resumed), ("claude", false));
     assert_ne!(back.session, first.session);
     assert!(back.prompt.contains(IMPLEMENTED), "{}", back.prompt);
+    let call = last_call(state, "claude");
+    assert!(call.contains("--permission-mode dontAsk") && call.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit"), "{call}");
 
     // And another model of the same CLI.
     ask(engine, "team.set", team(seat("claude", "fable"))).await;

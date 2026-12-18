@@ -42,6 +42,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Umbratic uses the camera to scan the pairing code your computer shows.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Umbratic uses the microphone to dictate messages to your computer.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Umbratic keeps the keys that reach your computer behind Face ID.</string>
 	<key>RCTNewArchEnabled</key>

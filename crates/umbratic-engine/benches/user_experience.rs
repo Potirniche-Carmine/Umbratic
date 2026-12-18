@@ -79,52 +79,35 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
     let conn = Connection::open(db_path).expect("open raw conn");
     conn.execute_batch("pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;")
         .expect("pragmas");
-    let lead_author = serde_json::to_string(&Author {
-        name: "Claude".into(),
-        role: Role::Lead,
-        provider: ProviderId::Claude,
-        model: "opus".into(),
-        effort: None,
-        speed: None,
-    })
+    let tx = conn.unchecked_transaction().expect("begin tx");
+    tx.execute_batch(
+        "insert into authors (id, name, role, provider, model, effort) values
+           (1, 'Claude', 0, 0, 'opus', ''),
+           (2, 'Antigravity', 1, 2, 'gemini-4-hydrogen', ''),
+           (3, 'Codex', 2, 1, 'gpt-6.2-astra', '');",
+    )
     .unwrap();
-    let worker_author = serde_json::to_string(&Author {
-        name: "Antigravity".into(),
-        role: Role::Worker,
-        provider: ProviderId::Antigravity,
-        model: "gemini-4-hydrogen".into(),
-        effort: None,
-        speed: None,
-    })
-    .unwrap();
-    let reviewer_author = serde_json::to_string(&Author {
-        name: "Codex".into(),
-        role: Role::Reviewer,
-        provider: ProviderId::Codex,
-        model: "gpt-6.2-astra".into(),
-        effort: None,
-        speed: None,
-    })
-    .unwrap();
+    let lead_author: i64 = 1;
+    let worker_author: i64 = 2;
+    let reviewer_author: i64 = 3;
 
     let long_reply = "Implemented the requested changes across the storage layer and verified every check passes. ".repeat(16);
     let long_question = format!("{long_reply}\nQUESTION: Should we also enable incremental cleanup on startup?\n- Yes, keep it automatic (Recommended)\n- No, leave it manual");
     let tool_detail = "crates/umbratic-engine/src/store.rs -- lines 1..800 with index analysis and query plan verification ".repeat(6);
     let cmd_output = "running 42 tests\ntest store::tests::steps_page ... ok\ntest result: ok. 42 passed; 0 failed\n".repeat(12);
 
-    let tx = conn.unchecked_transaction().expect("begin tx");
     let mut ws_ids = Vec::with_capacity(50);
 
     {
         let mut ins_ws = tx
             .prepare(
-                "insert into channels (id, kind, name, folder, read_seq, last_seq, created_at, draft)
-                 values (?1, 'channel', ?2, ?3, ?4, 400, ?5, ?6)",
+                "insert into channels (id, kind, name, folder, read_seq, last_seq, last_task_id, step_count, created_at, draft)
+                 values (?1, 0, ?2, ?3, ?4, 400, 20, 1600, ?5, ?6)",
             )
             .unwrap();
         let mut ins_msg = tx
             .prepare(
-                "insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author, at, images)
+                "insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author_id, at, images)
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, null)",
             )
             .unwrap();
@@ -137,10 +120,16 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .unwrap();
+        let mut ins_last_step = tx
+            .prepare(
+                "insert or replace into agent_last_steps (channel_id, handle, step_id, run_id, after_seq, body, detail, at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .unwrap();
 
         let mut ins_task = tx
             .prepare(
-                "insert into tasks (channel_id, id, handle, title, status, writes, request, author, replies, root_seq, created_at, updated_at)
+                "insert into tasks (channel_id, id, handle, title, status, writes, request, author_id, replies, root_seq, created_at, updated_at)
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2, ?9, ?10, ?11)",
             )
             .unwrap();
@@ -170,24 +159,24 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                 // 20 tasks per channel (1,000 total: mix of working/waiting/paused/done/failed)
                 for t in 1..=20 {
                     let status = match t % 10 {
-                        0 => "working",
-                        1 => "waiting",
-                        2 => "paused",
-                        3 => "failed",
-                        _ => "done",
+                        0 => 0i64, // working
+                        1 => 1,    // waiting
+                        2 => 5,    // paused
+                        3 => 3,    // failed
+                        _ => 2,    // done
                     };
                     let created = base_ts + (t * 1_000) as i64;
                     let updated = base_ts + (idx * 100 + t * 5_000) as i64;
                     ins_task
                         .execute(rusqlite::params![
                             wid,
-                            t.to_string(),
+                            t as i64,
                             format!("worker-{}", (t % 3) + 1),
                             format!("Refactor subsystem {t}"),
                             status,
                             t % 2 == 0,
                             "Update storage queries and verify benchmarks pass.",
-                            &worker_author,
+                            worker_author,
                             (t * 16) as i64,
                             created,
                             updated
@@ -222,12 +211,12 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                             run_id,
                             seq_base + 1,
                             USER,
-                            r#"["lead"]"#,
-                            "message",
+                            "lead",
+                            0i64,
                             1,
                             format!("Please refactor module {run} and add tests."),
-                            Option::<&str>::None,
-                            Option::<&str>::None,
+                            Option::<i64>::None,
+                            Option::<i64>::None,
                             ts
                         ])
                         .unwrap();
@@ -236,12 +225,12 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                     for step_m in 0..6 {
                         msg_counter += 1;
                         let (sender, recip, kind, verdict, author) = match step_m {
-                            0 => (LEAD, r#"["worker-1"]"#, "task", None, &lead_author),
-                            1 => (LEAD, r#"["worker-2"]"#, "task", None, &lead_author),
-                            2 => ("worker-1", r#"["reviewer"]"#, "report", None, &worker_author),
-                            3 => ("reviewer", r#"["worker-1"]"#, "review", Some("pass"), &reviewer_author),
-                            4 => ("worker-2", r#"["reviewer"]"#, "report", None, &worker_author),
-                            _ => ("reviewer", r#"["worker-2"]"#, "review", Some("pass"), &reviewer_author),
+                            0 => (LEAD, "worker-1", 1i64, None, lead_author),
+                            1 => (LEAD, "worker-2", 1, None, lead_author),
+                            2 => ("worker-1", "reviewer", 2, None, worker_author),
+                            3 => ("reviewer", "worker-1", 3, Some(0i64), reviewer_author),
+                            4 => ("worker-2", "reviewer", 2, None, worker_author),
+                            _ => ("reviewer", "worker-2", 3, Some(0i64), reviewer_author),
                         };
                         ins_msg
                             .execute(rusqlite::params![
@@ -271,12 +260,12 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                             run_id,
                             seq_base + 8,
                             LEAD,
-                            r#"["user"]"#,
-                            "message",
+                            "user",
+                            0i64,
                             1,
                             body,
-                            Option::<&str>::None,
-                            &lead_author,
+                            Option::<i64>::None,
+                            lead_author,
                             ts + 8000
                         ])
                         .unwrap();
@@ -296,15 +285,27 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                     let after_seq = (run * 8 + 1) as i64;
                     let ts = base_ts + (run * 10_000) as i64;
                     for handle in [LEAD, "worker-1", "worker-2", "reviewer"] {
+                        let mut last_tool: Option<(i64, i64)> = None;
                         for s in 0..20 {
-                            let (kind, body, detail): (&str, &str, Option<&str>) = match s % 3 {
-                                0 => ("tool", "Reading store.rs", Some(tool_detail.as_str())),
-                                1 => ("output", cmd_output.as_str(), None),
-                                _ => ("text", "Analyzing query plans and index selectivity before making edits.", None),
+                            let (kind, body, detail): (i64, &str, Option<&str>) = match s % 3 {
+                                0 => (1, "Reading store.rs", Some(tool_detail.as_str())),
+                                1 => (2, cmd_output.as_str(), None),
+                                _ => (0, "Analyzing query plans and index selectivity before making edits.", None),
                             };
+                            let step_at = ts + s as i64 * 50;
                             ins_step
-                                .execute(rusqlite::params![wid, run_id, handle, after_seq, kind, body, detail, ts + s as i64 * 50])
+                                .execute(rusqlite::params![wid, run_id, handle, after_seq, kind, body, detail, step_at])
                                 .unwrap();
+                            if kind == 1 {
+                                last_tool = Some((tx.last_insert_rowid(), step_at));
+                            }
+                        }
+                        if run == 49 {
+                            if let Some((step_id, step_at)) = last_tool {
+                                ins_last_step
+                                    .execute(rusqlite::params![wid, handle, step_id, run_id, after_seq, "Reading store.rs", tool_detail.as_str(), step_at])
+                                    .unwrap();
+                            }
                         }
                     }
                 }
@@ -636,7 +637,7 @@ fn bench_engine_rpc() {
             for d in 0..30 {
                 tx.execute(
                     "insert into channels (id, kind, name, folder, model, read_seq, last_seq, created_at)
-                     values (?1, 'dm', ?2, ?3, ?4, 1, 1, ?5)",
+                     values (?1, 1, ?2, ?3, ?4, 1, 1, ?5)",
                     rusqlite::params![
                         format!("dm-{d:03}"),
                         format!("DM Chat {d}"),

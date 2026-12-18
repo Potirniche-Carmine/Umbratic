@@ -1,6 +1,6 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
-import React, {memo, useCallback, useMemo, useState} from 'react';
-import {Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
+import {ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {askLine} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
@@ -13,7 +13,7 @@ import {statusWord, taskName, taskThread} from '../tasks';
 import {authorModelSummary, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
-import {pickPhotos} from './native';
+import {canRecord, cancelRecording, pickPhotos, startRecording, stopRecording} from './native';
 import {Bar, GlyphButton, TARGET} from './ui';
 
 const NO_MESSAGES: Message[] = [];
@@ -33,7 +33,7 @@ export type ChatProps = {
   connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
-  onAllow: (id: string, allow: boolean) => void; onOpenTask: (taskId: string) => void; onNewChat?: () => void;
+  onAllow: (id: string, allow: boolean) => void; onOpenTask: (taskId: string) => void; onTranscribe?: (audio: string) => Promise<string>; onNewChat?: () => void;
 };
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
@@ -66,7 +66,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     </View>
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}
     {channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
-    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} />
+    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onTranscribe={props.onTranscribe} />
   </View>;
 });
 
@@ -91,12 +91,16 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
 
 /** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
  * computer, so what is written stays in the box until it can be sent. */
-const Composer = memo(function Composer({connected, working, onSend, onStop}: {
+const Composer = memo(function Composer({connected, working, onSend, onStop, onTranscribe}: {
   connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+  onTranscribe?: (audio: string) => Promise<string>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [photos, setPhotos] = useState<ImageAttachment[]>([]);
+  const [micState, setMicState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
+  const [micError, setMicError] = useState<string | null>(null);
+  useEffect(() => () => { void cancelRecording(); }, []);
   const empty = !text.trim() && !photos.length;
   const send = () => {
     if (empty) return;
@@ -109,9 +113,32 @@ const Composer = memo(function Composer({connected, working, onSend, onStop}: {
       if (picked.length) setPhotos(current => [...current, ...picked].slice(0, MOST_PHOTOS));
     }, () => undefined);
   };
+  const toggleMic = () => {
+    if (!onTranscribe || !connected || micState === 'transcribing') return;
+    setMicError(null);
+    if (micState === 'idle') {
+      startRecording().then(() => setMicState('recording'), cause => setMicError(cause instanceof Error ? cause.message : String(cause)));
+      return;
+    }
+    setMicState('transcribing');
+    stopRecording()
+      .then(audio => {
+        if (!audio) return '';
+        return onTranscribe(audio);
+      })
+      .then(said => {
+        const clean = said.trim();
+        if (clean) setText(prev => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean));
+        setMicState('idle');
+      }, cause => {
+        setMicError(cause instanceof Error ? cause.message : String(cause));
+        setMicState('idle');
+      });
+  };
   const stop = working && empty;
   const off = !connected || (!stop && empty);
   return <View style={styles.composer}>
+    {micError ? <Text accessibilityRole="alert" style={styles.micError} onPress={() => setMicError(null)}>{micError}</Text> : null}
     {photos.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.photos}>
       {photos.map((photo, index) => <View key={index}>
         <Image source={{uri: photo.uri}} style={styles.photo} accessibilityLabel="Photo" />
@@ -123,8 +150,19 @@ const Composer = memo(function Composer({connected, working, onSend, onStop}: {
     </ScrollView> : null}
     <View style={styles.box}>
       <GlyphButton name="plus" label="Add photos" size={22} color={colors.muted} disabled={photos.length >= MOST_PHOTOS} onPress={addPhotos} />
-      <TextInput value={text} onChangeText={setText} multiline placeholder="Message" placeholderTextColor={colors.placeholder}
-        style={styles.field} accessibilityLabel="Message" />
+      <TextInput value={text} onChangeText={setText} multiline
+        placeholder={micState === 'transcribing' ? 'Transcribing…' : micState === 'recording' ? 'Listening…' : 'Message'}
+        placeholderTextColor={colors.placeholder} style={styles.field} accessibilityLabel="Message" />
+      {canRecord && onTranscribe ? (
+        <Pressable accessibilityRole="button"
+          accessibilityLabel={micState === 'recording' ? 'Stop dictation' : micState === 'transcribing' ? 'Transcribing dictation' : 'Dictate'}
+          disabled={!connected || micState === 'transcribing'} onPress={toggleMic}
+          style={({pressed}) => [styles.micBtn, micState === 'recording' && {backgroundColor: colors.ink}, (!connected || micState === 'transcribing') && styles.micDisabled, pressed && styles.pressed]}>
+          {micState === 'transcribing'
+            ? <ActivityIndicator size="small" color={colors.secondary} />
+            : <Icon name="mic" size={19} color={micState === 'recording' ? colors.onInk : colors.muted} />}
+        </Pressable>
+      ) : null}
       <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={off}
         onPress={stop ? onStop : send} style={({pressed}) => [styles.send, {backgroundColor: off ? colors.fill : colors.ink}, pressed && styles.pressed]}>
         {stop ? <View style={[styles.stop, {backgroundColor: off ? colors.faint : colors.onInk}]} /> : <Icon name="arrowUp" size={18} color={off ? colors.faint : colors.onInk} />}
@@ -180,6 +218,9 @@ const useStyles = themed(colors => StyleSheet.create({
   remove: {position: 'absolute', top: 4, right: 4, width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.ink},
   box: {flexDirection: 'row', alignItems: 'flex-end', gap: 4, borderRadius: 22, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.composer, paddingRight: 4},
   field: {flex: 1, minHeight: TARGET, maxHeight: 160, paddingTop: 12, paddingBottom: 12, fontSize: 17, color: colors.text},
+  micError: {marginBottom: 6, fontSize: 13, color: colors.danger, paddingHorizontal: 4},
+  micBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', marginBottom: 4},
+  micDisabled: {opacity: 0.45},
   send: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', marginBottom: 4},
   stop: {width: 12, height: 12, borderRadius: 2},
   task: {padding: 16, gap: 18, paddingBottom: 40},

@@ -510,8 +510,10 @@ fn margin(engine: LocalEngine) -> u64 {
         LocalEngine::Strata => 2 * GIB,
     }
 }
-/// The context a model is given unless the person chose another.
+/// The context a model is given unless the person chose another (and a larger default does not fit cleanly).
 pub const DEFAULT_CONTEXT: u64 = 65_536;
+/// The larger default context used when a model takes it and fits cleanly in memory (`LocalFit::Good`).
+pub const DEFAULT_LARGE_CONTEXT: u64 = 131_072;
 /// The bits of a KV cache entry unless the person chose others.
 pub const DEFAULT_KV: u8 = 8;
 /// What a token's KV is taken to take at 16 bits when a model's header does not say: a 7B model's, 32 layers of 8
@@ -602,11 +604,35 @@ pub fn kvs(entry: &Entry) -> Vec<u8> {
     }
 }
 
+/// The context a model defaults to when no explicit choice has been made: 128K when the model takes it and fits
+/// cleanly in memory (`LocalFit::Good`, non-Strata), otherwise 64K (capped at the model's maximum).
+pub fn default_context(entry: &Entry, engine: LocalEngine, support: &LocalSupport, kv: u8) -> u64 {
+    if entry.context >= DEFAULT_LARGE_CONTEXT
+        && engine != LocalEngine::Strata
+        && support.memory > 0
+        && fit(entry, engine, support, needs(entry, engine, DEFAULT_LARGE_CONTEXT, kv)) == LocalFit::Good
+    {
+        DEFAULT_LARGE_CONTEXT
+    } else {
+        DEFAULT_CONTEXT.min(entry.context)
+    }
+}
+
 /// How a model runs with what the person chose for it: its context, at most its own and one of those offered, and
 /// its KV cache's bits, one its engine offers for it.
 pub fn chosen(entry: &Entry, settings: Option<&LocalModelSettings>) -> (u64, u8) {
+    chosen_with_default(entry, settings, DEFAULT_CONTEXT)
+}
+
+/// Like [`chosen`], picking `128K` by default instead of `64K` when `support` has `LocalFit::Good` headroom for it.
+pub fn chosen_with(entry: &Entry, engine: LocalEngine, support: &LocalSupport, settings: Option<&LocalModelSettings>) -> (u64, u8) {
+    let kv = settings.and_then(|settings| settings.kv).filter(|kv| kvs(entry).contains(kv)).unwrap_or(DEFAULT_KV);
+    chosen_with_default(entry, settings, default_context(entry, engine, support, kv))
+}
+
+fn chosen_with_default(entry: &Entry, settings: Option<&LocalModelSettings>, default_ctx: u64) -> (u64, u8) {
     let offered = offered_contexts(entry);
-    let wanted = settings.and_then(|settings| settings.context).unwrap_or(DEFAULT_CONTEXT);
+    let wanted = settings.and_then(|settings| settings.context).unwrap_or(default_ctx);
     let context = if offered.contains(&wanted) { wanted } else { offered.iter().copied().filter(|&context| context <= wanted).max().unwrap_or(offered[0]) };
     let kv = settings.and_then(|settings| settings.kv).filter(|kv| kvs(entry).contains(kv)).unwrap_or(DEFAULT_KV);
     (context, kv)
@@ -909,6 +935,14 @@ struct State {
     published: Option<String>,
 }
 
+#[derive(Default)]
+struct LiveSpeed {
+    offset: u64,
+    tokens: f64,
+    seconds: f64,
+    last: Option<f64>,
+}
+
 /// What a turn holds while it runs on a local model: the server it talks to, kept running until the turn ends.
 pub struct Lease {
     local: Arc<Local>,
@@ -923,6 +957,7 @@ pub struct Lease {
     pub rejected: Vec<String>,
     /// How far the server's log had got when the turn began: what follows is of this turn.
     mark: u64,
+    live: Mutex<LiveSpeed>,
 }
 
 impl Lease {
@@ -964,6 +999,30 @@ impl Lease {
         log.read_to_end(&mut said).ok()?;
         speed_said(&String::from_utf8_lossy(&said))
     }
+
+    /// Incrementally reads newly flushed complete lines from `server.log` since `mark`, updating and returning the
+    /// cumulative tokens/sec rate rounded to 0.1 without re-reading earlier log lines.
+    pub fn live_speed(&self) -> Option<f64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut state = self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut log = std::fs::File::open(self.local.root.join(SERVER_LOG)).ok()?;
+        let len = log.metadata().ok()?.len();
+        if len > state.offset {
+            log.seek(SeekFrom::Start(state.offset)).ok()?;
+            let mut buf = Vec::new();
+            log.read_to_end(&mut buf).ok()?;
+            if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+                let text = String::from_utf8_lossy(&buf[..=last_nl]);
+                let live = &mut *state;
+                accumulate_speed(&text, &mut live.tokens, &mut live.seconds);
+                live.offset += (last_nl + 1) as u64;
+                if live.tokens > 0.0 && live.seconds > 0.0 {
+                    live.last = Some((live.tokens / live.seconds * 10.0).round() / 10.0);
+                }
+            }
+        }
+        state.last
+    }
 }
 
 /// The effort sent for `effort` to a server whose chat template refuses `rejected`: itself when it is taken, else the
@@ -978,29 +1037,36 @@ fn taken<'a>(effort: &'a str, rejected: &[String]) -> Option<&'a str> {
     levels[..at].iter().rev().chain(&levels[at + 1..]).find(|level| !refused(level)).copied()
 }
 
+fn parse_speed_line(line: &str) -> Option<(f64, f64)> {
+    let number = |text: &str| text.trim().replace(',', "").parse::<f64>().ok();
+    if line.contains("Done · ") {
+        let part = |unit: &str| line.split(" · ").find_map(|part| part.trim().strip_suffix(unit).and_then(number));
+        let written = line.split(" · ").find_map(|part| part.trim().strip_prefix("output ").and_then(number));
+        written.zip(part(" tok/s")).filter(|(_, rate)| *rate > 0.0).map(|(written, rate)| (written, written / rate))
+    } else if let Some(rest) = line.trim_start().strip_prefix("eval time =") {
+        let (took, rest) = rest.split_once(" ms /").unzip();
+        let written = rest.and_then(|rest| rest.split_once(" tokens")).and_then(|(written, _)| number(written));
+        took.and_then(number).zip(written).map(|(took, written)| (written, took / 1000.0))
+    } else {
+        None
+    }
+}
+
+fn accumulate_speed(log: &str, tokens: &mut f64, seconds: &mut f64) {
+    for line in log.lines() {
+        if let Some((written, took)) = parse_speed_line(line) {
+            *tokens += written;
+            *seconds += took;
+        }
+    }
+}
+
 /// The tokens a second a server's log says it wrote at, over every answer in `log`: the tokens of all of them by the
 /// time they all took. Splash ends each with "Done · … · output 103 · … · 91.7 tok/s · …"; llama.cpp with
 /// "eval time = 1234.56 ms / 100 tokens (…)", under a line of the same shape for the prompt it read.
 fn speed_said(log: &str) -> Option<f64> {
-    let number = |text: &str| text.trim().replace(',', "").parse::<f64>().ok();
     let (mut tokens, mut seconds) = (0.0, 0.0);
-    for line in log.lines() {
-        let answer = if line.contains("Done · ") {
-            let part = |unit: &str| line.split(" · ").find_map(|part| part.trim().strip_suffix(unit).and_then(number));
-            let written = line.split(" · ").find_map(|part| part.trim().strip_prefix("output ").and_then(number));
-            written.zip(part(" tok/s")).filter(|(_, rate)| *rate > 0.0).map(|(written, rate)| (written, written / rate))
-        } else if let Some(rest) = line.trim_start().strip_prefix("eval time =") {
-            let (took, rest) = rest.split_once(" ms /").unzip();
-            let written = rest.and_then(|rest| rest.split_once(" tokens")).and_then(|(written, _)| number(written));
-            took.and_then(number).zip(written).map(|(took, written)| (written, took / 1000.0))
-        } else {
-            None
-        };
-        if let Some((written, took)) = answer {
-            tokens += written;
-            seconds += took;
-        }
-    }
+    accumulate_speed(log, &mut tokens, &mut seconds);
     (tokens > 0.0 && seconds > 0.0).then(|| (tokens / seconds * 10.0).round() / 10.0)
 }
 
@@ -1258,6 +1324,7 @@ impl Local {
         if !self.engine_ready() {
             return Vec::new();
         }
+        let support = self.support_now();
         let brought: Vec<Entry> = self.held().brought.iter().map(|brought| brought.entry(Some(catalog.engine))).collect();
         catalog
             .models
@@ -1268,7 +1335,7 @@ impl Local {
                 id: format!("{PROVIDER}/{}", entry.id),
                 label: entry.name.clone(),
                 efforts: self.efforts(entry),
-                context_window: Some(chosen(entry, self.settings_of(&entry.id).as_ref()).0),
+                context_window: Some(chosen_with(entry, catalog.engine, &support, self.settings_of(&entry.id).as_ref()).0),
                 fast: false,
                 default: false,
                 local: true,
@@ -1296,7 +1363,7 @@ impl Local {
         let engine = catalog.engine;
         let state = self.held();
         let row = |entry: &Entry, state_now: LocalState, progress: Progress, error: Option<String>, imported: bool| {
-            let (context, kv) = chosen(entry, state.settings.get(&entry.id));
+            let (context, kv) = chosen_with(entry, engine, &support, state.settings.get(&entry.id));
             let needed = needs(entry, engine, context, kv);
             let served = state.serving.as_ref().filter(|serving| serving.id == entry.id);
             LocalModel {
@@ -1406,9 +1473,9 @@ impl Local {
         if brought && engine == LocalEngine::Strata {
             return Err(STRATA_OWN.to_owned());
         }
-        let (context, kv) = chosen(&entry, self.settings_of(id).as_ref());
-        let needed = needs(&entry, engine, context, kv);
         let support = self.support_now();
+        let (context, kv) = chosen_with(&entry, engine, &support, self.settings_of(id).as_ref());
+        let needed = needs(&entry, engine, context, kv);
         if !brought && engine == LocalEngine::Strata && fit(&entry, engine, &support, needed) == LocalFit::None {
             return Err(format!("{} needs a graphics card with at least {} GB of memory.", entry.name, STRATA_SMALLEST_CARD / GIB));
         }
@@ -2605,10 +2672,12 @@ impl Local {
             });
             return Err(why.unwrap_or_else(|| format!("{} is not downloaded. Download it in Settings first.", entry.name)));
         }
+        let engine = self.catalog.as_ref().map(|catalog| catalog.engine).unwrap_or(LocalEngine::Llamacpp);
+        let support = self.support_now();
         let _deciding = self.starting.lock().await;
         let mut said_waiting = false;
         loop {
-            let asked = chosen(&entry, self.settings_of(id).as_ref());
+            let asked = chosen_with(&entry, engine, &support, self.settings_of(id).as_ref());
             let freed = self.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
@@ -2668,6 +2737,7 @@ impl Local {
             efforts,
             rejected: serving.rejected.clone(),
             mark,
+            live: Mutex::new(LiveSpeed { offset: mark, ..LiveSpeed::default() }),
         }
     }
 
@@ -3567,7 +3637,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
         let mut lease =
-            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new(), rejected: Vec::new(), mark: 0 };
+            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new(), rejected: Vec::new(), mark: 0, live: Mutex::default() };
         assert_eq!(
             lease.provider(false),
             json!({"name": "Umbratic", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:4321/v1"},
@@ -3614,6 +3684,35 @@ mod tests {
             total time =    2120.00 ms /   130 tokens\n";
         assert_eq!(speed_said(llama), Some(50.0));
         assert_eq!(speed_said("12:36:04 Loading\n"), None);
+
+        // Live speed reads only complete new lines incrementally from the server log.
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join(SERVER_LOG);
+        std::fs::write(&log_path, "prior run · Done · request 0 · output 50 · 10.0 tok/s\n").unwrap();
+        let mark = std::fs::metadata(&log_path).unwrap().len();
+        let local = Local::new(dir.path().to_owned(), None);
+        let lease = Lease {
+            local,
+            id: "qwen4".into(),
+            name: "Qwen4".into(),
+            port: 0,
+            context: 65_536,
+            output: 16_384,
+            efforts: Vec::new(),
+            rejected: Vec::new(),
+            mark,
+            live: Mutex::new(LiveSpeed { offset: mark, ..LiveSpeed::default() }),
+        };
+        assert_eq!(lease.live_speed(), None);
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(f, "12:36:04 Done · request 1 · input 915 · cached 0 · output 100 · TTFT 0.2s · 100.0 tok/s · 3.8 tok/cycle").unwrap();
+        assert_eq!(lease.live_speed(), Some(100.0));
+        // Partial trailing line is ignored until newline arrives.
+        write!(f, "12:36:06 Done · request 2 · output 1200 · 400.0 tok/s").unwrap();
+        assert_eq!(lease.live_speed(), Some(100.0));
+        writeln!(f, " · done").unwrap();
+        assert_eq!(lease.live_speed(), Some(325.0));
     }
 
     /// A model's efforts are those Splash recorded as it installed it, with none first where it thinks unasked.
@@ -4573,6 +4672,12 @@ time.sleep(60)
         assert_eq!(contexts(8192), [8192]);
         let small = Entry { context: 32_768, ..dense.clone() };
         assert_eq!(chosen(&small, None), (32_768, 8));
+        // A 48 GiB Mac fits 128K cleanly for Qwen4 (`LocalFit::Good`); constrained memory keeps the 64K default.
+        assert_eq!(default_context(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), 8), 131_072);
+        assert_eq!(default_context(&qwen4, LocalEngine::Splash, &support(32 * GIB, 0), 8), 65_536);
+        assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), None), (131_072, 8));
+        assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(32 * GIB, 0), None), (65_536, 8));
+        assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), Some(&set(Some(65_536), None))), (65_536, 8));
         assert_eq!(kvs(&qwen4), [4, 8, 16]);
         assert_eq!(kvs(&dense), [8, 16]);
         assert!(llama_models().iter().all(|entry| kvs(entry) == [4, 8, 16]));
@@ -4758,10 +4863,29 @@ time.sleep(60)
         let row = state(&local, &id);
         assert_eq!((row.state, row.error.clone(), row.size), (LocalState::Ready, None, model.len() as u64));
         assert_eq!(row.detail.as_deref(), Some("Q4_K_M"));
-        assert_eq!((row.context, row.max_context, row.kv, row.kvs.clone()), (65_536, 262_144, 8, vec![4, 8, 16]));
+        let expected_ctx = default_context(
+            &Entry {
+                id: id.clone(),
+                name: "Qwen3.5-9B".into(),
+                size: model.len() as u64,
+                memory: 0,
+                context: 262_144,
+                output: 16_384,
+                weights: model.len() as u64,
+                kv_token: UNKNOWN_KV,
+                four_bit: true,
+                streams: false,
+                experts: 0,
+                source: Source::Brought { files: Vec::new(), detail: None },
+            },
+            LocalEngine::Llamacpp,
+            &local.support_now(),
+            DEFAULT_KV,
+        );
+        assert_eq!((row.context, row.max_context, row.kv, row.kvs.clone()), (expected_ctx, 262_144, 8, vec![4, 8, 16]));
         assert_eq!(std::fs::read(root.join("models/Qwen3.5-9B-Q4_K_M.gguf")).unwrap(), model);
         assert!(std::fs::read_dir(root.join("models")).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(".part")));
-        assert!(local.ready_models().iter().any(|model| model.id == format!("umbratic/{id}") && model.local && model.context_window == Some(65_536)));
+        assert!(local.ready_models().iter().any(|model| model.id == format!("umbratic/{id}") && model.local && model.context_window == Some(expected_ctx)));
         // The same file again is refused.
         assert!(local.import(&elsewhere.join("Qwen3.5-9B-Q4_K_M.gguf")).unwrap_err().contains("already"));
 
@@ -4818,8 +4942,9 @@ time.sleep(60)
         };
 
         let first = local.lease("mine", |_: &str| {}).await.unwrap();
-        assert!(args(0).contains("-c 65536 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on"), "{}", args(0));
-        assert_eq!(first.context, 65_536);
+        let expected_first = first.context;
+        assert!(matches!(expected_first, DEFAULT_CONTEXT | DEFAULT_LARGE_CONTEXT));
+        assert!(args(0).contains(&format!("-c {expected_first} --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on")), "{}", args(0));
 
         let mut chosen = std::collections::BTreeMap::new();
         chosen.insert("mine".to_owned(), LocalModelSettings { context: Some(131_072), kv: Some(16), subagents: None });

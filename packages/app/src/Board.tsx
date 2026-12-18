@@ -275,13 +275,13 @@ const useStyles = themed(colors => StyleSheet.create({
   lineIcon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
   foot: {paddingTop: 8, borderTopWidth: 1, borderColor: colors.hairline},
   who: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.secondary},
-  // The foot's words share one size and line, so they stand on one baseline (`taskStatusText` in Chat.tsx has the same).
-  where: {flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 18, color: colors.muted},
+  // The foot's words share one size so they stand centered with each other and with TaskStatusMark.
+  where: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
   changes: {fontVariant: ['tabular-nums']},
   asked: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  askedText: {fontSize: 12.5, lineHeight: 18, color: colors.text},
-  stateText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
-  time: {fontSize: 12.5, lineHeight: 18, color: colors.muted, fontVariant: ['tabular-nums']},
+  askedText: {fontSize: 12.5, color: colors.text},
+  stateText: {fontSize: 12.5, color: colors.muted},
+  time: {fontSize: 12.5, color: colors.muted, fontVariant: ['tabular-nums']},
   automationTitle: {paddingRight: 22},
   more: {position: 'absolute', top: 7, right: 8},
   moreButton: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},

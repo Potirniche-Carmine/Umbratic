@@ -576,7 +576,7 @@ fn lead_tools() -> Value {
     let mut tools = json!([
         {
             "name": "start_task",
-            "description": "Start a task: a worker does it in the background and its report comes back to you. Returns at once with the task's number and worker.",
+            "description": "Start a background subagent task on an available worker seat while you keep working or talking; its report comes back to you. Omit `worker` to pick any free subagent automatically. Returns at once with the task's number and worker.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

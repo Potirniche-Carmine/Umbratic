@@ -12,6 +12,7 @@ import type {Activity, Agent, Message, Provider, Step, Task} from './protocol';
 import {firstLines, threadBody} from './runs';
 import {movedLine, stepsByMessage, taskName, taskOpen, taskRun, replyPlaceholder} from './tasks';
 import {authorModelSummary, roleLabel} from './team';
+import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton} from './ThreadsPanel';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
@@ -158,8 +159,10 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
     return undefined;
   }, [messages]);
   const model = authorModelSummary(task.author, task.handle, agents, providers);
-  const person = userName?.trim() || 'You';
   const working = task.status === 'working';
+  const liveSpeed = working ? (activity[task.handle]?.speed ?? task.author.speed) : task.author.speed;
+  const sub = liveSpeed ? `${model} \u00b7 ${speedWords(liveSpeed)}` : model;
+  const person = userName?.trim() || 'You';
   // Who is at it now: its worker, else the reviewer checking its work.
   const now = !working ? null
     : activity[task.handle]?.working ? {handle: task.handle, steps: workerSteps.rest}
@@ -177,7 +180,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         <Face provider={task.author.provider} size={26} />
         <View style={styles.titleCopy}>
           <Text selectable={false} numberOfLines={1} style={styles.who}>{roleLabel(task.handle)}</Text>
-          <Text selectable={false} numberOfLines={1} style={styles.sub}>{model}</Text>
+          <Text selectable={false} numberOfLines={1} style={styles.sub}>{sub}</Text>
         </View>
       </View>
       <View style={styles.actions}>

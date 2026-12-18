@@ -178,11 +178,13 @@ export function running({activity, tasks, logs, seen, agents, providers, now, br
       at: seen.get(item.handle) ?? now, open: {handle: item.handle}});
   }
   for (const task of workingTasks) {
+    const model = authorModelName(task.author, task.handle, agents, providers);
     const who = `${roleLabel(task.handle)} \u00b7 ${authorModelSummary(task.author, task.handle, agents, providers)}`;
-    todo.push({
+    subagents.push({
       key: `task:${task.id}`,
-      kind: 'task',
-      name: task.title,
+      kind: 'subagent',
+      name: roleLabel(task.handle),
+      model,
       tip: `${who} \u2014 ${task.title}`,
       at: task.createdAt,
       open: {task: task.id},

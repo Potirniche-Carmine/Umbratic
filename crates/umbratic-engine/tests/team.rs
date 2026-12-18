@@ -791,7 +791,14 @@ async fn whole_run() {
     );
     assert_eq!(
         opened["tasks"][0]["replies"],
-        messages.iter().filter(|message| message["thread"] == "1" && !matches!(message["kind"].as_str(), Some("task" | "moved"))).count()
+        messages
+            .iter()
+            .filter(|message| {
+                message["thread"] == "1"
+                    && !matches!(message["kind"].as_str(), Some("task" | "moved"))
+                    && !matches!(message["from"].as_str(), Some("lead" | "user"))
+            })
+            .count()
     );
     assert_eq!((&opened["tasks"][0]["request"], &opened["tasks"][0]["author"]["provider"]), (&json!("Do part one."), &json!("codex")));
     assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["notes"], "Ships the feature in two parts.");

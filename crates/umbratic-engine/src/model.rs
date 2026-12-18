@@ -218,10 +218,31 @@ pub struct Dictated {
     pub id: u64,
     /// All of it, as the model writes it now: what was said last may still change.
     pub text: String,
+    /// True while the local dictation model server is starting up into memory before recording begins.
+    #[serde(default)]
+    pub loading: bool,
     /// It ended: it was stopped, another took its place, the microphone gave nothing, or it went on too long.
     pub done: bool,
     /// Why it ended, when something went wrong, in words for the person.
     pub error: Option<String>,
+}
+
+/// Which dictation engine the desktop mic uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DictationEngine {
+    #[default]
+    Local,
+    System,
+}
+
+/// One microphone input device available on this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationDevice {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
 }
 
 /// The release of the engine in use, and the newest its makers publish once they were asked.
@@ -780,6 +801,10 @@ pub struct Settings {
     pub local_internet: bool,
     /// How each local model runs, by its id: what is not set is its default.
     pub local_models: BTreeMap<String, LocalModelSettings>,
+    /// Which dictation engine the desktop composer mic uses when pressed.
+    pub dictation_engine: DictationEngine,
+    /// Selected microphone device name for local dictation, or None for the system default.
+    pub dictation_device: Option<String>,
 }
 
 /// How a local model runs, set in Settings › Local models. A change applies the next time it starts.
@@ -865,6 +890,9 @@ impl Settings {
         {
             return Err("Local files to copy must be up to 32 relative paths inside the folder.".to_owned());
         }
+        if self.dictation_device.as_deref().is_some_and(|name| name.chars().count() > 200) {
+            return Err("Microphone name is too long.".to_owned());
+        }
         Ok(())
     }
 }
@@ -890,6 +918,8 @@ impl Default for Settings {
             dm_models: Vec::new(),
             local_internet: false,
             local_models: BTreeMap::new(),
+            dictation_engine: DictationEngine::default(),
+            dictation_device: None,
         }
     }
 }
@@ -1204,6 +1234,9 @@ pub struct Activity {
     /// Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<Author>,
+    /// Live tokens-per-second speed when running on a local model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
