@@ -55,35 +55,87 @@ fn tailscale_programs() -> Vec<PathBuf> {
     } else {
         found.extend(["/usr/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from));
     }
-    found.into_iter().filter(|program| program.is_file()).collect()
-}
-
-/// This computer's Tailscale address, while Tailscale is running and signed in: what its own program says
-/// (`tailscale ip -4`), or, where that program is not found, the address the system would reach Tailscale's own
-/// (100.100.100.100) from. A debug build takes `UMBRATIC_TAILSCALE` in its place, for tests.
-pub async fn tailscale_address() -> Option<Ipv4Addr> {
-    if cfg!(debug_assertions) {
-        if let Some(told) = std::env::var("UMBRATIC_TAILSCALE").ok().and_then(|told| told.parse().ok()) {
-            return Some(told);
+    let mut unique = Vec::new();
+    for program in found {
+        if program.is_file() && !unique.contains(&program) {
+            unique.push(program);
         }
     }
-    if let Some(program) = tailscale_programs().into_iter().next() {
-        let arguments = ["ip", "-4"].map(std::ffi::OsString::from);
-        let environment: Vec<(String, std::ffi::OsString)> = ["PATH", "HOME", "SystemRoot", "windir", "ProgramData", "LOCALAPPDATA"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
-        let mut asked = crate::providers::start_process_fed(&program, &arguments, &environment, None, Stdio::null(), Stdio::piped(), Stdio::null()).ok()?;
-        let mut said = String::new();
-        let read = async {
-            if let Some(mut output) = asked.child.stdout.take() {
-                let _ = output.read_to_string(&mut said).await;
+    unique
+}
+
+/// Environment passed to `tailscale ip -4`: keep the narrow OS allowlist and force macOS's app binary into CLI mode.
+fn tailscale_cli_env() -> Vec<(String, std::ffi::OsString)> {
+    let mut environment: Vec<(String, std::ffi::OsString)> = ["PATH", "HOME", "SystemRoot", "windir", "ProgramData", "LOCALAPPDATA"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?)))
+        .collect();
+    // On macOS, `/Applications/Tailscale.app/Contents/MacOS/Tailscale` tries to launch the GUI and hangs unless
+    // `TAILSCALE_BE_CLI=1` is set in its environment.
+    environment.push(("TAILSCALE_BE_CLI".to_owned(), std::ffi::OsString::from("1")));
+    environment
+}
+
+async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
+    let arguments = ["ip", "-4"].map(std::ffi::OsString::from);
+    let environment = tailscale_cli_env();
+    let mut asked = match crate::providers::start_process_fed(program, &arguments, &environment, None, Stdio::null(), Stdio::piped(), Stdio::piped()) {
+        Ok(asked) => asked,
+        Err(error) => {
+            crate::log_warn!("remote", "could not start Tailscale CLI at {}: {error}", program.display());
+            return None;
+        }
+    };
+    let mut said = String::new();
+    let mut stderr = String::new();
+    let read = async {
+        let mut out_pipe = asked.child.stdout.take();
+        let mut err_pipe = asked.child.stderr.take();
+        let ((), (), status) = tokio::join!(
+            async {
+                if let Some(ref mut output) = out_pipe {
+                    let _ = output.read_to_string(&mut said).await;
+                }
+            },
+            async {
+                if let Some(ref mut err) = err_pipe {
+                    let _ = err.read_to_string(&mut stderr).await;
+                }
+            },
+            asked.child.wait()
+        );
+        status
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(5), read).await;
+    asked.ended();
+    match ended {
+        Ok(Ok(status)) if status.success() => {
+            let ip = said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip));
+            if ip.is_none() {
+                crate::log_warn!("remote", "Tailscale CLI at {} returned no tailnet IPv4 (stdout: {:?})", program.display(), said.trim());
             }
-            asked.child.wait().await
-        };
-        let ended = tokio::time::timeout(Duration::from_secs(5), read).await;
-        asked.ended();
-        return match ended {
-            Ok(Ok(status)) if status.success() => said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip)),
-            _ => None,
-        };
+            ip
+        }
+        Ok(Ok(status)) => {
+            crate::log_warn!("remote", "Tailscale CLI at {} exited with {status}: {}", program.display(), stderr.trim());
+            None
+        }
+        Ok(Err(error)) => {
+            crate::log_warn!("remote", "Tailscale CLI at {} failed: {error}", program.display());
+            None
+        }
+        Err(_) => {
+            crate::log_warn!("remote", "Tailscale CLI at {} timed out", program.display());
+            None
+        }
+    }
+}
+
+async fn tailscale_address_with(programs: &[PathBuf]) -> Option<Ipv4Addr> {
+    for program in programs {
+        if let Some(ip) = tailscale_ip_from_cli(program).await {
+            return Some(ip);
+        }
     }
     // No packet is sent: connecting a UDP socket only asks the system which of its addresses it would send from.
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
@@ -92,6 +144,18 @@ pub async fn tailscale_address() -> Option<Ipv4Addr> {
         IpAddr::V4(ip) if in_tailnet(ip) => Some(ip),
         _ => None,
     }
+}
+
+/// This computer's Tailscale address, while Tailscale is running and signed in: what its own program says
+/// (`tailscale ip -4`), or, where that program is not found or fails, the address the system would reach Tailscale's
+/// own (100.100.100.100) from. A debug build takes `UMBRATIC_TAILSCALE` in its place, for tests.
+pub async fn tailscale_address() -> Option<Ipv4Addr> {
+    if cfg!(debug_assertions) {
+        if let Some(told) = std::env::var("UMBRATIC_TAILSCALE").ok().and_then(|told| told.parse().ok()) {
+            return Some(told);
+        }
+    }
+    tailscale_address_with(&tailscale_programs()).await
 }
 
 /// Listens on this computer's Tailscale address: the one address besides this computer's own that the engine ever
@@ -497,5 +561,27 @@ mod tests {
         drop(inner);
         Direct::erase(folder.path());
         assert!(held(&Direct::new([7; 32], folder.path())).pairings.is_empty());
+    }
+
+    #[test]
+    fn tailscale_cli_env_sets_cli_mode() {
+        let env = tailscale_cli_env();
+        assert!(env.iter().any(|(key, value)| key == "TAILSCALE_BE_CLI" && value == "1"), "{env:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tailscale_tries_subsequent_cli_candidates_and_sets_be_cli_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let first = folder.path().join("first-tailscale");
+        let second = folder.path().join("second-tailscale");
+        std::fs::write(&first, "#!/bin/sh\necho 'gui unavailable' >&2\nexit 1\n").unwrap();
+        std::fs::write(&second, "#!/bin/sh\nif [ \"$TAILSCALE_BE_CLI\" = \"1\" ] && [ \"$1\" = \"ip\" ] && [ \"$2\" = \"-4\" ]; then\n  echo '100.119.21.116'\n  exit 0\nfi\nexit 1\n").unwrap();
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ip = tailscale_address_with(&[first, second]).await;
+        assert_eq!(ip, Some(Ipv4Addr::new(100, 119, 21, 116)));
     }
 }

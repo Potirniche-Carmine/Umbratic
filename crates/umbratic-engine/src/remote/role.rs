@@ -32,6 +32,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("channels.allow", &["channelId", "id", "allow"]),
     ("images.read", &["path"]),
     ("tasks.diff", &["channelId", "taskId"]),
+    ("dictation.transcribe", &["audio"]),
 ];
 
 /// The events a phone hears.

@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
+  dictationEngine: 'local', dictationDevice: null,
 };
 
 const MAX_MESSAGE_CACHE = 24;
@@ -219,7 +220,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
     || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
-    || a.localInternet !== b.localInternet) {
+    || a.localInternet !== b.localInternet || a.dictationEngine !== b.dictationEngine || a.dictationDevice !== b.dictationDevice) {
     return false;
   }
   if (a.dmModels.length !== b.dmModels.length || a.dmModels.some((seat, i) => {
@@ -829,7 +830,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         setActivityById(prev => {
           const map = prev[id] ?? EMPTY_ACTIVITY;
           const existing = map[item.handle];
-          if (existing && existing.working === item.working) return prev;
+          if (existing && existing.working === item.working && (existing.speed ?? undefined) === (item.speed ?? undefined)) return prev;
           return {...prev, [id]: {...map, [item.handle]: item}};
         });
       }),
@@ -1092,6 +1093,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     },
     /** Closes the microphone of that dictation, and gives all that was said. */
     stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
+    /** Lists microphone input devices available on this computer. */
+    dictationDevices(): Promise<DictationDevice[]> { return call('dictation.devices', {}); },
+    /** Transcribes a base64 WAV recording via the paired computer's local dictation model. */
+    transcribeDictation(audio: string): Promise<string> { return call('dictation.transcribe', {audio}).then(said => said.text); },
     /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
      * something is wrong, is said in the window too. Returns what stops it. */
     onDictation(heard: (dictated: Dictated) => void): () => void {

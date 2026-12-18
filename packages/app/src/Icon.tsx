@@ -57,6 +57,14 @@ function MicIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, accessib
   </Svg>;
 }
 
+const SETTINGS_PATH = outline(SettingsIcon.node as readonly Shape[]);
+
+function SettingsGlyph({size = 16, color = 'currentColor', strokeWidth = 1.8, accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" accessible={accessible}>
+    <Path d={SETTINGS_PATH} stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" />
+  </Svg>;
+}
+
 function MicOffIcon({size = 16, color = 'currentColor', strokeWidth = 1.8, accessible = false}: GlyphProps) {
   return <Svg width={size} height={size} viewBox="0 0 24 24" fill="none" accessible={accessible}>
     <Rect x={9} y={3} width={6} height={11} rx={3} stroke={color} strokeWidth={strokeWidth} />
@@ -150,13 +158,13 @@ const drawings = {
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
-  server: ServerIcon, settings: SettingsIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
+  server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 
-/** The glyphs drawn here: the microphone, and the pixel-snapped 16-unit ones, which keep their own stroke unless one is given. */
+/** The glyphs drawn here: the microphone, settings cogwheel (un-snapped Lucide geometry), and pixel-snapped 16-unit toolbar icons. */
 const glyphs = {
-  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph,
+  mic: MicIcon, micOff: MicOffIcon, settings: SettingsGlyph, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
 };
 

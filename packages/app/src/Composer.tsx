@@ -1,5 +1,5 @@
 import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import {ActivityIndicator, Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {COMPOSER_PICTURE, Picture} from './Thumb';
@@ -14,7 +14,7 @@ import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type 
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import {baseName, offersFor, offerText, rank, sectionOf, SECTIONS, type Offer} from './lookup';
-import type {Access, Connector, Dictated, Found, ImageAttachment, ProviderId, Skill} from './protocol';
+import type {Access, Connector, Dictated, DictationDevice, DictationEngine, Found, ImageAttachment, ProviderId, Skill} from './protocol';
 import {ACCESS, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
@@ -91,6 +91,18 @@ export type ComposerProps = {
   /** Dictation by the model on this computer, where the person turned it on: the mic then writes with it instead of
    * the system's dictation. */
   speech?: Speech;
+  /** Engine and microphone chooser shown alongside the mic button. */
+  dictation?: DictationControls;
+};
+
+/** Dictation engine & microphone selection passed from App. */
+export type DictationControls = {
+  engine: DictationEngine;
+  device: string | null;
+  localReady: boolean;
+  onEngine: (engine: DictationEngine) => void;
+  onDevice: (device: string | null) => void;
+  loadDevices: () => Promise<DictationDevice[]>;
 };
 
 /** The model that takes dictation, as the message box uses it. */
@@ -175,12 +187,12 @@ function SideGrip({active}: {active: boolean}) {
   return <Animated.View style={[styles.sideGrip, {opacity}]} />;
 }
 
-function DictateGlyph({active, hovered, available}: {active: boolean; hovered: boolean; available: boolean}) {
+function DictateGlyph({active, loading, hovered, available}: {active: boolean; loading?: boolean; hovered: boolean; available: boolean}) {
   const {colors} = useTheme();
   const reduce = useReducedMotion();
   const pulse = useRef(new Animated.Value(1)).current;
   useEffect(() => {
-    if (!active || reduce) {
+    if (!active || loading || reduce) {
       pulse.setValue(1);
       return;
     }
@@ -190,9 +202,13 @@ function DictateGlyph({active, hovered, available}: {active: boolean; hovered: b
     ]));
     loop.start();
     return () => loop.stop();
-  }, [active, reduce, pulse]);
+  }, [active, loading, reduce, pulse]);
   return <View>
-    {active ? (
+    {loading ? (
+      <CircleFill size={28} fill={colors.ink}>
+        <ActivityIndicator size="small" color={colors.onInk} />
+      </CircleFill>
+    ) : active ? (
       <CircleFill size={28} fill={colors.ink}>
         <Animated.View style={{opacity: pulse}}>
           <Icon name="mic" color={colors.onInk} size={17} stroke={1.6} />
@@ -396,6 +412,45 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
   </Popover>;
 }
 
+/** Dictation engine & microphone selector popover opened beside the mic button. */
+function DictationMenu({anchor, controls, devices, onClose}: {
+  anchor: Rect; controls: DictationControls; devices: DictationDevice[]; onClose: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const pickEngine = (engine: DictationEngine) => {
+    onClose();
+    if (engine !== controls.engine) controls.onEngine(engine);
+  };
+  const pickDevice = (device: string | null) => {
+    onClose();
+    if (device !== controls.device) controls.onDevice(device);
+  };
+  const localSelected = controls.localReady && controls.engine === 'local';
+  const systemSelected = !localSelected;
+  return <Popover above anchor={anchor} width={250} offset={8} label="Dictation options" onClose={onClose} style={styles.plusMenu}>
+    <MenuRow label="Cohere Transcribe" icon={null}
+      accessibilityLabel="Cohere Transcribe (on-device)"
+      onPress={() => { if (controls.localReady) pickEngine('local'); else onClose(); }}
+      right={localSelected ? <Icon name="check" color={colors.text} size={15} stroke={2} />
+        : !controls.localReady ? <Text selectable={false} style={styles.menuCount}>Off</Text> : null} />
+    <MenuRow label="System dictation" icon={null}
+      accessibilityLabel="System dictation"
+      onPress={() => pickEngine('system')}
+      right={systemSelected ? <Icon name="check" color={colors.text} size={15} stroke={2} /> : null} />
+    {controls.localReady ? <>
+      <MenuRule />
+      <MenuRow label="System default microphone" icon={null}
+        onPress={() => pickDevice(null)}
+        right={controls.device === null ? <Icon name="check" color={colors.text} size={15} stroke={2} /> : null} />
+      {devices.map(dev => (
+        <MenuRow key={dev.id} label={dev.default ? `${dev.name} (Default)` : dev.name} icon={null}
+          onPress={() => pickDevice(dev.id)}
+          right={controls.device === dev.id ? <Icon name="check" color={colors.text} size={15} stroke={2} /> : null} />
+      ))}
+    </> : null}
+  </Popover>;
+}
+
 /**
  * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
  * off, Enter starts a new line and Mod-Enter sends. + (at the foot, left of Access) opens Files, Folder, Goal and Skills; the
@@ -407,7 +462,7 @@ function AccessMenu({anchor, access, onPick, onClose}: {anchor: Rect; access: Ac
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
   queuedItems, steeredItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -424,12 +479,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [plusHovered, setPlusHovered] = useState(false);
   const [micHovered, setMicHovered] = useState(false);
   const [dictating, setDictating] = useState(false);
+  const [dictationLoading, setDictationLoading] = useState(false);
+  const [dictationAnchor, setDictationAnchor] = useState<Rect | null>(null);
+  const [dictationDevices, setDictationDevices] = useState<DictationDevice[]>([]);
+  const [micMenuHovered, setMicMenuHovered] = useState(false);
   /** The model on this computer is writing what is said: its words are in the field, faint until it is stopped. */
   const [writing, setWriting] = useState(false);
   const [focused, setFocused] = useState(false);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [accessAnchor, setAccessAnchor] = useState<Rect | null>(null);
   const [accessHovered, setAccessHovered] = useState(false);
+  const micMenuRef = useRef<View>(null);
+  const dictationMeasureRef = useRef(0);
   const [mentionAnchor, setMentionAnchor] = useState<Rect | null>(null);
   const [mentionPicked, setMentionPicked] = useState(0);
   const [mentionsClosed, setMentionsClosed] = useState(false);
@@ -642,6 +703,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     stopDictationRef.current = null;
     finishDictationRef.current = null;
     setDictating(false);
+    setDictationLoading(false);
     setWriting(false);
     const nextDraft = draftOf(channelId);
     draftRef.current = nextDraft;
@@ -678,7 +740,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     return () => { live = false; };
   }, [channelId]);
   useEffect(() => () => { void flushDrafts(activeChannelRef.current); }, []);
-  useEffect(() => { onHeld?.(!!plusAnchor || !!accessAnchor || !!previewImageUri); }, [plusAnchor, accessAnchor, previewImageUri, onHeld]);
+  useEffect(() => { onHeld?.(!!plusAnchor || !!accessAnchor || !!dictationAnchor || !!previewImageUri); }, [plusAnchor, accessAnchor, dictationAnchor, previewImageUri, onHeld]);
   useEffect(() => () => onHeld?.(false), [onHeld]);
   useImperativeHandle(ref, () => ({
     focus: () => input.current?.focus(),
@@ -733,6 +795,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     stopDictationRef.current = null;
     finishDictationRef.current = null;
     setDictating(false);
+    setDictationLoading(false);
     setWriting(false);
   }, []);
   /** Ends dictation as the person does: the model writes its last words first. */
@@ -1013,10 +1076,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           stopDictationRef.current = null;
           finishDictationRef.current = null;
           setDictating(false);
+          setDictationLoading(false);
           setWriting(false);
         };
         const off = speech.listen(dictated => {
           if (dictated.id !== id || !mine()) return;
+          setDictationLoading(!!dictated.loading && !dictated.done);
           show(dictated.text);
           if (dictated.done) over();
         });
@@ -1122,13 +1187,24 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (accessMeasureRef.current === token) setAccessAnchor(rect);
     });
   };
+  const closeDictationMenu = useCallback(() => { dictationMeasureRef.current++; setDictationAnchor(null); }, []);
+  const openDictationMenu = () => {
+    if (dictationAnchor) { closeDictationMenu(); return; }
+    if (dictation) {
+      dictation.loadDevices().then(setDictationDevices, () => setDictationDevices([]));
+    }
+    const token = ++dictationMeasureRef.current;
+    measure(micMenuRef).then(rect => {
+      if (dictationMeasureRef.current === token) setDictationAnchor(rect);
+    });
+  };
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
   const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
 
   const isDirect = !!agentName;
   const leadName = agentName ?? 'Lead';
   const dictateAvailable = !!speech || canDictate();
-  const micTip = dictateAvailable ? (dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
+  const micTip = dictateAvailable ? (dictationLoading ? 'Loading dictation\u2026' : dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const empty = !draft.trim() && images.length === 0;
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
@@ -1193,7 +1269,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       )}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
-          placeholder={writing ? 'Listening…' : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
+          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
@@ -1258,15 +1334,29 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           </Tip>
         ) : null}
         {/* Not focusable: a click must leave the focus in the field, whose dictation would otherwise end under it. */}
-        <Tip text={micTip}>
-          <Hoverable accessibilityRole="button" focusable={false}
-            accessibilityLabel={dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
-            accessibilityState={{disabled: !dictateAvailable, selected: dictating}} disabled={!dictateAvailable} hitSlop={6}
-            onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
-            style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
-            <DictateGlyph active={dictating} hovered={micHovered} available={dictateAvailable} />
-          </Hoverable>
-        </Tip>
+        <View style={styles.micGroup}>
+          <Tip text={micTip}>
+            <Hoverable accessibilityRole="button" focusable={false}
+              accessibilityLabel={dictationLoading ? 'Loading dictation' : dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
+              accessibilityState={{disabled: !dictateAvailable, selected: dictating}} disabled={!dictateAvailable} hitSlop={6}
+              onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
+              style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
+              <DictateGlyph active={dictating} loading={dictationLoading} hovered={micHovered} available={dictateAvailable} />
+            </Hoverable>
+          </Tip>
+          {dictation ? (
+            <View ref={micMenuRef} collapsable={false}>
+              <Tip text="Dictation options">
+                <Hoverable accessibilityRole="button" focusable={false} accessibilityLabel="Dictation options"
+                  accessibilityState={{expanded: !!dictationAnchor}} hitSlop={4}
+                  onPress={openDictationMenu} onHoverIn={() => setMicMenuHovered(true)} onHoverOut={() => setMicMenuHovered(false)}
+                  style={({pressed}) => [styles.micChevron, (micMenuHovered || !!dictationAnchor) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+                  <Icon name="chevronDown" color={micMenuHovered || dictationAnchor ? colors.text : colors.secondary} size={12} stroke={1.8} />
+                </Hoverable>
+              </Tip>
+            </View>
+          ) : null}
+        </View>
         <Tip text={sendTip}>
           <Hoverable accessibilityRole="button" accessibilityLabel={working ? (isDirect ? `Send to ${leadName}` : 'Send to lead') : 'Send'}
             accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={() => send()}
@@ -1282,6 +1372,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []} goal={goal}
       onPickFiles={pickFiles} onPickFolder={pickFolder} onPickGoal={() => { if (goal) startWith(goal); }} onPickAction={insertAction} onClose={closePlus} />}
     {accessAnchor && <AccessMenu anchor={accessAnchor} access={access} onPick={onAccess} onClose={closeAccess} />}
+    {dictation && dictationAnchor && <DictationMenu anchor={dictationAnchor} controls={dictation} devices={dictationDevices} onClose={closeDictationMenu} />}
     {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
   </View>;
 }));
@@ -1319,7 +1410,9 @@ const useStyles = themed(colors => StyleSheet.create({
   rowLeft: {flexDirection: 'row', alignItems: 'center', gap: 2},
   plus: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   spacer: {flex: 1, minWidth: 0},
+  micGroup: {flexDirection: 'row', alignItems: 'center', gap: 1},
   mic: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
+  micChevron: {width: 18, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   micDisabled: {opacity: 0.45},
   send: {width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   sendDisabled: {opacity: 0.35},

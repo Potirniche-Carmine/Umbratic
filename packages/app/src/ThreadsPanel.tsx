@@ -14,6 +14,7 @@ import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {subAgentName, subAgentSteps} from './running';
 import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, type Run} from './runs';
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
+import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
 import {Steps, useNote, useSteps, type StepsSource} from './Work';
 
@@ -360,6 +361,10 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
   const agent = agents.find(item => item.handle === handle);
   const {provider, name: displayName} = whoIs(handle, run, agents, providers, seen);
   const effort = agent ? agentEffortLabel(agent, providers) : null;
+  const activeSpeed = seen[handle]?.working ? seen[handle]?.speed : undefined;
+  const lastSpeed = run?.messages ? [...run.messages].reverse().find(m => m.from === handle && m.author?.speed)?.author?.speed : undefined;
+  const speed = activeSpeed ?? lastSpeed;
+  const headerSub = [effort, speed ? speedWords(speed) : null].filter(Boolean).join(' \u00b7 ');
 
   return <>
     <View style={styles.top}>
@@ -371,7 +376,7 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
             <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'DM' : roleLabel(handle)}</Text></View>
           </View>
-          {effort ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{effort}</Text> : null}
+          {headerSub ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{headerSub}</Text> : null}
         </View>
       </View>
       <View style={styles.topActions}>

@@ -273,7 +273,7 @@ const RunningRow = memo(function RunningRow({item, now, onOpen}: {item: Running;
 
 const useStyles = themed(colors => StyleSheet.create({
   // Over the whole chat, the card at the middle of its right edge.
-  place: {...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'flex-end', paddingVertical: 10, paddingRight: 12},
+  place: {...StyleSheet.absoluteFillObject, justifyContent: 'center', alignItems: 'flex-end', paddingVertical: 10, paddingRight: 24},
   // Folded, it is as wide as its heading; open, as wide as its rows need.
   card: {padding: 5, borderRadius: 12, backgroundColor: colors.raised,
     borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,

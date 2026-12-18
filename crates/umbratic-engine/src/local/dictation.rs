@@ -24,6 +24,8 @@ const REPO_AT: &str = "5f9f904d20e6f5184dbf8458400d4782dc272b58";
 /// How long its server may take to load, and to write what one recording says.
 const LOAD_LIMIT: Duration = Duration::from_secs(2 * 60);
 const ANSWER_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// Idle duration after which the dictation server unloads to free memory (overridden by tighter test `self.idle`).
+const DICTATION_IDLE: Duration = Duration::from_secs(3 * 60);
 /// What sets the recording apart from the rest of what the server is sent.
 const BOUNDARY: &str = "umbratic-dictation-4c1f9b7e2a6d";
 
@@ -166,6 +168,31 @@ impl Local {
         self.tell(false);
     }
 
+    /// Whether the dictation model server is currently loaded and responding.
+    pub async fn dictation_loaded(&self) -> bool {
+        let mut listening = self.listening.lock().await;
+        if let Some(gone) = listening.take_if(|running| !matches!(running.process.child.try_wait(), Ok(None))) {
+            self.dictation_stopped(gone).await;
+        }
+        listening.is_some()
+    }
+
+    /// Starts the dictation model server when not already running, keeping it warm for upcoming requests.
+    pub async fn warm_dictation(&self) -> Result<(), String> {
+        let mut listening = self.listening.lock().await;
+        if let Some(gone) = listening.take_if(|running| !matches!(running.process.child.try_wait(), Ok(None))) {
+            self.dictation_stopped(gone).await;
+        }
+        match listening.as_mut() {
+            Some(running) => running.last = Instant::now(),
+            None => {
+                let started = self.dictation_start().await?;
+                *listening = Some(started);
+            }
+        }
+        Ok(())
+    }
+
     /// What a recording says, as the model writes it: nothing when it hears no words. `wav` is the recording as a WAV
     /// file's bytes. The server is started first when it is not running, which takes a few seconds.
     pub async fn transcribe(&self, wav: &[u8]) -> Result<String, String> {
@@ -234,9 +261,10 @@ impl Local {
         let _ = std::fs::remove_file(self.dictation_dir().join(SERVER));
     }
 
-    /// Stops the server once it has not been asked anything for `idle`, which gives its memory back.
+    /// Stops the server once it has not been asked anything for `DICTATION_IDLE` (3 minutes), freeing its memory.
     pub(super) async fn stop_idle_dictation(&self) {
-        let idle = self.listening.lock().await.take_if(|running| running.last.elapsed() >= self.idle);
+        let limit = self.idle.min(DICTATION_IDLE);
+        let idle = self.listening.lock().await.take_if(|running| running.last.elapsed() >= limit);
         if let Some(listening) = idle {
             crate::log_info!("local", "stopping dictation's idle server");
             self.dictation_stopped(listening).await;
@@ -426,11 +454,13 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         assert_eq!(local.transcribe(&wav).await.unwrap_err(), "Dictation's model could not write what it heard: It heard nothing it could write.");
         assert_eq!(std::fs::read_to_string(root.join("engines/llama-b1/started.log")).unwrap().lines().count(), 1);
 
-        // Not asked for a while, the server stops, and starts again when asked.
-        assert!(local.dictation_serving().await);
+        // Not asked for a while, the server stops, and `warm_dictation` brings it back before `transcribe`.
+        assert!(local.dictation_serving().await && local.dictation_loaded().await);
         tokio::time::sleep(Duration::from_millis(450)).await;
         local.stop_idle_dictation().await;
-        assert!(!local.dictation_serving().await && !root.join("dictation/server.json").exists());
+        assert!(!local.dictation_serving().await && !local.dictation_loaded().await && !root.join("dictation/server.json").exists());
+        local.warm_dictation().await.unwrap();
+        assert!(local.dictation_loaded().await);
         wav[44..48].copy_from_slice(&[7; 4]);
         assert_eq!(local.transcribe(&wav).await.unwrap(), "3244 bytes heard.");
         assert_eq!(std::fs::read_to_string(root.join("engines/llama-b1/started.log")).unwrap().lines().count(), 2);

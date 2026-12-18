@@ -1173,6 +1173,8 @@ pub enum Heard {
     Limits(Vec<Limit>),
     /// Live context window and cache-hit token usage reported during or after a model call.
     Usage(TurnUsage),
+    /// Live tokens-per-second speed reported incrementally for a local model turn.
+    Speed(f64),
     /// An answer of a turn that goes on after it (`Turn::apart`), or what the agent wrote just before it handed out or
     /// collected work (`hands_out_work`): told as it was given, and no part of the reply.
     Said(String),
@@ -1258,9 +1260,9 @@ impl Asked {
 
 /// Whether a turn's CLI asks the person before it uses a tool that needs a yes, instead of going without it: Claude
 /// Code and Codex on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is
-/// done, a lead is allowed its tools by rule, and Full access asks nothing.
+/// done, and Full access asks nothing.
 fn asks_person(turn: &Turn) -> bool {
-    turn.asks && turn.access == Access::Auto && !turn.bridge.is_some_and(|bridge| bridge.lead)
+    turn.asks && turn.access == Access::Auto
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1900,7 +1902,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             add(if asks { &["host", "--permission-prompt-tool", "stdio"] } else { &["none"] });
             add(&["--permission-mode"]);
             add(&[match turn.access {
-                _ if lead => "dontAsk",
+                Access::Read if lead => "dontAsk",
                 Access::Read => "plan",
                 Access::Auto => "auto",
                 Access::Full => "bypassPermissions",
@@ -1930,7 +1932,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if turn.teammates {
                 denied.extend(["Task", "Agent", "Workflow"]);
             }
-            if lead {
+            if lead && turn.access == Access::Read {
                 denied.extend(["Edit", "Write", "NotebookEdit"]);
             }
             if !denied.is_empty() {
@@ -2169,6 +2171,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             asks,
             sandboxed_commands: turn.provider == ProviderId::Antigravity && turn.access == Access::Auto,
             allow_empty_reply,
+            local: None,
         },
     )
 }
@@ -3457,7 +3460,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             }
             None => None,
         };
-        let (acp_args, launch) = acp_launch(&turn, false);
+        let (acp_args, mut launch) = acp_launch(&turn, false);
+        launch.local = lease.as_ref();
         // An OpenCode turn on a Mac that is not on Full access runs in a sandbox made for it, which lasts as long as the turn.
         let sandbox = match turn.sandbox.filter(|_| crate::sandbox::applies(turn.provider, turn.access)) {
             Some(bounds) => {
@@ -5533,24 +5537,29 @@ cat > /dev/null
         assert_eq!(grok_cmd_launch.session_meta.as_ref().and_then(|m| m.get("rules")), Some(&json!("You are lead.")));
         assert!(goal(ProviderId::Claude).is_some() && goal(ProviderId::Grok).is_some());
         assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
-        // A lead with teammates runs without Claude Code's own sub-agents, and the other CLIs as they are.
-        // Claude Code asks the person on Auto, where the turn's questions are shown: over its own stream, which it
-        // then reads from. On Read, on Full access and as a lead it asks nothing.
+        // A lead follows the channel's Access mode: Read locks down edits, while Auto asks as needed and Full bypasses prompts.
         let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Claude, access, None) };
         assert_eq!(
             line(asking(Access::Auto, false)),
             "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m"
         );
+        assert_eq!(
+            line(asking(Access::Auto, true)),
+            "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m --allowedTools mcp__umbratic"
+        );
         assert!(line(asking(Access::Read, false)).contains("--permission-prompts none --permission-mode plan --model"));
+        assert!(line(asking(Access::Read, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
         assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
-        assert!(line(asking(Access::Auto, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
-        // Codex asks through a hook it is told with the run, and to trust: on Auto only, and not as a lead.
+        assert!(line(asking(Access::Full, true)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
+        // Codex asks through a hook it is told with the run, and to trust: on Auto (including channel leads).
         let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Codex, access, None) };
-        let asked = line(codex(Access::Auto, false));
-        assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
-        let (hook, trusted) = codex_hook(&bridge_binary().unwrap(), cfg!(windows));
-        assert!(asked.ends_with(&format!(" -c {hook} -c {trusted} -")));
-        for quiet in [codex(Access::Read, false), codex(Access::Full, false), codex(Access::Auto, true)] {
+        for asked_turn in [codex(Access::Auto, false), codex(Access::Auto, true)] {
+            let asked = line(asked_turn);
+            assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
+            let (hook, trusted) = codex_hook(&bridge_binary().unwrap(), cfg!(windows));
+            assert!(asked.contains(&format!(" -c {hook} -c {trusted}")), "{asked}");
+        }
+        for quiet in [codex(Access::Read, false), codex(Access::Read, true), codex(Access::Full, false), codex(Access::Full, true)] {
             let told = line(quiet);
             assert!(told.contains("approval_policy=\"never\"") && !told.contains("hooks."), "{told}");
         }

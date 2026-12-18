@@ -29,8 +29,9 @@ export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'opencode
 /** `local`: a model that runs on this computer (`LocalModel`), listed among OpenCode's once it is downloaded. */
 export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean; default: boolean; local?: boolean};
 
-/** What serves the local models on this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows. */
-export type LocalEngine = 'splash' | 'llamacpp';
+/** What serves the local models on this computer: Splash on a Mac with Apple silicon; on Windows Strata where the
+ * graphics card is one Strata is built for, and llama.cpp on any other. */
+export type LocalEngine = 'splash' | 'llamacpp' | 'strata';
 
 /**
  * Where a local model stands. `absent`: not on this computer, or only part of it after a download that was stopped
@@ -158,11 +159,19 @@ export type Dictated = {
   id: number;
   /** All of it, as the model writes it now: what was said last may still change. */
   text: string;
+  /** True while the local dictation model server is starting up into memory before recording begins. */
+  loading: boolean;
   /** It ended: it was stopped, another took its place, the microphone gave nothing, or it went on too long. */
   done: boolean;
   /** Why it ended, when something went wrong, in words for the person. */
   error: string | null;
 };
+
+/** Which dictation engine the desktop composer mic uses. */
+export type DictationEngine = 'local' | 'system';
+
+/** One microphone input device on the computer. */
+export type DictationDevice = {id: string; name: string; default: boolean};
 
 /** The release of the engine in use, and the newest its makers publish once they were asked. */
 export type LocalEngineState = {
@@ -577,6 +586,10 @@ export type Settings = {
   localInternet: boolean;
   /** How each local model runs, by its id: what is not set is its default. */
   localModels: Record<string, LocalModelSettings>;
+  /** Which dictation engine the desktop composer mic uses. */
+  dictationEngine: DictationEngine;
+  /** Preferred microphone input device name for local dictation, or null for system default. */
+  dictationDevice: string | null;
 };
 
 /** How a local model runs, set in Settings › Local models. A change applies the next time it starts. */
@@ -799,6 +812,8 @@ export type Activity = {
   note: string;
   /** Who is at work, for an agent with no seat on the team: a subagent, which no message names until it reports. */
   author?: Author | null;
+  /** Live tokens-per-second speed when running on a local model. */
+  speed?: number;
 };
 
 export type BrowseEntry = {name: string; path: string; folder: boolean};
@@ -896,6 +911,10 @@ export type Methods = {
   /** Closes the microphone of that dictation, and gives all that was said once the last of it is written. Empty
    * when it is not the one going. */
   'dictation.stop': {params: {id: number}; result: {text: string}};
+  /** Lists microphone input devices on this computer for local dictation. */
+  'dictation.devices': {params: {}; result: DictationDevice[]};
+  /** Transcribes a base64-encoded WAV recording using the local dictation model. */
+  'dictation.transcribe': {params: {audio: string}; result: {text: string}};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked

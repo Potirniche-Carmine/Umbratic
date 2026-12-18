@@ -29,7 +29,7 @@ import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {FeedbackDialog} from './FeedbackDialog';
@@ -331,9 +331,19 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     actions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
   }, [actions, connected]);
+  const dictationControls = useMemo(() => ({
+    engine: settings.dictationEngine,
+    device: settings.dictationDevice,
+    localReady: dictationModel,
+    onEngine: (dictationEngine: DictationEngine) => actions.setSettings({dictationEngine}),
+    onDevice: (dictationDevice: string | null) => actions.setSettings({dictationDevice}),
+    loadDevices: actions.dictationDevices,
+  }), [settings.dictationEngine, settings.dictationDevice, dictationModel, actions]);
   const speech = useMemo(
-    () => (dictationModel ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation} : undefined),
-    [actions, dictationModel],
+    () => (dictationModel && settings.dictationEngine === 'local'
+      ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation}
+      : undefined),
+    [actions, dictationModel, settings.dictationEngine],
   );
   const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
@@ -805,7 +815,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
           queuedItems={pendingComposer.queued} steeredItems={pendingComposer.steered}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={askRow ?? gitRow} speech={speech}
+          above={askRow ?? gitRow} speech={speech} dictation={dictationControls}
           onPickFile={onPickFile} onPickFolder={onPickFolder} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

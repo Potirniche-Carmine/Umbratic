@@ -1771,11 +1771,13 @@ impl Engine {
                 answer(self.local.list())
             }
             "dictation.start" => {
+                let device = self.settings().ok().and_then(|s| s.dictation_device);
                 let (told, listening) = (Arc::downgrade(self), Arc::downgrade(self));
                 let id = self
                     .dictation
                     .start(
                         self.local.clone(),
+                        device,
                         move |dictated| {
                             if let Some(engine) = told.upgrade() {
                                 engine.dictated(&dictated);
@@ -1787,6 +1789,19 @@ impl Engine {
                 Ok(json!({"id": id}))
             }
             "dictation.stop" => Ok(json!({"text": self.dictation.stop(Some(given(params, "id")?)).await})),
+            "dictation.devices" => answer(crate::dictation::devices()),
+            "dictation.transcribe" => {
+                let audio: String = given(params, "audio")?;
+                if audio.len() > 22 * 1024 * 1024 {
+                    return Err("Recording is too long to transcribe.".to_owned());
+                }
+                let wav = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
+                if wav.len() > 16 * 1024 * 1024 {
+                    return Err("Recording is too long to transcribe.".to_owned());
+                }
+                let text = self.local.transcribe(&wav).await?;
+                Ok(json!({"text": text}))
+            }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {
@@ -3224,6 +3239,7 @@ impl Engine {
                         working: false,
                         note: String::new(),
                         author: None,
+                        speed: None,
                     });
                     false
                 } else {
@@ -3579,7 +3595,7 @@ impl Engine {
             open_tasks: &open_tasks,
             recent: &recent,
             skills: &skills::list(&self.skills_folder()),
-            offline: &offline(&context.team, context.internet),
+            offline: &offline(&context.team, context.access, context.internet),
         })
     }
 
@@ -3638,10 +3654,9 @@ impl Engine {
         }
         let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
 
-        // A channel's lead reads in the channel's worktree once there is one, and never makes it: a writing task does.
-        let context = if context.want_worktrees {
-            let access = if context.direct { context.access } else { Access::Read };
-            match self.team_worktree(&context, access).await {
+        // A channel lead works directly in the channel's folder (without forcing a separate team worktree), while DMs keep their isolated worktree when enabled.
+        let context = if context.direct && context.want_worktrees {
+            match self.team_worktree(&context, context.access).await {
                 Ok(Some(wt)) => Arc::new(Context { team_cwd: wt.team_cwd(), worktree: Some(wt), ..(*context).clone() }),
                 Ok(None) => context,
                 Err(error) => {
@@ -4881,7 +4896,7 @@ impl Engine {
         };
         let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
         let folder = self.folder_of(&stored);
-        let compact_cwd = if Self::isolated(&stored) {
+        let compact_cwd = if stored.kind == ChannelKind::Dm && Self::isolated(&stored) {
             worktrees::existing_team_cwd(paths, &self.data_dir, &folder, id).await.unwrap_or(folder)
         } else {
             folder
@@ -4889,7 +4904,7 @@ impl Engine {
         let bounds = crate::sandbox::Bounds { data: &self.data_dir, internet: self.settings()?.local_internet };
         let reply = providers::compact(paths, lead.provider, &lead.model, effort, team.access, &compact_cwd, &session, Some(bounds)).await?;
 
-        let roster = roster_of(&lead, &team.agents, stored.kind == ChannelKind::Dm, if stored.kind == ChannelKind::Dm { team.access } else { Access::Read }, bounds.internet);
+        let roster = roster_of(&lead, &team.agents, stored.kind == ChannelKind::Dm, team.access, bounds.internet);
         if let Some(handoff) = reply.handoff {
             self.store.set_session(id, LEAD, lead.provider, None, "", "")?;
             held(&self.handoffs).insert(id.to_owned(), handoff);
@@ -4994,8 +5009,7 @@ impl Engine {
         let prompt = with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
         // as it was. A command goes on its own, and the team is told with the next prompt.
-        // A channel's lead reads only: its workers write.
-        let access = if context.direct { context.access } else { Access::Read };
+        let access = context.access;
         let roster = roster_of(agent, &context.team, context.direct, access, context.internet);
         // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
@@ -5108,6 +5122,7 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
+                Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
                 // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
                     let answer = team::spoken(&answer);
@@ -5235,7 +5250,7 @@ impl Engine {
     /// with what it does next.
     fn doing_as(&self, channel_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
         let mut now =
-            Activity { channel_id: channel_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author };
+            Activity { channel_id: channel_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author, speed: None };
         {
             let mut activity = held(&self.activity);
             if let Some(at) = activity.iter().position(|doing| doing.channel_id == now.channel_id && doing.handle == now.handle) {
@@ -5244,12 +5259,31 @@ impl Engine {
                 }
                 let before = activity.remove(at);
                 now.author = now.author.or(before.author);
+                if now.working {
+                    now.speed = before.speed;
+                }
             }
             if now.working {
                 activity.push(now.clone());
             }
         }
         self.emit("activity", &now);
+    }
+
+    /// Updates live generation speed (`tok/s`) for an already active agent without changing its activity note.
+    fn speed_note(&self, channel_id: &str, handle: &str, speed: f64) {
+        let updated = {
+            let mut activity = held(&self.activity);
+            let Some(item) = activity.iter_mut().find(|doing| doing.channel_id == channel_id && doing.handle == handle && doing.working) else {
+                return;
+            };
+            if item.speed == Some(speed) {
+                return;
+            }
+            item.speed = Some(speed);
+            item.clone()
+        };
+        self.emit("activity", &updated);
     }
 
     /// Keeps a message and shows it. A reply to the person also changes the channel's unread count.
@@ -6019,6 +6053,7 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) | Heard::Stream(_) => {}
+                Heard::Speed(rate) => self.speed_note(channel_id, &agent.handle, rate),
                 Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
@@ -6195,17 +6230,16 @@ impl Engine {
     }
 }
 
-/// The handles of a channel's agents that have no internet (`sandbox::offline`). Each is judged as on Read, which
-/// any of them may run on: the lead always, a worker on a task that only reads.
-fn offline(team: &[Agent], internet: bool) -> Vec<String> {
-    team.iter().filter(|agent| crate::sandbox::offline(agent.provider, &agent.model, Access::Read, internet)).map(|agent| agent.handle.clone()).collect()
+/// The handles of a channel's agents that have no internet (`sandbox::offline`).
+fn offline(team: &[Agent], access: Access, internet: bool) -> Vec<String> {
+    team.iter().filter(|agent| crate::sandbox::offline(agent.provider, &agent.model, access, internet)).map(|agent| agent.handle.clone()).collect()
 }
 
 /// What an agent's session is told again whenever it changes: a lead its team and who on it has no internet
 /// (`team::roster`), a DM's agent its own internet and its subagents' (`team::direct_reach`).
 fn roster_of(agent: &Agent, team: &[Agent], direct: bool, access: Access, internet: bool) -> String {
     if !direct {
-        return team::roster(agent, team, &offline(team, internet));
+        return team::roster(agent, team, &offline(team, access, internet));
     }
     let own = if !crate::sandbox::applies(agent.provider, access) || crate::local::named(&agent.model).is_none() {
         team::Reach::Unbounded

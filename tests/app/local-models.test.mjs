@@ -96,6 +96,8 @@ test('the download dialog names the size, and the engine when it comes with the 
     'OpenCode runs it on this computer with Splash. It is a 36 GB download, and 142 MB for Splash.');
   assert.equal(downloadConfirm(model({size: 20_666_062_280}), {support: {...support, engine: 'llamacpp'}, engineReady: false, engineSize: 31_000_000}).body,
     'OpenCode runs it on this computer with llama.cpp. It is a 21 GB download, and 31 MB for llama.cpp.');
+  assert.equal(downloadConfirm(model({name: 'Qwen4 35B A3B Compact', size: 28_051_256_304}), {support: {...windows, engine: 'strata'}, engineReady: false, engineSize: 63_855_273}).body,
+    'OpenCode runs it on this computer with Strata. It is a 28 GB download, and up to 2 GB for Strata and the engine for your graphics card.');
   const brought = model({imported: true, name: 'Qwen3.5-9B'});
   assert.deepEqual(downloadConfirm(brought, {support: windows, engineReady: false, engineSize: 31_000_000}),
     {title: 'Download what Qwen3.5-9B needs?', body: 'OpenCode runs it on this computer with llama.cpp, a 31 MB download.'});
@@ -134,6 +136,7 @@ test('the engine says its version, and offers the newest once its makers were as
   // A check that failed says why under the row, not that all is well.
   assert.equal(engineRow(engine({latest: '1.8.2', error: 'The newest release could not be looked up.'})).status, null);
   assert.equal(engineRow({support: windows, engine: engine({version: 'b13361', tested: 'b13361'}).engine}).name, 'llama.cpp b13361');
+  assert.equal(engineRow({support: {...windows, engine: 'strata'}, engine: engine({version: '0.1.84', tested: '0.1.84'}).engine}).name, 'Strata 0.1.84');
   assert.equal(engineRow({support, engine: null}), null);
 });
 
