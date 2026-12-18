@@ -26,7 +26,8 @@ export async function page(request: Request, env: Env): Promise<Response> {
   out.set("Permissions-Policy", PERMISSIONS_POLICY);
   out.set("Strict-Transport-Security", HSTS);
   out.set("X-Frame-Options", "DENY");
-  out.set("Cache-Control", "no-store");
+  // no-transform: Cloudflare adds nothing of its own to the page on the way out (its analytics script, for one).
+  out.set("Cache-Control", "no-store, no-transform");
   out.delete("ETag");
   out.delete("Last-Modified");
   return new Response(res.body, { status: res.status, headers: out });

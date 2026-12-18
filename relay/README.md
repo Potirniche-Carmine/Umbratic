@@ -71,53 +71,58 @@ higher rate limits, and captures email.
 - A fifth waiting socket: locally the oldest is sent its close frame but the connection is left open, so the test
   checks that it is closing, not its close code.
 - Turnstile and sending email: both are off locally. Turnstile is checked against Cloudflare's siteverify, and email
-  goes through SES, only in production.
+  goes through Cloudflare Email Sending, only in production.
 - The rate limiters' production values, which the test config raises.
 
 ## Deploying
 
-Nothing here has been deployed. In this order:
+The relay runs at `relay.umbratic.ai`, on the Cloudflare account that holds the zone `umbratic.ai`. What was made
+there, once:
 
-1. **The account.** `umbratic.ai` must be a zone on the Cloudflare account, which needs the Workers Paid plan
-   (spending limits and `limits.cpu_ms` need it). `npx wrangler login`.
-2. **The database.** `npx wrangler d1 create umbratic-relay`, and put the `database_id` it prints into
-   `wrangler.jsonc` where it says to be filled in. Then `npx wrangler d1 migrations apply umbratic-relay --remote`.
-3. **Secrets** (below), and Turnstile's site key in `wrangler.jsonc` vars as `TURNSTILE_SITE_KEY`.
-4. **Email** (below): the sending address must be verified before anyone can sign in.
-5. **Spending limit and budget alert, before the domain is attached** (step 6 attaches it), in the dashboard:
-   - *Billing > Spend Management*: set a Workers spending limit. It covers Workers requests and CPU time after the
-     included usage; past it Cloudflare refuses new invocations (visitors see error 1103). It is not an exact cap:
-     reporting lags, so usage can run past it. It does **not** cover Durable Objects, D1 or other products, whose
-     charges keep accruing; what bounds the rooms is the relay's own limits (docs/remote.md).
-   - *Manage Account > Billing > Billable Usage*: add a budget alert on the account's usage-based spend, with an email
-     to someone who reads it. It only emails, once per crossing per billing period; it stops nothing. It covers the
-     whole account, rooms and D1 included, which is why it is the one to have.
-   - Optionally an email-only Workers alert at a lower amount than the limit (Spend Management, or the `cf` CLI).
-6. **Deploy.** `npx wrangler deploy`. This uploads the Worker and the `Room` class, and attaches
-   `relay.umbratic.ai` as a custom domain (Cloudflare makes its DNS record and certificate). `workers_dev` and preview
-   URLs are off, so that domain is the only way in.
-7. **Check.** `curl -i https://relay.umbratic.ai/api/me` answers 401 with `{"error":{"code":"unauthorized",…}}`; open
-   `https://relay.umbratic.ai/`, sign in with a real address, and sign the engine in from a computer.
+- The D1 database `umbratic-relay`, whose id is in `wrangler.jsonc`.
+- The Turnstile widget "Umbratic relay sign-in" for the hostname `relay.umbratic.ai`, whose site key is in
+  `wrangler.jsonc` and whose secret is the Worker's `TURNSTILE_SECRET_KEY`.
+- The Email Sending domain `mail.umbratic.ai`, with its DNS records (below).
+- The two secrets (below).
 
-Only in the dashboard (or the `cf` CLI): the Workers Paid plan, the spending limit, the budget alert, creating the
-Turnstile widget (for the hostname `relay.umbratic.ai`, which gives its site key and secret), and reading the logs.
+To put a change out, with `npx wrangler login` done:
+
+1. `npx wrangler d1 migrations apply umbratic-relay --remote`, if `migrations/` has a new file.
+2. `npx wrangler deploy`. This uploads the Worker and the `Room` class, and keeps `relay.umbratic.ai` attached as a
+   custom domain (Cloudflare made its DNS record and certificate). `workers_dev` and preview URLs are off, so that
+   domain is the only way in.
+3. `curl -i https://relay.umbratic.ai/api/me` answers 401 with `{"error":{"code":"unauthorized",…}}`.
+
+The account needs the Workers Paid plan (spending limits and `limits.cpu_ms` need it). Only in the dashboard:
+
+- *Billing > Spend Management*: a Workers spending limit. It covers Workers requests and CPU time after the
+  included usage; past it Cloudflare refuses new invocations (visitors see error 1103). It is not an exact cap:
+  reporting lags, so usage can run past it. It does **not** cover Durable Objects, D1 or other products, whose
+  charges keep accruing; what bounds the rooms is the relay's own limits (docs/remote.md).
+- *Manage Account > Billing > Billable Usage*: a budget alert on the account's usage-based spend, with an email
+  to someone who reads it. It only emails, once per crossing per billing period; it stops nothing. It covers the
+  whole account, rooms and D1 included, which is why it is the one to have.
 
 ### Secrets
 
 Set with `npx wrangler secret put <NAME>`, never committed:
 
 - `BETTER_AUTH_SECRET`: signs sessions and keys the rate limit counts; `openssl rand -base64 32`. Without one at
-  least 32 characters long the relay answers 503 to everything.
+  least 32 characters long the relay answers 503 to everything. Changing it signs everyone out.
 - `TURNSTILE_SECRET_KEY`: Turnstile's secret; with `TURNSTILE_SITE_KEY` set, sign-in on the pages asks for it.
-- `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`: the IAM user that sends email through SES.
+  Without it the check is skipped.
 
 ### Email
 
-Sign-in codes come from `EMAIL_FROM`, `login@mail.umbratic.ai`, through Amazon SES in `AWS_REGION`, as Relua sends
-its own: verify `mail.umbratic.ai` in SES with DKIM (and a MAIL FROM domain), leave the SES sandbox, and give an IAM user
-only `ses:SendEmail` from that address. To send through Cloudflare Email Sending instead, set `EMAIL_PROVIDER` to
-`cloudflare` and verify the domain there. `SIGNUP_CODES_PER_DAY` (1000) is the day's ceiling on codes to addresses with
-no account; keep it well under the sending quota.
+Sign-in codes come from `EMAIL_FROM`, `login@mail.umbratic.ai`, through Cloudflare Email Sending (`EMAIL_PROVIDER` is
+`cloudflare`), by the `EMAIL` binding, which may send from that address only. `mail.umbratic.ai` is a sending domain
+of the zone, with Cloudflare's records under it: the bounce address's MX and SPF at `cf-bounce`, DKIM at
+`cf-bounce._domainkey`, and DMARC. The account may send 1000 emails a day; `SIGNUP_CODES_PER_DAY` (500) is the day's
+ceiling on codes to addresses with no account, kept well under that.
+
+To send through Amazon SES instead, as Relua does: set `EMAIL_PROVIDER` to `ses` and `AWS_REGION`, verify the domain
+in SES with DKIM, and set the secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of an IAM user that may only
+`ses:SendEmail` from that address.
 
 ## Limits
 

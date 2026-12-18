@@ -6,7 +6,7 @@ export interface Env {
   ROOM: DurableObjectNamespace<Room>;
   /** The pages' scripts and styles (public/). */
   ASSETS: Fetcher;
-  /** Cloudflare Email Sending, used only while EMAIL_PROVIDER is "cloudflare" (mail.ts). */
+  /** Cloudflare Email Sending, used while EMAIL_PROVIDER is "cloudflare" (mail.ts). */
   EMAIL: SendEmail;
   /** 120 requests a minute per connecting address to signing in: /api/auth and /api/app (index.ts). */
   AUTH_LIMITER: RateLimit;
@@ -20,7 +20,7 @@ export interface Env {
   PUBLIC_URL: string;
   EMAIL_MODE: string; // "send" | "capture"
   EMAIL_FROM: string;
-  /** Who delivers email when EMAIL_MODE is "send": "ses" (Amazon SES, the default) or "cloudflare" (mail.ts). */
+  /** Who delivers email when EMAIL_MODE is "send": "cloudflare" (Email Sending, as deployed) or "ses" (Amazon SES, when unset); mail.ts. */
   EMAIL_PROVIDER?: string;
   /** The SES region the sending domain is verified in; us-east-1 unless set. */
   AWS_REGION?: string;

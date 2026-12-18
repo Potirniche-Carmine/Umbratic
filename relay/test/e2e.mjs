@@ -653,7 +653,7 @@ const B = await account("b");
   const home = await fetch(`${BASE}/`);
   const csp = home.headers.get("content-security-policy") ?? "";
   check("/ goes out with a strict CSP and no outside script", home.status === 200 && csp.includes("default-src 'none'") && csp.includes("script-src 'self';"), csp);
-  check("/ is not stored", home.headers.get("cache-control") === "no-store" && home.headers.get("x-frame-options") === "DENY");
+  check("/ is not stored", home.headers.get("cache-control") === "no-store, no-transform" && home.headers.get("x-frame-options") === "DENY");
   const body = await home.text();
   check("/ loads only its own scripts", [...body.matchAll(/<script[^>]*src="([^"]+)"/g)].every((m) => m[1].startsWith("/")) && !/<script>/.test(body));
 }
