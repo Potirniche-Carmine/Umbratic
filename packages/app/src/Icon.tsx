@@ -26,6 +26,8 @@ import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
 import {__iconData as FolderIcon} from 'lucide-react-native/icons/folder';
 import {__iconData as BranchIcon} from 'lucide-react-native/icons/git-branch';
 import {__iconData as GlobeIcon} from 'lucide-react-native/icons/globe';
+import {__iconData as ServerIcon} from 'lucide-react-native/icons/server';
+import {__iconData as SettingsIcon} from 'lucide-react-native/icons/settings';
 import {__iconData as ZapIcon} from 'lucide-react-native/icons/zap';
 import {__iconData as HashIcon} from 'lucide-react-native/icons/hash';
 import {__iconData as ListTodoIcon} from 'lucide-react-native/icons/list-todo';
@@ -118,18 +120,6 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
   </Svg>;
 }
 
-/** Crisp 6-tooth geometric gear on a 16x16 grid so settings icons stay sharp and balanced at 14-18px. */
-function SettingsGlyph({size = 16, color = 'currentColor', strokeWidth, accessible = false}: GlyphProps) {
-  const sw = strokeWidth ?? 1.4;
-  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
-    <Path
-      d="M6.64 3.55 L6.91 1.8 A6.3 6.3 0 0 1 9.09 1.8 L9.36 3.55 A4.65 4.65 0 0 1 11.17 4.6 L12.83 3.95 A6.3 6.3 0 0 1 13.92 5.85 L12.53 6.95 A4.65 4.65 0 0 1 12.53 9.05 L13.92 10.15 A6.3 6.3 0 0 1 12.83 12.05 L11.17 11.4 A4.65 4.65 0 0 1 9.36 12.45 L9.09 14.2 A6.3 6.3 0 0 1 6.91 14.2 L6.64 12.45 A4.65 4.65 0 0 1 4.83 11.4 L3.17 12.05 A6.3 6.3 0 0 1 2.08 10.15 L3.47 9.05 A4.65 4.65 0 0 1 3.47 6.95 L2.08 5.85 A6.3 6.3 0 0 1 3.17 3.95 L4.83 4.6 A4.65 4.65 0 0 1 6.64 3.55 Z"
-      stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round"
-    />
-    <Circle cx={8} cy={8} r={2.15} stroke={color} strokeWidth={sw} />
-  </Svg>;
-}
-
 /** Three filled dots, each a whole number of the screen's pixels across and the same room apart, so they come out round
  * and alike at every size. Lucide's are drawn as tiny rings, which fall apart when they are fitted to the pixels. */
 function MoreGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
@@ -159,19 +149,19 @@ const drawings = {
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
-  shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
+  server: ServerIcon, settings: SettingsIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 
 /** The glyphs drawn here: the microphone, and the pixel-snapped 16-unit ones, which keep their own stroke unless one is given. */
 const glyphs = {
-  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph, settings: SettingsGlyph,
+  mic: MicIcon, micOff: MicOffIcon, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
 };
 
 export type IconName = keyof typeof drawings | keyof typeof glyphs;
 
-const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'settings', 'board', 'more']);
+const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'board', 'more']);
 
 /** The outlines already fitted, by icon, size and the screen's pixels: a list of rows draws the same few many times. */
 const fitted = new Map<string, {d: string; box: number; line: number}>();

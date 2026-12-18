@@ -343,8 +343,10 @@ export function Group({children}: {children: ReactNode}) {
 }
 
 /** A setting: its name, a line on what it does, and its control at the right. A `danger` caption says what went wrong. */
-export function Row({label, caption, lines, children, last, below, danger}: {
+export function Row({label, caption, lines, children, last, below, danger, icon}: {
   label: string; caption?: string; danger?: boolean;
+  /** A mark before the name, such as a service's logo. */
+  icon?: ReactNode;
   /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
   lines?: number;
   children?: ReactNode; last?: boolean; below?: ReactNode;
@@ -352,6 +354,7 @@ export function Row({label, caption, lines, children, last, below, danger}: {
   const styles = useStyles();
   return <View style={[styles.row, last && styles.rowLast]}>
     <View style={styles.rowTop}>
+      {icon ? <View style={styles.rowIcon}>{icon}</View> : null}
       <View style={styles.rowCopy}>
         <Text style={styles.label}>{label}</Text>
         {caption ? <Text accessibilityRole={danger ? 'alert' : undefined} style={[styles.caption, lines ? {minHeight: 17 * lines} : null, danger && styles.captionDanger]}>{caption}</Text> : null}
@@ -493,6 +496,7 @@ const useStyles = themed(colors => StyleSheet.create({
   rowLast: {borderBottomWidth: 0},
   rowTop: {flexDirection: 'row', alignItems: 'center', gap: 16, minHeight: 30},
   rowCopy: {flex: 1, gap: 2},
+  rowIcon: {width: 22, height: 22, alignItems: 'center', justifyContent: 'center', marginRight: -4},
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
   captionDanger: {color: colors.danger},

@@ -1,15 +1,16 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
-import Svg, {Path} from 'react-native-svg';
+import Svg, {Circle, Path} from 'react-native-svg';
 import {since} from './attention';
-import {lightColors} from './colors';
+import {brandColors, lightColors} from './colors';
 import {Button, CommandBox, Switch} from './controls';
 import {ConfirmDialog, Dialog, DialogSheet, SingleLineInput} from './Dialog';
-import {copyText} from './host';
+import {copyText, openLink} from './host';
+import {Icon} from './Icon';
 import {Portal} from './Portal';
-import type {Remote, RemotePairing, RemotePhone} from './protocol';
+import type {Remote, RemotePairing, RemotePhone, RemoteRelay} from './protocol';
 import {Group, Row} from './SettingsPage';
-import {themed} from './theme';
+import {themed, useTheme} from './theme';
 
 /** What Settings › Remote asks of the engine: each answers with the whole state. */
 export type RemoteActions = {
@@ -30,12 +31,29 @@ const QUIET = 4;
 /** How wide the QR is drawn, quiet zone included. */
 const QR_SIZE = 264;
 
+/** The three ways a phone reaches this computer, as Settings › Remote names them. */
+type Way = 'tailscale' | 'cloudflare' | 'server';
+
+const WAYS: {way: Way; label: string; caption: string; button: string}[] = [
+  {way: 'tailscale', label: 'Tailscale', caption: 'Free, with nothing to run', button: 'Use'},
+  {way: 'cloudflare', label: 'Cloudflare', caption: 'A relay on your Cloudflare account', button: 'Add'},
+  {way: 'server', label: 'Your own server', caption: 'A relay on a server of yours', button: 'Add'},
+];
+
+/** The Docs' page for each way, and for remote control as a whole. */
+const GUIDES: Record<Way | 'overview', string> = {
+  overview: 'https://umbratic.ai/docs/remote-control',
+  tailscale: 'https://umbratic.ai/docs/remote-tailscale',
+  cloudflare: 'https://umbratic.ai/docs/remote-cloudflare',
+  server: 'https://umbratic.ai/docs/remote-server',
+};
+
 /**
- * Settings › Remote: the switch; with no relay, Tailscale with Use (this computer serves as the relay on its Tailscale
- * address) and Relay address with Add (this computer's key for a relay they run, and its address); with Tailscale, its
- * address, or that it is not running here, with Remove; with a relay address, its host and this computer's code with
- * Remove; then the paired phones (here now, or when last seen) with Remove, and Pair a phone, which shows the QR until
- * the phone is paired or the time is over.
+ * Settings › Remote: the switch; with no way chosen, the three ways, each with its mark: Tailscale with Use (this
+ * computer serves as the relay on its Tailscale address), and Cloudflare and Your own server with Add (this computer's
+ * key for a relay they run, and its address); once one is chosen, that way alone, with how it is doing and Remove; then
+ * the paired phones (here now, or when last seen) with Remove, and Pair a phone, which shows the QR and its link until
+ * the phone is paired or the time is over. Addresses stay off the page: only the way and whether it works are shown.
  */
 export function RemoteSettings({actions}: {actions: RemoteActions}) {
   const styles = useStyles();
@@ -44,7 +62,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   const [pairing, setPairing] = useState(false);
   const [removing, setRemoving] = useState<RemotePhone | null>(null);
   const [forgetting, setForgetting] = useState(false);
-  const [asking, setAsking] = useState<'address' | null>(null);
+  const [asking, setAsking] = useState<Way | null>(null);
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
@@ -67,26 +85,23 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   if (!remote) return null;
   const error = refused ?? remote.error;
   const relay = remote.on ? remote.relay : null;
+  const way = relay ? wayOf(relay) : null;
+  const chosen = way ? WAYS.find(item => item.way === way)! : null;
+  const missing = relay?.kind === 'tailscale' && !relay.origin;
 
   return <>
     <Group>
       <Row label="Remote control" caption={error ?? undefined} danger={!!error} last={!remote.on}>
         <Switch label="Remote control" value={remote.on} onChange={on => { void run(() => actions.set(on)); }} />
       </Row>
-      {!remote.on ? null : relay?.kind === 'tailscale' ? <Row label="Tailscale" last
-        caption={relay.origin ? hostOf(relay.origin) : 'Not running on this computer'}>
+      {!remote.on ? null : chosen && relay ? <Row label={chosen.label} icon={<WayMark way={chosen.way} />} last
+        caption={missing ? 'Not running on this computer' : statusWords(remote.status)}>
+        {missing ? <Button label="Get Tailscale" icon="external" quiet onPress={() => openLink('https://tailscale.com/download')} /> : null}
         <Button label="Remove" onPress={() => setForgetting(true)} />
-      </Row> : relay ? <Row label={hostOf(relay.origin ?? '')} last
-        caption={remote.status === 'offline' ? 'Offline' : remote.code ? `Code ${shownCode(remote.code)}` : undefined}>
-        <Button label="Remove" onPress={() => setForgetting(true)} />
-      </Row> : <>
-        <Row label="Tailscale">
-          <Button label="Use" onPress={() => { void run(actions.tailscale); }} />
-        </Row>
-        <Row label="Relay address" last>
-          <Button label="Add" onPress={() => setAsking('address')} />
-        </Row>
-      </>}
+      </Row> : WAYS.map((item, index) => <Row key={item.way} label={item.label} caption={item.caption} icon={<WayMark way={item.way} />}
+        last={index === WAYS.length - 1}>
+        <Button label={item.button} onPress={() => { if (item.way === 'tailscale') void run(actions.tailscale); else setAsking(item.way); }} />
+      </Row>)}
     </Group>
     {relay && remote.phones.length ? <Group>
       {remote.phones.map((phone, index) => <Row key={phone.id} label={phone.name} last={index === remote.phones.length - 1}
@@ -94,12 +109,13 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
         <Button label="Remove" onPress={() => setRemoving(phone)} />
       </Row>)}
     </Group> : null}
-    {relay ? <View style={styles.footer}>
-      <Button label="Pair a phone" icon="plus" onPress={() => {
+    {remote.on ? <View style={styles.footer}>
+      <Button label="Setup guide" icon="external" quiet onPress={() => openLink(way ? GUIDES[way] : GUIDES.overview)} />
+      {relay ? <Button label="Pair a phone" icon="plus" disabled={missing} onPress={() => {
         void run(actions.pair).then(state => { if (state?.pairing) setPairing(true); });
-      }} />
+      }} /> : null}
     </View> : null}
-    {asking === 'address' ? <Portal><AddressDialog computerKey={remote.key} onClose={() => setAsking(null)}
+    {asking && asking !== 'tailscale' ? <Portal><AddressDialog way={asking} computerKey={remote.key} onClose={() => setAsking(null)}
       onUse={origin => { void run(() => actions.relay(origin)); }} /></Portal> : null}
     {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} onClose={() => { setPairing(false); void run(actions.cancelPair); }} /> : null}
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
@@ -112,29 +128,42 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   </>;
 }
 
-/** The relay as it is named on screen: its address without the scheme. */
-function hostOf(origin: string): string {
-  return origin.replace(/^https?:\/\//, '').replace(/\/$/, '');
+/** Which way a relay is: the engine knows Tailscale or an address, and an address on `workers.dev` is Cloudflare's. */
+export function wayOf(relay: RemoteRelay): Way {
+  if (relay.kind === 'tailscale') return 'tailscale';
+  return /^https:\/\/[^/]+\.workers\.dev\/?$/i.test(relay.origin ?? '') ? 'cloudflare' : 'server';
 }
 
-/** The code as the relay's page writes it, `0000-0000-0000`, since the two are compared by eye. */
-function shownCode(code: string): string {
-  return /^\d{12}$/.test(code) ? `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}` : code;
+function statusWords(status: Remote['status']): string {
+  switch (status) {
+    case 'ready': return 'Ready';
+    case 'connecting': return 'Connecting…';
+    case 'offline': return 'Offline';
+    default: return '';
+  }
 }
 
 /** This computer's key, to set as a relay's `OWNER`, and the address of that relay. */
-function AddressDialog({computerKey, onUse, onClose}: {computerKey: string | null; onUse: (origin: string) => void; onClose: () => void}) {
+function AddressDialog({way, computerKey, onUse, onClose}: {way: Exclude<Way, 'tailscale'>; computerKey: string | null; onUse: (origin: string) => void; onClose: () => void}) {
   const styles = useStyles();
   const [origin, setOrigin] = useState('');
   const given = origin.trim();
   const use = () => { if (given) { onClose(); onUse(given); } };
   return <DialogSheet title="Relay address" onClose={onClose} style={styles.keyed} actions={<>
+    <Button label="Setup guide" icon="external" quiet onPress={() => openLink(GUIDES[way])} style={styles.lead} />
     <Button label="Cancel" onPress={onClose} />
     <Button label="Use" primary disabled={!given} onPress={use} />
   </>}>
-    {computerKey ? <CommandBox command={computerKey} label="this computer's key" onCopy={() => copyText(computerKey)} /> : null}
-    <SingleLineInput autoFocus autoCorrect={false} autoCapitalize="none" keyboardType="url" value={origin} onChangeText={setOrigin}
-      placeholder="https://…" accessibilityLabel="Relay address" onSubmitEditing={use} />
+    {computerKey ? <View style={styles.field}>
+      <Text style={styles.fieldLabel}>This computer's key</Text>
+      <CommandBox command={computerKey} label="this computer's key" onCopy={() => copyText(computerKey)} />
+    </View> : null}
+    <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Address</Text>
+      <SingleLineInput autoFocus autoCorrect={false} autoCapitalize="none" keyboardType="url" value={origin} onChangeText={setOrigin}
+        placeholder={way === 'cloudflare' ? 'https://umbratic-relay.you.workers.dev' : 'https://relay.example.com'}
+        accessibilityLabel="Relay address" onSubmitEditing={use} />
+    </View>
   </DialogSheet>;
 }
 
@@ -143,22 +172,37 @@ function seen(at: number, now: number): string {
   return ago === 'now' ? 'just now' : `${ago} ago`;
 }
 
+/** The QR, and under it the link it holds, to copy and open on the phone where the camera cannot read the QR. */
 function PairDialog({pairing, onClose}: {pairing: RemotePairing; onClose: () => void}) {
   const styles = useStyles();
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  return <Dialog title="Pair a phone" onClose={onClose} actions={<>
-    <Button label={copied ? 'Copied' : 'Copy link'} labels={['Copy link', 'Copied']} onPress={() => {
-      copyText(pairing.link);
-      setCopied(true);
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => setCopied(false), 1500);
-    }} />
-    <Button label="Done" primary onPress={onClose} />
-  </>}>
+  return <Dialog title="Pair a phone" onClose={onClose} style={styles.pairing} actions={<Button label="Done" primary onPress={onClose} />}>
     <View style={styles.qrBox}><Qr rows={pairing.rows} /></View>
+    <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Or open this link on your iPhone</Text>
+      <CommandBox command={pairing.link} label="the pairing link" lines={1} onCopy={() => copyText(pairing.link)} />
+    </View>
   </Dialog>;
+}
+
+/** Tailscale's mark: nine dots, the middle row and the one below its centre solid, the rest faint. */
+const TAILSCALE_SOLID = [[3, 12], [12, 12], [21, 12], [12, 21]];
+const TAILSCALE_FAINT = [[3, 3], [12, 3], [21, 3], [3, 21], [21, 21]];
+/** Cloudflare's mark (Simple Icons, CC0): the large cloud and the small one, each in its own orange. */
+const CLOUDFLARE_LARGE = 'M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559.1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844.1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268z';
+const CLOUDFLARE_SMALL = 'M19.2656 11.2813c-.0771 0-.1611 0-.2383.0112-.0566 0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437.1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041.0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126.1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727';
+
+/** The mark of each way: Tailscale's and Cloudflare's own, and a server for a relay of one's own. */
+function WayMark({way}: {way: Way}) {
+  const {colors} = useTheme();
+  if (way === 'server') return <Icon name="server" size={18} color={colors.secondary} />;
+  if (way === 'cloudflare') return <Svg width={22} height={22} viewBox="0 0 24 24" accessibilityLabel="Cloudflare">
+    <Path d={CLOUDFLARE_LARGE} fill={brandColors.cloudflare} />
+    <Path d={CLOUDFLARE_SMALL} fill={brandColors.cloudflareLight} />
+  </Svg>;
+  return <Svg width={18} height={18} viewBox="0 0 24 24" accessibilityLabel="Tailscale">
+    {TAILSCALE_FAINT.map(([cx, cy]) => <Circle key={`${cx},${cy}`} cx={cx} cy={cy} r={2.7} fill={colors.text} opacity={0.22} />)}
+    {TAILSCALE_SOLID.map(([cx, cy]) => <Circle key={`${cx},${cy}`} cx={cx} cy={cy} r={2.7} fill={colors.text} />)}
+  </Svg>;
 }
 
 /** The QR, dark modules on white with its quiet zone, the same in both themes so every camera reads it. */
@@ -177,9 +221,12 @@ function Qr({rows}: {rows: string[]}) {
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  body: {fontSize: 14, lineHeight: 20, color: colors.secondary},
   // Wide enough for a key, 43 characters, beside its Copy button.
   keyed: {width: 480},
-  qrBox: {alignItems: 'center'},
-  footer: {flexDirection: 'row', justifyContent: 'flex-end'},
+  pairing: {width: 360},
+  qrBox: {alignItems: 'center', alignSelf: 'center', borderRadius: 12, overflow: 'hidden'},
+  field: {gap: 6},
+  fieldLabel: {fontSize: 12.5, color: colors.muted},
+  lead: {marginRight: 'auto'},
+  footer: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
 }));

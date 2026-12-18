@@ -204,7 +204,10 @@ export function Switch({label, value, disabled, onChange}: {label: string; value
 const COPY_LABELS = ['Copy', 'Copied'];
 
 /** Text in a monospace box with a Copy button: a command to run in a terminal. */
-export function CommandBox({command, onCopy, label}: {command: string; onCopy: () => void; label?: string}) {
+export function CommandBox({command, onCopy, label, lines}: {command: string; onCopy: () => void; label?: string;
+  /** At most this many lines, the middle left out, for text that is copied rather than read. */
+  lines?: number;
+}) {
   const styles = useStyles();
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -216,7 +219,7 @@ export function CommandBox({command, onCopy, label}: {command: string; onCopy: (
     timer.current = setTimeout(() => setCopied(false), 1600);
   };
   return <View style={styles.command}>
-    <Text selectable {...noFocusRing} style={styles.commandText}>{command}</Text>
+    <Text selectable {...noFocusRing} numberOfLines={lines} ellipsizeMode={lines ? 'middle' : undefined} style={styles.commandText}>{command}</Text>
     <Button label={copied ? 'Copied' : 'Copy'} labels={COPY_LABELS} icon={copied ? 'check' : 'copy'} quiet onPress={copy} accessibilityLabel={`Copy ${label ?? command}`} style={styles.copy} />
   </View>;
 }
