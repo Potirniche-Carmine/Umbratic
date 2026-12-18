@@ -4,8 +4,7 @@
 #                                        Metro's when Metro is running.
 #   bash scripts/build-ios.sh --release  Release, as people get it (pairing with a relay on this Mac is refused).
 # Installs the pods first when ios/Pods is missing or older than ios/Podfile.lock. Signed to run on this Mac only, which
-# the Keychain needs; a build for a real
-# iPhone is made in Xcode (ios/Umbratic.xcworkspace) with a team chosen under Signing & Capabilities.
+# the Keychain needs; scripts/testflight-ios.sh makes the build for real iPhones.
 set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo 'The iPhone app can only be built on macOS.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
