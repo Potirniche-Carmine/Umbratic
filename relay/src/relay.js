@@ -7,7 +7,9 @@
 // answers itself. The object keeps the pairings in its storage and each pairing's room as sockets tagged with the
 // pairing's id. It uses the hibernation API and sets no timer and no alarm: everything it decides, it decides when a
 // frame or a request arrives. Binary frames are the devices' own, sealed end to end, and are passed on as they came.
-// The relay never reads them, and it holds no secret: what it is set up with, `OWNER`, is public keys.
+// The relay never reads them, and holds nothing that opens them or speaks for a device: what it is set up with,
+// `OWNER`, is public keys. To anyone without a computer's signature, a pairing id it made, or a computer's code, it
+// answers 404, and what they ask never reaches the object.
 import { DurableObject } from "cloudflare:workers";
 
 /**
@@ -91,6 +93,12 @@ const MAX_NAME = 60;
 
 const CLOSE = { notProved: 4401, removed: 4403, paused: 4408, elsewhere: 4409, tooLong: 4413, limit: 4429, policy: 1008 };
 
+/**
+ * A pairing id is 16 bytes: ID_RANDOM at random, then the first ID_MARK bytes of their HMAC-SHA256 under the relay's
+ * mark key. The Worker tells by the mark that the relay made an id, so a made-up one never reaches the object.
+ */
+const ID_RANDOM = 10;
+const ID_MARK = 6;
 /** A pairing id: 16 bytes in base64url, whose last character carries two spare bits. */
 const PAIRING_ID_RE = /^[A-Za-z0-9_-]{21}[AQgw]$/;
 // ASCII and C1 controls, line and paragraph separators, and invisible format characters.
@@ -141,7 +149,8 @@ async function route(request, env) {
   const path = url.pathname;
   const method = request.method;
 
-  if (path === "/" && method === "GET") return page(owners);
+  const shown = /^\/([0-9]{4}-[0-9]{4}-[0-9]{4})$/.exec(path);
+  if (shown && method === "GET") return page(owners, shown[1]);
 
   const room = /^\/v1\/rooms\/([^/]+)$/.exec(path);
   if (room && method === "GET") return openRoom(request, env, owners, room[1], url.searchParams.get("role"));
@@ -170,7 +179,7 @@ async function route(request, env) {
   const claim = /^\/api\/pairings\/([^/]+)\/claim$/.exec(path);
   if (claim && method === "POST") {
     const refused = "This pairing code is not valid. Show a new code on your computer.";
-    if (!PAIRING_ID_RE.test(claim[1])) return errorResponse(404, "not_found", refused);
+    if (!PAIRING_ID_RE.test(claim[1]) || !(await ours(env, claim[1]))) return errorResponse(404, "not_found", refused);
     const json = parseJson(await readBody(request));
     const secret = fromBase64url(json.claim, 32);
     if (!secret) return errorResponse(404, "not_found", refused);
@@ -186,6 +195,37 @@ async function route(request, env) {
 /** @param {Env} env */
 function relay(env) {
   return env.RELAY.getByName("relay");
+}
+
+/**
+ * The relay's mark key, asked of the object once for each isolate and kept.
+ * @type {Promise<CryptoKey> | null}
+ */
+let markKey = null;
+
+/**
+ * Whether the relay made this pairing id: its mark holds.
+ * @param {Env} env
+ * @param {string} id
+ */
+async function ours(env, id) {
+  const raw = fromBase64url(id, ID_RANDOM + ID_MARK);
+  if (!raw) return false;
+  markKey ??= relay(env)
+    .markKey()
+    .then(importMarkKey);
+  let key;
+  try {
+    key = await markKey;
+  } catch (e) {
+    // Asked again next time.
+    markKey = null;
+    throw e;
+  }
+  const mark = await markOf(key, raw.subarray(0, ID_RANDOM));
+  let diff = 0;
+  for (let i = 0; i < ID_MARK; i++) diff |= mark[i] ^ raw[ID_RANDOM + i];
+  return diff === 0;
 }
 
 /** @type {{ text: string | undefined, keys: string[] } | null} */
@@ -218,7 +258,9 @@ async function signed(request, url, owners) {
   const header = request.headers.get("authorization") ?? "";
   const m = /^Umbratic ([A-Za-z0-9_-]{43})\.([0-9]{1,16})\.([A-Za-z0-9_-]{86})$/.exec(header);
   const unauthorized = () => new Refusal(401, "unauthorized", "This relay does not answer to this computer.");
-  if (!m || !owners.includes(m[1])) throw unauthorized();
+  // Not a computer of Umbratic's asking: to anyone else there is nothing here.
+  if (!m) throw new Refusal(404, "not_found", "Not found.");
+  if (!owners.includes(m[1])) throw unauthorized();
   const [, key, time, signature] = m;
   const body = await readBody(request);
   const bodyHash = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
@@ -244,17 +286,21 @@ async function signed(request, url, owners) {
 async function openRoom(request, env, owners, id, role) {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return errorResponse(404, "not_found", "Not found.");
   if ((role !== "desktop" && role !== "phone") || !PAIRING_ID_RE.test(id)) return errorResponse(404, "not_found", "Not found.");
+  if (!(await ours(env, id))) return errorResponse(404, "not_found", "Not found.");
   return relay(env).fetch(
     new Request(`https://relay.internal/rooms/${id}?role=${role}`, { headers: { upgrade: "websocket", "x-owners": owners.join(",") } }),
   );
 }
 
 /**
- * The page (docs/remote.md "The page"): the words "Umbratic relay" and the code of each computer it answers to.
+ * The page (docs/remote.md "The page"), at the code of a computer the relay answers to: the words "Umbratic relay" and
+ * that code. At any other code there is nothing.
  * @param {string[]} owners
+ * @param {string} asked
  */
-async function page(owners) {
-  const codes = await Promise.all(owners.map(code));
+async function page(owners, asked) {
+  const codes = (await Promise.all(owners.map(code))).filter((c) => sameText(c, asked));
+  if (codes.length === 0) return errorResponse(404, "not_found", "Not found.");
   const body =
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">` +
     `<title>Umbratic relay</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:4em auto;max-width:30em;padding:0 1em}` +
@@ -437,16 +483,18 @@ export class Relay extends DurableObject {
    * POST /api/pairings
    * @param {string} owner
    * @param {string} claimHash
-   * @returns {Answer}
+   * @returns {Promise<Answer>}
    */
-  createPairing(owner, claimHash) {
+  async createPairing(owner, claimHash) {
     const now = this.now();
     this.request(now);
     const all = this.pairings();
     if (all.filter(([, p]) => p.owner === owner && p.phoneKey !== null).length >= LIMITS.maxPhones) return tooManyPhones();
     const waiting = all.filter(([, p]) => p.phoneKey === null).sort((a, b) => a[1].createdAt - b[1].createdAt);
     for (const [id] of waiting.slice(0, Math.max(0, waiting.length - MAX_UNCLAIMED + 1))) this.remove(id, all);
-    const pairingId = base64url(crypto.getRandomValues(new Uint8Array(16)));
+    const raw = crypto.getRandomValues(new Uint8Array(ID_RANDOM + ID_MARK));
+    raw.set(await markOf(await importMarkKey(this.mark()), raw.subarray(0, ID_RANDOM)), ID_RANDOM);
+    const pairingId = base64url(raw);
     /** @type {Pairing} */
     const pairing = { owner, claimHash, createdAt: now, expiresAt: now + PAIRING_TTL_MS, phoneKey: null, phoneName: null, pairedAt: null };
     this.ctx.storage.kv.put(`pairing:${pairingId}`, pairing);
@@ -511,6 +559,29 @@ export class Relay extends DurableObject {
     if (phones >= LIMITS.maxPhones) return tooManyPhones();
     this.ctx.storage.kv.put(`pairing:${id}`, { ...pairing, phoneKey, phoneName: name, pairedAt: now });
     return { status: 200, body: {} };
+  }
+
+  /**
+   * The mark key: 32 bytes of the relay's own, made the first time they are needed. They open nothing and speak for
+   * no one: they only let the Worker tell the pairing ids the relay made from made-up ones.
+   * @returns {Uint8Array}
+   */
+  mark() {
+    /** @type {ArrayBuffer | undefined} */
+    const kept = this.ctx.storage.kv.get("mark");
+    if (kept) return new Uint8Array(kept);
+    const made = crypto.getRandomValues(new Uint8Array(32));
+    this.ctx.storage.kv.put("mark", made.buffer);
+    return made;
+  }
+
+  /**
+   * The mark key, for the Worker, which asks once for each isolate.
+   * @returns {Uint8Array}
+   */
+  markKey() {
+    this.request(this.now());
+    return this.mark();
   }
 
   /** @returns {[string, Pairing][]} */
@@ -949,6 +1020,20 @@ function refusal(status, code, message) {
 
 function tooManyPhones() {
   return refusal(409, "too_many_phones", `A computer can have at most ${LIMITS.maxPhones} phones. Remove one to pair another.`);
+}
+
+/** @param {Uint8Array} raw */
+function importMarkKey(raw) {
+  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+
+/**
+ * The mark of a pairing id's random bytes: the first ID_MARK bytes of their HMAC-SHA256.
+ * @param {CryptoKey} key
+ * @param {Uint8Array} random
+ */
+async function markOf(key, random) {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, random)).subarray(0, ID_MARK);
 }
 
 /**

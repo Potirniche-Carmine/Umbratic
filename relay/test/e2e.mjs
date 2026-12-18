@@ -237,10 +237,13 @@ const stranger = keyPair();
 
 {
   const before = await test.requests();
-  const res = await fetch(`${BASE}/`);
+  const codes = [codeOf(A.publicKey), codeOf(B.publicKey)];
+  const root = await http("GET", "/");
+  check("GET / is 404: the address alone shows nothing", root.status === 404 && code(root) === "not_found", root.status);
+  const res = await fetch(`${BASE}/${codes[0]}`);
   const body = await res.text();
   const h = (n) => res.headers.get(n);
-  check("GET / answers a page", res.status === 200 && (h("content-type") ?? "").startsWith("text/html"), res.status);
+  check("GET /<a computer's code> answers the page", res.status === 200 && (h("content-type") ?? "").startsWith("text/html"), res.status);
   check(
     "the page's headers",
     h("cache-control") === "no-store" &&
@@ -251,8 +254,11 @@ const stranger = keyPair();
       h("content-security-policy") === "default-src 'none'; style-src 'unsafe-inline'",
     Object.fromEntries(res.headers),
   );
-  const codes = [codeOf(A.publicKey), codeOf(B.publicKey)];
-  check("the page says Umbratic relay and the code of each computer", body.includes("Umbratic relay") && codes.every((c) => body.includes(c)), [codes, body]);
+  check("the page says Umbratic relay and that code, and no other computer's", body.includes("Umbratic relay") && body.includes(codes[0]) && !body.includes(codes[1]), [codes, body]);
+  check("the other computer's code has its own page", (await (await fetch(`${BASE}/${codes[1]}`)).text()).includes(codes[1]));
+  const wrong = codes[0].replace(/[0-9]$/, (d) => String((Number(d) + 1) % 10));
+  const none = await http("GET", `/${wrong}`);
+  check("a code of no computer here is 404", none.status === 404 && code(none) === "not_found" && !codes.includes(wrong), none.status);
   check("each code is twelve digits as 0000-0000-0000", codes.every((c) => /^[0-9]{4}-[0-9]{4}-[0-9]{4}$/.test(c)));
   check("the page has no script, no form and no link", !/<script|<form|<a[\s>]|<link|href=|src=/i.test(body), body);
   check("the page has no key on it", !body.includes(A.publicKey) && !body.includes(B.publicKey));
@@ -267,7 +273,9 @@ const stranger = keyPair();
   const id = b64u(randomBytes(16));
   const answers = await Promise.all([
     http("GET", "/nothing"),
+    http("GET", "/"),
     http("POST", "/"),
+    http("POST", `/${codeOf(A.publicKey)}`),
     http("GET", "/api"),
     http("POST", "/api/relay"),
     http("PUT", "/api/pairings"),
@@ -290,7 +298,7 @@ const stranger = keyPair();
 {
   const before = await test.requests();
   const none = await http("GET", "/api/relay");
-  check("no signature: unauthorized", none.status === 401 && code(none) === "unauthorized", none.json);
+  check("no signature: 404, as anything else a stranger asks", none.status === 404 && code(none) === "not_found", none.json);
   const unknown = await api(stranger, "GET", "/api/relay");
   check("a key not in OWNER: unauthorized", unknown.status === 401 && code(unknown) === "unauthorized", unknown.json);
   const otherPath = await http("GET", "/api/pairings", { headers: { Authorization: authorization(A, "GET", "/api/relay") } });
@@ -311,7 +319,7 @@ const stranger = keyPair();
   const withQuery = await http("GET", "/api/relay?x=1", { headers: { Authorization: authorization(A, "GET", "/api/relay") } });
   check("the query is signed too", withQuery.status === 401);
   const garbled = await http("GET", "/api/relay", { headers: { Authorization: `Umbratic ${A.publicKey}.${Date.now()}.xyz` } });
-  check("a malformed header: unauthorized", garbled.status === 401);
+  check("a header that is not a computer's: 404", garbled.status === 404 && code(garbled) === "not_found");
 
   const stale = Date.now() - 5 * 60_000 - 5_000;
   const old = await http("GET", "/api/relay", { headers: { Authorization: authorization(A, "GET", "/api/relay", "", stale) } });
@@ -462,10 +470,21 @@ const stranger = keyPair();
 // The room
 
 {
+  // The Worker has the relay's mark key by now (a pairing was claimed above), so nothing here asks the object for it.
+  await upgradeStatus(`/v1/rooms/${b64u(randomBytes(16))}?role=desktop`);
   const before = await test.requests();
   const never = b64u(randomBytes(16));
-  check("a socket for an id the relay never had is answered 404", (await upgradeStatus(`/v1/rooms/${never}?role=desktop`)) === 404);
-  check("which reached the Durable Object", (await test.requests()) === before + 1);
+  check("a socket for an id the relay did not make is answered 404", (await upgradeStatus(`/v1/rooms/${never}?role=desktop`)) === 404);
+  const made = await claim({ pairingId: never, claim: b64u(randomBytes(32)) }, keyPair());
+  check("and so is a claim on one", made.status === 404 && code(made) === "not_found", made.status);
+  // An id with the right random part and a mark that is off by one bit.
+  const real = Buffer.from((await pairing(A)).pairingId, "base64url");
+  const near = Buffer.from(real);
+  near[15] ^= 1;
+  const afterPairing = await test.requests();
+  check("one bit off a real id's mark is 404 too", (await upgradeStatus(`/v1/rooms/${b64u(near)}?role=phone`)) === 404);
+  check("none of them reached the Durable Object", afterPairing === before + 1 && (await test.requests()) === afterPairing, [before, afterPairing]);
+  check("the real id reaches it", (await upgradeStatus(`/v1/rooms/${b64u(real)}?role=desktop`)) === 101 && (await test.requests()) === afterPairing + 1);
   const noUpgrade = await http("GET", `/v1/rooms/${never}?role=phone`);
   check("a room without a WebSocket upgrade is 404", noUpgrade.status === 404);
 }
@@ -610,7 +629,7 @@ const stranger = keyPair();
   const unauth = await api(B, "GET", "/api/pairings");
   check("a computer no longer in OWNER: unauthorized", unauth.status === 401 && code(unauth) === "unauthorized");
   check("its rooms are not found", (await upgradeStatus(`/v1/rooms/${p.pairingId}?role=phone`)) === 404);
-  check("the page shows only the codes left", !(await (await fetch(`${BASE}/`)).text()).includes(codeOf(B.publicKey)));
+  check("its code has no page, and the other's still has", (await http("GET", `/${codeOf(B.publicKey)}`)).status === 404 && (await http("GET", `/${codeOf(A.publicKey)}`)).status === 200);
   await test.owner(`${A.publicKey} ${B.publicKey}`);
   const ph = await join(p.pairingId, "phone", phone.privateKey);
   check("put back, its phone joins again", ph.joined?.json.peer === false, ph.joined?.json);

@@ -9,8 +9,10 @@ page: the relay (`relay/`), the engine (`crates/umbratic-engine/src/remote*`) an
 - Remote is off until the person turns it on. With it off the engine makes no connection, and Umbratic needs no account.
 - There is no relay of Umbratic's. Each person runs their own, on their own Cloudflare account, and no one else's
   computer can use it. Umbratic has no account, no sign-in and no server.
-- The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device.
-  It holds no secret at all: what it is set up with is a public key.
+- The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device:
+  what it is set up with is a public key.
+- A relay's address shows nothing to someone who only found it. Without a computer's signature, a pairing id the relay
+  made, or a computer's code, every request is answered 404 by the Worker and never reaches the Durable Object.
 - A relay answers to the computers whose keys it was set up with. Reaching a relay does not give access to a computer:
   a phone must also hold a key the computer took during pairing.
 - A phone may call only what the engine lists for it. What can harm the computer is not on the list.
@@ -37,7 +39,8 @@ From the pairing secret both ends take the **claim**, the 32 bytes the relay may
 
 A computer's **code** is twelve digits of its Ed25519 public key, written `0000-0000-0000`: the first five bytes of
 `SHA-256("umbratic relay code\n" ‖ key)` as a big-endian number, modulo 10^12, with leading zeros. Settings shows it,
-and so does the page of a relay that answers to that computer, so the two can be compared by eye. It is not a secret.
+and a relay that answers to that computer has a page at that code, `https://<relay>/0000-0000-0000`, and at no other:
+opening it shows that the relay is that computer's. The code opens nothing else.
 
 ## The relay
 
@@ -63,8 +66,8 @@ A computer signs each request. It sends
 
 where the signature is over the UTF-8 text
 `umbratic-relay-api-v1\n<METHOD>\n<path, with its query>\n<the time>\n<SHA-256 of the body, base64url>` (of no bytes,
-for a request without a body). The relay answers `unauthorized` (401) to a key that is not in `OWNER` or a signature
-that does not hold, and `clock` (401) to a time more than five minutes from its own, with its own time as `now` beside
+for a request without a body). The relay answers 404 to a request without that header, as to anything a stranger asks,
+`unauthorized` (401) to a key that is not in `OWNER` or a signature that does not hold, and `clock` (401) to a time more than five minutes from its own, with its own time as `now` beside
 `error`. Nothing a computer sends is a secret, so a request sent to the wrong address gives nothing away; one that is
 recorded can be sent again only within those minutes, and only to repeat what it already did. Only a request whose
 signature holds is told `clock`, so no one else learns the relay's time. A body of more than 16 KiB is refused as
@@ -78,22 +81,26 @@ signature holds is told `clock`, so no one else learns the relay's time. A body 
 | `DELETE /api/pairings/:id` | computer | | `{}`; both ends are cut off at once. Asked again for one it removed, `{}` again |
 | `POST /api/pairings/:id/claim` | phone, unsigned | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
 | `GET /v1/rooms/:id?role=desktop` or `phone` | both | WebSocket | below |
-| `GET /` | anyone | | the relay's page |
+| `GET /<a computer's code>` | who knows the code | | the relay's page |
 
 A computer sees and removes only the pairings it made. A claim that does not match, or names no pairing, is the error
 `not_found` (404); the right claim past its time is `expired` (410), one another phone took is `taken` (409), and one
 past `maxPhones` is `too_many_phones` (409), which `POST /api/pairings` answers too. At most eight pairings wait to be
 claimed at once; the oldest makes way.
 
-A pairing id is 16 random bytes in base64url. Names are cut to 60 characters and shown as plain text.
+A pairing id is 16 bytes in base64url: ten at random, then the first six bytes of their HMAC-SHA256 under the relay's
+**mark key**, 32 random bytes the relay makes for itself and keeps in its storage. The Worker asks the object for that
+key once and checks the mark of every id in a claim or a room's address, so an id the relay did not make is answered
+404 without reaching the object. The mark key opens nothing and speaks for no one: with it, a made-up id would reach
+the object and be refused there. Names are cut to 60 characters and shown as plain text.
 
-Anything else is answered 404 by the Worker, which also checks a computer's signature, so that neither reaches the
-Durable Object.
+Anything else is answered 404 by the Worker, `GET /` among it, and the Worker also checks a computer's signature, so
+that none of it reaches the Durable Object.
 
 ### The page
 
-`GET /` answers a page with no script, no form and no link: the words "Umbratic relay" and the code of each computer
-it answers to. It is sent with `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy:
+`GET /0000-0000-0000`, with the code of a computer the relay answers to, answers a page with no script, no form and no
+link: the words "Umbratic relay" and that code. Any other code is 404. It is sent with `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy:
 no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`.
 
@@ -104,8 +111,8 @@ API and sets no timer and no alarm: everything it decides, it decides when a fra
 are between a device and the room, in JSON; binary frames are the devices' own, and the room passes each on as it came.
 
 A socket for a pairing that was removed is accepted and closed with 4403, for as long as the relay remembers it (the
-last 256 removed); one for an id the relay never had is answered 404, and so is one for a pairing whose computer is no
-longer in `OWNER`. A phone's socket for a pairing no phone has claimed is accepted and closed with 4401.
+last 256 removed); one for an id the relay made and has no more is answered 404, and so is one for a pairing whose
+computer is no longer in `OWNER`. A phone's socket for a pairing no phone has claimed is accepted and closed with 4401.
 
 1. The room accepts the socket and sends `{"type":"challenge","nonce":"<32 bytes>"}`.
 2. The device answers `{"type":"hello","signature":"<64 bytes>"}`, an Ed25519 signature with its device key over the
@@ -189,8 +196,8 @@ Umbratic once. The engine, with that token, through Cloudflare's API (`https://a
 3. turns the Worker's `workers.dev` address on, and waits until `GET /api/relay` there answers this computer.
 
 The token is used for those requests and then dropped: it is never written down, logged or sent anywhere but
-Cloudflare. The relay's address is not secret, but it is not listed anywhere either, and its random name keeps it from
-being guessed.
+Cloudflare. The relay's address is not secret, but it is not listed anywhere either, its random name keeps it from
+being guessed, and to someone who has it and nothing else it answers 404.
 
 **With an address.** The person deploys `relay/` themselves, with `OWNER` set to the key Settings shows, and gives
 Umbratic the address. The engine keeps it once `GET /api/relay` there answers this computer.

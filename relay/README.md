@@ -11,7 +11,7 @@ written, with no build and nothing to install.
 ## What it sees
 
 It passes sealed frames between a computer and its phones. It never holds a key that opens them, nor anything that lets
-it speak for a device: it is set up with public keys only, and holds no secret.
+it speak for a device: it is set up with public keys only.
 
 It can see:
 
@@ -23,8 +23,13 @@ It cannot see what you ask, what the agents answer, your files, or anything else
 not give access to a computer: a phone must also hold a key the computer took when it was paired, and even a paired
 phone may call only what Umbratic lists for phones.
 
-Its page, at its address, shows the words "Umbratic relay" and a twelve-digit code for each computer it answers to. The
-same code is in Settings › Remote, so you can tell by eye that a relay is yours. The code is not a secret.
+To someone who only found its address it shows nothing: every request is answered 404 unless it is signed by one of
+your computers, names a pairing the relay itself made, or asks for a computer's code. A made-up pairing never reaches
+the Durable Object, so a stranger cannot use up your day's frames.
+
+Settings › Remote shows a twelve-digit code beside your relay. The relay has a page at that code and nowhere else,
+`https://<your relay>/0000-0000-0000`, with the words "Umbratic relay" and the code: opening it shows the relay is this
+computer's. The address by itself, `/`, is 404.
 
 ## Setting it up
 
@@ -51,7 +56,7 @@ Either way, a relay with no key in `OWNER` answers 503 to everything.
 `OWNER` takes several keys, separated by spaces or commas: the key of each computer, from Settings › Remote on that
 computer. Change it in Cloudflare (Workers › the relay › Settings › Variables) or deploy again with all of them: a
 `wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. Each
-computer sees and removes only its own phones; the page shows a code for each.
+computer sees and removes only its own phones, and has its own page at its own code.
 
 Taking a key out of `OWNER` cuts that computer off, and its phones with it, until it is put back.
 
