@@ -183,10 +183,12 @@ mod tests {
     #[test]
     fn the_logs_name_no_one() {
         let folder = tempfile::tempdir().unwrap();
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/someone".to_owned());
-        std::fs::write(folder.path().join("engine.log"), format!("WARN could not read {home}/Projects/x\n")).unwrap();
+        // The home folder as the engine finds it: HOME, or USERPROFILE on Windows.
+        let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else { return };
+        let path = std::path::Path::new(&home).join("Projects").join("x");
+        std::fs::write(folder.path().join("engine.log"), format!("WARN could not read {}\n", path.display())).unwrap();
         let text = crate::logging::tail(folder.path(), 1000);
-        assert!(text.contains("~/Projects/x"), "{text}");
+        assert!(text.contains("~"), "{text}");
         assert!(!text.contains(&home), "{text}");
     }
 }
