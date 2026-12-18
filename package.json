@@ -23,6 +23,7 @@
     "build:demo": "node apps/web/build.mjs --demo",
     "build:macos": "bash scripts/build-macos.sh",
     "build:ios": "bash scripts/build-ios.sh",
+    "testflight:ios": "bash scripts/testflight-ios.sh",
     "install:macos": "bash scripts/install-macos.sh",
     "package:macos": "bash scripts/package-macos.sh",
     "build:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build.ps1",
