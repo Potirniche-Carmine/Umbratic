@@ -1,18 +1,20 @@
-//! Remote control, the computer's half (`docs/remote.md`): the person's own relay, set up on their Cloudflare account
-//! (`remote/cloudflare.rs`) or named by its address, pairing a phone with a QR, and one connection to the relay for
-//! each paired phone, in which the phone's sessions run sealed end to end (`remote/noise.rs`) through the same session
-//! as a window's (`server::converse`), as the phone role (`remote/role.rs`).
+//! Remote control, the computer's half (`docs/remote.md`): how a phone reaches it, over the person's Tailscale network
+//! with the engine as its own relay (`remote/direct.rs`) or through a relay of theirs named by its address, pairing a
+//! phone with a QR, and one connection to the relay for each paired phone, in which the phone's sessions run sealed
+//! end to end (`remote/noise.rs`) through the same session as a window's (`server::converse`), as the phone role
+//! (`remote/role.rs`).
 //!
 //! Off until the person turns it on: with it off nothing connects, nothing is looked up and no file is made. What it
 //! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`), and
 //! the relay with the paired phones (`state.json`). There is no account and no token. Nothing it holds is logged.
 
-pub mod cloudflare;
+pub mod direct;
 pub mod noise;
 pub mod relay;
 pub mod role;
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,7 +33,7 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use crate::engine::Engine;
-use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteRelay, RemoteSetup, RemoteStatus};
+use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteRelay, RemoteRelayKind, RemoteStatus};
 use crate::server::{Inbound, Outbound, Outgoing, Role};
 use noise::{Channel, CHUNK, HELLO_PAIRING, HELLO_SESSION};
 use relay::{Api, Failure};
@@ -207,11 +209,6 @@ struct Phone {
 #[serde(rename_all = "camelCase")]
 struct Relay {
     origin: String,
-    /// Where Umbratic set it up on Cloudflare: the account and the Worker's name. None for one named by its address.
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    worker: Option<String>,
 }
 
 /// What `state.json` keeps.
@@ -219,7 +216,10 @@ struct Relay {
 #[serde(rename_all = "camelCase", default)]
 struct Kept {
     on: bool,
+    /// A relay of the person's own, by its address.
     relay: Option<Relay>,
+    /// Tailscale is used in place of one: the port the engine serves its own relay on.
+    tailscale: Option<u16>,
     phones: Vec<Phone>,
     /// Pairings forgotten here that the relay has not heard of yet.
     revoking: Vec<String>,
@@ -239,10 +239,19 @@ struct Link {
     _task: Task,
 }
 
-/// A relay being set up on Cloudflare.
-struct Setup {
-    step: RemoteSetup,
-    _task: Task,
+/// The engine's own relay, while Tailscale is used: served to the engine itself on this computer, and to phones on
+/// the Tailscale address for as long as there is one.
+struct Serving {
+    own: Arc<direct::Direct>,
+    _loopback: Task,
+    _tailnet: Task,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        // Its listeners end with their tasks; the connections they took are each told to go.
+        self.own.shut();
+    }
 }
 
 struct Pairing {
@@ -260,7 +269,9 @@ struct Inner {
     kept: Kept,
     /// This computer's device key and its code, read once remote is on.
     key: Option<(String, String)>,
-    setup: Option<Setup>,
+    serving: Option<Serving>,
+    /// This computer's Tailscale address, while its own relay is served there.
+    tailnet: Option<Ipv4Addr>,
     pairing: Option<Pairing>,
     links: HashMap<String, Link>,
     keeper: Option<Task>,
@@ -343,7 +354,10 @@ impl Remote {
         let folder = data.join("remote");
         let mut kept: Kept = std::fs::read_to_string(folder.join("state.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         kept.relay = kept.relay.filter(|relay| relay::usable(&relay.origin).as_deref() == Some(relay.origin.as_str()));
-        if kept.relay.is_none() {
+        if kept.relay.is_some() {
+            kept.tailscale = None;
+        }
+        if kept.relay.is_none() && kept.tailscale.is_none() {
             // Phones are a relay's: without one, as after an Umbratic that had a relay of its own, none is paired.
             kept.phones.clear();
             kept.revoking.clear();
@@ -370,7 +384,7 @@ impl Remote {
         let _ = self.engine.set(engine);
         let resume = {
             let inner = held(&self.inner);
-            inner.kept.on && inner.kept.relay.is_some()
+            inner.kept.on && (inner.kept.relay.is_some() || inner.kept.tailscale.is_some())
         };
         if resume {
             self.start();
@@ -383,7 +397,7 @@ impl Remote {
         let kept = &inner.kept;
         let status = if !kept.on {
             RemoteStatus::Off
-        } else if kept.relay.is_none() || inner.links.values().any(|link| link.state == LinkState::Waiting) {
+        } else if (kept.relay.is_none() && inner.tailnet.is_none()) || inner.links.values().any(|link| link.state == LinkState::Waiting) {
             RemoteStatus::Offline
         } else if inner.starting || inner.links.values().any(|link| link.state == LinkState::Connecting) {
             RemoteStatus::Connecting
@@ -394,8 +408,11 @@ impl Remote {
             on: kept.on,
             key: inner.key.as_ref().filter(|_| kept.on).map(|(key, _)| key.clone()),
             code: inner.key.as_ref().filter(|_| kept.on).map(|(_, code)| code.clone()),
-            relay: kept.relay.as_ref().map(|relay| RemoteRelay { origin: relay.origin.clone(), cloudflare: relay.worker.is_some() }),
-            setup: inner.setup.as_ref().map(|setup| setup.step),
+            relay: match (&kept.relay, kept.tailscale) {
+                (Some(relay), _) => Some(RemoteRelay { kind: RemoteRelayKind::Address, origin: Some(relay.origin.clone()) }),
+                (None, Some(port)) => Some(RemoteRelay { kind: RemoteRelayKind::Tailscale, origin: inner.tailnet.map(|ip| format!("http://{ip}:{port}")) }),
+                (None, None) => None,
+            },
             pairing: inner.pairing.as_ref().map(|pairing| RemotePairing { rows: pairing.rows.clone(), link: pairing.link.clone(), expires_at: pairing.expires_at }),
             phones: kept
                 .phones
@@ -439,15 +456,7 @@ impl Remote {
                 self.set(on);
                 Ok(())
             }
-            "remote.cloudflare" => {
-                let token = params["token"].as_str().map(str::trim).filter(|token| !token.is_empty()).ok_or("That `token` value is not the right shape.")?;
-                self.cloudflare(Zeroizing::new(token.to_owned()))
-            }
-            "remote.cancelSetup" => {
-                let gone = held(&self.inner).setup.take();
-                drop(gone);
-                Ok(())
-            }
+            "remote.tailscale" => self.use_tailscale().await,
             "remote.relay" => {
                 let origin = params["origin"].as_str().ok_or("That `origin` value is not the right shape.")?;
                 self.use_relay(origin).await
@@ -500,9 +509,10 @@ impl Remote {
                 Vec::new()
             } else {
                 inner.starting = false;
-                vec![(inner.setup.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
+                inner.tailnet = None;
+                vec![(inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
             };
-            (gone, on && inner.kept.relay.is_some())
+            (gone, on && (inner.kept.relay.is_some() || inner.kept.tailscale.is_some()))
         };
         // Dropped, each task stops where it is, and its connection with it.
         drop(gone);
@@ -520,6 +530,15 @@ impl Remote {
     }
 
     async fn keep(self: Arc<Self>) {
+        if let Err(error) = self.serve().await {
+            {
+                let mut inner = held(&self.inner);
+                inner.starting = false;
+                inner.error = Some(error);
+            }
+            self.changed();
+            return;
+        }
         let mut wait = Duration::from_secs(1);
         loop {
             match self.connect().await {
@@ -551,10 +570,73 @@ impl Remote {
         }
     }
 
+    /// Where this computer reaches its relay: the relay's address, or the engine's own on this computer.
+    fn origin(&self) -> Option<String> {
+        let inner = held(&self.inner);
+        match (&inner.kept.relay, inner.kept.tailscale) {
+            (Some(relay), _) => Some(relay.origin.clone()),
+            (None, Some(port)) => Some(format!("http://127.0.0.1:{port}")),
+            (None, None) => None,
+        }
+    }
+
     /// The relay's API as this computer asks it, when it has a relay.
     fn api(&self) -> Option<Api> {
-        let origin = held(&self.inner).kept.relay.as_ref()?.origin.clone();
-        Some(Api::new(&origin, &identity(&self.folder).ok()?.device))
+        Some(Api::new(&self.origin()?, &identity(&self.folder).ok()?.device))
+    }
+
+    /// With Tailscale, serves the engine's own relay: to the engine on this computer at once, and to phones on the
+    /// Tailscale address whenever there is one.
+    async fn serve(self: &Arc<Self>) -> Answer<()> {
+        let port = {
+            let inner = held(&self.inner);
+            match inner.kept.tailscale {
+                Some(port) if inner.kept.relay.is_none() && inner.serving.is_none() => port,
+                _ => return Ok(()),
+            }
+        };
+        let own = direct::Direct::new(identity(&self.folder)?.device_public(), &self.folder);
+        // A listener that was just ended, as when remote is turned off and on, takes a moment to let the port go.
+        let mut tries = 0;
+        let listener = loop {
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => break listener,
+                Err(error) if tries >= 20 => return Err(format!("Port {port} on this computer cannot be used: {error}.")),
+                Err(_) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        let loopback = Task::spawn(own.clone().serve(listener));
+        let (remote, served) = (self.clone(), own.clone());
+        let tailnet = Task::spawn(async move { remote.watch_tailnet(served, port).await });
+        held(&self.inner).serving = Some(Serving { own, _loopback: loopback, _tailnet: tailnet });
+        Ok(())
+    }
+
+    /// Serves the engine's own relay on this computer's Tailscale address, and follows that address as Tailscale
+    /// starts, stops or gives another.
+    async fn watch_tailnet(self: Arc<Self>, own: Arc<direct::Direct>, port: u16) {
+        let mut serving: Option<(Ipv4Addr, Task)> = None;
+        loop {
+            let found = direct::tailscale_address().await;
+            if serving.as_ref().map(|(ip, _)| *ip) != found {
+                // The earlier address's listener ends before another begins.
+                serving = None;
+                if let Some(ip) = found {
+                    if ip.is_loopback() {
+                        // A test's stand-in for the address: this computer's own listener already serves it.
+                        serving = Some((ip, Task(None)));
+                    } else if let Ok(listener) = direct::listen(ip, port).await {
+                        serving = Some((ip, Task::spawn(own.clone().serve(listener))));
+                    }
+                }
+                held(&self.inner).tailnet = serving.as_ref().map(|(ip, _)| *ip);
+                self.changed();
+            }
+            nap(Duration::from_secs(10)).await;
+        }
     }
 
     async fn connect(&self) -> Result<(), Failure> {
@@ -607,65 +689,38 @@ impl Remote {
         }
     }
 
-    /// Sets a relay up on the person's Cloudflare account, with a token that is dropped when this ends.
-    fn cloudflare(&self, token: Zeroizing<String>) -> Answer<()> {
-        let mut inner = held(&self.inner);
-        if !inner.kept.on {
-            return Err("Turn on remote control first.".to_owned());
-        }
-        if inner.kept.relay.is_some() {
-            return Err("Remove the relay first.".to_owned());
-        }
-        if inner.setup.is_some() {
-            return Ok(());
-        }
-        let remote = self.me();
-        let task = Task::spawn(async move { remote.set_up(token).await });
-        inner.error = None;
-        inner.setup = Some(Setup { step: RemoteSetup::Account, _task: task });
-        Ok(())
-    }
-
-    async fn set_up(self: Arc<Self>, token: Zeroizing<String>) {
-        let step = |step: cloudflare::Step| {
-            let step = match step {
-                cloudflare::Step::Account => RemoteSetup::Account,
-                cloudflare::Step::Upload => RemoteSetup::Upload,
-                cloudflare::Step::Wait => RemoteSetup::Wait,
-            };
-            if let Some(setup) = held(&self.inner).setup.as_mut() {
-                setup.step = step;
+    /// Uses Tailscale: the engine becomes its own relay, on a port chosen now and kept.
+    async fn use_tailscale(&self) -> Answer<()> {
+        {
+            let inner = held(&self.inner);
+            if !inner.kept.on {
+                return Err("Turn on remote control first.".to_owned());
             }
-            self.changed();
-        };
-        let deployed = match identity(&self.folder) {
-            Ok(identity) => cloudflare::Cloudflare::new(token).deploy(&identity.device, step).await,
-            Err(error) => Err(error),
-        };
-        let start = {
+            if inner.kept.relay.is_some() {
+                return Err("Remove the relay first.".to_owned());
+            }
+            if inner.kept.tailscale.is_some() {
+                return Ok(());
+            }
+        }
+        if direct::tailscale_address().await.is_none() {
+            return Err("Tailscale is not running on this computer. Install it, sign in, and try again.".to_owned());
+        }
+        identity(&self.folder)?;
+        let bytes = random32();
+        // Among the ports no service is registered for.
+        let port = 49152 + u16::from_be_bytes([bytes[0], bytes[1]]) % 16384;
+        {
             let mut inner = held(&self.inner);
-            // This task is the setting up's: it lets itself go on rather than stop as it is dropped.
-            if let Some(setup) = inner.setup.take() {
-                let Setup { _task, .. } = setup;
-                _task.detach();
+            if inner.kept.relay.is_some() || inner.kept.tailscale.is_some() {
+                return Ok(());
             }
-            match deployed {
-                Ok(deployed) => {
-                    inner.kept.relay = Some(Relay { origin: deployed.origin, account: Some(deployed.account), worker: Some(deployed.worker) });
-                    inner.error = None;
-                    self.save(&inner.kept);
-                    inner.kept.on
-                }
-                Err(error) => {
-                    inner.error = Some(error);
-                    false
-                }
-            }
-        };
-        if start {
-            self.start();
+            inner.kept.tailscale = Some(port);
+            inner.error = None;
+            self.save(&inner.kept);
         }
-        self.changed();
+        self.start();
+        Ok(())
     }
 
     /// Takes the relay at an address the person gives, once it answers this computer.
@@ -675,8 +730,11 @@ impl Remote {
             if !inner.kept.on {
                 return Err("Turn on remote control first.".to_owned());
             }
-            if inner.kept.relay.is_some() || inner.setup.is_some() {
+            if inner.kept.relay.is_some() {
                 return Err("Remove the relay first.".to_owned());
+            }
+            if inner.kept.tailscale.is_some() {
+                return Err("Stop using Tailscale first.".to_owned());
             }
         }
         let origin = relay::usable(origin).ok_or("A relay's address begins with https:// and has nothing after its name.")?;
@@ -690,10 +748,10 @@ impl Remote {
         }
         let start = {
             let mut inner = held(&self.inner);
-            if inner.kept.relay.is_some() {
+            if inner.kept.relay.is_some() || inner.kept.tailscale.is_some() {
                 return Ok(());
             }
-            inner.kept.relay = Some(Relay { origin, account: None, worker: None });
+            inner.kept.relay = Some(Relay { origin });
             inner.error = None;
             self.save(&inner.kept);
             inner.kept.on
@@ -704,7 +762,8 @@ impl Remote {
         Ok(())
     }
 
-    /// Forgets the relay: every phone is revoked first, and the relay told while it is still known.
+    /// Forgets the relay, or stops using Tailscale: every phone is revoked first, and the relay told while it is
+    /// still known.
     async fn forget_relay(&self) {
         let ids: Vec<String> = held(&self.inner).kept.phones.iter().map(|phone| phone.id.clone()).collect();
         for id in &ids {
@@ -715,15 +774,19 @@ impl Remote {
         let gone = {
             let mut inner = held(&self.inner);
             inner.kept.relay = None;
+            inner.kept.tailscale = None;
+            inner.tailnet = None;
             // Without the relay it cannot be told any more; the phones are out all the same.
             inner.kept.revoking.clear();
             inner.kept.phones.clear();
             inner.starting = false;
             inner.error = None;
             self.save(&inner.kept);
-            (inner.setup.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
+            (inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
         };
         drop(gone);
+        // What the engine's own relay kept of the phones goes with it.
+        direct::Direct::erase(&self.folder);
         self.changed();
     }
 
@@ -734,19 +797,25 @@ impl Remote {
             if !inner.kept.on {
                 return Err("Turn on remote control first.".to_owned());
             }
-            if inner.kept.relay.is_none() {
-                return Err("Set a relay up first.".to_owned());
-            }
         }
+        // The address a phone reaches the relay at, which with Tailscale is this computer's own there.
+        let reached = {
+            let inner = held(&self.inner);
+            match (&inner.kept.relay, inner.kept.tailscale) {
+                (Some(relay), _) => relay.origin.clone(),
+                (None, Some(port)) => format!("http://{}:{port}", inner.tailnet.ok_or("Tailscale is not running on this computer.")?),
+                (None, None) => return Err("Choose Tailscale or a relay first.".to_owned()),
+            }
+        };
         self.cancel_pair();
         let identity = identity(&self.folder)?;
-        let api = self.api().ok_or("Set a relay up first.")?;
+        let api = self.api().ok_or("Choose Tailscale or a relay first.")?;
         let secret = random32();
         let claim = Zeroizing::new(noise::claim(&secret));
         let answer = api.ask("POST", "/api/pairings", Some(&json!({"claimHash": b64(&noise::claim_hash(&claim))}))).await.map_err(|failure| failure.shown())?;
         let id = answer["pairingId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("The relay's answer could not be read.")?.to_owned();
         let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
-        let link = pairing_link(api.origin(), &id, &identity.session_public(), &secret);
+        let link = pairing_link(&reached, &id, &identity.session_public(), &secret);
         let rows = qr_rows(&link);
         let remote = self.me();
         let (pairing_id, secret) = (id.clone(), Some(secret));
@@ -933,7 +1002,7 @@ impl Remote {
 
     async fn room(&self, id: &str, phone: &mut Option<[u8; 32]>, secret: &mut Option<Zeroizing<[u8; 32]>>, failures: &mut u32, wait: &mut Duration) -> Ended {
         let Ok(identity) = identity(&self.folder) else { return Ended::Stop("This computer's remote keys cannot be read.") };
-        let Some(origin) = held(&self.inner).kept.relay.as_ref().map(|relay| relay.origin.clone()) else { return Ended::Stop("The relay was removed.") };
+        let Some(origin) = self.origin() else { return Ended::Stop("The relay was removed.") };
         let url = relay::room(&origin, id);
         let connector = if url.starts_with("wss://") { tokio_tungstenite::Connector::Rustls(relay::tls()) } else { tokio_tungstenite::Connector::Plain };
         let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));

@@ -1,8 +1,8 @@
 //! Remote control end to end (`docs/remote.md`): the engine with a stand-in CLI, a small relay written from the page
-//! that records all it sees, a stand-in for Cloudflare's API that "deploys" it, and a phone scripted in Rust. The
-//! relay is set up with a token and then by its address; the phone pairs, reads the snapshot, chats, answers a
-//! permission prompt, is refused what is held back, reconnects, and is revoked; the kill switch closes everything;
-//! and nothing the relay saw holds what was said, nor the token.
+//! that records all it sees, and a phone scripted in Rust. The relay is taken by its address; the phone pairs, reads
+//! the snapshot, chats, answers a permission prompt, is refused what is held back, reconnects, and is revoked; the
+//! kill switch closes everything; and nothing the relay saw holds what was said. Then the same phone reaches the
+//! engine with no relay at all, over the address Tailscale would give it.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -100,12 +100,8 @@ struct Room {
 
 #[derive(Default)]
 struct Relay {
-    /// The computer it answers to, once it is "deployed".
+    /// The computer it answers to.
     owner: Option<[u8; 32]>,
-    /// What Cloudflare's stand-in was asked, and the last upload.
-    cloudflare: Vec<String>,
-    uploaded: String,
-    has_subdomain: bool,
     pairings: HashMap<String, Pairing>,
     rooms: HashMap<String, Room>,
     /// All the relay saw: every request's body and every frame, both ways.
@@ -126,8 +122,6 @@ fn lock(relay: &Shared) -> std::sync::MutexGuard<'_, Relay> {
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
-
-const TOKEN: &str = "cloudflare-api-token-1";
 
 fn reply(status: StatusCode, body: Value) -> Response {
     (status, body.to_string()).into_response()
@@ -162,43 +156,6 @@ async fn about(State(relay): State<Shared>, headers: HeaderMap) -> Response {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     reply(StatusCode::OK, json!({"version": 1, "limits": {}, "frames": 0}))
-}
-
-// ---- Cloudflare's API, as far as setting a relay up asks it.
-
-fn cloudflare(result: Value) -> Response {
-    reply(StatusCode::OK, json!({"success": true, "errors": [], "messages": [], "result": result}))
-}
-
-async fn cloudflare_api(State(relay): State<Shared>, method: axum::http::Method, uri: axum::http::Uri, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    let path = uri.path().trim_start_matches("/client/v4").to_owned();
-    let mut relay = lock(&relay);
-    relay.cloudflare.push(format!("{method} {path}"));
-    if headers.get("authorization").and_then(|value| value.to_str().ok()) != Some(&format!("Bearer {TOKEN}")) {
-        return reply(StatusCode::UNAUTHORIZED, json!({"success": false, "errors": [{"code": 10000, "message": "Authentication error"}]}));
-    }
-    match (method.as_str(), path.as_str()) {
-        ("GET", "/accounts") => cloudflare(json!([{"id": "0123456789abcdef0123456789abcdef", "name": "Ada"}])),
-        ("GET", "/accounts/0123456789abcdef0123456789abcdef/workers/subdomain") if !relay.has_subdomain => {
-            reply(StatusCode::NOT_FOUND, json!({"success": false, "errors": [{"code": 10007, "message": "There is not a workers.dev subdomain."}]}))
-        }
-        ("GET" | "PUT", "/accounts/0123456789abcdef0123456789abcdef/workers/subdomain") => {
-            relay.has_subdomain = true;
-            cloudflare(json!({"subdomain": "ada-lovelace"}))
-        }
-        ("PUT", path) if path.starts_with("/accounts/0123456789abcdef0123456789abcdef/workers/scripts/umbratic-relay-") => {
-            let boundary = headers.get("content-type").and_then(|value| value.to_str().ok()).and_then(|kind| kind.strip_prefix("multipart/form-data; boundary=")).unwrap().to_owned();
-            let upload = String::from_utf8(bytes.to_vec()).unwrap();
-            assert!(upload.starts_with(&format!("--{boundary}\r\n")) && upload.ends_with(&format!("\r\n--{boundary}--\r\n")));
-            let metadata: Value = serde_json::from_str(upload.split("\r\n\r\n").nth(1).unwrap().split(&format!("\r\n--{boundary}")).next().unwrap()).unwrap();
-            // The relay that was "deployed" answers to the key it was uploaded with.
-            relay.owner = Some(unb64(metadata["bindings"][1]["text"].as_str().unwrap()).unwrap().try_into().unwrap());
-            relay.uploaded = upload;
-            cloudflare(json!({"id": path.rsplit('/').next()}))
-        }
-        ("POST", path) if path.ends_with("/subdomain") => cloudflare(json!({"enabled": true, "previews_enabled": false})),
-        _ => reply(StatusCode::NOT_FOUND, json!({"success": false, "errors": [{"code": 7003, "message": "No route for that URI"}]})),
-    }
 }
 
 async fn new_pairing(State(relay): State<Shared>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
@@ -376,7 +333,6 @@ async fn start_relay() -> (Shared, SocketAddr) {
     let relay: Shared = Arc::default();
     let router = Router::new()
         .route("/api/relay", get(about))
-        .route("/client/v4/{*rest}", get(cloudflare_api).put(cloudflare_api).post(cloudflare_api).delete(cloudflare_api))
         .route("/api/pairings", post(new_pairing).get(pairings))
         .route("/api/pairings/{id}", delete(remove_pairing))
         .route("/api/pairings/{id}/claim", post(claim))
@@ -651,7 +607,7 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     std::env::set_var("UMBRATIC_BRIDGE_BIN", env!("CARGO_BIN_EXE_umbratic-engine"));
     let (relay, address) = start_relay().await;
     let origin = format!("http://{address}");
-    std::env::set_var("UMBRATIC_CLOUDFLARE", format!("{origin}/client/v4 {origin}"));
+    std::env::set_var("UMBRATIC_TAILSCALE", "127.0.0.1");
 
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
@@ -662,9 +618,9 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     assert_eq!((off["on"].clone(), off["status"].clone()), (json!(false), json!("off")));
     assert!(!data.join("remote").exists());
     assert!(off["key"].is_null() && off["code"].is_null() && off["relay"].is_null());
-    assert!(engine.call("remote.cloudflare", &json!({"token": TOKEN})).await.is_err());
+    assert!(engine.call("remote.tailscale", &json!({})).await.is_err());
     assert!(engine.call("remote.relay", &json!({"origin": origin})).await.is_err());
-    assert!(lock(&relay).seen.is_empty() && lock(&relay).cloudflare.is_empty());
+    assert!(lock(&relay).seen.is_empty());
 
     // On: this computer's key and its code, and no relay yet.
     let on = call(&engine, "remote.set", json!({"on": true})).await;
@@ -680,40 +636,18 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     assert!(refused.contains("does not answer to this computer"), "{refused}");
     assert!(engine.call("remote.relay", &json!({"origin": "relay.example"})).await.is_err());
     assert!(call(&engine, "remote.get", json!({})).await["relay"].is_null());
-    lock(&relay).owner = None;
-
-    // A token Cloudflare does not take sets nothing up.
-    call(&engine, "remote.cloudflare", json!({"token": "not-the-token"})).await;
-    let failed = until(&engine, "the token was refused", |state| state["setup"].is_null()).await;
-    assert!(failed["relay"].is_null() && failed["error"].as_str().unwrap().contains("did not take that token"), "{failed}");
-
-    // With the token: the account, its subdomain made, the relay uploaded for this computer, and its address kept.
-    let setting = call(&engine, "remote.cloudflare", json!({"token": TOKEN})).await;
-    assert!(setting["setup"].is_string(), "{setting}");
-    let set = until(&engine, "the relay is set up", |state| !state["relay"].is_null() && state["status"] == "ready").await;
-    assert_eq!(set["relay"], json!({"origin": origin, "cloudflare": true}));
-    assert!(set["setup"].is_null() && set["error"].is_null());
-    {
-        let relay = lock(&relay);
-        assert_eq!(relay.owner.map(|owner| b64(&owner)), Some(key.clone()));
-        assert!(relay.uploaded.contains("export class Relay") && relay.uploaded.contains("\"new_sqlite_classes\":[\"Relay\"]"));
-        let asked: Vec<&str> = relay.cloudflare.iter().map(|asked| asked.rsplit('/').next().unwrap()).collect();
-        assert!(relay.cloudflare.iter().any(|asked| asked.starts_with("PUT ") && asked.ends_with("/workers/subdomain")), "{asked:?}");
-        assert!(relay.cloudflare.last().unwrap().starts_with("POST ") && relay.cloudflare.last().unwrap().ends_with("/subdomain"));
-    }
-    // The token is nowhere it was not sent: not in what is kept, and no relay saw it.
+    // The relay that answers to this computer is taken by its address.
+    lock(&relay).owner = Some(unb64(&key).unwrap().try_into().unwrap());
+    let named = call(&engine, "remote.relay", json!({"origin": format!(" {origin}/ ")})).await;
+    assert_eq!(named["relay"], json!({"kind": "address", "origin": origin}));
+    until(&engine, "ready with the relay named", |state| state["status"] == "ready").await;
+    // While it has a relay, Tailscale is not taken beside it.
+    assert!(engine.call("remote.tailscale", &json!({})).await.is_err());
     let saved = std::fs::read_to_string(data.join("remote/state.json")).unwrap();
-    assert!(!saved.contains(TOKEN) && saved.contains("umbratic-relay-"));
+    assert!(saved.contains(&origin));
     for file in ["state.json", "identity.json"] {
         assert_eq!(std::fs::metadata(data.join("remote").join(file)).unwrap().permissions().mode() & 0o777, 0o600, "{file}");
     }
-    // Forgotten, and taken again by its address.
-    let forgotten = call(&engine, "remote.forget", json!({})).await;
-    assert!(forgotten["relay"].is_null());
-    assert!(!std::fs::read_to_string(data.join("remote/state.json")).unwrap().contains("umbratic-relay-"));
-    let named = call(&engine, "remote.relay", json!({"origin": format!(" {origin}/ ")})).await;
-    assert_eq!(named["relay"], json!({"origin": origin, "cloudflare": false}));
-    until(&engine, "ready with the relay named", |state| state["status"] == "ready").await;
     // The window heard every change as a `remote` event.
     let mut heard_remote = false;
     loop {
@@ -910,8 +844,61 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     let seen = lock(&relay).seen.clone();
     assert!(seen.len() > 20);
     let secret_text = b64(&secret);
-    for needle in ["marigold", "violet lighthouse", "Phone-approved", "Ask before writing", "orchid", "Test iPhone\",\"batch", secret_text.as_str(), "snapshot", "channels.allow", TOKEN] {
+    for needle in ["marigold", "violet lighthouse", "Phone-approved", "Ask before writing", "orchid", "Test iPhone\",\"batch", secret_text.as_str(), "snapshot", "channels.allow"] {
         assert!(!seen.iter().any(|bytes| bytes.windows(needle.len()).any(|window| window == needle.as_bytes())), "the relay saw {needle}");
     }
     assert!(!seen.iter().any(|bytes| bytes.windows(32).any(|window| window == secret)), "the relay saw the secret");
+
+    // Over Tailscale: the engine is its own relay, on the address Tailscale gives this computer (here, this computer).
+    let before = lock(&relay).seen.len();
+    let direct = call(&engine, "remote.tailscale", json!({})).await;
+    assert_eq!(direct["relay"]["kind"], "tailscale");
+    let direct = until(&engine, "ready over Tailscale", |state| state["status"] == "ready" && state["relay"]["origin"].is_string()).await;
+    let own = direct["relay"]["origin"].as_str().unwrap().to_owned();
+    assert!(own.starts_with("http://127.0.0.1:") && own != origin, "{own}");
+    assert!(engine.call("remote.relay", &json!({"origin": origin})).await.is_err());
+    // To anyone without this computer's signature its relay is not there.
+    assert_eq!(http(&own, "GET", "/api/relay", &json!({})).await.0, 404);
+    assert_eq!(http(&own, "GET", "/api/pairings", &json!({})).await.0, 404);
+    assert_eq!(http(&own, "POST", "/api/pairings/AAAAAAAAAAAAAAAAAAAAAA/claim", &json!({"claim": b64(&[1; 32]), "publicKey": b64(&[2; 32]), "name": "x"})).await.0, 404);
+    let pairing = call(&engine, "remote.pair", json!({})).await;
+    let link = pairing["pairing"]["link"].as_str().unwrap().to_owned();
+    assert_eq!(link_parts(&link)["r"], own);
+    let secret: [u8; 32] = unb64(&link_parts(&link)["s"]).unwrap().try_into().unwrap();
+    let mut phone = Phone::new(&link);
+    let mut wrong_claim = secret;
+    wrong_claim[0] ^= 1;
+    assert_eq!(phone.claim(&wrong_claim).await, 404);
+    assert_eq!(phone.claim(&secret).await, 200);
+    let joined = phone.join().await;
+    phone.wait_for_computer(joined).await;
+    phone.handshake(noise::HELLO_PAIRING, Some(&secret)).await;
+    let snapshot = phone.ask("snapshot", json!({})).await;
+    assert_eq!(snapshot["ok"], true, "{snapshot}");
+    let paired = until(&engine, "paired over Tailscale", |state| state["phones"].as_array().unwrap().len() == 1 && state["phones"][0]["here"] == true).await;
+    let phone_id = paired["phones"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(std::fs::metadata(data.join("remote/direct.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    // Off closes the phone's connection too, though it is to this computer itself; on again, the same phone is back
+    // with the key the engine's relay kept of it.
+    call(&engine, "remote.set", json!({"on": false})).await;
+    let closed = loop {
+        match phone.frame(Duration::from_secs(10)).await {
+            Some(Message::Close(_)) | None => break true,
+            Some(_) => continue,
+        }
+    };
+    assert!(closed, "turning remote off closes the phone's connection over Tailscale");
+    call(&engine, "remote.set", json!({"on": true})).await;
+    until(&engine, "ready again over Tailscale", |state| state["status"] == "ready").await;
+    let joined = phone.join().await;
+    phone.wait_for_computer(joined).await;
+    phone.handshake(noise::HELLO_SESSION, None).await;
+    assert_eq!(phone.ask("board", json!({})).await["ok"], true);
+    // Removed, it is cut off; and with Tailscale no longer used nothing is kept or served.
+    let revoked = call(&engine, "remote.revoke", json!({"id": phone_id})).await;
+    assert!(revoked["phones"].as_array().unwrap().is_empty());
+    let stopped = call(&engine, "remote.forget", json!({})).await;
+    assert!(stopped["relay"].is_null());
+    assert!(!data.join("remote/direct.json").exists());
+    assert_eq!(lock(&relay).seen.len(), before, "nothing over Tailscale went to the relay");
 }

@@ -532,7 +532,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }), [actions, homePath]);
   const remote = useMemo(() => ({
     get: () => actions.remote('remote.get', {}), listen: actions.onRemote, set: (on: boolean) => actions.remote('remote.set', {on}),
-    cloudflare: (token: string) => actions.remote('remote.cloudflare', {token}), cancelSetup: () => actions.remote('remote.cancelSetup', {}),
+    tailscale: () => actions.remote('remote.tailscale', {}),
     relay: (origin: string) => actions.remote('remote.relay', {origin}), forget: () => actions.remote('remote.forget', {}),
     pair: () => actions.remote('remote.pair', {}),
     cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),

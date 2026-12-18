@@ -22,3 +22,6 @@ __pycache__/
 .claude/worktrees/
 .wrangler/
 .dev.vars
+
+# The relay run on a server of your own keeps its pairings here (relay/scripts/serve.mjs).
+relay/state/

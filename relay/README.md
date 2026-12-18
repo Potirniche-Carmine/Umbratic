@@ -1,12 +1,12 @@
 # Umbratic relay
 
-The relay of remote control: how a phone reaches Umbratic on a computer when the two are not on the same network. Each
-person runs their own, on their own Cloudflare account, and it answers only to the computers whose keys it was set up
+The relay of remote control: how a phone reaches Umbratic on a computer without Tailscale. Each person who wants one
+runs their own, on Cloudflare or on a server of theirs, and it answers only to the computers whose keys it was set up
 with. There is no relay of Umbratic's, and no account. What it does is [docs/remote.md](../docs/remote.md); change that
 page in the same commit as this code.
 
-It is one Cloudflare Worker and one Durable Object, and the whole of it is one file, `src/relay.js`, deployed as it is
-written, with no build and nothing to install.
+It is one Cloudflare Worker and one Durable Object, and the whole of it is one file, `src/relay.js`, run as it is
+written, with no build: by Cloudflare, or by Cloudflare's open-source runtime on a computer of yours.
 
 ## What it sees
 
@@ -33,37 +33,67 @@ computer's. The address by itself, `/`, is 404.
 
 ## Setting it up
 
-You need a Cloudflare account; the free plan is enough. Either way it ends up at an address of yours, such as
-`https://umbratic-relay-x7k2m9qa.<you>.workers.dev`.
+You only need this if you are not using Tailscale: with Tailscale, Umbratic is its own relay and there is nothing to
+run. Here are three places a relay can live, easiest first. Each ends with an `https://` address, which you give
+Umbratic in **Settings › Remote** with **Add** beside **Relay address**. That dialog also shows this computer's key,
+the `OWNER` every way below asks for.
 
-**From Umbratic.** In Settings › Remote, click **Connect** beside **Cloudflare**, then **Create token**, which opens
-Cloudflare's form for an API token with the one permission it needs filled in: editing Workers scripts on your account.
-Create it and paste it into Umbratic. Umbratic uploads this relay as a Worker with a random name, sets `OWNER` to this computer's key, turns on its `workers.dev`
-address and waits until it answers. The token is used for that and then dropped: it is never written down.
+### 1. Cloudflare
 
-**By hand.** Deploy this folder yourself, then give Umbratic its address in Settings › Remote:
+The free plan is enough, and the relay's limits keep you inside it.
 
-- With the button: [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/Potirniche-Carmine/Umbratic/tree/main/relay).
-  Set `OWNER` to the key Settings › Remote shows: where the form asks for it, or afterwards in Cloudflare (Workers ›
-  the relay › Settings › Variables).
-- With Wrangler: from this folder, `npm ci`, `npx wrangler login`, then
-  `npx wrangler deploy --var OWNER:<the key Settings › Remote shows>`. It prints the address.
+1. Make a Cloudflare account, and install [Node](https://nodejs.org).
+2. Download this repository and open a terminal in its `relay` folder.
+3. `npm ci`
+4. `npx wrangler login`
+5. `npx wrangler deploy --var OWNER:<this computer's key>`
+6. It prints an address ending in `workers.dev`. Give that to Umbratic.
 
-Either way, a relay with no key in `OWNER` answers 503 to everything.
+There is also a button, [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/Potirniche-Carmine/Umbratic/tree/main/relay),
+which copies the relay to your account from the browser. Set `OWNER` where it asks, or afterwards in Cloudflare
+(Workers › the relay › Settings › Variables).
+
+### 2. A server of your own
+
+Any small Linux server with a domain name pointed at it. The relay runs on Cloudflare's open-source runtime, and
+[Caddy](https://caddyserver.com) gives it HTTPS.
+
+1. On the server, install [Node](https://nodejs.org) and Caddy.
+2. Download this repository and open a terminal in its `relay` folder.
+3. `npm ci`
+4. `npm start -- --owner <this computer's key>` and leave it running. It listens on `127.0.0.1:8787` only, and keeps
+   its pairings in `relay/state`.
+5. In another terminal: `caddy reverse-proxy --from relay.example.com --to 127.0.0.1:8787`, with your own domain.
+6. Give `https://relay.example.com` to Umbratic.
+
+To keep both running after you log out, run them under your system's service manager, such as systemd.
+
+### 3. A computer at home, through a tunnel
+
+No server to rent: the relay runs on a computer that stays on, and a tunnel gives it a public HTTPS address.
+
+1. Do steps 1 to 4 of "A server of your own" on that computer, without Caddy.
+2. Open a tunnel to port 8787. With Tailscale installed, `tailscale funnel 8787` prints an `https://` address ending in
+   `ts.net`. Cloudflare Tunnel and ngrok do the same with a domain or an account of theirs.
+3. Give that address to Umbratic.
+
+Whichever you choose, a relay with no key in `OWNER` answers 503 to everything.
 
 ## A second computer
 
 `OWNER` takes several keys, separated by spaces or commas: the key of each computer, from Settings › Remote on that
-computer. Change it in Cloudflare (Workers › the relay › Settings › Variables) or deploy again with all of them: a
-`wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. Each
+computer. On Cloudflare, change it under Workers › the relay › Settings › Variables, or deploy again with all of them:
+a `wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. On your own server, give
+`npm start` all of them, separated by commas. Each
 computer sees and removes only its own phones, and has its own page at its own code.
 
 Taking a key out of `OWNER` cuts that computer off, and its phones with it, until it is put back.
 
 ## Removing it
 
-Delete the Worker in Cloudflare (Workers › the relay › Settings › Delete). That removes its storage and every pairing with
-it. Forgetting the relay in Settings › Remote does not delete it.
+On Cloudflare, delete the Worker (Workers › the relay › Settings › Delete). On your own server, stop it and delete
+`relay/state`. Either removes its storage and every pairing with it. Removing the relay in Settings › Remote does not
+delete it.
 
 ## Limits
 
@@ -104,7 +134,8 @@ key, and a socket that sends more than 2048 frames at once, or more than 512 a s
 | Path | What |
 | --- | --- |
 | `src/relay.js` | The relay: the Worker and the Durable Object `Relay`. What is deployed, and what Umbratic uploads |
-| `wrangler.jsonc` | For deploying it by hand, on the free plan |
+| `wrangler.jsonc` | For deploying it to Cloudflare, on the free plan |
+| `scripts/serve.mjs` | `npm start`: the relay on a server of your own |
 | `src/test-entry.js`, `wrangler.test.jsonc` | The relay for local tests, with `/test/` routes; never deployed |
 | `scripts/dev-test.mjs`, `test/` | The local relay for tests, and the tests |
 
