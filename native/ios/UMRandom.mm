@@ -1,0 +1,30 @@
+// The phone's random numbers for its keys and each session's ephemeral key: the system's secure source, handed to
+// the interface as base64url. packages/app/src/remote/random.ts takes them; without this module it refuses to pair.
+#import <React/RCTBridgeModule.h>
+#import <Security/Security.h>
+
+@interface UMRandom : NSObject <RCTBridgeModule>
+@end
+
+@implementation UMRandom
+
+RCT_EXPORT_MODULE(UmbraticRandom)
+
++ (BOOL)requiresMainQueueSetup
+{
+  return NO;
+}
+
+RCT_EXPORT_BLOCKING_SYNCHRONOUS_METHOD(bytes:(double)count)
+{
+  NSUInteger length = (NSUInteger)count;
+  if (length == 0 || length > 4096) return [NSNull null];
+  NSMutableData *data = [NSMutableData dataWithLength:length];
+  if (SecRandomCopyBytes(kSecRandomDefault, length, data.mutableBytes) != errSecSuccess) return [NSNull null];
+  NSString *text = [data base64EncodedStringWithOptions:0];
+  text = [text stringByReplacingOccurrencesOfString:@"+" withString:@"-"];
+  text = [text stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+  return [text stringByReplacingOccurrencesOfString:@"=" withString:@""];
+}
+
+@end

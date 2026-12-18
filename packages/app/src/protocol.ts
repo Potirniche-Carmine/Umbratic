@@ -559,6 +559,10 @@ export type Settings = {
   sidebarWidth: number | null;
   /** Keep the computer and its screen on while Umbratic is open. */
   keepAwake: boolean;
+  /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
+  boardWorkers: boolean;
+  /** How far back the Board's Done goes, in hours: 12, 24 or 168. */
+  boardHours: number;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
   /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
@@ -584,6 +588,30 @@ export type LocalModelSettings = {
   /** Whether this local model may spawn subagents in direct messages: allowed when not set. */
   subagents?: boolean | null;
 };
+
+/** How remote control stands (`docs/remote.md`); the `remote` event sends it whole at every change. */
+export type Remote = {
+  on: boolean;
+  /** The account it is signed in to. */
+  email: string | null;
+  /** A sign-in under way: the code to compare and the page it opens. */
+  signIn: RemoteSignIn | null;
+  /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
+  pairing: RemotePairing | null;
+  phones: RemotePhone[];
+  status: RemoteStatus;
+  /** Seconds of today's live time left on the free plan, once the relay said. */
+  liveLeft: number | null;
+  error: string | null;
+};
+
+export type RemoteSignIn = {code: string; url: string};
+
+export type RemotePairing = {rows: string[]; link: string; expiresAt: number};
+
+export type RemotePhone = {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null};
+
+export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 export type Snapshot = {
   providers: Provider[];
@@ -911,6 +939,9 @@ export type Methods = {
   'channels.rename': {params: {id: string; name: string}; result: null};
   /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
   'channels.remove': {params: {id: string}; result: null};
+  /** Empties a channel's chat: stops its team, and removes its messages, its tasks and the worktrees they were in. Its
+   * name, folders, team, Notes and automations stay. Every window hears `cleared`. Not for a DM. */
+  'channels.clear': {params: {id: string}; result: null};
   /** Moves a channel to an absolute folder on this computer, or to a scratch folder with null; its agents start
    * over there. A DM keeps its folder once it has a message. `extraFolders`, on a channel only, replace the ones it
    * had; left out, it keeps them. */
@@ -988,6 +1019,20 @@ export type Methods = {
   'tasks.diff': {params: {channelId: string; taskId: string}; result: string};
   /** Stops the agents' work in a channel: its lead and every task. With `taskId`, only that task, and the lead hears of it. */
   'stop': {params: {channelId: string; taskId?: string}; result: null};
+  /** Remote control, for the window on this computer alone: each answers with the whole state. */
+  'remote.get': {params: {}; result: Remote};
+  /** Turns remote on, or off: off closes every connection at once, and phones stay paired. */
+  'remote.set': {params: {on: boolean}; result: Remote};
+  /** Starts the account's sign-in: `signIn` holds the code to compare and the page to open. */
+  'remote.signIn': {params: {}; result: Remote};
+  'remote.cancelSignIn': {params: {}; result: Remote};
+  /** Signs out, and revokes every phone. */
+  'remote.signOut': {params: {}; result: Remote};
+  /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes. */
+  'remote.pair': {params: {}; result: Remote};
+  'remote.cancelPair': {params: {}; result: Remote};
+  /** Forgets a phone on this computer, then tells the relay. */
+  'remote.revoke': {params: {id: string}; result: Remote};
 };
 
 export type Events = {
@@ -1000,6 +1045,8 @@ export type Events = {
   message: Message;
   /** One queued user message was cancelled before the lead read it and removed from chat. */
   messageremoved: {channelId: string; messageId: string};
+  /** A channel's chat was emptied: what a window keeps of its messages, tasks and steps is no more. */
+  cleared: {channelId: string};
   activity: Activity;
   /** Live context window usage update for a channel's lead session. */
   context: {channelId: string; context: ContextUsage};
@@ -1021,6 +1068,8 @@ export type Events = {
   browserframe: BrowserFrame;
   /** Ephemeral live streaming response text from an agent while it writes (empty string clears it). */
   stream: {channelId: string; handle: string; text: string};
+  /** Remote control's whole state, whenever it changes. To the windows on this computer only. */
+  remote: Remote;
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

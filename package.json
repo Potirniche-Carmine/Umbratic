@@ -1,6 +1,6 @@
 {
   "name": "umbratic",
-  "version": "0.2.6",
+  "version": "0.3.0",
   "description": "A workspace like Slack or Discord for your coding agents: channels with a lead, workers and a reviewer, and direct messages, run through the Claude Code, Codex, Antigravity, Grok Build and OpenCode CLIs.",
   "private": true,
   "license": "MIT",
@@ -13,6 +13,7 @@
     "postinstall": "node scripts/patch-rnsvg.mjs",
     "engine": "cargo run -p umbratic-engine --",
     "macos": "bash scripts/run-macos.sh",
+    "ios": "bash scripts/run-ios.sh",
     "windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/run.ps1",
     "preview": "node scripts/run-preview.mjs",
     "build": "node scripts/desktop.mjs build",
@@ -21,6 +22,7 @@
     "build:web": "node apps/web/build.mjs",
     "build:demo": "node apps/web/build.mjs --demo",
     "build:macos": "bash scripts/build-macos.sh",
+    "build:ios": "bash scripts/build-ios.sh",
     "install:macos": "bash scripts/install-macos.sh",
     "package:macos": "bash scripts/package-macos.sh",
     "build:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/build.ps1",
@@ -39,6 +41,7 @@
   },
   "dependencies": {
     "@noble/ciphers": "1.3.0",
+    "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "lucide-react-native": "^1.55.0",
     "react": "19.1.4",

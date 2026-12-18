@@ -1,0 +1,243 @@
+/**
+ * The two Noise handshakes of remote control (`docs/remote.md`, Session), exact to the Noise Protocol Framework
+ * (revision 34): `Noise_IK_25519_AESGCM_SHA256`, and `Noise_IKpsk2_25519_AESGCM_SHA256` for the first session
+ * of a pairing. The phone is the initiator; the responder is here for tests and the scripted computer.
+ *
+ *   IK:  <- s  ...  -> e, es, s, ss   <- e, ee, se        (psk2: the psk token closes the second message)
+ */
+import {x25519} from '@noble/curves/ed25519';
+import {gcm} from '@noble/ciphers/aes';
+import {hmac} from '@noble/hashes/hmac';
+import {sha256} from '@noble/hashes/sha2';
+import {concat, utf8} from './bytes';
+import {randomBytes} from './random';
+
+const DHLEN = 32;
+const HASHLEN = 32;
+const TAGLEN = 16;
+/** The longest Noise message. */
+export const MAX_MESSAGE = 65535;
+const EMPTY = new Uint8Array(0);
+
+/** One direction's key and count after the handshake (or during it). */
+export class CipherState {
+  private k: Uint8Array | null = null;
+  private n = 0;
+
+  constructor(key?: Uint8Array) { if (key) this.k = key; }
+
+  hasKey(): boolean { return this.k !== null; }
+
+  private nonce(): Uint8Array {
+    if (this.n >= Number.MAX_SAFE_INTEGER) throw new Error('Noise nonce used up.');
+    // AES-256-GCM's nonce in Noise: four zero bytes, then the count, most significant byte first.
+    const out = new Uint8Array(12);
+    let n = this.n;
+    for (let i = 11; i >= 4; i--) { out[i] = n % 256; n = Math.floor(n / 256); }
+    return out;
+  }
+
+  encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
+    if (!this.k) return plaintext;
+    const out = gcm(this.k, this.nonce(), ad).encrypt(plaintext);
+    this.n++;
+    return out;
+  }
+
+  /** Throws when the ciphertext does not open; the count then stays as it was. */
+  decryptWithAd(ad: Uint8Array, ciphertext: Uint8Array): Uint8Array {
+    if (!this.k) return ciphertext;
+    const out = gcm(this.k, this.nonce(), ad).decrypt(ciphertext);
+    this.n++;
+    return out;
+  }
+}
+
+/** HKDF as Noise defines it, with HMAC-SHA256: two or three outputs. */
+function hkdf(ck: Uint8Array, ikm: Uint8Array, outputs: 2 | 3): Uint8Array[] {
+  const temp = hmac(sha256, ck, ikm);
+  const one = hmac(sha256, temp, Uint8Array.of(1));
+  const two = hmac(sha256, temp, concat(one, Uint8Array.of(2)));
+  if (outputs === 2) return [one, two];
+  return [one, two, hmac(sha256, temp, concat(two, Uint8Array.of(3)))];
+}
+
+class SymmetricState {
+  ck: Uint8Array;
+  h: Uint8Array;
+  cipher = new CipherState();
+
+  constructor(name: string) {
+    const bytes = utf8(name);
+    if (bytes.length <= HASHLEN) {
+      this.h = new Uint8Array(HASHLEN);
+      this.h.set(bytes);
+    } else this.h = sha256(bytes);
+    this.ck = this.h;
+  }
+
+  mixKey(ikm: Uint8Array) {
+    const [ck, k] = hkdf(this.ck, ikm, 2);
+    this.ck = ck;
+    this.cipher = new CipherState(k);
+  }
+
+  mixHash(data: Uint8Array) { this.h = sha256(concat(this.h, data)); }
+
+  mixKeyAndHash(ikm: Uint8Array) {
+    const [ck, h, k] = hkdf(this.ck, ikm, 3);
+    this.ck = ck;
+    this.mixHash(h);
+    this.cipher = new CipherState(k);
+  }
+
+  encryptAndHash(plaintext: Uint8Array): Uint8Array {
+    const out = this.cipher.encryptWithAd(this.h, plaintext);
+    this.mixHash(out);
+    return out;
+  }
+
+  decryptAndHash(ciphertext: Uint8Array): Uint8Array {
+    const out = this.cipher.decryptWithAd(this.h, ciphertext);
+    this.mixHash(ciphertext);
+    return out;
+  }
+
+  split(): [CipherState, CipherState] {
+    const [one, two] = hkdf(this.ck, EMPTY, 2);
+    return [new CipherState(one), new CipherState(two)];
+  }
+}
+
+type KeyPair = {secret: Uint8Array; public: Uint8Array};
+function keyPair(secret: Uint8Array): KeyPair { return {secret, public: x25519.getPublicKey(secret)}; }
+function dh(secret: Uint8Array, publicKey: Uint8Array): Uint8Array { return x25519.getSharedSecret(secret, publicKey); }
+
+const MESSAGES: string[][] = [['e', 'es', 's', 'ss'], ['e', 'ee', 'se']];
+
+export type HandshakeOptions = {
+  prologue: Uint8Array;
+  /** This end's static X25519 secret. */
+  s: Uint8Array;
+  /** With a psk: `IKpsk2`; without: `IK`. 32 bytes. */
+  psk?: Uint8Array | null;
+  /** The ephemeral secret, for test vectors; fresh random bytes otherwise. */
+  e?: Uint8Array;
+};
+
+/** One handshake, as initiator or responder. After both messages, `split` gives the two directions' keys. */
+export class Handshake {
+  private state: SymmetricState;
+  private sKey: KeyPair;
+  private eKey: KeyPair | null = null;
+  private psk: Uint8Array | null;
+  private given: Uint8Array | undefined;
+  private index = 0;
+  /** The other end's static key: known to the initiator from the start, to the responder after message 1. */
+  remoteStatic: Uint8Array | null;
+  private remoteEphemeral: Uint8Array | null = null;
+
+  constructor(readonly initiator: boolean, options: HandshakeOptions & {rs?: Uint8Array}) {
+    this.psk = options.psk ?? null;
+    if (this.psk && this.psk.length !== 32) throw new Error('A psk is 32 bytes.');
+    this.state = new SymmetricState(`Noise_${this.psk ? 'IKpsk2' : 'IK'}_25519_AESGCM_SHA256`);
+    this.sKey = keyPair(options.s);
+    this.given = options.e;
+    this.state.mixHash(options.prologue);
+    // The responder's static key is known before the first message.
+    this.remoteStatic = initiator ? (options.rs ?? null) : null;
+    if (initiator && (!this.remoteStatic || this.remoteStatic.length !== DHLEN)) throw new Error('IK needs the responder\'s static key.');
+    this.state.mixHash(initiator ? this.remoteStatic! : this.sKey.public);
+  }
+
+  /** The handshake hash, once both messages went. */
+  get hash(): Uint8Array { return this.state.h; }
+
+  /** Whether both messages went. */
+  get done(): boolean { return this.index >= 2; }
+
+  private tokens(): string[] {
+    const tokens = MESSAGES[this.index];
+    if (!tokens) throw new Error('The handshake is over.');
+    return this.index === 1 && this.psk ? [...tokens, 'psk'] : tokens;
+  }
+
+  private dhOf(token: string): Uint8Array {
+    // The first letter names the initiator's key, the second the responder's: es is the initiator's ephemeral with
+    // the responder's static.
+    const mineFirst = this.initiator;
+    const mine = (mineFirst ? token[0] : token[1]) === 'e' ? this.eKey : this.sKey;
+    const theirs = (mineFirst ? token[1] : token[0]) === 'e' ? this.remoteEphemeral : this.remoteStatic;
+    if (!mine || !theirs) throw new Error('A key of the handshake is missing.');
+    return dh(mine.secret, theirs);
+  }
+
+  writeMessage(payload: Uint8Array): Uint8Array {
+    if ((this.index === 0) !== this.initiator) throw new Error('Not this end\'s turn.');
+    const parts: Uint8Array[] = [];
+    for (const token of this.tokens()) {
+      if (token === 'e') {
+        this.eKey = keyPair(this.given ?? randomBytes(DHLEN));
+        parts.push(this.eKey.public);
+        this.state.mixHash(this.eKey.public);
+        if (this.psk) this.state.mixKey(this.eKey.public);
+      } else if (token === 's') {
+        parts.push(this.state.encryptAndHash(this.sKey.public));
+      } else if (token === 'psk') {
+        this.state.mixKeyAndHash(this.psk!);
+      } else {
+        this.state.mixKey(this.dhOf(token));
+      }
+    }
+    parts.push(this.state.encryptAndHash(payload));
+    this.index++;
+    const message = concat(...parts);
+    if (message.length > MAX_MESSAGE) throw new Error('A Noise message is at most 65535 bytes.');
+    return message;
+  }
+
+  /** The payload of the other end's message. Throws when it does not open: the handshake is then of no use. */
+  readMessage(message: Uint8Array): Uint8Array {
+    if ((this.index === 0) === this.initiator) throw new Error('Not the other end\'s turn.');
+    if (message.length > MAX_MESSAGE) throw new Error('A Noise message is at most 65535 bytes.');
+    let at = 0;
+    const take = (n: number) => {
+      if (at + n > message.length) throw new Error('The handshake message is too short.');
+      const out = message.subarray(at, at + n);
+      at += n;
+      return out;
+    };
+    for (const token of this.tokens()) {
+      if (token === 'e') {
+        this.remoteEphemeral = Uint8Array.from(take(DHLEN));
+        this.state.mixHash(this.remoteEphemeral);
+        if (this.psk) this.state.mixKey(this.remoteEphemeral);
+      } else if (token === 's') {
+        const sealed = take(this.state.cipher.hasKey() ? DHLEN + TAGLEN : DHLEN);
+        this.remoteStatic = Uint8Array.from(this.state.decryptAndHash(sealed));
+      } else if (token === 'psk') {
+        this.state.mixKeyAndHash(this.psk!);
+      } else {
+        this.state.mixKey(this.dhOf(token));
+      }
+    }
+    const payload = this.state.decryptAndHash(message.subarray(at));
+    this.index++;
+    return payload;
+  }
+
+  /** The keys for what the initiator sends and what the responder sends, after both messages. */
+  split(): {send: CipherState; receive: CipherState} {
+    if (!this.done) throw new Error('The handshake is not over.');
+    const [one, two] = this.state.split();
+    return this.initiator ? {send: one, receive: two} : {send: two, receive: one};
+  }
+}
+
+export function initiator(options: HandshakeOptions & {rs: Uint8Array}): Handshake {
+  return new Handshake(true, options);
+}
+
+export function responder(options: HandshakeOptions): Handshake {
+  return new Handshake(false, options);
+}

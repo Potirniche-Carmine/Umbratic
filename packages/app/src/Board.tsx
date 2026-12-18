@@ -3,10 +3,10 @@ import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-
 import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
 import {since} from './attention';
-import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
+import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, DONE_HOURS, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
 import {Pulse, TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
-import {Button, Hoverable} from './controls';
+import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {ConfirmDialog} from './Dialog';
 import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
@@ -172,11 +172,13 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
 
 /**
  * The Board, at the top of the sidebar: every channel's tasks and every direct message chat in columns, what needs the
- * person, what is at work, what is scheduled and what is done this week. A card opens its channel or chat, and a task's
- * thread beside it. Each lane is as tall as its cards.
+ * person, what is at work, what is scheduled and what is done in the hours chosen. A card opens its channel or chat, and a task's
+ * thread beside it. Each lane is as tall as its cards. Over the lanes, Workers takes the workers' tasks off it, but for
+ * those that need the person, and the hours say how far back Done goes.
  */
-export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, onOpen, onOpenTask, onNewChannel, automationActions}: {
+export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onNewChannel, automationActions}: {
   channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
+  workers: boolean; onWorkers: (shown: boolean) => void; hours: number; onHours: (hours: number) => void;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onNewChannel: () => void;
   automationActions: AutomationActions;
 }) {
@@ -186,9 +188,9 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
   const [menu, setMenu] = useState<{automation: Automation; anchor: Rect} | null>(null);
   const [editing, setEditing] = useState<Automation | null>(null);
   const [removing, setRemoving] = useState<Automation | null>(null);
-  // Bucket the 7-day "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
+  // Bucket the "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
   const cutoffBucket = Math.floor(now / 600_000) * 600_000;
-  const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations), [tasksById, channels, cutoffBucket, automations]);
+  const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations, workers, hours), [tasksById, channels, cutoffBucket, automations, workers, hours]);
   const lead = useMemo(() => agents.find(agent => agent.role === 'lead'), [agents]);
   const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
   const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
@@ -214,6 +216,10 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
   return <ScrollView {...noFocusRing} style={styles.page} contentContainerStyle={styles.content}
     onLayout={onPageLayout}>
     <View style={styles.center}>
+      <View style={[styles.tools, most ? {maxWidth: most} : null]}>
+        <Checkbox label="Workers" accessibilityLabel="Show workers" value={workers} onChange={onWorkers} />
+        <Segmented label="Show done from the last" value={hours} options={DONE_HOURS} onChange={onHours} style={styles.hours} />
+      </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
         {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
           paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={onMenu} />)}
@@ -238,13 +244,15 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
 
 const useStyles = themed(colors => StyleSheet.create({
   page: {flex: 1, backgroundColor: colors.bg},
-  content: {flexGrow: 1, paddingTop: 24, paddingHorizontal: 24, paddingBottom: 40},
+  content: {flexGrow: 1, paddingTop: 12, paddingHorizontal: 24, paddingBottom: 40},
   center: {flexGrow: 1, alignSelf: 'stretch', alignItems: 'center'},
   empty: {alignItems: 'center', justifyContent: 'center', padding: 24, paddingBottom: 64},
   welcome: {width: 260, alignItems: 'center', gap: 22, paddingTop: 36, paddingBottom: 30, borderRadius: 14, borderWidth: 1,
     borderColor: colors.hairline, backgroundColor: colors.panel},
   logo: {width: 34, height: 43, opacity: 0.85},
   button: {height: 34, paddingHorizontal: 16},
+  tools: {width: '100%', flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 12, marginBottom: 10},
+  hours: {width: 252},
   columns: {width: '100%', flexDirection: 'row', alignItems: 'flex-start', gap: LANE_GAP},
   stacked: {flexDirection: 'column', alignItems: 'stretch', gap: 14},
   lane: {flex: 1, minWidth: 0, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.hairline, borderRadius: 14},
@@ -267,12 +275,13 @@ const useStyles = themed(colors => StyleSheet.create({
   lineIcon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
   foot: {paddingTop: 8, borderTopWidth: 1, borderColor: colors.hairline},
   who: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.secondary},
-  where: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
+  // The foot's words share one size and line, so they stand on one baseline (`taskStatusText` in Chat.tsx has the same).
+  where: {flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 18, color: colors.muted},
   changes: {fontVariant: ['tabular-nums']},
   asked: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  askedText: {fontSize: 12.5, color: colors.text},
-  stateText: {fontSize: 12.5, color: colors.muted},
-  time: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
+  askedText: {fontSize: 12.5, lineHeight: 18, color: colors.text},
+  stateText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
+  time: {fontSize: 12.5, lineHeight: 18, color: colors.muted, fontVariant: ['tabular-nums']},
   automationTitle: {paddingRight: 22},
   more: {position: 'absolute', top: 7, right: 8},
   moreButton: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},

@@ -1,21 +1,24 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
-import {Engine, type EngineStatus} from './engine';
+import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, Extend, Extensions, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
 export type EngineProps = {url: string; key: string; theme?: Theme};
+/** A link made elsewhere: the phone's, through the relay. It may call only what the engine lists for a phone, and
+ * whoever made it closes it. */
+export type RemoteProps = {link: EngineLink};
 
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
 };
 
@@ -215,7 +218,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.queueMessages !== b.queueMessages
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
     || a.localInternet !== b.localInternet) {
     return false;
   }
@@ -368,12 +371,18 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_BROWSERS: BrowserSession[] = [];
 
+/** The methods of remote control. */
+type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
+
 /**
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
-export function useEngine(props: EngineProps | undefined) {
-  const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
+export function useEngine(props: EngineProps | RemoteProps | undefined) {
+  const remote = props && 'link' in props ? props.link : null;
+  const local = props && 'url' in props ? props : undefined;
+  const engine = useMemo<EngineLink | null>(
+    () => remote ?? (local ? new Engine(local.url, local.key) : null), [remote, local?.url, local?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
   /** How often everything was asked for again: what is on screen from before may have gaps. */
   const [reloads, setReloads] = useState(0);
@@ -692,11 +701,15 @@ export function useEngine(props: EngineProps | undefined) {
 
   useEffect(() => {
     if (!engine) return;
-    configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
-    configureDraftImageStore({
-      save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
-      load: id => engine.call('channels.draftImages', {id}),
-    });
+    // A phone keeps no drafts on the computer and sees no browsers.
+    const phone = engine === remote;
+    if (!phone) {
+      configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
+      configureDraftImageStore({
+        save: (id, images) => engine.call('channels.setDraftImages', {id, images}),
+        load: id => engine.call('channels.draftImages', {id}),
+      });
+    }
     readKeptPicturesWith(path => engine.call('images.read', {path}));
     const offQuit = onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
@@ -730,7 +743,7 @@ export function useEngine(props: EngineProps | undefined) {
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
-        engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
+        phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
       ]).then(([board, autoList, liveBrowsers]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
@@ -789,6 +802,16 @@ export function useEngine(props: EngineProps | undefined) {
           return {...prev, [id]: next};
         });
       }),
+      engine.on('cleared', ({channelId: id}) => {
+        messagesCacheRef.current.delete(id);
+        hasMoreCacheRef.current.delete(id);
+        for (const key of Array.from(stepsCacheRef.current.keys())) if (key.startsWith(`${id}:`)) stepsCacheRef.current.delete(key);
+        setMessagesById(({[id]: _gone, ...kept}) => kept);
+        setHasMoreById(({[id]: _gone, ...kept}) => kept);
+        setTasksById(({[id]: _gone, ...kept}) => kept);
+        setActivityById(({[id]: _gone, ...kept}) => kept);
+        if (id === openRef.current) loadChannel(id);
+      }),
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
         const entry = stepsCacheRef.current.get(key);
@@ -837,9 +860,9 @@ export function useEngine(props: EngineProps | undefined) {
       configureDraftImageStore(null);
       readKeptPicturesWith(null);
       offs.forEach(off => off());
-      engine.close();
+      if (!phone) engine.close();
     };
-  }, [engine, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages]);
+  }, [engine, remote, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
@@ -958,6 +981,10 @@ export function useEngine(props: EngineProps | undefined) {
     /** Calls `heard` with each thing an agent does from now on. Returns what stops it. */
     onStep(heard: (step: Step) => void): () => void { return engine ? engine.on('step', heard) : () => undefined; },
     onExtensions(heard: (listed: Extensions) => void): () => void { return engine ? engine.on('extensions', heard) : () => undefined; },
+    /** Calls `heard` with remote control's state whenever it changes. Returns what stops it. */
+    onRemote(heard: (remote: Remote) => void): () => void { return engine ? engine.on('remote', heard) : () => undefined; },
+    /** Asks remote control something: every answer is its whole state. */
+    remote<M extends RemoteMethod>(method: M, params: Methods[M]['params']): Promise<Remote> { return call(method, params); },
     /** Calls `heard` with the local models whenever they change, and as a download goes. Returns what stops it. */
     onLocal(heard: (local: LocalModels) => void): () => void { return engine ? engine.on('local', heard) : () => undefined; },
     /** Calls `heard` with each channel the engine changes, and with undefined on full snapshots. Returns what stops it. */
@@ -972,6 +999,7 @@ export function useEngine(props: EngineProps | undefined) {
       } catch (cause) { fail(cause); }
     },
     renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
+    clearChannel(id: string) { call('channels.clear', {id}).catch(fail); },
     removeChannel(id: string) { call('channels.remove', {id}).then(refresh, fail); },
     /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. */
     removeChats(ids: string[]) {

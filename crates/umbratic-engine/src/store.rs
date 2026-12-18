@@ -1500,7 +1500,33 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Background SQLite cleanup after `remove_channel_fast`: incrementally reclaims freed pages without locking out readers.
+    /// Empties a channel's chat: its messages with their images, its tasks, steps and sessions go, and its branch and
+    /// landing card with them. The channel stays with its name, folders, team, Notes, automations and unsent draft, and
+    /// its messages go on being numbered from where they were, so a window that still knows the old ones takes no new
+    /// one for one of them.
+    pub fn clear_channel(&self, id: &str) -> Result<()> {
+        {
+            let db = self.lock();
+            let tx = db.unchecked_transaction().map_err(failed)?;
+            for table in ["messages", "tasks", "steps", "sessions", "worktree_seats"] {
+                tx.execute(&format!("delete from {table} where channel_id = ?1"), [id]).map_err(failed)?;
+            }
+            tx.execute(
+                "update channels set read_seq = last_seq, session_boundary_seq = last_seq, unread_count = 0, replied_at = null, waiting = null,
+                   question = null, branch = null, base_branch = null, base_commit = null, landing = null, paused_until = null, paused_by = null,
+                   paused_items = null where id = ?1",
+                [id],
+            )
+            .map_err(failed)?;
+            tx.commit().map_err(failed)?;
+            // Read again from what is kept now.
+            self.mutate_snapshot(|slot| *slot = None);
+        }
+        remove_own_folder(&self.images_dir, &self.images_dir.join(id));
+        Ok(())
+    }
+
+    /// Background SQLite cleanup after `remove_channel_fast` or `clear_channel`: incrementally reclaims freed pages without locking out readers.
     pub fn reclaim_removed_channel(&self) {
         let db = self.lock();
         Self::reclaim_freelist(&db, Some(256));

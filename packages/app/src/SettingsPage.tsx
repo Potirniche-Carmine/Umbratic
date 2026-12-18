@@ -15,17 +15,18 @@ import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
+import {RemoteSettings, type RemoteActions} from './RemoteSettings';
 import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {UpdateSettings} from './UpdateSettings';
 
-export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
   {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
-  {id: 'local', label: 'Local models'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
+  {id: 'local', label: 'Local models'}, {id: 'remote', label: 'Remote'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
@@ -40,7 +41,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -57,6 +58,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   extensions: ExtensionActions;
   /** The models that run on this computer, in Local models. */
   local?: LocalActions;
+  /** Remote control of this computer from a phone. */
+  remote?: RemoteActions;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
@@ -235,6 +238,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   } else if (section === 'local') {
     body = local ? <LocalModelsPage actions={local} internet={settings.localInternet} onInternet={localInternet => onSet({localInternet})}
       chosen={settings.localModels} onChoose={localModels => onSet({localModels})} onError={setRefused} /> : null;
+  } else if (section === 'remote') {
+    body = remote ? <RemoteSettings actions={remote} /> : null;
   } else if (section === 'keyboard') {
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates') {
@@ -332,13 +337,13 @@ function DirectMessages({settings, providers, onSet}: {settings: Settings; provi
 }
 
 /** Rows in a rounded frame. */
-function Group({children}: {children: ReactNode}) {
+export function Group({children}: {children: ReactNode}) {
   const styles = useStyles();
   return <View style={styles.group}>{children}</View>;
 }
 
 /** A setting: its name, a line on what it does, and its control at the right. A `danger` caption says what went wrong. */
-function Row({label, caption, lines, children, last, below, danger}: {
+export function Row({label, caption, lines, children, last, below, danger}: {
   label: string; caption?: string; danger?: boolean;
   /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
   lines?: number;

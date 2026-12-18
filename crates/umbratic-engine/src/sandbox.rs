@@ -313,6 +313,9 @@ pub fn plan(bounds: Bounds, turn: &Turn, home: &Path, tmp: &Path) -> Plan {
         }
     }
     let mut secret: Vec<PathBuf> = SECRETS.iter().map(|place| home.join(place)).collect();
+    // Remote control's keys and the account's token (`remote.rs`): never read or written, even by a turn whose folder
+    // holds the data folder.
+    secret.push(bounds.data.join("remote"));
     if local {
         writable.push(private_root(bounds.data));
         secret.extend(person_opencode(home));
@@ -520,6 +523,51 @@ mod tests {
         // A hosted model is reached over the internet, and may be one the person serves on this computer.
         let hosted = profile(&plan(bounds(&data, false), &turn(Access::Auto, &project, &[], None), &home, &tmp));
         assert!(!hosted.text.contains("remote ip"));
+    }
+
+    /// Remote control's folder is out of reach of every turn, on every access, even one that works in the folder
+    /// that holds the data folder, and so writes and reads it otherwise.
+    #[test]
+    fn remote_controls_keys_are_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real(dir.path());
+        let (home, data) = (root.join("home"), root.join("home/Library/Application Support/Umbratic"));
+        std::fs::create_dir_all(data.join("remote")).unwrap();
+        let tmp = data.join("tmp/t");
+        for access in [Access::Read, Access::Auto] {
+            for (folder, port) in [(home.clone(), None), (home.clone(), Some(51234)), (root.join("p"), None)] {
+                let profile = profile(&plan(bounds(&data, true), &turn(access, &folder, &[], port), &home, &tmp));
+                assert!(named(&profile, "S").contains(&data.join("remote")), "{access:?} {folder:?}");
+                // Its rule comes last, so nothing allowed before it reaches the folder.
+                let last = profile.text.lines().enumerate().filter(|(_, line)| line.starts_with("(deny file-read* file-write*")).map(|(at, _)| at).max().unwrap();
+                let allows = profile.text.lines().enumerate().filter(|(_, line)| line.starts_with("(allow file-")).map(|(at, _)| at).max().unwrap();
+                assert!(last > allows, "{}", profile.text);
+            }
+        }
+    }
+
+    /// The same, as the Mac's sandbox does it: a turn in a folder that holds the data folder reads and writes there,
+    /// but nothing in remote control's folder.
+    #[test]
+    fn a_sandboxed_turn_cannot_reach_remote_controls_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = real(dir.path());
+        let (home, data) = (root.join("home"), root.join("home/data"));
+        std::fs::create_dir_all(data.join("remote")).unwrap();
+        std::fs::write(data.join("remote/identity.json"), "KEYS-CANARY").unwrap();
+        std::fs::write(home.join("plain.txt"), "PLAIN").unwrap();
+        let sandbox = Sandbox::new(bounds(&data, false), &turn(Access::Auto, &home, &[], None), &home).unwrap();
+        let script = "cat \"$H/plain.txt\"; echo; cat \"$D/remote/identity.json\" 2>/dev/null; echo; ls \"$D/remote\" 2>/dev/null; echo x > \"$D/remote/planted\" 2>/dev/null; echo x > \"$H/written\"";
+        let output = std::process::Command::new(PROGRAM).args(sandbox.arguments(Path::new("/bin/sh"))).args(["-c", script]).env("H", &home).env("D", &data).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        if !said.contains("PLAIN") {
+            // A Mac where this test itself runs in a sandbox cannot start another one.
+            eprintln!("sandbox-exec did not run here: {}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert!(home.join("written").exists(), "{said}");
+        assert!(!said.contains("KEYS-CANARY") && !said.contains("identity.json"), "{said}");
+        assert!(!data.join("remote/planted").exists());
     }
 
     #[test]

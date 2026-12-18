@@ -9,6 +9,9 @@ vendor/bundle/
 macos/Pods/
 macos/build/
 macos/.xcode.env.local
+ios/Pods/
+ios/build/
+ios/.xcode.env.local
 *.xcuserstate
 xcuserdata/
 .env
@@ -17,3 +20,5 @@ xcuserdata/
 __pycache__/
 *.pyc
 .claude/worktrees/
+.wrangler/
+.dev.vars

@@ -23,6 +23,7 @@ tool() {
     | "$UMBRATIC_BRIDGE_BIN" --mcp-bridge | tail -n 1)
   printf '%s %s\n' "$1" "$said" >> "$UMBRATIC_STAND_IN/tools"
 }
+status=
 case "$prompt" in
   *'Verify a finished task against its request.'*)
     case "$(cat part_one.txt 2>/dev/null)" in
@@ -57,6 +58,10 @@ case "$prompt" in
   *'(in #general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
   *'(in #general): Ship part eight'*) tool start_task '{"title":"Part eight","prompt":"Do part eight.","writes":false}'; reply='Starting part eight.' ;;
   *'(in #general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
+  *'(in #general): Map the code in parts'*)
+    tool start_task '{"title":"Map part A","prompt":"Map part A.","writes":false}'
+    tool start_task '{"title":"Map part B","prompt":"Map part B.","writes":false}'
+    status='Splitting this in two: part A and part B.'; reply=NOTHING ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
     printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about|could not go on with) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard"
@@ -75,6 +80,11 @@ case "$prompt" in
             *"'Part six'"*) reply='@You Part six is on staging.' ;;
             *"'Gated'"*) reply='@You All finished after steering.' ;;
             *"'Part eight'"*) reply='@You Part eight is done.' ;;
+            *"'Map part B'"*)
+              case "$prompt" in
+                *'No task is still running. You asked:'*'> Map the code in parts'*)
+                  status='Both parts are back.'; reply='@You Part A holds the parser; part B holds the tests.' ;;
+              esac ;;
           esac ;;
       esac
     done < "$UMBRATIC_STAND_IN/heard" ;;
@@ -86,6 +96,8 @@ case "$prompt" in
   *'Task:'*'Do part one.'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
   *'Task:'*'Do part two.'*) reply='Did part two.' ;;
   *'Task:'*'Do part eight.'*) reply='Did part eight.' ;;
+  *'Task:'*'Map part A.'*) reply='Part A holds the parser.' ;;
+  *'Task:'*'Map part B.'*) while [ ! -f "$UMBRATIC_STAND_IN/map.go" ]; do sleep 0.05; done; reply='Part B holds the tests.' ;;
   *'Task:'*'Do part four.'*) echo "error: model gpt-stand-in is overloaded" >&2; exit 1 ;;
   *'Task:'*'Do part five.'*) reply='QUESTION: Should part five use JSON or CSV?' ;;
   *'Task:'*'Do part six.'*) reply='QUESTION: Should part six target prod or staging?' ;;
@@ -326,6 +338,11 @@ for s in msg.get("params",{}).get("mcpServers",[]):
       prompt=$(printf '%s\n' "$line" | python3 -c 'import json,sys; blocks=json.load(sys.stdin)["params"]["prompt"]; print("\n".join(b.get("text","") for b in blocks if b.get("type")=="text"))')
       printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
       . "$UMBRATIC_STAND_IN/brain"
+      # What it says as it hands out work, before the tool it does that with.
+      if [ -n "$status" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$status"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"handing","title":"MCP Tool umbratic_start_task","kind":"other","status":"completed"}}}\n' "$session"
+      fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$session" "$reply"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
       exit 0 ;;
@@ -1272,6 +1289,33 @@ async fn whole_run() {
     let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
     assert_eq!((&providers[4]["tellsLimits"], &providers[4]["limits"]), (&json!(false), &json!([])));
     ask(&engine, "team.set", team.clone()).await;
+
+    // A request split across tasks: what the lead tells the person as it hands them out is kept, once, though its
+    // turn ends on NOTHING; a wake with nothing to tell says nothing; once the last task is back the lead is told
+    // the request again, and its status and its answer are each said once.
+    ask(&engine, "send", json!({"channelId": channel, "body": "Map the code in parts"})).await;
+    for _ in 0..200 {
+        let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+        if told.contains("Still running:\n- task 11 'Map part B': worker-2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(state.join("map.go"), "go").unwrap();
+    let messages = settle(&engine, &channel).await;
+    let asked = messages.iter().rposition(|message| message["body"] == "Map the code in parts").unwrap();
+    let lead_said: Vec<&str> =
+        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    assert_eq!(lead_said, ["Splitting this in two: part A and part B.", "Both parts are back.", "@You Part A holds the parser; part B holds the tests."]);
+    assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
+    let told = std::fs::read_to_string(state.join("prompts")).unwrap();
+    assert!(told.contains("Still running:\n- task 11 'Map part B': worker-2"), "{told}");
+    assert!(told.contains("No task is still running. You asked:\n> Map the code in parts\n\n"), "{told}");
+    let status = messages[asked..].iter().find(|message| message["from"] == "lead" && message["main"] == true).unwrap();
+    for id in ["10", "11"] {
+        let mapped = self::task(&engine, &channel, id).await;
+        assert_eq!((&mapped["status"], &mapped["rootSeq"]), (&json!("done"), &status["seq"]), "{mapped}");
+    }
 
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test, and
     // OpenCode's, which Umbratic makes before a sandboxed turn on a Mac: OpenCode would make them, and may not in its

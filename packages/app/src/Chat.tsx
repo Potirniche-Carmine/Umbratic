@@ -1104,7 +1104,7 @@ const useStyles = themed(colors => StyleSheet.create({
   taskStatus: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
   taskStatusText: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
   // Room for the widest of now, 59m, 23h: a task that changes keeps its row's words in place.
-  taskTime: {fontSize: 12, lineHeight: 18, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 28, textAlign: 'right'},
+  taskTime: {fontSize: 12.5, lineHeight: 18, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 28, textAlign: 'right'},
   landingWrap: {marginLeft: GUTTER, marginTop: 14, maxWidth: 620},
   landingHead: {flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 10, rowGap: 2},
   landingSummary: {fontSize: 12.5, lineHeight: 18, color: colors.muted},

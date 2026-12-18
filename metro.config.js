@@ -16,7 +16,7 @@ module.exports = mergeConfig(defaults, {
       }
       return context.resolveRequest(context, moduleName, platform);
     },
-    blockList: ['target', 'build', 'dist', 'artifacts', 'macos/Pods', 'macos/build', 'apps/windows/Umbratic/Bundle', 'apps/windows/Umbratic.Package/AppPackages', 'apps/windows/Umbratic.Package/bin', 'apps/windows/Umbratic.Package/obj'].map(directory =>
+    blockList: ['target', 'build', 'dist', 'artifacts', 'relay', 'macos/Pods', 'macos/build', 'ios/Pods', 'ios/build', 'apps/windows/Umbratic/Bundle', 'apps/windows/Umbratic.Package/AppPackages', 'apps/windows/Umbratic.Package/bin', 'apps/windows/Umbratic.Package/obj'].map(directory =>
       new RegExp(`^${path.resolve(root, directory).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[/\\\\].*`)),
   },
   watchFolders: [path.resolve(root, 'packages')],

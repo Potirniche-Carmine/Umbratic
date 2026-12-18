@@ -1173,7 +1173,8 @@ pub enum Heard {
     Limits(Vec<Limit>),
     /// Live context window and cache-hit token usage reported during or after a model call.
     Usage(TurnUsage),
-    /// An answer of a turn that goes on after it (`Turn::apart`): told as it was given, and no part of the reply.
+    /// An answer of a turn that goes on after it (`Turn::apart`), or what the agent wrote just before it handed out or
+    /// collected work (`hands_out_work`): told as it was given, and no part of the reply.
     Said(String),
     /// The CLI asks the person whether it may use a tool, and waits for the answer (`Turn::asks`).
     Asks(Asked),
@@ -2237,6 +2238,10 @@ struct Progress {
     /// The agent's own last word was what it wrote, or its answer: until it does something more, it only waits for
     /// what runs in the background.
     idle: bool,
+    /// What the agent wrote to the person just before it first handed out or collected work in this turn
+    /// (`hands_work`), until it is told (`Heard::Said`); then `status_told` keeps it, so the reply does not say it again.
+    status: Option<String>,
+    status_told: Option<String>,
 }
 
 /// An agent's to-do list as its CLI's session has told it so far.
@@ -2490,6 +2495,30 @@ impl Progress {
         }
     }
 
+    /// The agent calls a tool that hands out or collects work (`hands_work`). What it wrote just before, the last
+    /// step so far, is its status to the person: told as a message of its own, once a turn, and not kept as a step.
+    fn hands_work(&mut self) {
+        if self.status.is_some() || self.status_told.is_some() {
+            return;
+        }
+        if self.did.last().is_some_and(|did| did.kind == StepKind::Text && did.within.is_none()) {
+            self.status = self.did.pop().map(|did| did.body);
+        }
+    }
+
+    /// The status to tell now, if there is one, kept as told.
+    fn status(&mut self) -> Option<String> {
+        let status = self.status.take()?;
+        self.status_told = Some(status.clone());
+        Some(status)
+    }
+
+    /// The reply, less what the status already told: a CLI may give the words it wrote before its last tool as its
+    /// answer too.
+    fn untold(&self, reply: &str) -> bool {
+        self.status_told.as_deref().is_none_or(|told| told.trim() != reply.trim())
+    }
+
     fn flush_grok_pending(&mut self, keep_text: bool) {
         if let Some((text, steps)) = self.grok_pending.take() {
             if keep_text {
@@ -2503,7 +2532,8 @@ impl Progress {
     /// `reads_on` after it: then it is told too, and the reply is whatever it answers next, or nothing.
     fn apart(&mut self, reads_on: bool) -> Vec<String> {
         let upto = self.answers.len().saturating_sub(usize::from(!reads_on));
-        self.answers.drain(..upto).collect()
+        let answers: Vec<String> = self.answers.drain(..upto).collect();
+        answers.into_iter().filter(|answer| self.untold(answer)).collect()
     }
 
     /// The steps to tell now. What the agent wrote last is kept back: it may be its answer, which is told as the reply.
@@ -2765,6 +2795,9 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     match block["type"].as_str() {
                         Some("tool_use") => {
                             let (name, input) = (block["name"].as_str().unwrap_or_default(), &block["input"]);
+                            if within.is_none() && hands_out_work(name) {
+                                progress.hands_work();
+                            }
                             let tool = claude_tool(name, input);
                             if matches!(name, "Bash" | "PowerShell") {
                                 progress.ran(&tool, input["command"].as_str().unwrap_or_default());
@@ -2926,7 +2959,13 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         ("Editing files".to_owned(), (!paths.is_empty()).then(|| paths.join("\n")), StepAct::Edit)
                     }
                     "web_search" => ("Searching the web".to_owned(), text_of(&item["query"]), StepAct::Web),
-                    "mcp_tool_call" => (format!("Using {}", item["tool"].as_str().unwrap_or("a tool")), None, StepAct::Other),
+                    "mcp_tool_call" => {
+                        let tool = item["tool"].as_str().unwrap_or("a tool");
+                        if done && hands_out_work(tool) {
+                            progress.hands_work();
+                        }
+                        (format!("Using {tool}"), None, StepAct::Other)
+                    }
                     _ => return None,
                 };
                 if done {
@@ -2965,6 +3004,18 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
 fn todos(input: &Value) -> Option<Vec<(String, Doing)>> {
     let list = input["todos"].as_array()?;
     Some(list.iter().filter_map(|item| Some((task_title(item)?, Doing::of(item["status"].as_str().unwrap_or_default())))).collect())
+}
+
+/// The tools of Umbratic's with which an agent hands out or collects work: a channel lead's tasks, a DM's subagents.
+const HANDING_TOOLS: [&str; 5] = ["start_task", "message_task", "finish_task", "stop_task", "umbratic_spawn_agents"];
+
+/// Whether a tool, by the name a CLI gives it (`start_task`, `mcp__umbratic__start_task`, `umbratic_start_task`,
+/// `MCP Tool umbratic/start_task`), is one of `HANDING_TOOLS`.
+pub(crate) fn hands_out_work(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    HANDING_TOOLS.iter().any(|tool| {
+        name.strip_suffix(tool).is_some_and(|before| before.is_empty() || before.ends_with(['_', '/', ':', ' ', '.']))
+    })
 }
 
 /// What kind of thing a tool does, by the name Claude Code or OpenCode gives it. None for any other.
@@ -3164,8 +3215,14 @@ pub struct Process {
 
 /// Starts one of the local models' programs (`Process`).
 pub fn start_process(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
+    start_process_fed(program, arguments, env, folder, Stdio::null(), output, errors)
+}
+
+/// Starts one of the engine's own programs (`Process`) with what it reads given as `input`: what must stay out of its
+/// arguments, which every account of the computer can see, goes there (`remote/relay.rs`).
+pub fn start_process_fed(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, input: Stdio, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
     let mut command = Command::new(program);
-    command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(Stdio::null()).stdout(output).stderr(errors).kill_on_drop(true);
+    command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(input).stdout(output).stderr(errors).kill_on_drop(true);
     if let Some(folder) = folder {
         command.current_dir(folder);
     }
@@ -3637,6 +3694,13 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
                 heard(Heard::Session(session.to_owned()));
             }
         }
+        // What the agent wrote as it handed out work is told now, after the steps that led to it.
+        if let Some(status) = progress.status() {
+            if !pending_did.is_empty() {
+                heard(Heard::Did(std::mem::take(&mut pending_did)));
+            }
+            heard(Heard::Said(status));
+        }
         let ready = progress.ready();
         if !ready.is_empty() {
             pending_did.extend(ready);
@@ -3700,10 +3764,14 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
     if turn.apart && (said_apart || !progress.answers.is_empty()) {
-        return Ok(Reply { text: progress.answers.join("\n\n"), session: progress.session, speed: None });
+        let answers: Vec<&String> = progress.answers.iter().filter(|answer| progress.untold(answer)).collect();
+        let text = answers.iter().map(|answer| answer.as_str()).collect::<Vec<_>>().join("\n\n");
+        return Ok(Reply { text, session: progress.session, speed: None });
     }
     match progress.text {
-        Some(text) if !text.trim().is_empty() => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed: None }),
+        Some(text) if !text.trim().is_empty() && progress.untold(&text) => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed: None }),
+        // Its status said what it had to say.
+        _ if progress.status_told.is_some() => Ok(Reply { text: String::new(), session: progress.session, speed: None }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
     }
@@ -4195,6 +4263,54 @@ pub(crate) mod tests {
         }
         told.extend(progress.rest());
         told.into_iter().map(|did| (did.kind, did.body, did.seen)).collect()
+    }
+
+    /// What an agent wrote just before it handed out or collected work is its status: told once a turn, as a message of
+    /// its own, and not kept as a step. Words before any other tool stay steps; a reply that says the status again is
+    /// told no more.
+    #[test]
+    fn words_before_handing_out_work_are_told_once() {
+        let said = |text: &str, tools: &[&str]| {
+            let mut content = vec![json!({"type": "text", "text": text})];
+            content.extend(tools.iter().enumerate().map(|(n, name)| json!({"type": "tool_use", "id": format!("{text}-{n}"), "name": name, "input": {}})));
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": content}})
+        };
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        let (mut statuses, mut steps) = (Vec::new(), Vec::new());
+        for line in [
+            said("Let me look.", &["Read"]),
+            said("Tasks 1 and 2 are back. Starting 3 and 4.", &["mcp__umbratic__finish_task", "mcp__umbratic__start_task", "mcp__umbratic__start_task"]),
+            said("And one more.", &["mcp__umbratic__start_task"]),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "NOTHING"}),
+        ] {
+            read(ProviderId::Claude, &line, &mut progress);
+            statuses.extend(progress.status());
+            steps.extend(progress.ready());
+        }
+        steps.extend(progress.rest());
+        assert_eq!(statuses, ["Tasks 1 and 2 are back. Starting 3 and 4."]);
+        let texts: Vec<&str> = steps.iter().filter(|did| did.kind == StepKind::Text).map(|did| did.body.as_str()).collect();
+        assert_eq!(texts, ["Let me look.", "And one more."]);
+        assert!(progress.untold("NOTHING"));
+
+        // Codex gives what it wrote last as its answer, the status among it.
+        let (mut progress, _) = feed(
+            ProviderId::Codex,
+            &[
+                json!({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Starting the docs task."}}),
+                json!({"type": "item.started", "item": {"id": "item_2", "type": "mcp_tool_call", "server": "umbratic", "tool": "start_task"}}),
+                json!({"type": "item.completed", "item": {"id": "item_2", "type": "mcp_tool_call", "server": "umbratic", "tool": "start_task"}}),
+            ],
+        );
+        assert_eq!(progress.status().as_deref(), Some("Starting the docs task."));
+        assert!(!progress.untold(progress.text.as_deref().unwrap_or_default()));
+
+        for name in ["start_task", "mcp__umbratic__finish_task", "umbratic_stop_task", "MCP Tool umbratic/message_task", "mcp__umbratic__umbratic_spawn_agents"] {
+            assert!(hands_out_work(name), "{name}");
+        }
+        for name in ["update_notes", "Read", "restart_task", "umbratic_list_providers"] {
+            assert!(!hands_out_work(name), "{name}");
+        }
     }
 
     /// The 64×48 PNG, red on the left and blue on the right, the captured turns below were asked to look at.

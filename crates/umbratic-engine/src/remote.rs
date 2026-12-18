@@ -1,0 +1,1314 @@
+//! Remote control, the computer's half (`docs/remote.md`): the account's sign-in, pairing a phone with a QR, and one
+//! connection to the relay for each paired phone, in which the phone's sessions run sealed end to end
+//! (`remote/noise.rs`) through the same session as a window's (`server::converse`), as the phone role
+//! (`remote/role.rs`).
+//!
+//! Off until the person turns it on: with it off nothing connects, nothing is looked up and no file is made. What it
+//! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`) and
+//! the account's token with the paired phones (`state.json`). Nothing it holds is logged.
+
+pub mod noise;
+pub mod relay;
+pub mod role;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_dalek::{Signer, SigningKey};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::Message;
+use zeroize::Zeroizing;
+
+use crate::engine::Engine;
+use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteSignIn, RemoteStatus};
+use crate::server::{Inbound, Outbound, Outgoing, Role};
+use noise::{Channel, CHUNK, HELLO_PAIRING, HELLO_SESSION};
+use relay::{Api, Failure};
+
+type Answer<T = Value> = Result<T, String>;
+
+/// How long a pairing's QR is shown at most, should the relay say longer.
+const PAIRING_LASTS: i64 = 5 * 60 * 1000;
+/// The longest a reconnect waits.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// How often the computer says `ping`, and how long a connection may be silent before it is taken for lost.
+const PING_EVERY: Duration = Duration::from_secs(30);
+const SILENT_AT_MOST: Duration = Duration::from_secs(90);
+/// How often revocations the relay did not hear are told again.
+const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// How often the account is asked for, so that its sign-in, which ends after 30 days unused, lasts on a computer left on.
+const STAY_SIGNED_IN: Duration = Duration::from_secs(24 * 60 * 60);
+/// Failed pairing handshakes after which the pairing ends.
+const MOST_FAILURES: u32 = 3;
+
+pub fn b64(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn unb64(text: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(text.trim()).ok()
+}
+
+fn key32(text: &str) -> Option<[u8; 32]> {
+    unb64(text)?.try_into().ok()
+}
+
+fn random32() -> Zeroizing<[u8; 32]> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).expect("the system has no source of random numbers");
+    bytes
+}
+
+fn now() -> i64 {
+    crate::store::now()
+}
+
+fn cut(name: &str) -> String {
+    name.chars().filter(|ch| !ch.is_control()).take(60).collect::<String>().trim().to_owned()
+}
+
+/// A task that ends when this is dropped.
+struct Task(Option<JoinHandle<()>>);
+
+impl Task {
+    fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> Task {
+        Task(Some(tokio::spawn(future)))
+    }
+
+    /// Lets it go on by itself: for a task that drops what holds it.
+    fn detach(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The computer's keys: its device key, which proves it to the relay, and its session key, the static key of Noise.
+pub struct Identity {
+    device: SigningKey,
+    session: Zeroizing<[u8; 32]>,
+}
+
+impl Identity {
+    pub fn device_public(&self) -> [u8; 32] {
+        self.device.verifying_key().to_bytes()
+    }
+
+    pub fn session_public(&self) -> [u8; 32] {
+        noise::public_key(&self.session)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdentityFile {
+    device_key: String,
+    session_key: String,
+}
+
+/// Writes a file readable by the person alone, all at once: it is made under another name and moved into place.
+/// With `fresh`, an existing file is kept and `false` returned.
+fn write_private(path: &Path, bytes: &[u8], fresh: bool) -> std::io::Result<bool> {
+    use std::io::Write;
+    let folder = path.parent().expect("a file in a folder");
+    let temporary = folder.join(format!(".{}.{}", path.file_name().and_then(|name| name.to_str()).unwrap_or("file"), b64(&random32()[..9])));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = (|| {
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    let placed = if fresh {
+        // A link fails where a file is already there: two that make the keys at once keep the same ones.
+        match std::fs::hard_link(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    } else {
+        std::fs::rename(&temporary, path).map(|()| true)
+    };
+    let _ = std::fs::remove_file(&temporary);
+    placed
+}
+
+/// The folder remote control keeps its files in, made readable by the person alone.
+fn make_folder(folder: &Path) -> Answer<()> {
+    std::fs::create_dir_all(folder).map_err(|error| format!("Remote control's folder could not be made: {error}."))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// The computer's keys from `identity.json`, made the first time they are needed.
+fn identity(folder: &Path) -> Answer<Identity> {
+    let path = folder.join("identity.json");
+    let read = |text: &str| -> Option<Identity> {
+        let file: IdentityFile = serde_json::from_str(text).ok()?;
+        let device = SigningKey::from_bytes(&key32(&file.device_key)?);
+        Some(Identity { device, session: Zeroizing::new(key32(&file.session_key)?) })
+    };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        return read(&text).ok_or_else(|| "This computer's remote keys cannot be read.".to_owned());
+    }
+    make_folder(folder)?;
+    let (device, session) = (random32(), random32());
+    let text = Zeroizing::new(serde_json::to_string(&IdentityFile { device_key: b64(device.as_ref()), session_key: b64(session.as_ref()) }).expect("strings serialize"));
+    write_private(&path, text.as_bytes(), true).map_err(|error| format!("This computer's remote keys could not be kept: {error}."))?;
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("This computer's remote keys could not be read: {error}."))?;
+    read(&text).ok_or_else(|| "This computer's remote keys cannot be read.".to_owned())
+}
+
+/// A paired phone, as the computer keeps it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Phone {
+    /// The pairing's id, which is the room's.
+    id: String,
+    name: String,
+    /// Its X25519 public key, taken when the pairing handshake succeeded.
+    key: String,
+    paired_at: i64,
+    seen_at: Option<i64>,
+}
+
+/// What `state.json` keeps.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Kept {
+    on: bool,
+    token: Option<String>,
+    email: Option<String>,
+    device_id: Option<String>,
+    phones: Vec<Phone>,
+    /// Pairings forgotten here that the relay has not heard of yet.
+    revoking: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkState {
+    Connecting,
+    Joined,
+    /// Waiting to try again after the network failed.
+    Waiting,
+}
+
+struct Link {
+    state: LinkState,
+    here: bool,
+    _task: Task,
+}
+
+struct SignIn {
+    code: String,
+    url: String,
+    _task: Task,
+}
+
+struct Pairing {
+    id: String,
+    rows: Vec<String>,
+    link: String,
+    expires_at: i64,
+    /// The room's connection, which goes on as the phone's once it is paired.
+    task: Option<Task>,
+    _expiry: Task,
+}
+
+#[derive(Default)]
+struct Inner {
+    kept: Kept,
+    sign_in: Option<SignIn>,
+    pairing: Option<Pairing>,
+    links: HashMap<String, Link>,
+    keeper: Option<Task>,
+    /// Signing in or connecting has begun and not got as far as the rooms.
+    starting: bool,
+    live_left: Option<u64>,
+    error: Option<String>,
+}
+
+pub struct Remote {
+    folder: PathBuf,
+    api: Api,
+    inner: Mutex<Inner>,
+    engine: OnceLock<Weak<Engine>>,
+    me: Weak<Remote>,
+}
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// This computer's name, as phones are shown it.
+fn computer_name() -> String {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is as long as it is said to be.
+        if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+            let name = String::from_utf8_lossy(&buffer[..end]).into_owned();
+            let name = name.strip_suffix(".local").unwrap_or(&name).to_owned();
+            if !name.trim().is_empty() {
+                return cut(&name);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(name) = std::env::var("COMPUTERNAME").ok().filter(|name| !name.trim().is_empty()) {
+        return cut(&name);
+    }
+    "Computer".to_owned()
+}
+
+/// Percent-encodes all but the unreserved characters.
+fn encode(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The link the QR holds.
+pub fn pairing_link(origin: &str, pairing_id: &str, computer: &[u8; 32], secret: &[u8; 32]) -> String {
+    format!("umbratic://pair?v=1&r={}&p={}&k={}&s={}", encode(origin), encode(pairing_id), b64(computer), b64(secret))
+}
+
+/// The QR's modules by row, "1" dark, with no quiet zone: the interface draws one.
+pub fn qr_rows(text: &str) -> Vec<String> {
+    let Ok(code) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else { return Vec::new() };
+    (0..code.size()).map(|y| (0..code.size()).map(|x| if code.get_module(x, y) { '1' } else { '0' }).collect()).collect()
+}
+
+/// A wait that ends early when the computer wakes from sleep, which the monotonic clock does not count.
+async fn nap(length: Duration) {
+    let (start, wall) = (Instant::now(), SystemTime::now());
+    while start.elapsed() < length {
+        tokio::time::sleep(Duration::from_secs(1).min(length.saturating_sub(start.elapsed()))).await;
+        let slept = wall.elapsed().unwrap_or_default();
+        if slept > start.elapsed() + Duration::from_secs(5) {
+            return;
+        }
+    }
+}
+
+/// `wait` with a quarter of it more or less, at random.
+fn jittered(wait: Duration) -> Duration {
+    let mut byte = [0u8; 1];
+    let _ = getrandom::fill(&mut byte);
+    let factor = 0.75 + f64::from(byte[0]) / 255.0 * 0.5;
+    wait.mul_f64(factor)
+}
+
+impl Remote {
+    pub fn new(data: &Path) -> Arc<Remote> {
+        let folder = data.join("remote");
+        let kept = std::fs::read_to_string(folder.join("state.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        Arc::new_cyclic(|me| Remote {
+            folder,
+            api: Api::new(&relay::origin()),
+            inner: Mutex::new(Inner { kept, ..Inner::default() }),
+            engine: OnceLock::new(),
+            me: me.clone(),
+        })
+    }
+
+    fn me(&self) -> Arc<Remote> {
+        self.me.upgrade().expect("the engine holds remote control")
+    }
+
+    fn engine(&self) -> Option<Arc<Engine>> {
+        self.engine.get()?.upgrade()
+    }
+
+    /// Joins the engine, and connects if remote was on when the engine last closed.
+    pub fn attach(&self, engine: Weak<Engine>) {
+        let _ = self.engine.set(engine);
+        let resume = {
+            let inner = held(&self.inner);
+            inner.kept.on && inner.kept.token.is_some()
+        };
+        if resume {
+            self.start();
+        }
+    }
+
+    /// The whole state, as the window is sent it.
+    pub fn state(&self) -> State {
+        let inner = held(&self.inner);
+        let kept = &inner.kept;
+        let status = if !kept.on {
+            RemoteStatus::Off
+        } else if kept.token.is_none() || inner.links.values().any(|link| link.state == LinkState::Waiting) {
+            RemoteStatus::Offline
+        } else if inner.starting || inner.links.values().any(|link| link.state == LinkState::Connecting) {
+            RemoteStatus::Connecting
+        } else {
+            RemoteStatus::Ready
+        };
+        State {
+            on: kept.on,
+            email: kept.email.clone(),
+            sign_in: inner.sign_in.as_ref().map(|sign_in| RemoteSignIn { code: sign_in.code.clone(), url: sign_in.url.clone() }),
+            pairing: inner.pairing.as_ref().map(|pairing| RemotePairing { rows: pairing.rows.clone(), link: pairing.link.clone(), expires_at: pairing.expires_at }),
+            phones: kept
+                .phones
+                .iter()
+                .map(|phone| RemotePhone {
+                    id: phone.id.clone(),
+                    name: phone.name.clone(),
+                    paired_at: phone.paired_at,
+                    here: inner.links.get(&phone.id).is_some_and(|link| link.here && link.state == LinkState::Joined),
+                    seen_at: phone.seen_at,
+                })
+                .collect(),
+            status,
+            live_left: inner.live_left,
+            error: inner.error.clone(),
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(engine) = self.engine() {
+            engine.tell_remote(&self.state());
+        }
+    }
+
+    /// Writes `state.json`. Called with the state held, so writes never cross.
+    fn save(&self, kept: &Kept) {
+        if make_folder(&self.folder).is_err() {
+            return;
+        }
+        let text = Zeroizing::new(serde_json::to_string(kept).expect("the state serializes"));
+        if let Err(error) = write_private(&self.folder.join("state.json"), text.as_bytes(), false) {
+            crate::log_warn!("remote", "the remote state could not be kept: {error}");
+        }
+    }
+
+    /// Answers `remote.*` for the window on this computer.
+    pub async fn call(&self, method: &str, params: &Value) -> Answer {
+        let done = match method {
+            "remote.get" => Ok(()),
+            "remote.set" => {
+                let on = params["on"].as_bool().ok_or("That `on` value is not the right shape.")?;
+                self.set(on);
+                Ok(())
+            }
+            "remote.signIn" => self.sign_in().await,
+            "remote.cancelSignIn" => {
+                let gone = held(&self.inner).sign_in.take();
+                drop(gone);
+                Ok(())
+            }
+            "remote.signOut" => {
+                self.sign_out().await;
+                Ok(())
+            }
+            "remote.pair" => self.pair().await,
+            "remote.cancelPair" => {
+                self.cancel_pair();
+                Ok(())
+            }
+            "remote.revoke" => {
+                let id = params["id"].as_str().ok_or("That `id` value is not the right shape.")?;
+                self.revoke(id).await;
+                Ok(())
+            }
+            _ => Err(format!("The engine does not know `{method}`.")),
+        };
+        if let Err(error) = &done {
+            held(&self.inner).error = Some(error.clone());
+        }
+        self.changed();
+        done?;
+        serde_json::to_value(self.state()).map_err(|error| error.to_string())
+    }
+
+    /// Turns remote on, or off: off closes every connection at once, and phones stay paired.
+    fn set(&self, on: bool) {
+        let (gone, start) = {
+            let mut inner = held(&self.inner);
+            if inner.kept.on == on && on {
+                return;
+            }
+            inner.kept.on = on;
+            inner.error = None;
+            self.save(&inner.kept);
+            let gone = if on {
+                Vec::new()
+            } else {
+                inner.starting = false;
+                inner.live_left = None;
+                vec![(inner.sign_in.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
+            };
+            (gone, on && inner.kept.token.is_some())
+        };
+        // Dropped, each task stops where it is, and its connection with it.
+        drop(gone);
+        if start {
+            self.start();
+        }
+    }
+
+    /// Connects: says who this computer is, learns which phones are still paired, and joins each one's room.
+    fn start(&self) {
+        let remote = self.me();
+        let mut inner = held(&self.inner);
+        inner.starting = true;
+        inner.keeper = Some(Task::spawn(async move { remote.keep().await }));
+    }
+
+    async fn keep(self: Arc<Self>) {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            match self.connect().await {
+                Ok(()) => break,
+                Err(Failure::Said { status: 401, .. }) => {
+                    self.forget_account("The account signed this computer out. Sign in again.");
+                    return;
+                }
+                Err(failure) => {
+                    {
+                        let mut inner = held(&self.inner);
+                        inner.error = Some(failure.shown());
+                    }
+                    self.changed();
+                    nap(jittered(wait)).await;
+                    wait = (wait * 2).min(LONGEST_WAIT);
+                }
+            }
+        }
+        let mut asked = SystemTime::now();
+        loop {
+            nap(REVOKE_AGAIN).await;
+            self.tell_revoked().await;
+            if asked.elapsed().unwrap_or(STAY_SIGNED_IN) >= STAY_SIGNED_IN {
+                if let Some(token) = self.token() {
+                    if self.api.ask("GET", "/api/me", Some(&token), None).await.is_ok() {
+                        asked = SystemTime::now();
+                    }
+                }
+            }
+        }
+    }
+
+    fn token(&self) -> Option<String> {
+        held(&self.inner).kept.token.clone()
+    }
+
+    /// Registers this computer with the account, once for each sign-in.
+    async fn desktop(&self) -> Result<String, Failure> {
+        if let Some(id) = held(&self.inner).kept.device_id.clone() {
+            return Ok(id);
+        }
+        let identity = identity(&self.folder).map_err(Failure::Network)?;
+        let token = self.token().ok_or_else(|| Failure::Network("signed out".into()))?;
+        let answer = self.api.ask("PUT", "/api/desktop", Some(&token), Some(&json!({"publicKey": b64(&identity.device_public()), "name": computer_name()}))).await?;
+        let id = answer["deviceId"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| Failure::Network("no device id".into()))?.to_owned();
+        let mut inner = held(&self.inner);
+        inner.kept.device_id = Some(id.clone());
+        self.save(&inner.kept);
+        Ok(id)
+    }
+
+    async fn connect(&self) -> Result<(), Failure> {
+        self.desktop().await?;
+        self.tell_revoked().await;
+        let token = self.token().ok_or_else(|| Failure::Network("signed out".into()))?;
+        let listed = self.api.ask("GET", "/api/pairings", Some(&token), None).await?;
+        let claimed: Vec<String> = listed["pairings"].as_array().map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let remote = self.me();
+        {
+            let mut inner = held(&self.inner);
+            // A phone the account no longer has was removed elsewhere: it is forgotten here too.
+            let before = inner.kept.phones.len();
+            inner.kept.phones.retain(|phone| claimed.contains(&phone.id));
+            if inner.kept.phones.len() != before {
+                self.save(&inner.kept);
+            }
+            let phones: Vec<Phone> = inner.kept.phones.clone();
+            for phone in phones {
+                if inner.links.contains_key(&phone.id) {
+                    continue;
+                }
+                let Some(key) = key32(&phone.key) else { continue };
+                let (remote, id) = (remote.clone(), phone.id.clone());
+                let task = Task::spawn(async move { remote.link(id, Some(key), None).await });
+                inner.links.insert(phone.id.clone(), Link { state: LinkState::Connecting, here: false, _task: task });
+            }
+            inner.starting = false;
+            inner.error = None;
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Tells the relay of the phones forgotten here that it has not heard of.
+    async fn tell_revoked(&self) {
+        let (token, ids) = {
+            let inner = held(&self.inner);
+            (inner.kept.token.clone(), inner.kept.revoking.clone())
+        };
+        let Some(token) = token else { return };
+        for id in ids {
+            match self.api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), Some(&token), None).await {
+                Ok(_) | Err(Failure::Said { status: 404, .. }) => {
+                    let mut inner = held(&self.inner);
+                    inner.kept.revoking.retain(|kept| *kept != id);
+                    self.save(&inner.kept);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The account's device flow: the code to compare, and the page the window opens.
+    async fn sign_in(&self) -> Answer<()> {
+        {
+            let inner = held(&self.inner);
+            if !inner.kept.on {
+                return Err("Turn on remote control first.".to_owned());
+            }
+            if inner.kept.token.is_some() || inner.sign_in.is_some() {
+                return Ok(());
+            }
+        }
+        let asked = self.api.ask("POST", "/api/app/device/code", None, Some(&json!({}))).await.map_err(|failure| failure.shown())?;
+        let text = |name: &str| asked[name].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+        let (Some(device_code), Some(code), Some(url)) = (text("deviceCode"), text("userCode"), text("verificationUrl")) else {
+            return Err("The relay's answer could not be read.".to_owned());
+        };
+        let shown_page = url.starts_with("https://") || (cfg!(debug_assertions) && url.starts_with("http://"));
+        if !shown_page {
+            return Err("The relay's answer could not be read.".to_owned());
+        }
+        let lasts = Duration::from_secs(asked["expiresIn"].as_u64().unwrap_or(600).min(3600));
+        let every = Duration::from_secs(asked["interval"].as_u64().unwrap_or(5).clamp(1, 60));
+        let remote = self.me();
+        let device_code = Zeroizing::new(device_code);
+        let task = Task::spawn(async move { remote.wait_for_sign_in(device_code, lasts, every).await });
+        let mut inner = held(&self.inner);
+        inner.error = None;
+        inner.sign_in = Some(SignIn { code, url, _task: task });
+        Ok(())
+    }
+
+    async fn wait_for_sign_in(self: Arc<Self>, device_code: Zeroizing<String>, lasts: Duration, mut every: Duration) {
+        let started = Instant::now();
+        let ended = loop {
+            tokio::time::sleep(every).await;
+            if started.elapsed() > lasts {
+                break Err("The sign-in took too long. Try again.".to_owned());
+            }
+            match self.api.ask("POST", "/api/app/device/token", None, Some(&json!({"deviceCode": device_code.as_str()}))).await {
+                Ok(answer) => match (answer["token"].as_str(), answer["email"].as_str()) {
+                    (Some(token), Some(email)) if !token.is_empty() => break Ok((token.to_owned(), email.to_owned())),
+                    _ => break Err("The relay's answer could not be read.".to_owned()),
+                },
+                Err(failure) => match failure.code() {
+                    "authorization_pending" => {}
+                    "slow_down" => every += Duration::from_secs(5),
+                    "access_denied" => break Err("The sign-in was declined.".to_owned()),
+                    "expired_token" => break Err("The sign-in took too long. Try again.".to_owned()),
+                    _ if matches!(failure, Failure::Network(_)) => {}
+                    _ => break Err(failure.shown()),
+                },
+            }
+        };
+        let start = {
+            let mut inner = held(&self.inner);
+            // This task is the sign-in's: it lets itself go on rather than stop as it is dropped.
+            if let Some(sign_in) = inner.sign_in.take() {
+                let SignIn { _task, .. } = sign_in;
+                _task.detach();
+            }
+            match ended {
+                Ok((token, email)) => {
+                    inner.kept.token = Some(token);
+                    inner.kept.email = Some(cut(&email));
+                    inner.kept.device_id = None;
+                    inner.error = None;
+                    self.save(&inner.kept);
+                    inner.kept.on
+                }
+                Err(error) => {
+                    inner.error = Some(error);
+                    false
+                }
+            }
+        };
+        if start {
+            self.start();
+        }
+        self.changed();
+    }
+
+    /// Forgets the account here: every phone is revoked first.
+    async fn sign_out(&self) {
+        let ids: Vec<String> = held(&self.inner).kept.phones.iter().map(|phone| phone.id.clone()).collect();
+        for id in &ids {
+            self.forget(id, true);
+        }
+        self.cancel_pair();
+        self.tell_revoked().await;
+        if let Some(token) = self.token() {
+            let _ = self.api.ask("POST", "/api/app/sign-out", Some(&token), Some(&json!({}))).await;
+        }
+        self.forget_account("");
+    }
+
+    fn forget_account(&self, why: &str) {
+        let gone = {
+            let mut inner = held(&self.inner);
+            inner.kept.token = None;
+            inner.kept.email = None;
+            inner.kept.device_id = None;
+            // Without the account the relay cannot be told any more; the phones are out all the same.
+            inner.kept.revoking.clear();
+            inner.kept.phones.clear();
+            inner.starting = false;
+            inner.live_left = None;
+            inner.error = (!why.is_empty()).then(|| why.to_owned());
+            self.save(&inner.kept);
+            (inner.sign_in.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
+        };
+        drop(gone);
+        self.changed();
+    }
+
+    /// Starts pairing a phone: a secret for one phone, its claim posted, the room joined and the QR shown.
+    async fn pair(&self) -> Answer<()> {
+        {
+            let inner = held(&self.inner);
+            if !inner.kept.on {
+                return Err("Turn on remote control first.".to_owned());
+            }
+            if inner.kept.token.is_none() {
+                return Err("Sign in first.".to_owned());
+            }
+        }
+        self.cancel_pair();
+        let identity = identity(&self.folder)?;
+        let device_id = self.desktop().await.map_err(|failure| failure.shown())?;
+        let token = self.token().ok_or("Sign in first.")?;
+        let secret = random32();
+        let claim = Zeroizing::new(noise::claim(&secret));
+        let answer = self
+            .api
+            .ask("POST", "/api/pairings", Some(&token), Some(&json!({"deviceId": device_id, "claimHash": b64(&noise::claim_hash(&claim))})))
+            .await
+            .map_err(|failure| failure.shown())?;
+        let id = answer["pairingId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("The relay's answer could not be read.")?.to_owned();
+        let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
+        let link = pairing_link(self.api.origin(), &id, &identity.session_public(), &secret);
+        let rows = qr_rows(&link);
+        let remote = self.me();
+        let (pairing_id, secret) = (id.clone(), Some(secret));
+        let task = Task::spawn(async move { remote.link(pairing_id, None, secret).await });
+        let remote = self.me();
+        let expiry_id = id.clone();
+        let expiry = Task::spawn(async move {
+            tokio::time::sleep(Duration::from_millis((expires_at - now()).max(0) as u64)).await;
+            remote.end_pairing(&expiry_id, None);
+        });
+        let mut inner = held(&self.inner);
+        inner.error = None;
+        inner.pairing = Some(Pairing { id, rows, link, expires_at, task: Some(task), _expiry: expiry });
+        Ok(())
+    }
+
+    fn cancel_pair(&self) {
+        let id = held(&self.inner).pairing.as_ref().map(|pairing| pairing.id.clone());
+        if let Some(id) = id {
+            self.end_pairing(&id, None);
+        }
+    }
+
+    /// Ends the pairing under way: the relay is told, and the QR goes.
+    fn end_pairing(&self, id: &str, why: Option<&str>) {
+        let gone = {
+            let mut inner = held(&self.inner);
+            if inner.pairing.as_ref().is_none_or(|pairing| pairing.id != id) {
+                return;
+            }
+            if let Some(why) = why {
+                inner.error = Some(why.to_owned());
+            }
+            inner.pairing.take()
+        };
+        if let Some(token) = self.token() {
+            let (api, id) = (self.api.clone(), id.to_owned());
+            Task::spawn(async move {
+                let _ = api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), Some(&token), None).await;
+            })
+            .detach();
+        }
+        self.changed();
+        // Last: it may be the task that calls this.
+        drop(gone);
+    }
+
+    /// The pairing handshake succeeded: the phone is kept, and the pairing's connection goes on as its own.
+    fn paired(&self, id: &str, key: &[u8; 32], name: &str) -> bool {
+        {
+            let mut inner = held(&self.inner);
+            let Some(mut pairing) = inner.pairing.take_if(|pairing| pairing.id == id) else { return false };
+            let task = pairing.task.take().expect("a pairing's connection runs until it is paired");
+            let at = now();
+            inner.kept.phones.push(Phone { id: id.to_owned(), name: cut(name), key: b64(key), paired_at: at, seen_at: Some(at) });
+            self.save(&inner.kept);
+            inner.links.insert(id.to_owned(), Link { state: LinkState::Joined, here: true, _task: task });
+        }
+        self.changed();
+        true
+    }
+
+    /// Forgets a phone here, and with `tell`, has the relay told.
+    fn forget(&self, id: &str, tell: bool) {
+        let gone = {
+            let mut inner = held(&self.inner);
+            inner.kept.phones.retain(|phone| phone.id != id);
+            if tell && !inner.kept.revoking.iter().any(|kept| kept == id) {
+                inner.kept.revoking.push(id.to_owned());
+            }
+            self.save(&inner.kept);
+            inner.links.remove(id)
+        };
+        self.changed();
+        drop(gone);
+    }
+
+    /// Revokes a phone: forgotten on the computer first, so it is out even when the relay cannot be reached.
+    async fn revoke(&self, id: &str) {
+        self.forget(id, true);
+        self.tell_revoked().await;
+    }
+
+    fn link_state(&self, id: &str, state: LinkState) {
+        let changed = {
+            let mut inner = held(&self.inner);
+            match inner.links.get_mut(id) {
+                Some(link) if link.state != state => {
+                    link.state = state;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.changed();
+        }
+    }
+
+    fn joined(&self, id: &str, here: bool, live_left: Option<u64>) {
+        {
+            let mut inner = held(&self.inner);
+            if live_left.is_some() {
+                inner.live_left = live_left;
+            }
+            if let Some(link) = inner.links.get_mut(id) {
+                link.state = LinkState::Joined;
+                link.here = here;
+            }
+        }
+        self.changed();
+    }
+
+    /// The phone joined the room or left it: when it leaves, it was last seen now.
+    fn here(&self, id: &str, here: bool) {
+        {
+            let mut inner = held(&self.inner);
+            let Some(link) = inner.links.get_mut(id) else { return };
+            if link.here == here {
+                return;
+            }
+            link.here = here;
+            if let Some(phone) = inner.kept.phones.iter_mut().find(|phone| phone.id == id) {
+                phone.seen_at = Some(now());
+                let kept = inner.kept.clone();
+                self.save(&kept);
+            }
+        }
+        self.changed();
+    }
+
+    fn stopped(&self, id: &str, why: &str) {
+        let gone = {
+            let mut inner = held(&self.inner);
+            inner.error = Some(why.to_owned());
+            inner.links.remove(id)
+        };
+        self.changed();
+        drop(gone);
+    }
+
+    /// One room's connection, for as long as remote is on: joined again whenever it is lost. `secret` is a pairing's,
+    /// until the phone's key is taken.
+    ///
+    /// Boxed: its session reaches the engine, whose requests reach back here.
+    fn link(self: Arc<Self>, id: String, phone: Option<[u8; 32]>, secret: Option<Zeroizing<[u8; 32]>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(self.linked(id, phone, secret))
+    }
+
+    async fn linked(self: Arc<Self>, id: String, mut phone: Option<[u8; 32]>, mut secret: Option<Zeroizing<[u8; 32]>>) {
+        let mut wait = Duration::from_secs(1);
+        let mut failures = 0u32;
+        loop {
+            self.link_state(&id, LinkState::Connecting);
+            let ended = self.room(&id, &mut phone, &mut secret, &mut failures, &mut wait).await;
+            match ended {
+                Ended::Again => tokio::time::sleep(Duration::from_millis(250)).await,
+                Ended::Network => {
+                    self.link_state(&id, LinkState::Waiting);
+                    nap(jittered(wait)).await;
+                    wait = (wait * 2).min(LONGEST_WAIT);
+                }
+                Ended::Until(until) => {
+                    self.link_state(&id, LinkState::Waiting);
+                    let left = (until - now()).clamp(1000, 24 * 60 * 60 * 1000);
+                    nap(Duration::from_millis(left as u64)).await;
+                }
+                Ended::Revoked => {
+                    self.forget(&id, false);
+                    return;
+                }
+                Ended::Failed => {
+                    self.end_pairing(&id, Some("The phone could not be paired. Try again."));
+                    return;
+                }
+                Ended::Stop(why) => {
+                    if phone.is_some() {
+                        self.stopped(&id, why);
+                    } else {
+                        self.end_pairing(&id, Some(why));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn room(&self, id: &str, phone: &mut Option<[u8; 32]>, secret: &mut Option<Zeroizing<[u8; 32]>>, failures: &mut u32, wait: &mut Duration) -> Ended {
+        let Ok(identity) = identity(&self.folder) else { return Ended::Stop("This computer's remote keys cannot be read.") };
+        let url = relay::room(self.api.origin(), id);
+        let connector = if url.starts_with("wss://") { tokio_tungstenite::Connector::Rustls(relay::tls()) } else { tokio_tungstenite::Connector::Plain };
+        let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
+        let connected = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), false, Some(connector))).await;
+        let Ok(Ok((socket, _))) = connected else { return Ended::Network };
+        let (mut sink, mut stream) = socket.split();
+
+        // The room's challenge, the signed hello, and the answer that the computer is in.
+        let mut text = async || -> Result<Value, Ended> {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(20), stream.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => return serde_json::from_str(text.as_str()).map_err(|_| Ended::Network),
+                    Ok(Some(Ok(Message::Close(frame)))) => return Err(closed(frame)),
+                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                    _ => return Err(Ended::Network),
+                }
+            }
+        };
+        let challenge = match text().await {
+            Ok(challenge) => challenge,
+            Err(ended) => return ended,
+        };
+        let Some(nonce) = challenge["nonce"].as_str().filter(|_| challenge["type"] == "challenge") else { return Ended::Network };
+        let signature = identity.device.sign(noise::hello_text(id, "desktop", nonce).as_bytes());
+        let hello = json!({"type": "hello", "signature": b64(&signature.to_bytes())}).to_string();
+        if sink.send(Message::Text(hello.into())).await.is_err() {
+            return Ended::Network;
+        }
+        let joined = match text().await {
+            Ok(joined) => joined,
+            Err(ended) => return ended,
+        };
+        if joined["type"] != "joined" {
+            return Ended::Network;
+        }
+        *wait = Duration::from_secs(1);
+        if phone.is_some() {
+            self.joined(id, joined["peer"] == true, joined["liveLeft"].as_u64());
+        } else {
+            let live_left = joined["liveLeft"].as_u64();
+            if live_left.is_some() {
+                held(&self.inner).live_left = live_left;
+                self.changed();
+            }
+        }
+
+        let mut session: Option<Session> = None;
+        let mut held_back = Held::default();
+        let mut pace = Duration::ZERO;
+        let mut ping = tokio::time::interval(PING_EVERY);
+        ping.reset();
+        let mut flush = tokio::time::interval(Duration::from_secs(1));
+        let mut heard_at = Instant::now();
+        loop {
+            let from_session = async {
+                match session.as_mut() {
+                    Some(Session::Live { from, .. }) => from.recv().await,
+                    _ => std::future::pending().await,
+                }
+            };
+            let next = tokio::select! {
+                frame = stream.next() => Next::Frame(frame),
+                said = from_session => Next::Said(said),
+                _ = ping.tick() => Next::Ping,
+                _ = flush.tick(), if !pace.is_zero() && !held_back.is_empty() => Next::Flush,
+            };
+            match next {
+                Next::Ping => {
+                    if heard_at.elapsed() > SILENT_AT_MOST || sink.send(Message::Text("ping".into())).await.is_err() {
+                        return Ended::Network;
+                    }
+                }
+                Next::Flush => {
+                    let Some(Session::Live { channel, .. }) = session.as_mut() else { continue };
+                    for line in held_back.take() {
+                        if send(&mut sink, channel, &line).await.is_err() {
+                            return Ended::Network;
+                        }
+                    }
+                }
+                Next::Said(None) => session = None,
+                Next::Said(Some(said)) => {
+                    let Some(Session::Live { channel, .. }) = session.as_mut() else { continue };
+                    if said.answer || pace.is_zero() {
+                        if send(&mut sink, channel, &said.line).await.is_err() {
+                            return Ended::Network;
+                        }
+                    } else {
+                        held_back.hold(said.line, said.subject);
+                    }
+                }
+                Next::Frame(frame) => {
+                    heard_at = Instant::now();
+                    let frame = match frame {
+                        Some(Ok(frame)) => frame,
+                        _ => return Ended::Network,
+                    };
+                    match frame {
+                        Message::Text(text) => {
+                            let said: Value = serde_json::from_str(text.as_str()).unwrap_or_default();
+                            match said["type"].as_str() {
+                                Some("peer") => {
+                                    let here = said["here"] == true;
+                                    if phone.is_some() {
+                                        self.here(id, here);
+                                    }
+                                    if !here {
+                                        // The phone begins a new session when it is back: all earlier keys are dropped.
+                                        session = None;
+                                        held_back = Held::default();
+                                    }
+                                }
+                                Some("pace") => {
+                                    pace = Duration::from_millis(said["everyMs"].as_u64().unwrap_or(0).min(60_000));
+                                    if pace.is_zero() {
+                                        if let Some(Session::Live { channel, .. }) = session.as_mut() {
+                                            for line in held_back.take() {
+                                                if send(&mut sink, channel, &line).await.is_err() {
+                                                    return Ended::Network;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        flush = tokio::time::interval(pace);
+                                        flush.reset();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Message::Binary(bytes) => {
+                            let Some((&kind, rest)) = bytes.split_first() else { return broken(&mut sink).await };
+                            match kind {
+                                HELLO_PAIRING | HELLO_SESSION => {
+                                    let psk = if kind == HELLO_PAIRING { secret.as_deref() } else { None };
+                                    if kind == HELLO_PAIRING && psk.is_none() {
+                                        continue;
+                                    }
+                                    let Some(answering) = noise::answer(kind, rest, id, &identity.session, psk) else {
+                                        if kind == HELLO_PAIRING {
+                                            *failures += 1;
+                                            if *failures >= MOST_FAILURES {
+                                                return Ended::Failed;
+                                            }
+                                        }
+                                        continue;
+                                    };
+                                    // A later session is only for the very phone this pairing took.
+                                    if kind == HELLO_SESSION && *phone != Some(answering.phone) {
+                                        continue;
+                                    }
+                                    let said: Value = serde_json::from_slice(&answering.payload).unwrap_or_default();
+                                    let name = said["name"].as_str().unwrap_or("Phone").to_owned();
+                                    let key = answering.phone;
+                                    let reply = json!({"v": 1, "name": computer_name(), "version": env!("CARGO_PKG_VERSION")}).to_string();
+                                    let Some((frame, channel)) = answering.reply(reply.as_bytes()) else { continue };
+                                    // A message 1 begins the session again, whatever went before.
+                                    session = Some(Session::Opening { channel, pairing: kind == HELLO_PAIRING, phone: key, name });
+                                    held_back = Held::default();
+                                    if sink.send(Message::Binary(frame.into())).await.is_err() {
+                                        return Ended::Network;
+                                    }
+                                }
+                                CHUNK => {
+                                    let opened = match session.as_mut() {
+                                        Some(Session::Opening { channel, .. } | Session::Live { channel, .. }) => channel.open(&bytes),
+                                        // Sent before the phone heard that this end joined again: of the session before.
+                                        None => continue,
+                                    };
+                                    let message = match opened {
+                                        Ok(message) => message,
+                                        Err(noise::Broken) => {
+                                            if matches!(session, Some(Session::Opening { pairing: true, .. })) {
+                                                *failures += 1;
+                                                if *failures >= MOST_FAILURES {
+                                                    return Ended::Failed;
+                                                }
+                                            }
+                                            return broken(&mut sink).await;
+                                        }
+                                    };
+                                    // The first chunk that opens is the phone's proof: only now does its session begin.
+                                    if let Some(Session::Opening { pairing, phone: key, name, .. }) = session.as_ref() {
+                                        if *pairing {
+                                            if !self.paired(id, key, name) {
+                                                return Ended::Stop("The pairing ended.");
+                                            }
+                                            *phone = Some(*key);
+                                            *secret = None;
+                                        } else {
+                                            self.here(id, true);
+                                        }
+                                        let Some(engine) = self.engine() else { return Ended::Stop("Umbratic is closing.") };
+                                        let Some(Session::Opening { channel, .. }) = session.take() else { unreachable!() };
+                                        let (to, requests) = mpsc::channel(256);
+                                        let (said, from) = mpsc::channel(256);
+                                        let task = Task::spawn(crate::server::converse(engine, Role::Phone, PhoneIn(requests), PhoneOut(said)));
+                                        session = Some(Session::Live { channel, to, from, _task: task });
+                                    }
+                                    if let (Some(message), Some(Session::Live { to, .. })) = (message, session.as_ref()) {
+                                        // Never waited for: the session may itself be waiting for what it says to be sent.
+                                        // A phone with more under way than fits has its session ended.
+                                        if to.try_send(message).is_err() {
+                                            return broken(&mut sink).await;
+                                        }
+                                    }
+                                }
+                                _ => return broken(&mut sink).await,
+                            }
+                        }
+                        Message::Close(frame) => return closed(frame),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sends one message to the phone, in chunks.
+async fn send<S>(sink: &mut S, channel: &mut Channel, line: &str) -> Result<(), ()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    for frame in channel.seal(line.as_bytes()) {
+        sink.send(Message::Binary(frame.into())).await.map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// A frame that breaks the rules ends the session: the socket is closed with 1008, and the room joined again.
+async fn broken<S>(sink: &mut S) -> Ended
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = sink.send(Message::Close(Some(CloseFrame { code: CloseCode::Policy, reason: "".into() }))).await;
+    Ended::Again
+}
+
+/// What the room's close code means for the computer.
+fn closed(frame: Option<CloseFrame>) -> Ended {
+    let Some(frame) = frame else { return Ended::Network };
+    match u16::from(frame.code) {
+        4401 => Ended::Stop("The relay did not accept this computer."),
+        4403 => Ended::Revoked,
+        4409 => Ended::Stop("This computer joined the room from elsewhere."),
+        4413 | 4408 => Ended::Again,
+        4429 => match serde_json::from_str::<Value>(frame.reason.as_str()).ok().and_then(|reason| reason["until"].as_i64()) {
+            Some(until) => Ended::Until(until),
+            None => Ended::Network,
+        },
+        _ => Ended::Network,
+    }
+}
+
+enum Ended {
+    /// The session broke: join again at once.
+    Again,
+    /// The network failed: join again after a wait that grows.
+    Network,
+    /// Over a limit: join again then.
+    Until(i64),
+    Revoked,
+    /// Three pairing handshakes failed.
+    Failed,
+    Stop(&'static str),
+}
+
+enum Next {
+    Frame(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    Said(Option<Said>),
+    Ping,
+    Flush,
+}
+
+enum Session {
+    /// The handshake is done, and the phone's first chunk is still to open.
+    Opening { channel: Channel, pairing: bool, phone: [u8; 32], name: String },
+    Live { channel: Channel, to: mpsc::Sender<Vec<u8>>, from: mpsc::Receiver<Said>, _task: Task },
+}
+
+/// What a phone's session says.
+struct Said {
+    line: String,
+    answer: bool,
+    subject: Option<String>,
+}
+
+struct PhoneIn(mpsc::Receiver<Vec<u8>>);
+
+impl Inbound for PhoneIn {
+    async fn receive(&mut self) -> Option<Vec<u8>> {
+        self.0.recv().await
+    }
+}
+
+struct PhoneOut(mpsc::Sender<Said>);
+
+impl Outbound for PhoneOut {
+    async fn send(&mut self, message: Outgoing<'_>) -> bool {
+        let said = match message {
+            Outgoing::Answer(line) => Said { line: line.to_owned(), answer: true, subject: None },
+            Outgoing::Event { line, subject } => Said { line: line.to_owned(), answer: false, subject },
+        };
+        self.0.send(said).await.is_ok()
+    }
+}
+
+/// Events held back while the room asks the computer to slow down: of each subject only the newest is kept.
+#[derive(Default)]
+struct Held(Vec<(Option<String>, String)>);
+
+impl Held {
+    fn hold(&mut self, line: String, subject: Option<String>) {
+        if let Some(subject) = &subject {
+            self.0.retain(|(held, _)| held.as_ref() != Some(subject));
+        }
+        self.0.push((subject, line));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.0).into_iter().map(|(_, line)| line).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_keeps_the_newest_of_each_subject() {
+        let mut held = Held::default();
+        held.hold("message 1".into(), None);
+        held.hold("stream a 1".into(), Some("stream\nc\na".into()));
+        held.hold("stream b 1".into(), Some("stream\nc\nb".into()));
+        held.hold("message 2".into(), None);
+        held.hold("stream a 2".into(), Some("stream\nc\na".into()));
+        held.hold("snapshot 1".into(), Some("snapshot".into()));
+        held.hold("snapshot 2".into(), Some("snapshot".into()));
+        assert_eq!(held.take(), ["message 1", "stream b 1", "message 2", "stream a 2", "snapshot 2"]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn the_keys_are_made_once_and_kept_from_others() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().join("remote");
+        let first = identity(&folder).unwrap();
+        let again = identity(&folder).unwrap();
+        assert_eq!(first.device_public(), again.device_public());
+        assert_eq!(first.session_public(), again.session_public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(folder.join("identity.json")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // No file is left behind under another name.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert!(!write_private(&folder.join("identity.json"), b"other", true).unwrap());
+        assert_eq!(identity(&folder).unwrap().device_public(), first.device_public());
+    }
+
+    #[test]
+    fn the_qr_holds_the_link() {
+        let link = pairing_link("https://relay.umbratic.ai", "AAAAAAAAAAAAAAAAAAAAAA", &[1; 32], &[2; 32]);
+        assert!(link.starts_with("umbratic://pair?v=1&r=https%3A%2F%2Frelay.umbratic.ai&p=AAAAAAAAAAAAAAAAAAAAAA&k="));
+        assert!(link.ends_with(&format!("&s={}", b64(&[2; 32]))));
+        let rows = qr_rows(&link);
+        assert!(rows.len() >= 21 && rows.iter().all(|row| row.len() == rows.len() && row.bytes().all(|b| b == b'0' || b == b'1')));
+        // The finder pattern in the top left corner.
+        assert!(rows[0].starts_with("1111111") && rows[1].starts_with("1000001"));
+    }
+
+    #[test]
+    fn remote_off_makes_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let remote = Remote::new(data.path());
+        assert_eq!(remote.state().status, RemoteStatus::Off);
+        assert!(!data.path().join("remote").exists());
+    }
+
+    #[test]
+    fn close_codes_mean_what_the_page_says() {
+        let close = |code: u16, reason: &str| closed(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_owned().into() }));
+        assert!(matches!(close(4403, ""), Ended::Revoked));
+        assert!(matches!(close(4401, ""), Ended::Stop(_)));
+        assert!(matches!(close(4409, ""), Ended::Stop(_)));
+        assert!(matches!(close(4413, ""), Ended::Again));
+        assert!(matches!(close(4429, r#"{"until": 5}"#), Ended::Until(5)));
+        assert!(matches!(close(1006, ""), Ended::Network));
+        assert!(matches!(closed(None), Ended::Network));
+    }
+}

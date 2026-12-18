@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](docs/releases/0.3.0.md)
+
+- Turn on **Remote control** in **Settings › Remote** to use this computer's channels and direct messages from your iPhone, with the Umbratic app for iPhone. Click **Sign in**, check that the page shows the same code as Umbratic, and click **Approve**; then click **Pair a phone** and scan the code with the phone, or use **Copy link**. From the phone you can read the chats, send messages and answer what the agents ask. The computer has to be on, with Umbratic open. What goes between the two is encrypted from end to end with AES-256: the relay it passes through, `relay.umbratic.ai`, cannot read it. **Remove** beside a phone shuts it out, and turning **Remote control** off closes every connection at once. It is off until you turn it on, and nothing else in Umbratic needs an account. It is free, for up to 3 phones and 2 hours of live use a day.
+- When the lead hands out parts of your request, what it tells you as it does so now stays in the chat as a message. Before, it could appear and then disappear, as in a chat with a local model or OpenCode. The lead gives such a status when something has moved on, such as two tasks being back and two more starting, and not at every step.
+- Once the last task is back, the lead answers what you asked, in full, from everything its workers found, with what you added while they worked. Before, it could reply to the last worker's report instead. A model in a direct message does the same with its subagents.
+- Open a channel's ⋯ menu in the sidebar and choose **Clear history…** to empty the channel and start again in it. Its team stops, and its messages and tasks are deleted, with any changes not applied yet; its folders, team, Notes and automations stay. Umbratic asks before it clears anything, because this cannot be undone.
+- **Workers**, at the top right of the Board, hides the workers' tasks when you turn it off. A task that needs you stays on the Board either way.
+- **12 hours**, **24 hours** and **7 days**, at the top right of the Board, choose how far back **Done** goes. It starts at **24 hours**; before, it always showed the last 7 days. What needs you, is being worked on or is scheduled stays on the Board however old it is.
+- The green dot and name of a loaded local model, with **Unload**, now show in the header of a channel only when that model is on the channel's team and has worked in it. Before, they showed in every channel that used the usual team.
+- The ⋯ button on a channel and the Board's icon are redrawn, so they are even and sharp at their small size. On the Board's cards, a task's state, such as **Done**, and its time now sit on one line.
+
 ## [0.2.6](docs/releases/0.2.6.md)
 
 - Umbratic no longer opens on **Connect at least one** while it is still looking for your CLIs. On a first start, and on the first start with a new data folder, that screen came up at once, every CLI then turned **Connected** on it, and it stayed until you clicked **Continue**. It now shows only when no CLI is signed in.

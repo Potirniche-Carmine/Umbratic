@@ -1,0 +1,514 @@
+/**
+ * The phone's link to the engine on a computer, through the relay (`docs/remote.md`). It offers what `Engine` offers
+ * (`EngineLink`), so the interface works the same over it: typed requests, the events the engine sends, `behind`, and
+ * a status that is `open` while a session is up. What the relay says beyond that is in `state`.
+ *
+ * Claim the pairing once, join the room (challenge and hello), and every time both ends are there begin a Noise
+ * session (`noise.ts`); every message then goes in sealed chunks (`chunks.ts`).
+ */
+import type {EngineLink, EngineStatus} from '../engine';
+import type {Events, Methods} from '../protocol';
+import {concat, fromBase64url, fromUtf8, toBase64url, utf8} from './bytes';
+import {Assembler, chunksOf, MAX_FROM_COMPUTER, MAX_FROM_PHONE} from './chunks';
+import {claimOf, devicePublic, sign} from './keys';
+import {CipherState, Handshake, initiator} from './noise';
+import type {Pairing} from './pairing';
+import {randomBytes} from './random';
+
+/** What the phone keeps of a pairing, in the Keychain. Bytes are base64url. */
+export type StoredPairing = {
+  v: 1;
+  relay: string;
+  pairingId: string;
+  /** The computer's X25519 public key. */
+  computerKey: string;
+  /** The pairing secret, the `psk` of the first handshake; null once that handshake succeeded. */
+  secret: string | null;
+  /** This phone's Ed25519 device key and X25519 session key, the 32-byte secrets. */
+  deviceKey: string;
+  sessionKey: string;
+  /** Whether the relay took the claim. */
+  claimed: boolean;
+  computerName?: string;
+};
+
+/** A new pairing from a link: the phone's two keys made now, not yet claimed. */
+export function newPairing(link: Pairing, random: (n: number) => Uint8Array = randomBytes): StoredPairing {
+  return {
+    v: 1, relay: link.relay, pairingId: link.pairingId, computerKey: toBase64url(link.computerKey),
+    secret: toBase64url(link.secret), deviceKey: toBase64url(random(32)), sessionKey: toBase64url(random(32)), claimed: false,
+  };
+}
+
+/** A kept pairing read back, or null when it is not one. */
+export function readPairing(value: unknown): StoredPairing | null {
+  if (!value || typeof value !== 'object') return null;
+  const p = value as Record<string, unknown>;
+  const key = (name: string) => typeof p[name] === 'string' && fromBase64url(p[name] as string)?.length === 32;
+  if (p.v !== 1 || typeof p.relay !== 'string' || typeof p.pairingId !== 'string' || typeof p.claimed !== 'boolean') return null;
+  if (!key('computerKey') || !key('deviceKey') || !key('sessionKey') || !(p.secret === null || key('secret'))) return null;
+  if (p.computerName !== undefined && typeof p.computerName !== 'string') return null;
+  return p as unknown as StoredPairing;
+}
+
+export type RemoteKind = 'connecting' | 'offline' | 'ready' | 'paused' | 'replaced' | 'limited' | 'unpaired' | 'failed';
+
+/**
+ * Where the link stands. `offline`: in the room, the computer is not. `paused`: the relay paused an idle phone (4408),
+ * `replaced`: this pairing joined from elsewhere (4409); both wait for `resume`. `limited`: over a limit (4429), until
+ * `until` where the relay said. `unpaired`: the relay does not know this phone or the pairing was revoked. `failed`:
+ * the claim was refused, `message` says why.
+ */
+export type RemoteState = {
+  kind: RemoteKind;
+  until?: number | null;
+  /** Seconds of today's live time left, as the room said on joining. */
+  liveLeft?: number | null;
+  computer?: {name: string; version: string} | null;
+  message?: string;
+};
+
+/** The few parts of a WebSocket the link uses. */
+export type WebSocketLike = {
+  binaryType: string;
+  readyState: number;
+  send(data: string | ArrayBuffer): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((event: unknown) => void) | null;
+  onmessage: ((event: {data: unknown}) => void) | null;
+  onclose: ((event: {code: number; reason?: string}) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+};
+
+export type Timers = {
+  set(run: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+  now(): number;
+};
+
+export type RemoteOptions = {
+  pairing: StoredPairing;
+  /** This phone's name, as the computer lists it. */
+  name: string;
+  socket?: (url: string) => WebSocketLike;
+  fetch?: (url: string, init: {method: string; headers: Record<string, string>; body: string}) => Promise<{ok: boolean; status: number; text(): Promise<string>}>;
+  timers?: Timers;
+  /** A number in [0, 1) for the jitter of reconnecting. */
+  jitter?: () => number;
+  /** Called with the pairing whenever what is kept of it changes, and with null when it is to be forgotten. */
+  onPairing(updated: StoredPairing | null): void;
+};
+
+const UNREACHABLE = 'The computer is not reachable.';
+const PING_EVERY = 25_000;
+const PONG_WITHIN = 10_000;
+const FIRST_DELAY = 1000;
+const LAST_DELAY = 60_000;
+const NO_AD = new Uint8Array(0);
+
+/** Frame kinds, the first byte of every binary frame. */
+const PAIR_HELLO = 1, SESSION_HELLO = 2, HELLO_ANSWER = 3, SEALED = 4;
+
+type Listener = (data: never) => void;
+type Pending = {resolve: (value: unknown) => void; reject: (error: Error) => void};
+type Session = {handshake: Handshake; pairing: boolean; send?: CipherState; receive?: CipherState; assembler: Assembler};
+
+const defaultTimers: Timers = {
+  set: (run, ms) => setTimeout(run, ms),
+  clear: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  now: () => Date.now(),
+};
+
+export class RemoteEngine implements EngineLink {
+  status: EngineStatus = 'connecting';
+  state: RemoteState = {kind: 'connecting', liveLeft: null, computer: null};
+  private pairing: StoredPairing;
+  private socket: WebSocketLike | null = null;
+  private joined = false;
+  private session: Session | null = null;
+  private pending = new Map<number, Pending>();
+  private next = 1;
+  private listeners = new Map<string, Set<Listener>>();
+  private statusListeners = new Set<(status: EngineStatus) => void>();
+  private stateListeners = new Set<(state: RemoteState) => void>();
+  private behindListeners = new Set<() => void>();
+  private retry: unknown = null;
+  private ping: unknown = null;
+  private pong: unknown = null;
+  private attempt = 0;
+  private faults = 0;
+  private active = true;
+  /** 4401 or 4403, or `close`: nothing joins again. */
+  private stopped = false;
+  /** 4408 or 4409: joins again only on `resume`. */
+  private held = false;
+  private claiming = false;
+  private readonly timers: Timers;
+  private readonly jitter: () => number;
+
+  constructor(private options: RemoteOptions) {
+    this.pairing = options.pairing;
+    this.timers = options.timers ?? defaultTimers;
+    this.jitter = options.jitter ?? Math.random;
+    this.connect();
+  }
+
+  // The interface's side, as `Engine` has it.
+
+  call<M extends keyof Methods>(method: M, params: Methods[M]['params']): Promise<Methods[M]['result']> {
+    const session = this.session, socket = this.socket;
+    if (!session?.send || !socket) return Promise.reject(new Error(UNREACHABLE));
+    const id = this.next++;
+    let message: Uint8Array;
+    try {
+      message = utf8(JSON.stringify({id, method, params}));
+      if (message.length > MAX_FROM_PHONE) throw new Error('That is too much to send to the computer at once.');
+    } catch (cause) {
+      return Promise.reject(cause instanceof Error ? cause : new Error(String(cause)));
+    }
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, {resolve: resolve as (value: unknown) => void, reject});
+      for (const chunk of chunksOf(message)) this.sendFrame(socket, SEALED, session.send!.encryptWithAd(NO_AD, chunk));
+    });
+  }
+
+  on<E extends keyof Events>(event: E, listener: (data: Events[E]) => void): () => void {
+    let set = this.listeners.get(event);
+    if (!set) { set = new Set(); this.listeners.set(event, set); }
+    const added = listener as Listener;
+    set.add(added);
+    return () => { set.delete(added); };
+  }
+
+  onBehind(listener: () => void): () => void {
+    this.behindListeners.add(listener);
+    return () => { this.behindListeners.delete(listener); };
+  }
+
+  onStatus(listener: (status: EngineStatus) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => { this.statusListeners.delete(listener); };
+  }
+
+  onState(listener: (state: RemoteState) => void): () => void {
+    this.stateListeners.add(listener);
+    return () => { this.stateListeners.delete(listener); };
+  }
+
+  /** The app came to the front (join again at once) or went to the background (leave the room). */
+  setActive(active: boolean) {
+    if (active === this.active) return;
+    this.active = active;
+    if (!active) {
+      this.clearRetry();
+      this.leave(1000);
+      return;
+    }
+    if (this.stopped || this.held) return;
+    const until = this.state.kind === 'limited' ? this.state.until : null;
+    if (until && until > this.timers.now()) { this.schedule(until - this.timers.now()); return; }
+    this.attempt = 0;
+    this.clearRetry();
+    this.connect();
+  }
+
+  /** The person touched to go on after a pause, or after this pairing joined from elsewhere. */
+  resume() {
+    if (this.stopped || !this.held) return;
+    this.held = false;
+    this.attempt = 0;
+    this.setState({kind: 'connecting'});
+    this.connect();
+  }
+
+  close() {
+    this.stopped = true;
+    this.clearRetry();
+    this.leave(1000);
+  }
+
+  // Joining the room.
+
+  private connect() {
+    if (this.stopped || this.held || !this.active || this.socket || this.claiming) return;
+    if (!this.pairing.claimed) { this.claim(); return; }
+    const url = `${this.pairing.relay.replace(/^http/, 'ws')}/v1/rooms/${encodeURIComponent(this.pairing.pairingId)}?role=phone`;
+    let socket: WebSocketLike;
+    try {
+      socket = (this.options.socket ?? ((at: string) => new WebSocket(at) as unknown as WebSocketLike))(url);
+    } catch {
+      this.schedule(this.backoff());
+      return;
+    }
+    socket.binaryType = 'arraybuffer';
+    this.socket = socket;
+    this.joined = false;
+    socket.onmessage = event => { if (this.socket === socket) this.receive(socket, event.data); };
+    socket.onclose = event => { if (this.socket === socket) this.closed(event.code, event.reason ?? ''); };
+    socket.onerror = () => undefined;
+  }
+
+  /** Claims the pairing with the relay, once, before the first join. */
+  private claim() {
+    const fetcher = this.options.fetch ?? (globalThis.fetch as unknown as NonNullable<RemoteOptions['fetch']>);
+    const secret = fromBase64url(this.pairing.secret ?? '');
+    if (!secret) { this.fail('This pairing has no secret to claim it with.'); return; }
+    this.claiming = true;
+    const body = JSON.stringify({
+      claim: toBase64url(claimOf(secret)),
+      publicKey: toBase64url(devicePublic(fromBase64url(this.pairing.deviceKey)!)),
+      name: this.options.name.slice(0, 60),
+    });
+    fetcher(`${this.pairing.relay}/api/pairings/${encodeURIComponent(this.pairing.pairingId)}/claim`,
+      {method: 'POST', headers: {'content-type': 'application/json'}, body}).then(async response => {
+      this.claiming = false;
+      if (this.stopped) return;
+      if (response.ok) {
+        this.keep({...this.pairing, claimed: true});
+        this.connect();
+        return;
+      }
+      if (response.status >= 500 || response.status === 429) { this.schedule(this.backoff()); return; }
+      let message = 'The relay refused this pairing.';
+      try {
+        const said = JSON.parse(await response.text()) as {error?: {message?: unknown}};
+        if (typeof said.error?.message === 'string' && said.error.message) message = said.error.message;
+      } catch { /* The plain message. */ }
+      this.fail(message);
+    }, () => {
+      this.claiming = false;
+      if (!this.stopped) this.schedule(this.backoff());
+    });
+  }
+
+  private fail(message: string) {
+    this.stopped = true;
+    this.setState({kind: 'failed', message});
+  }
+
+  private receive(socket: WebSocketLike, data: unknown) {
+    if (typeof data === 'string') { this.control(socket, data); return; }
+    const frame = data instanceof ArrayBuffer ? new Uint8Array(data)
+      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    if (!frame || !this.joined || frame.length < 1) return;
+    try {
+      this.binary(frame[0], frame.subarray(1));
+    } catch {
+      this.fault();
+    }
+  }
+
+  /** The room's text frames. */
+  private control(socket: WebSocketLike, text: string) {
+    if (text === 'pong') { this.clearPong(); return; }
+    let said: {type?: unknown; nonce?: unknown; peer?: unknown; here?: unknown; liveLeft?: unknown};
+    try { said = JSON.parse(text); } catch { return; }
+    if (said.type === 'challenge' && typeof said.nonce === 'string' && !this.joined) {
+      const proof = `umbratic-relay-v1\n${this.pairing.pairingId}\nphone\n${said.nonce}`;
+      const signature = sign(fromBase64url(this.pairing.deviceKey)!, utf8(proof));
+      socket.send(JSON.stringify({type: 'hello', signature: toBase64url(signature)}));
+    } else if (said.type === 'joined') {
+      this.joined = true;
+      this.attempt = 0;
+      this.startPing(socket);
+      const liveLeft = typeof said.liveLeft === 'number' ? said.liveLeft : null;
+      if (said.peer === true) { this.state = {...this.state, liveLeft}; this.begin(socket); }
+      else this.setState({kind: 'offline', liveLeft});
+    } else if (said.type === 'peer' && this.joined) {
+      if (said.here === true) this.begin(socket);
+      else { this.end(); this.setState({kind: 'offline'}); }
+    }
+  }
+
+  /** The computer is here: a new session, all earlier keys dropped. */
+  private begin(socket: WebSocketLike) {
+    this.end();
+    const psk = this.pairing.secret ? fromBase64url(this.pairing.secret) : null;
+    const handshake = initiator({
+      prologue: utf8(`umbratic-remote-v1\n${this.pairing.pairingId}`),
+      s: fromBase64url(this.pairing.sessionKey)!,
+      rs: fromBase64url(this.pairing.computerKey)!,
+      psk,
+    });
+    this.session = {handshake, pairing: !!psk, assembler: new Assembler(MAX_FROM_COMPUTER)};
+    this.setState({kind: 'connecting'});
+    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify({v: 1, name: this.options.name}))));
+  }
+
+  private binary(kind: number, body: Uint8Array) {
+    const session = this.session;
+    if (kind === HELLO_ANSWER) {
+      if (!session || session.receive) throw new Error('An answer to no handshake.');
+      const said = JSON.parse(fromUtf8(session.handshake.readMessage(body))) as {name?: unknown; version?: unknown};
+      const {send, receive} = session.handshake.split();
+      session.send = send;
+      session.receive = receive;
+      const computer = {name: typeof said.name === 'string' ? said.name.slice(0, 60) : '', version: typeof said.version === 'string' ? said.version : ''};
+      if (session.pairing || this.pairing.computerName !== computer.name) {
+        // The computer took this phone's key: the secret has done its work.
+        this.keep({...this.pairing, secret: session.pairing ? null : this.pairing.secret, computerName: computer.name});
+      }
+      this.faults = 0;
+      this.setState({kind: 'ready', computer});
+      this.setStatus('open');
+      return;
+    }
+    if (kind !== SEALED || !session) throw new Error('A frame out of place.');
+    // Sent before the computer read this session's hello, for the one before.
+    if (!session.receive) return;
+    const message = session.assembler.take(session.receive.decryptWithAd(NO_AD, body));
+    if (message) this.deliver(JSON.parse(fromUtf8(message)));
+  }
+
+  private deliver(frame: unknown) {
+    if (!frame || typeof frame !== 'object') return;
+    const said = frame as {event?: unknown; data?: unknown; id?: unknown; ok?: unknown; result?: unknown; error?: unknown};
+    if (typeof said.event === 'string') {
+      if (said.event === 'behind') { this.behindListeners.forEach(listener => listener()); return; }
+      this.listeners.get(said.event)?.forEach(listener => (listener as (data: unknown) => void)(said.data));
+      return;
+    }
+    if (typeof said.id !== 'number') return;
+    const waiting = this.pending.get(said.id);
+    if (!waiting) return;
+    this.pending.delete(said.id);
+    if (said.ok === true) waiting.resolve(said.result);
+    else waiting.reject(new Error(typeof said.error === 'string' ? said.error : 'The computer could not do that.'));
+  }
+
+  private sendFrame(socket: WebSocketLike, kind: number, body: Uint8Array) {
+    socket.send(concat(Uint8Array.of(kind), body).buffer as ArrayBuffer);
+  }
+
+  /** A frame broke the rules: close with 1008 and join again; nothing after it is read. */
+  private fault() {
+    this.leave(1008);
+    this.faults++;
+    // Once at once; again and again without a session in between, as after a drop.
+    if (this.faults === 1) this.connect();
+    else this.schedule(this.backoff());
+  }
+
+  /** The session ends: whatever waits on it fails. */
+  private end() {
+    this.session = null;
+    const waiting = Array.from(this.pending.values());
+    this.pending.clear();
+    waiting.forEach(item => item.reject(new Error(UNREACHABLE)));
+    if (this.status === 'open') this.setStatus('reconnecting');
+  }
+
+  /** Closes the socket from this end, without waiting for it to say so. */
+  private leave(code: number) {
+    const socket = this.socket;
+    this.socket = null;
+    this.joined = false;
+    this.stopPing();
+    this.end();
+    if (!socket) return;
+    socket.onmessage = null;
+    socket.onclose = null;
+    try { socket.close(code); } catch { try { socket.close(); } catch { /* Gone already. */ } }
+  }
+
+  /** The room or the network closed the socket. */
+  private closed(code: number, reason: string) {
+    this.socket = null;
+    this.joined = false;
+    this.stopPing();
+    this.end();
+    if (code === 4401 || code === 4403) {
+      this.stopped = true;
+      if (code === 4403) this.options.onPairing(null);
+      this.setState({kind: 'unpaired'});
+    } else if (code === 4408 || code === 4409) {
+      this.held = true;
+      this.setState({kind: code === 4408 ? 'paused' : 'replaced'});
+    } else if (code === 4429) {
+      let until: number | null = null;
+      try {
+        const said = JSON.parse(reason) as {until?: unknown};
+        if (typeof said.until === 'number' && Number.isFinite(said.until)) until = said.until;
+      } catch { /* No time given. */ }
+      this.setState({kind: 'limited', until});
+      const wait = until !== null ? until - this.timers.now() : -1;
+      this.schedule(wait > 0 ? wait + Math.floor(this.jitter() * FIRST_DELAY) : this.backoff());
+    } else {
+      if (this.state.kind !== 'connecting') this.setState({kind: 'connecting'});
+      this.schedule(this.backoff());
+    }
+  }
+
+  // Timers.
+
+  /** 1 s doubling to 60 s, with equal jitter: half the delay, plus up to as much again. */
+  private backoff(): number {
+    const delay = Math.min(FIRST_DELAY * 2 ** this.attempt, LAST_DELAY);
+    this.attempt = Math.min(this.attempt + 1, 16);
+    return delay / 2 + Math.floor(this.jitter() * (delay / 2));
+  }
+
+  private schedule(ms: number) {
+    this.clearRetry();
+    if (this.stopped || !this.active) return;
+    this.retry = this.timers.set(() => { this.retry = null; this.connect(); }, ms);
+  }
+
+  private clearRetry() {
+    if (this.retry !== null) this.timers.clear(this.retry);
+    this.retry = null;
+  }
+
+  private startPing(socket: WebSocketLike) {
+    this.stopPing();
+    const tick = () => {
+      if (this.socket !== socket) return;
+      socket.send('ping');
+      this.pong = this.timers.set(() => {
+        // No answer: the socket is of no use, though it has not said so.
+        if (this.socket !== socket) return;
+        this.leave(1000);
+        this.setState({kind: 'connecting'});
+        this.schedule(this.backoff());
+      }, PONG_WITHIN);
+      this.ping = this.timers.set(tick, PING_EVERY);
+    };
+    this.ping = this.timers.set(tick, PING_EVERY);
+  }
+
+  private clearPong() {
+    if (this.pong !== null) this.timers.clear(this.pong);
+    this.pong = null;
+  }
+
+  private stopPing() {
+    if (this.ping !== null) this.timers.clear(this.ping);
+    this.ping = null;
+    this.clearPong();
+  }
+
+  // What the interface hears.
+
+  private keep(pairing: StoredPairing) {
+    this.pairing = pairing;
+    this.options.onPairing(pairing);
+  }
+
+  private setState(change: Partial<RemoteState> & {kind: RemoteKind}) {
+    const next: RemoteState = {
+      kind: change.kind,
+      until: change.kind === 'limited' ? change.until ?? null : null,
+      liveLeft: change.liveLeft !== undefined ? change.liveLeft : this.state.liveLeft ?? null,
+      computer: change.computer !== undefined ? change.computer : this.state.computer ?? null,
+      ...(change.message ? {message: change.message} : null),
+    };
+    this.state = next;
+    this.stateListeners.forEach(listener => listener(next));
+  }
+
+  private setStatus(status: EngineStatus) {
+    if (status === this.status && status !== 'open') return;
+    this.status = status;
+    this.statusListeners.forEach(listener => listener(status));
+  }
+}

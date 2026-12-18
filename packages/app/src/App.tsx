@@ -19,7 +19,7 @@ import {Board} from './Board';
 import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
-import {loadedLocal, type LoadedLocal} from './localModels';
+import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {channelFolders, splitFolders} from './folders';
@@ -47,7 +47,7 @@ import type {StepsSource} from './Work';
 
 type DialogState =
   | {kind: 'newChannel'}
-  | {kind: 'renameChannel' | 'removeChannel'; channel: Channel}
+  | {kind: 'renameChannel' | 'clearChannel' | 'removeChannel'; channel: Channel}
   | {kind: 'folders'; channel: Channel}
   | {kind: 'profile'}
   | {kind: 'jump'}
@@ -311,7 +311,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     () => (dictationModel ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation} : undefined),
     [actions, dictationModel],
   );
-  const loadedHere = loaded && agents.some(agent => agent.provider === 'opencode' && agent.model === loaded.model) ? loaded : null;
+  const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
   // The open channel's steps, for the panel beside it. A new source each time the channel or reconnect generation
   // changes: an open log asks for its steps again.
@@ -530,6 +530,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);
+  const remote = useMemo(() => ({
+    get: () => actions.remote('remote.get', {}), listen: actions.onRemote, set: (on: boolean) => actions.remote('remote.set', {on}),
+    signIn: () => actions.remote('remote.signIn', {}), cancelSignIn: () => actions.remote('remote.cancelSignIn', {}),
+    signOut: () => actions.remote('remote.signOut', {}), pair: () => actions.remote('remote.pair', {}),
+    cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),
+  }), [actions]);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;
@@ -648,9 +654,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onNewChannel = useCallback(() => setDialog({kind: 'newChannel'}), []);
   const automationActions = useMemo(() => ({run: actions.runAutomation, set: actions.setAutomation, remove: actions.removeAutomation}), [actions]);
   const onRenameChannel = useCallback((item: Channel) => setDialog({kind: 'renameChannel', channel: item}), []);
+  const onClearChannel = useCallback((item: Channel) => setDialog({kind: 'clearChannel', channel: item}), []);
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
+  const onBoardWorkers = useCallback((boardWorkers: boolean) => actions.setSettings({boardWorkers}), [actions]);
+  const onBoardHours = useCallback((boardHours: number) => actions.setSettings({boardHours}), [actions]);
   const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
   const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
   const onReplyTask = useCallback((body: string, taskId: string) => { if (channelId) actions.send(body, undefined, channelId, taskId); }, [actions, channelId]);
@@ -732,7 +741,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={settingsPaused} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
+      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const shownError = error ?? teamError;
@@ -805,7 +814,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
         newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={onOpenUpdates}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
-        onRename={onRenameChannel} onMarkRead={onMarkRead} onRemove={onRemoveChannel}
+        onRename={onRenameChannel} onMarkRead={onMarkRead} onClear={onClearChannel} onRemove={onRemoveChannel}
         onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onProfile={onEditProfile}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen} />}
       <View style={styles.main}>{body}</View>
@@ -821,6 +830,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
+            remote={remote}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
@@ -850,6 +860,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSave={folders => { const {folder, extraFolders} = splitFolders(folders); actions.setFolder(dialog.channel.id, folder, extraFolders); }} />}
     {dialog?.kind === 'renameChannel' && <PromptDialog title="Rename channel" initial={dialog.channel.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameChannel(dialog.channel.id, name)} />}
+    {dialog?.kind === 'clearChannel' && <ConfirmDialog title={`Clear the history of ${dialog.channel.name}?`} confirm="Clear history" onClose={close}
+      body="Its team stops, and its messages and tasks are deleted, with any changes not applied yet. This cannot be undone. Its folders, team, Notes and automations stay."
+      onConfirm={() => actions.clearChannel(dialog.channel.id)} />}
     {dialog?.kind === 'removeChannel' && <ConfirmDialog title={`Remove ${dialog.channel.name}?`} confirm="Remove" onClose={close}
       body="Its chat goes with it. Nothing in its folder is touched." onConfirm={() => actions.removeChannel(dialog.channel.id)} />}
     {dialog?.kind === 'profile' && <PromptDialog title="Your name" initial={settings.userName} placeholder="Your name" confirm="Save" allowEmpty onClose={close}
