@@ -151,7 +151,7 @@ export function stateWords(state: RemoteState, computer: string): string | null 
     case 'offline': return `${computer} is offline`;
     case 'paused': return 'Paused · Touch to go on';
     case 'replaced': return 'Opened elsewhere · Touch to go on';
-    case 'limited': return state.until ? `Today's time is used up · Until ${clockTime(state.until)}` : "Today's time is used up";
+    case 'limited': return state.until ? `The relay's daily limit is reached · Until ${clockTime(state.until)}` : "The relay's daily limit is reached";
     case 'unpaired': return 'No longer paired';
     case 'failed': return state.message || 'Could not pair';
   }

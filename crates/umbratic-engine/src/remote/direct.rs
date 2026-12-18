@@ -358,7 +358,17 @@ async fn room(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, Q
         }
         room.waiting += 1;
     }
-    upgrade.max_message_size(1 << 20).max_frame_size(1 << 20).on_upgrade(move |socket| in_room(direct, id, role, socket))
+    // An upgrade that fails never reaches `in_room`, so its place among those waiting is given back here.
+    let (failed_direct, failed_id) = (direct.clone(), id.clone());
+    upgrade
+        .max_message_size(1 << 20)
+        .max_frame_size(1 << 20)
+        .on_failed_upgrade(move |_| {
+            if let Some(room) = held(&failed_direct).rooms.get_mut(&failed_id) {
+                room.waiting = room.waiting.saturating_sub(1);
+            }
+        })
+        .on_upgrade(move |socket| in_room(direct, id, role, socket))
 }
 
 /// One device's socket: its proof, then its frames passed to the other end as they come.
