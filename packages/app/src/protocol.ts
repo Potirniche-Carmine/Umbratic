@@ -633,6 +633,8 @@ export type Snapshot = {
   drafts: Record<string, string>;
   /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images. */
   draftImages: string[];
+  /** The data could not be read when the engine started: it was moved to `backups` and Umbratic started afresh. */
+  recovered: boolean;
   /** The person's home directory, where the folder browser starts. */
   home: string;
   /** The one folder Umbratic keeps its data in. */

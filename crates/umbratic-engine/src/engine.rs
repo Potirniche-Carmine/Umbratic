@@ -1300,6 +1300,7 @@ impl Engine {
             settings: (*data.settings).clone(),
             drafts,
             draft_images,
+            recovered: self.store.recovered().is_some(),
             home: self.home.clone(),
             data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -7969,6 +7970,20 @@ mod tests {
         assert_eq!(after.browser_for(ProviderId::OpenCode, Access::Read).is_some(), !crate::sandbox::HERE);
         assert!(after.browser_for(ProviderId::OpenCode, Access::Full).is_some());
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], true);
+    }
+
+    /// Data that cannot be read is moved aside, and the snapshot says so until the next start.
+    #[tokio::test]
+    async fn unreadable_data_is_said_in_the_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("umbratic.sqlite"), vec![0x5au8; 8192]).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["recovered"], json!(true));
+        drop(engine);
+        let again = Engine::start(&data, false).unwrap();
+        assert_eq!(again.call("snapshot", &json!({})).await.unwrap()["recovered"], json!(false));
     }
 
     #[tokio::test]
