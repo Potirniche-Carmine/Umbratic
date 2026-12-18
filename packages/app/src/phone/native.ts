@@ -1,13 +1,12 @@
 /**
- * What the iPhone app adds to React Native (`native/ios/`): the system's random numbers, the Keychain, the QR scanner
+ * What the iPhone app adds to React Native (`native/ios/`, `native/shared/UMRandom.mm`): the system's random numbers, the Keychain, the QR scanner
  * and the photo picker. Nothing here exists on the desktop.
  */
 import {NativeModules, requireNativeComponent, type ViewProps} from 'react-native';
 import type {ImageAttachment} from '../protocol';
-import {fromBase64url} from '../remote/bytes';
 import {setRandomSource} from '../remote/random';
+import {nativeRandom, type RandomModule} from '../remote/systemRandom';
 
-type RandomModule = {bytes(count: number): string | null};
 type KeychainModule = {
   get(key: string, reason: string): Promise<string | null>;
   set(key: string, value: string): Promise<boolean>;
@@ -30,11 +29,7 @@ const audioRecorder = NativeModules.UmbraticAudio as AudioModule | undefined;
  */
 export function installSystemRandom() {
   if (!random) throw new Error('This build of Umbratic has no secure random numbers.');
-  setRandomSource(bytes => {
-    const filled = fromBase64url(random.bytes(bytes.length) ?? '');
-    if (!filled || filled.length !== bytes.length) throw new Error('This device gave no secure random numbers.');
-    bytes.set(filled);
-  });
+  setRandomSource(nativeRandom(random));
 }
 
 /** This iPhone's name, as the computer lists it. */

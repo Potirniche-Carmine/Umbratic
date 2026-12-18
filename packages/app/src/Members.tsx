@@ -51,7 +51,7 @@ function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | 
  */
 const Member = memo(function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap, onRemove}: {
   channelId: string; agent: Agent; providers: Provider[]; active: boolean; status: string; paused?: boolean;
-  onSelect: (handle: string) => void; onSwap: (handle: string, anchor: Rect) => void; onRemove?: () => void;
+  onSelect: (handle: string) => void; onSwap?: (handle: string, anchor: Rect) => void; onRemove?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [rowHovered, setRowHovered] = useState(false);
@@ -61,7 +61,8 @@ const Member = memo(function Member({channelId, agent, providers, active, status
   const name = agentModelName(agent, providers);
   const line = active ? (note || status) : memberSeatLine(agent, providers, atLimit(providers.find(provider => provider.id === agent.provider)));
   return <View {...rowHover} style={styles.member}>
-    <FaceButton provider={agent.provider} label={`Change the model of ${role}`} onOpen={anchor => onSwap(agent.handle, anchor)} />
+    {onSwap ? <FaceButton provider={agent.provider} label={`Change the model of ${role}`} onOpen={anchor => onSwap(agent.handle, anchor)} />
+      : <View style={styles.face}><Face provider={agent.provider} size={FACE} /></View>}
     <Hoverable accessibilityRole="button" accessibilityLabel={`${role}, ${name}: show what it is doing`}
       onPress={() => onSelect(agent.handle)}
       style={({hovered, pressed}) => [styles.memberBody, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
@@ -81,10 +82,11 @@ const Member = memo(function Member({channelId, agent, providers, active, status
 });
 
 /** The reviewer while review is off: dimmed, reading Off over the model it had; its face turns it back on. */
-function ReviewerOff({providers, onSwap}: {providers: Provider[]; onSwap: (anchor: Rect) => void}) {
+function ReviewerOff({providers, onSwap}: {providers: Provider[]; onSwap?: (anchor: Rect) => void}) {
   const styles = useStyles();
   return <View style={styles.member}>
-    <FaceButton provider={lastReviewer?.provider ?? null} label="Turn the reviewer on" dim onOpen={onSwap} />
+    {onSwap ? <FaceButton provider={lastReviewer?.provider ?? null} label="Turn the reviewer on" dim onOpen={onSwap} />
+      : <View style={[styles.face, styles.off]}><Face provider={lastReviewer?.provider ?? null} size={FACE} /></View>}
     <View style={[styles.memberBody, styles.off]}>
       <Text selectable={false} numberOfLines={1} style={styles.memberName}>Off</Text>
       <Text selectable={false} numberOfLines={1} style={styles.line}>{lastReviewer ? agentModelName({...lastReviewer, name: providers.find(item => item.id === lastReviewer?.provider)?.agent ?? lastReviewer.provider}, providers) : 'Auto'}</Text>
@@ -122,7 +124,9 @@ function Section({title, color, children, right}: {title: string; color?: string
 export const Members = memo(function Members({channelId, team, userName, providers, latestRun, activity, working, paused, onSelectAgent, onSetTeam, onClose}: {
   channelId: string; team: Team; userName?: string; providers: Provider[]; latestRun: Run | null; activity: Record<string, Activity>;
   working: boolean; paused?: boolean;
-  onSelectAgent: (handle: string) => void; onSetTeam: (setup: TeamSetup) => void; onClose: () => void;
+  onSelectAgent: (handle: string) => void; onClose: () => void;
+  /** Absent for another computer's channel, whose team is only shown. */
+  onSetTeam?: (setup: TeamSetup) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [picking, setPicking] = useState<Picking | null>(null);
@@ -136,7 +140,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const setup = teamSetup(team, lastReviewer);
   const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
 
-  const set = useCallback((change: Partial<TeamSetup>) => onSetTeam({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);
+  const set = useCallback((change: Partial<TeamSetup>) => onSetTeam?.({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);
   const swap = useCallback((handle: string, anchor: Rect) => {
     const worker = /^worker-(\d+)$/.exec(handle);
     setPicking({anchor, seat: worker ? Number(worker[1]) - 1 : handle === 'lead' ? 'lead' : 'reviewer'});
@@ -145,7 +149,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const renderAgent = (agent: Agent, onRemove?: () => void) => {
     const status = agentStatus(agent, messages, live, working, leadWait);
     return <Member key={agent.handle} channelId={channelId} agent={agent} providers={providers} active={status.active} status={status.text}
-      paused={paused} onSelect={onSelectAgent} onSwap={swap} onRemove={onRemove} />;
+      paused={paused} onSelect={onSelectAgent} onSwap={onSetTeam ? swap : undefined} onRemove={onSetTeam ? onRemove : undefined} />;
   };
   const renderSubagent = (handle: string) => {
     const who = whoIs(handle, latestRun, team.agents, providers, activity);
@@ -193,14 +197,14 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const addWorker = () => set({workers: [...setup.workers, setup.workers[setup.workers.length - 1] ?? null]});
   const removeLastWorker = () => { if (setup.workers.length > 1) set({workers: setup.workers.slice(0, -1)}); };
   const removeWorkerAt = (index: number) => { if (setup.workers.length > 1) set({workers: setup.workers.filter((_, at) => at !== index)}); };
-  const workersRight = <View style={styles.sectionActions}>
+  const workersRight = onSetTeam && <View style={styles.sectionActions}>
     <View style={styles.action}>
       <SwapBadge label="Change every worker’s model" ring={colors.panel} size={SECTION_SWAP} onOpen={anchor => setPicking({anchor, seat: 'workers'})} />
     </View>
     {workers.length > 1 ? <SectionButton icon="minus" label="Remove a worker" onPress={removeLastWorker} /> : null}
     {workers.length < MOST_WORKERS ? <SectionButton icon="plus" label="Add a worker" onPress={addWorker} /> : null}
   </View>;
-  const reviewerRight = <View style={styles.sectionActions}>
+  const reviewerRight = onSetTeam && <View style={styles.sectionActions}>
     {reviewer ? <SectionButton icon="close" label="Remove the reviewer" onPress={() => set({review: false})} />
       : <SectionButton icon="plus" label="Add a reviewer" onPress={() => set({reviewer: lastReviewer, review: true})} />}
   </View>;
@@ -217,7 +221,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
         {workers.map((worker, index) => renderAgent(worker, workers.length > 1 ? () => removeWorkerAt(index) : undefined))}
       </Section>
       <Section title="Reviewer" color={roleColor('reviewer', colors)} right={reviewerRight}>
-        {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} onSwap={anchor => setPicking({anchor, seat: 'reviewer'})} />}
+        {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} onSwap={onSetTeam ? anchor => setPicking({anchor, seat: 'reviewer'}) : undefined} />}
       </Section>
       {subagents.length ? <Section title={`Subagents — ${subagents.length}`}>{subagents.map(renderSubagent)}</Section> : null}
     </FadingScroll>

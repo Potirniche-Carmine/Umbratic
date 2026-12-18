@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.3](docs/releases/0.3.3.md)
+
+- **Environments**, below **Direct Messages** in the sidebar, lets you use Umbratic on another computer, such as a mini PC, from this window, with the agents working there. On that computer, turn on **Remote control** in **Settings › Remote** and click **Pair a device**. Here, click **+** beside **Environments** (**Add environment**), paste the link it shows, and click **Add**. Its channels, direct messages and Board then open in this window: read the chats, send messages, stop the agents and answer what they ask, as from the iPhone app. Click **This Mac** (**This PC** on Windows) to come back. What goes between the two is encrypted from end to end, as with a phone.
+- Right-click an environment, or click its **⋯**, to **Rename…** or **Remove…** it. While one cannot be reached, the window says so, such as **Mini PC is offline**; **Paused · Click to go on** connects again when clicked. Settings, folders, files and changes on that computer stay for that computer's own window.
+- In **Settings › Remote**, **Pair a phone** is now **Pair a device**, and its link can be copied to another computer as well as opened on an iPhone.
+- While the model on this computer takes dictation, the message box now keeps up with you: the caret and scroll follow the newest words, and the faint words no longer blink or jump back as it listens.
+- While dictating, an **X** appears beside the microphone in the message box. Click it to stop dictation and keep everything you said in the box, without sending.
+
 ## [0.3.2](docs/releases/0.3.2.md)
 
 - On Windows, local models now run in Strata when your graphics card is one Strata is built for: an NVIDIA card, an AMD Radeon RX 6600 to 6950, RX 7600 to 7900, RX 9060 or 9070, a Radeon AI PRO R9700, or a Ryzen AI with Radeon 880M, 890M, 8050S or 8060S graphics. **Settings › Local models** then offers Qwen4 35B A3B in Strata's three packs, **Compact**, **Balanced** and **Ultra**, each marked **Recommended** on the graphics card it is made for (12, 22 and 30 GB) and each starting, more slowly, on a card of 6 GB. Click **Download**: the first download also fetches Strata and the engine for your graphics card, up to 2 GB, then the pack, about 28, 38 or 41 GB, with every file checked. A download shows its progress with **Cancel**, and one you stopped goes on from where it was. Everything Strata keeps stays in Umbratic's data folder.

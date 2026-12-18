@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
+import {installRandom, type RandomModule} from './remote/systemRandom';
 
 export type ContextMenuItem =
   | {separator: true}
@@ -40,6 +41,14 @@ export const macos = Platform.OS === 'macos';
 export const windows = Platform.OS === 'windows';
 export const desktop = macos || windows;
 export const web = Platform.OS === 'web';
+
+/**
+ * Hands remote control the host's secure random numbers (`UmbraticRandom`), or the browser's in the preview. Null when
+ * there is a source; otherwise why this build cannot pair.
+ */
+export function installDesktopRandom(): string | null {
+  return installRandom(NativeModules.UmbraticRandom as RandomModule | undefined);
+}
 
 /** Disables native focus rings on text inputs, selectable text, and custom buttons. */
 export const noFocusRing: object = desktop ? {enableFocusRing: false} : {};

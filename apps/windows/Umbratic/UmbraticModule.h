@@ -91,4 +91,12 @@ struct UmbraticUpdateModule {
   REACT_METHOD(InstallUpdate, L"installUpdate")
   void InstallUpdate(winrt::Microsoft::ReactNative::ReactPromise<void> promise) noexcept;
 };
+
+// The secure random numbers for remote control's keys, as on the iPhone and the Mac (native/shared/UMRandom.mm):
+// `count` bytes from the system's source as base64url without padding, or null for 0 or more than 4096 bytes.
+REACT_MODULE(UmbraticRandomModule, L"UmbraticRandom")
+struct UmbraticRandomModule {
+  REACT_SYNC_METHOD(Bytes, L"bytes")
+  winrt::Microsoft::ReactNative::JSValue Bytes(double count) noexcept;
+};
 }

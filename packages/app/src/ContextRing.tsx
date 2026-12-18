@@ -22,7 +22,8 @@ export const ContextRing = memo(function ContextRing({
 }: {
   context: ContextUsage;
   working: boolean;
-  onCompact: () => void;
+  /** Absent where the session cannot be compacted from here: another computer's chat. */
+  onCompact?: () => void;
   onNewSession: () => void;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -100,8 +101,8 @@ export const ContextRing = memo(function ContextRing({
             </Text>}
         </View>
         <View style={styles.actions}>
-          <Button label={context.compacting ? 'Compacting…' : 'Compact'} icon="refresh" disabled={!canAct}
-            onPress={onCompact} style={styles.actionBtn} />
+          {onCompact ? <Button label={context.compacting ? 'Compacting…' : 'Compact'} icon="refresh" disabled={!canAct}
+            onPress={onCompact} style={styles.actionBtn} /> : null}
           <Button label="New session" icon="reset" quiet disabled={!canAct}
             onPress={() => { setAnchor(null); onNewSession(); }} style={styles.actionBtn} />
         </View>

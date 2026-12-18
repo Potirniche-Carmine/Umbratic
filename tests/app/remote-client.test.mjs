@@ -184,8 +184,8 @@ test('requests, chunked answers, events and behind', async () => {
   assert.equal(behind, 1);
   room.send(room.current, {id: 99, ok: false, error: 'nope'});
   const refused = engine.call('board', {});
-  room.send(room.current, {id: 2, ok: false, error: 'Not available from a phone.'});
-  await assert.rejects(refused, /Not available from a phone/);
+  room.send(room.current, {id: 2, ok: false, error: 'Not available from another device.'});
+  await assert.rejects(refused, /Not available from another device/);
   // A request when the computer leaves fails; one made while it is away fails at once.
   const waiting = engine.call('board', {});
   room.peer(false);

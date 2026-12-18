@@ -272,8 +272,8 @@ the interface does after any reconnect. The engine sends `behind` when it droppe
 
 ## What a phone may do
 
-The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from a phone."
-and has no effect.
+The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from
+another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `steps`,
 `steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
@@ -283,7 +283,8 @@ Narrowed: `channels.open` never makes the chat `current` on the computer. `dms.o
 chat already has. `send` takes images only as `data:` URLs, never paths.
 
 Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
-pushing changes, removing and clearing, local models, dictation, and `remote.*`. They are held back by not being listed.
+pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`. They are held back by
+not being listed.
 
 What the phone hears is narrowed too: only the events `snapshot`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
 `context`, `step`, `task`, `automations` and `stream`. In a snapshot, a sign-in link or code of a CLI, its account, and
@@ -324,3 +325,24 @@ it is on again. Revoking forgets the phone's key on the computer first and tells
 when the relay cannot be reached; the relay is told again later.
 
 `remote/state.json` keeps whether remote is on, the relay's address or the port used with Tailscale, and the phones.
+
+## Another computer as the device
+
+A desktop reaches another computer running Umbratic as a phone does: it pairs with the link that computer shows under
+Settings › Remote, runs the same client (`packages/app/src/remote/client.ts`), and may do what a phone may do, no more.
+
+With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
+person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
+every change sends as the event `environments`, the whole list:
+
+```ts
+type Environment = {id: string; name: string; pairing: unknown};
+```
+
+`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
+`environments.remove {id}`.
+
+`pairing` is kept as the client gives it, once it is an object with a 16-byte `pairingId`, which is the id, and an
+`http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters; with
+none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not in
+a snapshot.

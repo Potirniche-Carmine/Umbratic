@@ -291,6 +291,8 @@ pub struct Engine {
     browsers: crate::browser::Browsers,
     /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
     remote: Arc<crate::remote::Remote>,
+    /// The other computers this one reaches through remote control (`remote/environments.rs`).
+    environments: crate::remote::environments::Environments,
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -699,6 +701,7 @@ impl Engine {
             dictation: crate::dictation::Dictation::default(),
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
+            environments: crate::remote::environments::Environments::new(data),
         });
         let told_browsers = Arc::downgrade(&engine);
         engine.browsers.when_changed(move |list| {
@@ -894,6 +897,13 @@ impl Engine {
     /// Remote control's state, to the windows on this computer.
     pub(crate) fn tell_remote(&self, state: &crate::model::Remote) {
         self.emit("remote", state);
+    }
+
+    /// Changes the other computers this one reaches, and tells the windows on this computer the list as it is after.
+    fn environments_changed(&self, method: &str, params: &Value) -> Answer {
+        let list = self.environments.call(method, params)?;
+        self.emit("environments", &list);
+        answer(list)
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
@@ -1650,6 +1660,11 @@ impl Engine {
             "remote.pair" => return self.remote.call(method, params).await,
             "remote.cancelPair" => return self.remote.call(method, params).await,
             "remote.revoke" => return self.remote.call(method, params).await,
+            // The other computers this one reaches, for the window on this computer alone, as remote control above.
+            "environments.list" => return answer(self.environments.list()),
+            "environments.add" => return self.environments_changed(method, params),
+            "environments.update" => return self.environments_changed(method, params),
+            "environments.remove" => return self.environments_changed(method, params),
             _ => {}
         }
         let paths = self.ready().await;

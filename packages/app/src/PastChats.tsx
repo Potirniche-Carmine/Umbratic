@@ -34,10 +34,11 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
   load: (seat: Pick<Seat, 'provider' | 'model'>) => Promise<Channel[]>;
   listen: (heard: (channel?: Channel) => void) => () => void;
   onOpen: (id: string) => void; onNewChat: () => void; onClose: () => void;
-  onRename: (id: string, name: string) => void;
-  onArchive: (ids: string[], archived: boolean) => void;
+  /** All three absent for another computer's chats, which are only listed and opened. */
+  onRename?: (id: string, name: string) => void;
+  onArchive?: (ids: string[], archived: boolean) => void;
   /** Deletes the chats, the open one too. */
-  onDelete: (ids: string[]) => void;
+  onDelete?: (ids: string[]) => void;
   /** Told when a menu or a dialog of the panel opens and closes. */
   onMenu: (open: boolean) => void;
 }) {
@@ -89,16 +90,16 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
   };
   const archive = (ids: string[], value: boolean) => {
     edit(list => list.map(item => (ids.includes(item.id) ? {...item, archived: value} : item)));
-    onArchive(ids, value);
+    onArchive?.(ids, value);
   };
   const remove = (ids: string[]) => {
     ids.forEach(id => deleted.add(id));
     edit(list => list.filter(item => !deleted.has(item.id)));
-    onDelete(ids);
+    onDelete?.(ids);
   };
   const rename = (id: string, name: string) => {
     edit(list => list.map(item => (item.id === id ? {...item, name} : item)));
-    onRename(id, name);
+    onRename?.(id, name);
   };
 
   const [menu, setMenu] = useState<OpenMenu | null>(null);
@@ -110,10 +111,11 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
   useEffect(() => { onMenu(!!menu || !!asking); }, [menu, asking, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
   const openChatMenu = useCallback((item: Channel, anchor: Rect) => setMenu({kind: 'chat', chat: item, anchor}), []);
+  const editable = !!(onRename && onArchive && onDelete);
   const run = (action: () => void) => () => { setMenu(null); action(); };
 
   const row = (item: Channel) => <ChatRow key={item.id} item={item} current={item.id === chat.id} now={now} menuOpen={menu?.kind === 'chat' && menu.chat.id === item.id}
-    onOpen={onOpen} onMenu={openChatMenu} />;
+    onOpen={onOpen} onMenu={editable ? openChatMenu : undefined} />;
 
   return <>
     <View style={styles.top}>
@@ -124,7 +126,7 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.content}>
       {groups.map(group => <View key={group.folder ?? ''}>
         <FolderHeading group={group} menuOpen={menu?.kind === 'folder' && menu.group.folder === group.folder}
-          onMenu={anchor => setMenu({kind: 'folder', group, anchor})} />
+          onMenu={editable ? anchor => setMenu({kind: 'folder', group, anchor}) : undefined} />
         {group.chats.map(row)}
       </View>)}
       {archived.length ? <View>
@@ -188,20 +190,20 @@ function MoreButton({label, shown, open, onPress, style}: {label: string; shown:
 /** A chat: its name, a worktree's mark, its dot, and how long ago it was last at, or ⋯ for its menu. */
 const ChatRow = memo(function ChatRow({item, current, now, menuOpen, onOpen, onMenu}: {
   item: Channel; current: boolean; now: number; menuOpen: boolean;
-  onOpen: (id: string) => void; onMenu: (item: Channel, anchor: Rect) => void;
+  onOpen: (id: string) => void; onMenu?: (item: Channel, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
-  const menu = () => { measure(ref).then(anchor => onMenu(item, anchor)); };
+  const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(item, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the row.
-  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(item, anchor)); };
-  const shown = hovered || menuOpen;
+  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(item, anchor)); } : undefined;
+  const shown = !!onMenu && (hovered || menuOpen);
   const state = dot(item);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={item.name} accessibilityState={{selected: current}}
-      onPress={event => { if (isControlClick(event)) menuAt(pressedAt(event)); else if (!current) onOpen(item.id); }} {...secondaryProps(menuAt)}
+      onPress={event => { if (menuAt && isControlClick(event)) menuAt(pressedAt(event)); else if (!current) onOpen(item.id); }} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.row, cursorStyle('pointer'), current ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill},
         pressed && {opacity: 0.75}]}>
       <Text selectable={false} numberOfLines={1} style={[styles.name, current && styles.nameCurrent]}>{item.name}</Text>
@@ -209,22 +211,22 @@ const ChatRow = memo(function ChatRow({item, current, now, menuOpen, onOpen, onM
       {state ? <StatusDot state={state} size={7} /> : null}
       <Text selectable={false} style={[styles.time, shown && styles.hidden]}>{since(lastAt(item), now)}</Text>
     </Pressable>
-    <MoreButton label={item.name} shown={shown} open={menuOpen} onPress={menu} />
+    {onMenu ? <MoreButton label={item.name} shown={shown} open={menuOpen} onPress={menu} /> : null}
   </View>;
 });
 
 /** A folder's heading, with ⋯ for the menu of all its chats. */
-function FolderHeading({group, menuOpen, onMenu}: {group: ChatGroup; menuOpen: boolean; onMenu: (anchor: Rect) => void}) {
+function FolderHeading({group, menuOpen, onMenu}: {group: ChatGroup; menuOpen: boolean; onMenu?: (anchor: Rect) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
-  const menu = () => { measure(ref).then(onMenu); };
-  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(onMenu); };
+  const menu = () => { if (onMenu) measure(ref).then(onMenu); };
+  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(onMenu); } : undefined;
   return <View ref={ref} collapsable={false} {...hover} {...secondaryProps(menuAt)} style={styles.group}>
     <Icon name="folder" color={colors.secondary} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.groupTitle}>{group.name}</Text>
-    <MoreButton label={group.name} shown={hovered || menuOpen} open={menuOpen} onPress={menu} style={styles.groupMore} />
+    {onMenu ? <MoreButton label={group.name} shown={hovered || menuOpen} open={menuOpen} onPress={menu} style={styles.groupMore} /> : null}
   </View>;
 }
 

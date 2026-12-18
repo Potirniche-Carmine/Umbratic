@@ -6,9 +6,10 @@
 //!
 //! Off until the person turns it on: with it off nothing connects, nothing is looked up and no file is made. What it
 //! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`), and
-//! the relay with the paired phones (`state.json`). There is no account and no token. Nothing it holds is logged.
+//! the relay with the paired phones (`state.json`), and the other computers this one reaches (`environments.json`). There is no account and no token. Nothing it holds is logged.
 
 pub mod direct;
+pub mod environments;
 pub mod noise;
 pub mod relay;
 pub mod role;

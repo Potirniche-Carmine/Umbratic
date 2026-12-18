@@ -28,7 +28,7 @@
 		1E050000000000000000000A /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Images.xcassets; sourceTree = "<group>"; };
 		1E050000000000000000000C /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		1E050000000000000000000E /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
-		1E0500000000000000000010 /* UMRandom.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMRandom.mm; path = ../native/ios/UMRandom.mm; sourceTree = "<group>"; };
+		1E0500000000000000000010 /* UMRandom.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMRandom.mm; path = ../native/shared/UMRandom.mm; sourceTree = "<group>"; };
 		1E0500000000000000000012 /* UMKeychain.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMKeychain.mm; path = ../native/ios/UMKeychain.mm; sourceTree = "<group>"; };
 		1E0500000000000000000014 /* UMScanner.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMScanner.mm; path = ../native/ios/UMScanner.mm; sourceTree = "<group>"; };
 		1E0500000000000000000016 /* UMPhotoPicker.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMPhotoPicker.mm; path = ../native/ios/UMPhotoPicker.mm; sourceTree = "<group>"; };

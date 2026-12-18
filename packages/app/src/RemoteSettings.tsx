@@ -52,7 +52,7 @@ const GUIDES: Record<Way | 'overview', string> = {
  * Settings › Remote: the switch; with no way chosen, the three ways, each with its mark: Tailscale with Use (this
  * computer serves as the relay on its Tailscale address), and Cloudflare and Your own server with Add (this computer's
  * key for a relay they run, and its address); once one is chosen, that way alone, with how it is doing and Remove; then
- * the paired phones (here now, or when last seen) with Remove, and Pair a phone, which shows the QR and its link until
+ * the paired phones (here now, or when last seen) with Remove, and Pair a device, which shows the QR and its link until
  * the phone is paired or the time is over. Addresses stay off the page: only the way and whether it works are shown.
  */
 export function RemoteSettings({actions}: {actions: RemoteActions}) {
@@ -111,7 +111,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     </Group> : null}
     {remote.on ? <View style={styles.footer}>
       <Button label="Setup guide" icon="external" quiet onPress={() => openLink(way ? GUIDES[way] : GUIDES.overview)} />
-      {relay ? <Button label="Pair a phone" icon="plus" disabled={missing} onPress={() => {
+      {relay ? <Button label="Pair a device" icon="plus" disabled={missing} onPress={() => {
         void run(actions.pair).then(state => { if (state?.pairing) setPairing(true); });
       }} /> : null}
     </View> : null}
@@ -121,9 +121,9 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
       onClose={() => setRemoving(null)} onConfirm={() => { void run(() => actions.revoke(removing.id)); }} /> : null}
     {forgetting ? relay?.kind === 'tailscale' ? <ConfirmDialog title="Stop using Tailscale?" confirm="Remove"
-      body="Your phones will no longer reach this computer."
+      body="Your devices will no longer reach this computer."
       onClose={() => setForgetting(false)} onConfirm={() => { void run(actions.forget); }} /> : <ConfirmDialog title="Remove this relay?" confirm="Remove"
-      body="Your phones will no longer reach this computer. The relay stays where you run it."
+      body="Your devices will no longer reach this computer. The relay stays where you run it."
       onClose={() => setForgetting(false)} onConfirm={() => { void run(actions.forget); }} /> : null}
   </>;
 }
@@ -175,10 +175,10 @@ function seen(at: number, now: number): string {
 /** The QR, and under it the link it holds, to copy and open on the phone where the camera cannot read the QR. */
 function PairDialog({pairing, onClose}: {pairing: RemotePairing; onClose: () => void}) {
   const styles = useStyles();
-  return <Dialog title="Pair a phone" onClose={onClose} style={styles.pairing} actions={<Button label="Done" primary onPress={onClose} />}>
+  return <Dialog title="Pair a device" onClose={onClose} style={styles.pairing} actions={<Button label="Done" primary onPress={onClose} />}>
     <View style={styles.qrBox}><Qr rows={pairing.rows} /></View>
     <View style={styles.field}>
-      <Text style={styles.fieldLabel}>Or open this link on your iPhone</Text>
+      <Text style={styles.fieldLabel}>Or copy this link to your iPhone or another computer</Text>
       <CommandBox command={pairing.link} label="the pairing link" lines={1} onCopy={() => copyText(pairing.link)} />
     </View>
   </Dialog>;
@@ -214,7 +214,7 @@ function Qr({rows}: {rows: string[]}) {
       if (row[x] === '1') path += `M${x + QUIET} ${y + QUIET}h1v1h-1z`;
     }
   });
-  return <Svg width={QR_SIZE} height={QR_SIZE} viewBox={`0 0 ${count} ${count}`} accessibilityLabel="QR code to pair a phone">
+  return <Svg width={QR_SIZE} height={QR_SIZE} viewBox={`0 0 ${count} ${count}`} accessibilityLabel="QR code to pair a device">
     <Path d={`M0 0h${count}v${count}h-${count}z`} fill={lightColors.bg} />
     <Path d={path} fill={lightColors.text} />
   </Svg>;

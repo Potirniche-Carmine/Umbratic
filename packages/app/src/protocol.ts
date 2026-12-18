@@ -629,6 +629,9 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
+/** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
+export type Environment = {id: string; name: string; pairing: unknown};
+
 export type Snapshot = {
   providers: Provider[];
   /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
@@ -1064,6 +1067,14 @@ export type Methods = {
   'remote.cancelPair': {params: {}; result: Remote};
   /** Forgets a phone on this computer, then tells the relay. */
   'remote.revoke': {params: {id: string}; result: Remote};
+  /** The other computers this one reaches, for the window on this computer alone: each answers with the whole list, in
+   * the order they were added. */
+  'environments.list': {params: {}; result: Environment[]};
+  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. */
+  'environments.add': {params: {name: string; pairing: unknown}; result: Environment[]};
+  /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
+  'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
+  'environments.remove': {params: {id: string}; result: Environment[]};
 };
 
 export type Events = {
@@ -1101,6 +1112,8 @@ export type Events = {
   stream: {channelId: string; handle: string; text: string};
   /** Remote control's whole state, whenever it changes. To the windows on this computer only. */
   remote: Remote;
+  /** The other computers this one reaches, whenever the list changes. To the windows on this computer only. */
+  environments: Environment[];
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
