@@ -6,7 +6,7 @@ const MB = 1e6;
 const GIB = 2 ** 30;
 
 /** Each engine by the name it has on screen. */
-export const ENGINE_NAMES: Record<LocalEngine, string> = {splash: 'Splash', llamacpp: 'llama.cpp'};
+export const ENGINE_NAMES: Record<LocalEngine, string> = {splash: 'Splash', llamacpp: 'llama.cpp', strata: 'Strata'};
 
 /** A size as the page says it: "36 GB" from 10 GB up, "2.1 GB" under it, "142 MB" under 1 GB. */
 export function sizeLabel(bytes: number): string {
@@ -153,8 +153,10 @@ export function downloadConfirm(model: LocalModel, local: Pick<LocalModels, 'sup
       : 'Splash runs it with a small draft model of its family, a download from Hugging Face.';
     return {title: `Download what ${model.name} needs?`, body: warned(body)};
   }
+  // Strata fetches the engine for the graphics card beside its own files, of a size its makers' feed says per card.
+  const engineDownload = local.support.engine === 'strata' ? 'up to 2 GB for Strata and the engine for your graphics card' : `${sizeLabel(local.engineSize)} for ${engine}`;
   const body = !local.engineReady && engine
-    ? `OpenCode runs it on this computer with ${engine}. It is a ${sizeLabel(model.size)} download, and ${sizeLabel(local.engineSize)} for ${engine}.`
+    ? `OpenCode runs it on this computer with ${engine}. It is a ${sizeLabel(model.size)} download, and ${engineDownload}.`
     : `OpenCode runs it on this computer. It is a ${sizeLabel(model.size)} download.`;
   return {title: `Download ${model.name}?`, body: warned(body)};
 }

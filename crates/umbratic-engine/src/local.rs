@@ -1,6 +1,7 @@
 //! Local models: open models that run on this computer, through OpenCode, with nothing leaving it while they run.
 //!
-//! One engine serves them, the one for this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows. The
+//! One engine serves them, the one for this computer: Splash on a Mac with Apple silicon; on Windows Strata, through
+//! its Control, where the graphics card is one Strata is built for (`strata_runs`), and llama.cpp on any other. The
 //! engine (a pinned release, checked against its SHA-256 before it is unpacked) and each model are downloaded only
 //! when the person asks, into Umbratic's data folder and nowhere else:
 //!
@@ -8,8 +9,10 @@
 //! <data>/local/
 //!   downloads/<asset>.part     the engine's archive while it downloads; gone once unpacked
 //!   engines/<name>/            the engine, unpacked; `.ready` once whole
-//!   models/<id>/               one model: its GGUF files for llama.cpp, or for Splash the HOME it runs with, which
-//!                              holds its Hugging Face cache and its own data; `.ready` once whole
+//!   models/<id>/               one model: its GGUF files for llama.cpp, for Splash the HOME it runs with, which
+//!                              holds its Hugging Face cache and its own data, or for Strata its files and the run
+//!                              configuration Strata's setup wrote; `.ready` once whole
+//!   strata/                    what Strata keeps of its own: the engine for the graphics card, its settings
 //!   dictation/                 the model that takes dictation (`dictation`), when the person turned it on
 //!   tmp/                       the engine's temporary files
 //!   server.log, server.json    what the running server printed, and its process, for a start after a crash
@@ -60,11 +63,14 @@ const GIB: u64 = 1 << 30;
 /// the person brought or any that llama.cpp runs, is offered them all: Splash reads one its chat template does not tell
 /// apart as the nearest it does, and so does llama.cpp, but for those the template refuses (`Lease::provider`).
 const EFFORTS: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+/// The efforts Strata's server takes as a request's `reasoning_effort`.
+const STRATA_EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
 
 /// A release of an engine: one archive, pinned by its address, size and SHA-256.
 #[derive(Clone, Debug)]
 pub struct Release {
-    /// The folder it is unpacked to under `engines/`: "splash-1.8.2", "llama-b13361".
+    /// The folder it is unpacked to under `engines/`: "splash-1.8.2", "llama-b13361", "strata-0.1.84" (Strata's
+    /// Control, which installs and serves its engine).
     pub name: String,
     pub url: String,
     pub size: u64,
@@ -87,6 +93,9 @@ pub enum Source {
     Splash { model: String, revision: Option<String> },
     /// The GGUF files llama.cpp is given, the first of a split model first.
     Gguf { files: Vec<File> },
+    /// What Strata's setup installs, by its family and its model: "qwen4-35b-a3b" and "Balanced". Setup downloads its
+    /// files and the engine it runs on, and checks each against the SHA-256 Strata pins.
+    Strata { family: String, model: String },
     /// A GGUF the person brought into the models folder: its files, the first of a split model first.
     Brought { files: Vec<PathBuf>, detail: Option<String> },
 }
@@ -99,7 +108,7 @@ pub struct Entry {
     /// What it downloads, in bytes.
     pub size: u64,
     /// The least memory a computer needs for it, in bytes, as its engine's makers say: a floor under the estimate
-    /// (`needs`). 0 when they do not say.
+    /// (`needs`). 0 when they do not say. For Strata, the graphics card's memory it is made for.
     pub memory: u64,
     /// The most context it takes, in tokens: what the model was made for.
     pub context: u64,
@@ -193,6 +202,54 @@ fn llama_asset(build: &str, os: &str, arch: &str) -> Option<String> {
     Some(format!("llama-{build}-bin-{made}"))
 }
 
+/// Strata's Control 0.1.84, of Strata 0.2.34, for Windows x64: Strata's own Python with its setup, which installs the
+/// engine for the graphics card and the models, and its server. Its archive holds its files with no folder around them.
+pub fn strata_release() -> Release {
+    Release {
+        name: "strata-0.1.84".into(),
+        url: "https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-control-0.1.84-windows-x86_64.zip".into(),
+        size: 63_855_273,
+        sha256: "f3e80c9286b5d9af1a75a136d7ce0e29d2d913447e06875acd6c6c782b18e826".into(),
+    }
+}
+
+/// Strata's Control for Windows x64 among a release's archives, with its version: "strata-control-0.1.84-windows-x86_64.zip".
+fn strata_asset<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<(&'a str, &'a str)> {
+    names.find_map(|name| {
+        let version = name.strip_prefix("strata-control-")?.strip_suffix("-windows-x86_64.zip")?;
+        let plain = !version.is_empty() && version.chars().all(|letter| letter.is_ascii_digit() || letter == '.') && !version.contains("..");
+        plain.then_some((name, version))
+    })
+}
+
+/// The family Strata installs Qwen4 35B A3B as.
+const STRATA_QWEN4: &str = "qwen4-35b-a3b";
+/// What each of Strata's packs downloads beside its own file: the table it reads from main memory as it goes (its PLE,
+/// in 4 bits), its picture reader and its draft layer.
+const STRATA_BESIDE: u64 = 11_520_226_288 + 893_190_144 + 375_226_368;
+/// The context Strata's setup is asked to make room for. It is set as a model is installed.
+const STRATA_CONTEXT: u64 = 131_072;
+
+/// What Strata offers: Qwen4 35B A3B in its three packs, each made for a graphics card of a size, as Strata's own
+/// catalog has them (`qwen4_family.py`). Each starts on a card of 6 GB and runs faster with more memory.
+pub fn strata_models() -> Vec<Entry> {
+    let pack = |model: &str, file: u64, card: u64| Entry {
+        id: format!("{STRATA_QWEN4}-{}", model.to_ascii_lowercase()),
+        name: format!("Qwen4 35B A3B {model}"),
+        size: file + STRATA_BESIDE,
+        memory: card * GIB,
+        context: STRATA_CONTEXT,
+        output: 16_384,
+        weights: file,
+        kv_token: QWEN4_KV,
+        four_bit: false,
+        streams: true,
+        experts: 0,
+        source: Source::Strata { family: STRATA_QWEN4.into(), model: model.into() },
+    };
+    vec![pack("Compact", 15_262_613_504, 12), pack("Balanced", 24_869_666_816, 22), pack("Ultra", 28_078_309_376, 30)]
+}
+
 /// Where the engines' makers publish their releases.
 const GITHUB: &str = "https://api.github.com";
 /// The engine's own place among the downloads while it is brought up to date: how far it is, and why it failed.
@@ -216,7 +273,8 @@ fn kept_release(root: &Path) -> Option<Release> {
     let text = |name: &str| said[name].as_str().map(str::to_owned);
     let release = Release { name: text("name")?, url: text("url")?, size: said["size"].as_u64()?, sha256: text("sha256")? };
     let plain = release.name.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '-' | '.'));
-    ((release.name.starts_with("splash-") || release.name.starts_with("llama-")) && plain && !release.name.contains("..")).then_some(release)
+    let engine = ["splash-", "llama-", "strata-"].iter().any(|front| release.name.starts_with(front));
+    (engine && plain && !release.name.contains("..")).then_some(release)
 }
 
 /// The archive a published release has for this computer, as GitHub lists the release: the asset `wanted` picks,
@@ -256,6 +314,7 @@ fn runs(engine: LocalEngine, dir: &Path) -> bool {
     match engine {
         LocalEngine::Splash => dir.join("python/bin/python3").is_file() && dir.join("install/launcher.py").is_file(),
         LocalEngine::Llamacpp => llama_server(dir).is_some(),
+        LocalEngine::Strata => strata_python(dir).is_file() && dir.join("setup.py").is_file() && dir.join("serve/server.py").is_file(),
     }
 }
 
@@ -385,6 +444,7 @@ pub fn offered() -> Option<Catalog> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     match (os, arch) {
         ("macos", "aarch64") => Some(Catalog { engine: LocalEngine::Splash, release: splash_release(), models: splash_models() }),
+        ("windows", "x86_64") if strata_runs(&adapters()) => Some(Catalog { engine: LocalEngine::Strata, release: strata_release(), models: strata_models() }),
         ("windows", _) => Some(Catalog { engine: LocalEngine::Llamacpp, release: llama_release(os, arch)?, models: llama_models() }),
         _ => None,
     }
@@ -401,9 +461,10 @@ pub fn support(catalog: Option<&Catalog>) -> LocalSupport {
             Some(version) if !providers::later(&version, "26.3.99") => Some(format!("Local models need macOS 26.4 or newer; this Mac has macOS {version}.")),
             _ => None,
         },
-        Some(LocalEngine::Llamacpp) => None,
+        Some(LocalEngine::Llamacpp | LocalEngine::Strata) => None,
     };
-    let smallest = catalog.and_then(|catalog| catalog.models.iter().map(|entry| entry.memory).min());
+    // Strata's figure is the graphics card a pack is made for, not a floor under a computer's memory.
+    let smallest = catalog.filter(|catalog| catalog.engine != LocalEngine::Strata).and_then(|catalog| catalog.models.iter().map(|entry| entry.memory).min());
     let reason = reason.or_else(|| match smallest {
         Some(needed) if memory > 0 && memory < needed => {
             Some(format!("Local models need at least {} GB of memory; this computer has {} GB.", needed / GIB, memory.div_ceil(GIB)))
@@ -411,7 +472,7 @@ pub fn support(catalog: Option<&Catalog>) -> LocalSupport {
         _ => None,
     });
     // Windows knows the card before llama.cpp is here to list it, so a model is not held too large for want of asking.
-    let graphics = if engine == Some(LocalEngine::Llamacpp) { graphics() } else { 0 };
+    let graphics = if matches!(engine, Some(LocalEngine::Llamacpp | LocalEngine::Strata)) { graphics() } else { 0 };
     LocalSupport { engine, supported: reason.is_none(), reason, memory, room: room(memory), graphics }
 }
 
@@ -435,7 +496,7 @@ fn card(graphics: u64) -> u64 {
 pub fn has(engine: LocalEngine, support: &LocalSupport) -> u64 {
     match engine {
         LocalEngine::Splash => support.room,
-        LocalEngine::Llamacpp => support.room + card(support.graphics),
+        LocalEngine::Llamacpp | LocalEngine::Strata => support.room + card(support.graphics),
     }
 }
 
@@ -446,6 +507,7 @@ fn margin(engine: LocalEngine) -> u64 {
     match engine {
         LocalEngine::Splash => 5 * GIB / 2,
         LocalEngine::Llamacpp => 5 * GIB / 4,
+        LocalEngine::Strata => 2 * GIB,
     }
 }
 /// The context a model is given unless the person chose another.
@@ -474,8 +536,17 @@ fn kv_share(engine: LocalEngine, kv: u8) -> f64 {
 pub fn needs(entry: &Entry, engine: LocalEngine, context: u64, kv: u8) -> u64 {
     let cache = (entry.kv_token as f64 * context as f64 * kv_share(engine, kv)) as u64;
     let estimate = entry.weights + cache + margin(engine);
+    if engine == LocalEngine::Strata {
+        return estimate;
+    }
     estimate.max(room(entry.memory))
 }
+
+/// Why a GGUF brought into the models folder does not run where Strata serves the models.
+const STRATA_OWN: &str = "Strata runs the models Umbratic offers for it, not a GGUF of your own.";
+
+/// The smallest graphics card Strata starts a Qwen4 pack on.
+const STRATA_SMALLEST_CARD: u64 = 6 * GIB;
 
 /// Whether this computer runs a model that needs `needed` (`needs`). A Mac runs it in its memory, and Splash a model it
 /// streams also when its weights do not fit, as long as its makers say this Mac has the memory and its cache fits. On
@@ -493,7 +564,19 @@ pub fn fit(entry: &Entry, engine: LocalEngine, support: &LocalSupport, needed: u
         LocalEngine::Llamacpp if needed > has(engine, support) => LocalFit::None,
         LocalEngine::Llamacpp if needed.saturating_sub(entry.experts) <= card(support.graphics) => LocalFit::Good,
         LocalEngine::Llamacpp => LocalFit::Slow,
+        // Strata keeps on the card what it has room for and reads the rest from main memory and the disk as it goes:
+        // a pack runs well on the card it is made for, and starts, slower, on one of 6 GB.
+        LocalEngine::Strata if support.graphics >= entry.memory => LocalFit::Good,
+        LocalEngine::Strata if support.graphics >= STRATA_SMALLEST_CARD => LocalFit::Slow,
         _ => LocalFit::None,
+    }
+}
+
+/// The context lengths offered for a model: one of Strata's has the one its setup made room for.
+pub fn offered_contexts(entry: &Entry) -> Vec<u64> {
+    match entry.source {
+        Source::Strata { .. } => vec![entry.context],
+        _ => contexts(entry.context),
     }
 }
 
@@ -509,7 +592,10 @@ pub fn contexts(most: u64) -> Vec<u64> {
 
 /// The bits of KV cache an engine offers for a model, fewest first.
 pub fn kvs(entry: &Entry) -> Vec<u8> {
-    if entry.four_bit {
+    if matches!(entry.source, Source::Strata { .. }) {
+        // Strata sizes its own cache, in 8 bits unless its setup chose otherwise.
+        vec![8]
+    } else if entry.four_bit {
         vec![4, 8, 16]
     } else {
         vec![8, 16]
@@ -519,7 +605,7 @@ pub fn kvs(entry: &Entry) -> Vec<u8> {
 /// How a model runs with what the person chose for it: its context, at most its own and one of those offered, and
 /// its KV cache's bits, one its engine offers for it.
 pub fn chosen(entry: &Entry, settings: Option<&LocalModelSettings>) -> (u64, u8) {
-    let offered = contexts(entry.context);
+    let offered = offered_contexts(entry);
     let wanted = settings.and_then(|settings| settings.context).unwrap_or(DEFAULT_CONTEXT);
     let context = if offered.contains(&wanted) { wanted } else { offered.iter().copied().filter(|&context| context <= wanted).max().unwrap_or(offered[0]) };
     let kv = settings.and_then(|settings| settings.kv).filter(|kv| kvs(entry).contains(kv)).unwrap_or(DEFAULT_KV);
@@ -594,35 +680,141 @@ fn memory() -> u64 {
 #[cfg(windows)]
 const ADAPTERS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-/// The memory of this computer's largest graphics card, in bytes, as its driver wrote it in the registry; 0 when none
-/// says. It tells the card before llama.cpp is here to list its devices, which is what says it from then on.
+/// A display adapter Windows has a driver for: its maker's and its own PCI ids, the name its driver gives it, and its
+/// memory in bytes (0 when the driver does not say).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Adapter {
+    pub vendor: u16,
+    pub device: u16,
+    pub name: String,
+    pub memory: u64,
+}
+
+/// The display adapters of this computer, as their drivers wrote them in the registry: readable by any account, and
+/// nothing is run to read them.
 #[cfg(windows)]
-fn graphics() -> u64 {
+fn adapters() -> Vec<Adapter> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u64, size: *mut u32) -> i32;
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
     }
-    // HKEY_LOCAL_MACHINE, and a value of 8 bytes: a QWORD, or binary of that length.
+    // HKEY_LOCAL_MACHINE; a value of 8 bytes (a QWORD, or binary of that length); a string.
     const MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
     const EIGHT_BYTES: u32 = 0x0000_0040 | 0x0000_0008;
+    const TEXT: u32 = 0x0000_0002;
     let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-    let value = wide("HardwareInformation.qwMemorySize");
+    let read = |subkey: &[u16], value: &str, flags: u32, data: &mut [u8]| -> Option<usize> {
+        let value = wide(value);
+        let mut size = data.len() as u32;
+        // SAFETY: both names end in a zero, and `data` is the `size` bytes there is room for.
+        let said = unsafe { RegGetValueW(MACHINE, subkey.as_ptr(), value.as_ptr(), flags, std::ptr::null_mut(), data.as_mut_ptr(), &mut size) };
+        (said == 0).then_some(size as usize)
+    };
+    let text = |subkey: &[u16], value: &str| -> String {
+        let mut data = [0u8; 1024];
+        let Some(size) = read(subkey, value, TEXT, &mut data[..]) else { return String::new() };
+        let units: Vec<u16> = data[..size].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&unit| unit != 0).collect();
+        String::from_utf16_lossy(&units)
+    };
     (0..16)
         .filter_map(|number| {
             let subkey = wide(&format!("{ADAPTERS}\\{number:04}"));
-            let (mut bytes, mut size) = (0u64, std::mem::size_of::<u64>() as u32);
-            // SAFETY: both names end in a zero, and `bytes` is the 8 bytes `size` says there is room for.
-            let said = unsafe { RegGetValueW(MACHINE, subkey.as_ptr(), value.as_ptr(), EIGHT_BYTES, std::ptr::null_mut(), &mut bytes, &mut size) };
-            (said == 0 && size == 8).then_some(bytes)
+            let subkey = subkey.as_slice();
+            let (vendor, device) = pci_ids(&text(subkey, "MatchingDeviceId"))?;
+            let mut bytes = [0u8; 8];
+            let memory = match read(subkey, "HardwareInformation.qwMemorySize", EIGHT_BYTES, &mut bytes[..]) {
+                Some(8) => u64::from_le_bytes(bytes),
+                _ => 0,
+            };
+            Some(Adapter { vendor, device, name: text(subkey, "DriverDesc"), memory })
         })
-        .max()
-        .unwrap_or(0)
+        .collect()
 }
 
 #[cfg(not(windows))]
+fn adapters() -> Vec<Adapter> {
+    Vec::new()
+}
+
+/// The maker's and the device's PCI ids in a driver's `MatchingDeviceId`: "PCI\VEN_10DE&DEV_2684&…".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pci_ids(matching: &str) -> Option<(u16, u16)> {
+    let upper = matching.to_ascii_uppercase();
+    let hex = |after: &str| u16::from_str_radix(upper.split(after).nth(1)?.get(..4)?, 16).ok();
+    Some((hex("VEN_")?, hex("DEV_")?))
+}
+
+/// The memory of this computer's largest graphics card, in bytes, as its driver wrote it in the registry; 0 when none
+/// says. It tells the card before llama.cpp is here to list its devices, which is what says it from then on.
 fn graphics() -> u64 {
-    0
+    adapters().iter().map(|adapter| adapter.memory).max().unwrap_or(0)
+}
+
+const NVIDIA: u16 = 0x10DE;
+const AMD: u16 = 0x1002;
+
+/// The AMD chips Strata's Windows engines are built for, by the architecture each is: the RX 6800 to 6600 (gfx1030 to
+/// gfx1032), the RX 7900 to 7600 (gfx1100 to gfx1102), Strix Point and Strix Halo (gfx1150, gfx1151), and the RX 9060
+/// and 9070 with the Radeon AI PRO R9700 (gfx1200, gfx1201), as its release's engine packages list them.
+const STRATA_AMD: [&str; 10] = ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"];
+
+/// An AMD chip's architecture by its PCI device id, as Strata's own table has it (`WIN_AMD_DEVICE_ARCH`,
+/// `WIN_AMD_UMA_IDS`): the cards, then Strix Halo and Strix Point; None for one the table leaves to its name.
+fn amd_arch(device: u16) -> Option<&'static str> {
+    Some(match device {
+        0x744C | 0x7448 | 0x745E => "gfx1100",
+        0x747E => "gfx1101",
+        0x7480 => "gfx1102",
+        0x7590 => "gfx1200",
+        0x7550 | 0x7551 => "gfx1201",
+        0x73BF | 0x73AF | 0x73A5 | 0x73A1 => "gfx1030",
+        0x73DF => "gfx1031",
+        0x73FF | 0x73EF | 0x73E3 => "gfx1032",
+        0x1586 => "gfx1151",
+        0x150E => "gfx1150",
+        _ => return None,
+    })
+}
+
+/// An AMD chip's architecture by its name, for one Strata's table does not list (`gfx_from_name`): "AMD Radeon RX
+/// 7800 XT" is gfx1101. None when the name says nothing Strata knows.
+fn amd_arch_named(name: &str) -> Option<&'static str> {
+    let text = name.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    let words: Vec<&str> = text.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let has = |word: &str| words.contains(&word);
+    let after = |first: &str| words.windows(2).find(|pair| pair[0] == first).and_then(|pair| pair[1].parse::<u32>().ok());
+    if has("8060S") || has("8050S") || text.contains("RYZEN AI MAX") {
+        return Some("gfx1151");
+    }
+    if has("R9700") || after("RX") == Some(9070) {
+        return Some("gfx1201");
+    }
+    if matches!(after("RX"), Some(9060..=9069)) {
+        return Some("gfx1200");
+    }
+    if has("880M") || has("890M") {
+        return Some("gfx1150");
+    }
+    match after("RX") {
+        Some(7900..=7999) => Some("gfx1100"),
+        Some(7700..=7899) => Some("gfx1101"),
+        Some(7500..=7699) => Some("gfx1102"),
+        Some(6800..=6999) => Some("gfx1030"),
+        Some(6700..=6799) => Some("gfx1031"),
+        Some(6600..=6699) => Some("gfx1032"),
+        _ => None,
+    }
+}
+
+/// Whether Strata has an engine for one of these graphics cards: an NVIDIA card, or an AMD chip of an architecture its
+/// Windows engines are built for. Intel's graphics, and an older Radeon, are left to llama.cpp.
+pub fn strata_runs(adapters: &[Adapter]) -> bool {
+    adapters.iter().any(|adapter| match adapter.vendor {
+        NVIDIA => true,
+        AMD => amd_arch(adapter.device).or_else(|| amd_arch_named(&adapter.name)).is_some_and(|arch| STRATA_AMD.contains(&arch)),
+        _ => false,
+    })
 }
 
 /// How a download stands.
@@ -1002,6 +1194,9 @@ impl Local {
         if self.catalog.as_ref().is_some_and(|catalog| catalog.models.iter().any(|entry| entry.id == id)) {
             return self.model_dir(id).join(READY).is_file();
         }
+        if self.catalog.as_ref().is_some_and(|catalog| catalog.engine == LocalEngine::Strata) {
+            return false;
+        }
         let state = self.held();
         // One still coming in, or being made ready, is not yet.
         !state.downloads.contains_key(id)
@@ -1053,6 +1248,7 @@ impl Local {
         match &entry.source {
             Source::Splash { model, .. } => splash_efforts(&self.model_dir(&entry.id).join("home"), model),
             Source::Brought { .. } | Source::Gguf { .. } => EFFORTS.iter().map(|effort| (*effort).to_owned()).collect(),
+            Source::Strata { .. } => STRATA_EFFORTS.iter().map(|effort| (*effort).to_owned()).collect(),
         }
     }
 
@@ -1117,7 +1313,7 @@ impl Local {
                 fit: fit(entry, engine, &support, needed),
                 context,
                 max_context: entry.context,
-                contexts: contexts(entry.context),
+                contexts: offered_contexts(entry),
                 kv,
                 kvs: kvs(entry),
                 output: entry.output.min(context / 4),
@@ -1153,6 +1349,7 @@ impl Local {
             let entry = brought.entry(Some(engine));
             let whole = Progress { done: entry.size, total: entry.size, step: None };
             let refused = match (&brought.header, &brought.prepared) {
+                _ if engine == LocalEngine::Strata => Some(STRATA_OWN.to_owned()),
                 (Err(why), _) | (_, Some(Prepared::Refused(why))) => Some(why.clone()),
                 _ => state.failed.get(&entry.id).cloned(),
             };
@@ -1206,9 +1403,15 @@ impl Local {
         }
         let engine = self.catalog.as_ref().map(|catalog| catalog.engine).ok_or("This computer has no engine for local models.")?;
         let brought = matches!(entry.source, Source::Brought { .. });
+        if brought && engine == LocalEngine::Strata {
+            return Err(STRATA_OWN.to_owned());
+        }
         let (context, kv) = chosen(&entry, self.settings_of(id).as_ref());
         let needed = needs(&entry, engine, context, kv);
         let support = self.support_now();
+        if !brought && engine == LocalEngine::Strata && fit(&entry, engine, &support, needed) == LocalFit::None {
+            return Err(format!("{} needs a graphics card with at least {} GB of memory.", entry.name, STRATA_SMALLEST_CARD / GIB));
+        }
         if !brought && fit(&entry, engine, &support, needed) == LocalFit::None {
             return Err(format!("{} needs {} GB of memory; this computer has {} GB for models.", entry.name, needed.div_ceil(GIB), has(engine, &support) / GIB));
         }
@@ -1291,6 +1494,7 @@ impl Local {
 
     /// The newest release an engine's makers publish, with the archive for this computer. Splash's newest release has
     /// it. llama.cpp's archives are in its builds, "b13361", and a numbered release names the build it is in a file.
+    /// Strata's newest release has its Control, of a version of its own: "strata-control-0.1.84-windows-x86_64.zip".
     async fn newest_release(&self, engine: LocalEngine, from: &str) -> Result<Release, String> {
         match engine {
             LocalEngine::Splash => {
@@ -1316,6 +1520,13 @@ impl Local {
                 let tag = tag_of(&said)?;
                 let asset = llama_asset(tag, std::env::consts::OS, std::env::consts::ARCH).ok_or("llama.cpp has no build for this computer.")?;
                 published(&said, format!("llama-{tag}"), from, |name| name == asset)
+            }
+            LocalEngine::Strata => {
+                let said = self.asked(&format!("{from}/repos/Niko1221/Strata/releases/latest")).await?;
+                let names = said["assets"].as_array().into_iter().flatten().filter_map(|asset| asset["name"].as_str());
+                let (asset, version) = strata_asset(names).ok_or("The newest Strata has no Control for Windows.")?;
+                let (asset, version) = (asset.to_owned(), version.to_owned());
+                published(&said, format!("strata-{version}"), from, |name| name == asset)
             }
         }
     }
@@ -1414,7 +1625,17 @@ impl Local {
             crate::store::remove_own_folder(&engines, &dir);
             return Err(format!("{} is not made as Umbratic expects, so it is not used.", release.name));
         }
-        self.use_engine(Some(release)).await
+        self.use_engine(Some(release)).await?;
+        // Strata's engine for the graphics card goes with its Control: once a model is here to run on it, the new Control
+        // brings it up to what it runs with.
+        let installed = self.catalog.as_ref().is_some_and(|catalog| catalog.models.iter().any(|entry| self.model_dir(&entry.id).join(READY).is_file()));
+        if engine == LocalEngine::Strata && installed {
+            let update = strata_update_arguments();
+            self.strata(ENGINE, &dir, &update, &self.root.join("strata"), |_| Progress { done: 0, total: 0, step: Some(LocalStep::Engine) })
+                .await
+                .map_err(|why| format!("Strata could not bring its engine up to date: {why}"))?;
+        }
+        Ok(())
     }
 
     /// Goes back to the release Umbratic comes with.
@@ -1581,6 +1802,9 @@ impl Local {
             return Err(reason.clone());
         }
         let engine = self.catalog.as_ref().map(|catalog| catalog.engine).ok_or("This computer has no engine for local models.")?;
+        if engine == LocalEngine::Strata {
+            return Err(STRATA_OWN.to_owned());
+        }
         let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         if !name.to_ascii_lowercase().ends_with(".gguf") {
             return Err("Choose a model's GGUF file: its name ends in .gguf.".to_owned());
@@ -1922,6 +2146,7 @@ impl Local {
             Source::Splash { model, revision } => {
                 self.splash_install(&entry.id, &engine, model, revision.as_deref(), &model_dir, |done, step| at(done.min(entry.size), step)).await?;
             }
+            Source::Strata { family, model } => self.strata_install(&entry.id, family, model, &model_dir, |done, step| at(done.min(entry.size), step)).await?,
             Source::Brought { .. } => return Err("A model brought into the models folder is not downloaded.".to_owned()),
         }
         std::fs::write(model_dir.join(READY), b"").map_err(|error| format!("{} could not be kept: {error}.", entry.name))?;
@@ -2195,6 +2420,130 @@ impl Local {
         Ok(outcome)
     }
 
+    /// Has Strata install a model into its folder: the engine for this computer's graphics card first, when Strata has
+    /// none usable here yet (`update --want-engine`, which fetches it from Strata's signed feed), then the model with
+    /// Strata's setup, which fetches its files, checks each, and writes the configuration it is served with into the
+    /// same folder. Both go on from what they fetched when started again.
+    async fn strata_install(&self, id: &str, family: &str, model: &str, model_dir: &Path, at: impl Fn(u64, LocalStep) -> Progress) -> Result<(), String> {
+        let control = self.engine_dir().ok_or("This computer has no engine for local models.")?;
+        if !self.strata_engine_usable(&control, model_dir).await {
+            let update = strata_update_arguments();
+            self.strata(id, &control, &update, model_dir, |_| at(0, LocalStep::Engine)).await.map_err(|why| format!("Strata could not install its engine: {why}"))?;
+        }
+        let mut setup: Vec<OsString> = ["setup.py", "--yes", "--no-start", "--output", "jsonl", "--family", family, "--model", model, "--data-dir"].iter().map(OsString::from).collect();
+        setup.push(model_dir.as_os_str().to_owned());
+        setup.extend(["--context".into(), STRATA_CONTEXT.to_string().into()]);
+        self.strata(id, &control, &setup, model_dir, |done| at(done, LocalStep::Model)).await.map_err(|why| format!("Strata could not install the model: {why}"))?;
+        strata_config(model_dir).map(|_| ()).ok_or_else(|| "Strata's setup wrote no configuration for the model.".to_owned())
+    }
+
+    /// Whether Strata has an engine it can run on this computer (`components engine`), which reads only its files.
+    async fn strata_engine_usable(&self, control: &Path, install: &Path) -> bool {
+        let arguments: Vec<OsString> = ["strata.py", "components", "engine", "--output", "json"].iter().map(OsString::from).collect();
+        let Ok(mut asking) = providers::start_process(&strata_python(control), &arguments, &self.strata_environment(install, false), Some(control), Stdio::piped(), Stdio::null()) else {
+            return false;
+        };
+        let mut out = String::new();
+        if let Some(mut stdout) = asking.child.stdout.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(60), (&mut stdout).take(1 << 20).read_to_string(&mut out)).await;
+        }
+        let status = tokio::time::timeout(Duration::from_secs(5), asking.child.wait()).await;
+        asking.ended();
+        let usable = serde_json::from_str::<Value>(out.trim()).is_ok_and(|said| said["ok"] == true);
+        matches!(status, Ok(Ok(status)) if status.success()) && usable
+    }
+
+    /// Runs one of Strata Control's programs that say how they go in JSON lines (`--output jsonl`), in `control`, its
+    /// folder, with Strata's own state kept in Umbratic's and `install` the folder it writes a model's configuration
+    /// to. How many bytes it has fetched is told as it goes. Started again when it gets no further (`restarting`): Strata
+    /// goes on from what it fetched.
+    async fn strata(&self, id: &str, control: &Path, arguments: &[OsString], install: &Path, at: impl Fn(u64) -> Progress) -> Result<(), String> {
+        let at = &at;
+        restarting(move || async move { self.strata_once(id, control, arguments, install, at).await }).await
+    }
+
+    async fn strata_once(&self, id: &str, control: &Path, arguments: &[OsString], install: &Path, at: &impl Fn(u64) -> Progress) -> Try {
+        let environment = self.strata_environment(install, true);
+        let mut strata = match providers::start_process(&strata_python(control), arguments, &environment, Some(control), Stdio::piped(), Stdio::piped()) {
+            Ok(strata) => strata,
+            Err(error) => return Try::Done(Err(format!("Strata could not be started: {error}."))),
+        };
+        let complaints = read_tail(strata.child.stderr.take());
+        let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
+        if let Some(out) = strata.child.stdout.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(out).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if lines_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut told = StrataTold::default();
+        // Every line it writes is getting further, as is every byte it fetches.
+        let mut watch = Watch::new(0);
+        let mut lines_open = true;
+        let status = loop {
+            tokio::select! {
+                line = lines.recv(), if lines_open => match line {
+                    Some(line) => told.read(&line),
+                    None => lines_open = false,
+                },
+                status = strata.child.wait() => break Some(status),
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    self.progress(id, at(told.done()));
+                    if watch.stalled(told.done() + told.lines, self.stall) {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(status) = status else {
+            strata.stop(STOP_GRACE).await;
+            return Try::Stalled { got_further: watch.got_further };
+        };
+        while let Ok(line) = lines.try_recv() {
+            told.read(&line);
+        }
+        strata.ended();
+        match status {
+            Ok(status) if status.success() && told.failure.is_none() => Try::Done(Ok(())),
+            Ok(status) => {
+                let said = complaints.await.unwrap_or_default();
+                Try::Done(Err(told.failure.unwrap_or_else(|| if said.is_empty() { format!("it ended with {status}.") } else { said })))
+            }
+            Err(error) => Try::Done(Err(format!("it stopped: {error}."))),
+        }
+    }
+
+    /// Strata's own state, kept in Umbratic's folder: the folder it installs its engine to, its settings, its profiles
+    /// and its runtime records, and the folders Windows gives a program for its data. `install` is the folder it writes
+    /// a model's configuration and log to. Starting and serving never download (`STRATA_NO_ACQUIRE`); only an install or
+    /// an update does.
+    fn strata_environment(&self, install: &Path, download: bool) -> Vec<(String, OsString)> {
+        let own = self.root.join("strata");
+        let mut environment = self.environment(Some(&own.join("home")), download);
+        let folders = [
+            ("STRATA_COMPONENTS_DIR", "components"),
+            ("STRATA_PROFILE_DIR", "profiles"),
+            ("STRATA_RUNTIME_DIR", "runtime"),
+            ("LOCALAPPDATA", "local"),
+            ("APPDATA", "roaming"),
+        ];
+        for (key, folder) in folders {
+            let _ = std::fs::create_dir_all(own.join(folder));
+            environment.push((key.into(), own.join(folder).into()));
+        }
+        environment.push(("STRATA_SETTINGS_FILE".into(), own.join("settings.json").into()));
+        environment.push(("STRATA_INSTALL_DIR".into(), install.into()));
+        environment.extend([("STRATA_CONTROL_INSTALL", "1"), ("STRATA_EXIT_WITH_PARENT", "1"), ("PYTHONIOENCODING", "utf-8")].map(|(key, value)| (key.to_owned(), OsString::from(value))));
+        if !download {
+            environment.push(("STRATA_NO_ACQUIRE".into(), "1".into()));
+        }
+        environment
+    }
+
     /// The environment of an engine's program: none of the person's, but where the system keeps its temporary files
     /// and, for a download, the proxy it goes through. `home` is the HOME it runs with: Splash keeps all it writes
     /// there.
@@ -2329,6 +2678,12 @@ impl Local {
         let (context, kv) = asked;
         let splash = self.catalog.as_ref().is_some_and(|catalog| catalog.engine == LocalEngine::Splash);
         Ok(match &entry.source {
+            Source::Strata { .. } => {
+                let model_dir = self.model_dir(&entry.id);
+                let config = strata_config(&model_dir).ok_or("Strata's configuration of the model is not in its folder. Download it again.")?;
+                let arguments = strata_arguments(&config, port);
+                (strata_python(&engine), arguments, Some(engine.clone()), self.strata_environment(&model_dir, false), "/health")
+            }
             Source::Splash { model, revision } => {
                 let home = self.model_dir(&entry.id).join("home");
                 let mut arguments = splash_arguments(model, revision.as_deref(), port);
@@ -2349,7 +2704,7 @@ impl Local {
                 let first = match &entry.source {
                     Source::Gguf { files } => self.model_dir(&entry.id).join(&files.first().ok_or("The model has no files.")?.name),
                     Source::Brought { files, .. } => files.first().ok_or("The model has no files.")?.clone(),
-                    Source::Splash { .. } => unreachable!(),
+                    Source::Splash { .. } | Source::Strata { .. } => unreachable!(),
                 };
                 let arguments = llama_arguments(&first, &entry.id, port, context, kv);
                 let home = if matches!(entry.source, Source::Gguf { .. }) { self.model_dir(&entry.id) } else { self.root.join("tmp") };
@@ -2378,7 +2733,7 @@ impl Local {
                 return Err(format!("{} could not start ({status}): {}", entry.name, tail(&said.lines().map(str::to_owned).collect::<Vec<_>>())));
             }
             if let Some((200, body)) = get(port, ready).await {
-                if body.contains("ready") || body.contains("ok") {
+                if loaded(&body) {
                     break;
                 }
             }
@@ -2389,7 +2744,8 @@ impl Local {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         // The context the server says it serves, which may be less than was asked: Splash's, as this Mac's memory holds.
-        let (served, rejected) = served(port, ready == "/ready").await;
+        let strata = matches!(entry.source, Source::Strata { .. });
+        let (served, rejected) = served(port, if strata { Server::Strata } else if ready == "/ready" { Server::Splash } else { Server::Llama }).await;
         let context = served.map_or(asked.0, |served| served.min(asked.0));
         Ok(Serving {
             id: entry.id.clone(),
@@ -2616,11 +2972,116 @@ fn llama_arguments(file: &Path, id: &str, port: u16, context: u64, kv: u8) -> Ve
     arguments
 }
 
+/// Which engine's server a model runs in.
+#[derive(Clone, Copy)]
+enum Server {
+    Splash,
+    Llama,
+    Strata,
+}
+
+/// Whether a server's answer at its ready address says it has loaded: Strata's `/health` answers at once, and says
+/// `"loaded": true` once its model is in memory; the others answer only then, with "ready" or "ok".
+fn loaded(body: &str) -> bool {
+    match serde_json::from_str::<Value>(body).ok().and_then(|said| said.get("loaded").and_then(Value::as_bool)) {
+        Some(loaded) => loaded,
+        None => body.contains("ready") || body.contains("ok"),
+    }
+}
+
+/// What Strata's server is given: the configuration its setup wrote, loopback, the port, offline. The context and the
+/// rest of how the model runs are in that configuration.
+fn strata_arguments(config: &Path, port: u16) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["serve/server.py", "--engine", "strata", "--config"].iter().map(OsString::from).collect();
+    arguments.push(config.as_os_str().to_owned());
+    arguments.extend(["--host", "127.0.0.1", "--port"].iter().map(OsString::from));
+    arguments.push(port.to_string().into());
+    arguments.push("--offline".into());
+    arguments
+}
+
+/// What Strata's Control is told to bring the engine for this computer's graphics card up to what it runs with,
+/// itself left as it is: Umbratic brings Control up to date.
+fn strata_update_arguments() -> Vec<OsString> {
+    ["strata.py", "update", "--output", "jsonl", "--no-control", "--want-engine", "--yes"].iter().map(OsString::from).collect()
+}
+
+/// Strata Control's Python: inside its folder, where Strata's builds keep it on Windows and elsewhere.
+fn strata_python(control: &Path) -> PathBuf {
+    if cfg!(windows) {
+        control.join("python").join("python.exe")
+    } else {
+        control.join("python/bin/python3")
+    }
+}
+
+/// The configuration Strata's setup wrote for a model into its folder: "strata-qwen4-35b-a3b-balanced.json".
+fn strata_config(model_dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(model_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.file_name().map(|name| name.to_string_lossy()).is_some_and(|name| name.starts_with("strata-") && name.ends_with(".json")))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
+/// What Strata's programs have said, from their JSON lines: the bytes of each file they fetch, and why they failed.
+/// Its setup tells a file as `progress` with `done_bytes` of `total_bytes`, its update with `done` of `total`, each
+/// with a `label`; a failure is an `error` with its `message` and `hint`, or an update's last line with `ok` false.
+#[derive(Default)]
+struct StrataTold {
+    fetched: HashMap<String, u64>,
+    failure: Option<String>,
+    lines: u64,
+}
+
+impl StrataTold {
+    fn read(&mut self, line: &str) {
+        self.lines += 1;
+        let Ok(said) = serde_json::from_str::<Value>(line.trim()) else { return };
+        match said["event"].as_str() {
+            Some("progress") => {
+                let label = said["label"].as_str().or(said["component"].as_str()).unwrap_or_default();
+                let done = said["done_bytes"].as_u64().or(said["done"].as_u64());
+                // Checking a file it fetched is no more of it.
+                if let (false, Some(done)) = (label.starts_with("Verifying "), done) {
+                    self.fetched.insert(label.to_owned(), done);
+                }
+            }
+            Some("error") => {
+                let message = said["message"].as_str().unwrap_or("it failed.").trim().to_owned();
+                self.failure = Some(match said["hint"].as_str().filter(|hint| !hint.trim().is_empty()) {
+                    Some(hint) => format!("{message} {}", hint.trim()),
+                    None => message,
+                });
+            }
+            None if said["ok"] == false => {
+                let why = said["error"].as_str().or(said["error"]["message"].as_str()).map(str::to_owned).or_else(|| {
+                    said["results"].as_array()?.iter().find_map(|result| result["error"].as_str().or(result["note"].as_str()).map(str::to_owned))
+                });
+                self.failure.get_or_insert(why.unwrap_or_else(|| "it did not finish.".to_owned()));
+            }
+            _ => {}
+        }
+    }
+
+    fn done(&self) -> u64 {
+        self.fetched.values().sum()
+    }
+}
+
 /// What a server says of itself once it has loaded: the context it serves, and the efforts it refuses. Splash's
 /// `/status` says what context this Mac's memory holds, and Splash refuses no effort; llama.cpp's `/props` says the
-/// context it made, and which efforts the model's chat template raises on (`chat_template_caps`).
-async fn served(port: u16, splash: bool) -> (Option<u64>, Vec<String>) {
-    let (path, pointer) = if splash { ("/status", "/capabilities/max_context_tokens") } else { ("/props", "/default_generation_settings/n_ctx") };
+/// context it made, and which efforts the model's chat template raises on (`chat_template_caps`); Strata's `/health`
+/// the context its configuration makes room for.
+async fn served(port: u16, server: Server) -> (Option<u64>, Vec<String>) {
+    let (path, pointer) = match server {
+        Server::Splash => ("/status", "/capabilities/max_context_tokens"),
+        Server::Llama => ("/props", "/default_generation_settings/n_ctx"),
+        Server::Strata => ("/health", "/max_context"),
+    };
     let Some(said) = get(port, path).await.and_then(|(_, body)| serde_json::from_str::<Value>(&body).ok()) else { return (None, Vec::new()) };
     let context = said.pointer(pointer).and_then(Value::as_u64).filter(|&tokens| tokens > 0);
     let rejected = said.pointer("/chat_template_caps/reasoning_effort_rejected").and_then(Value::as_array);
@@ -3343,6 +3804,29 @@ mod tests {
         assert!(kept_release(&root).is_none());
     }
 
+    /// Strata is offered for an NVIDIA card and for the AMD chips its Windows engines are built for, told by their PCI
+    /// ids or, for one Strata's table does not list, by their names; Intel's graphics and older Radeons keep llama.cpp.
+    #[test]
+    fn strata_is_offered_for_the_cards_it_runs_on() {
+        let card = |vendor: u16, device: u16, name: &str| Adapter { vendor, device, name: name.into(), memory: 16 * GIB };
+        assert_eq!(pci_ids(r"pci\ven_10de&dev_2684&subsys_16f310de"), Some((NVIDIA, 0x2684)));
+        assert_eq!(pci_ids("ROOT\\BasicDisplay"), None);
+        assert!(strata_runs(&[card(NVIDIA, 0x2684, "NVIDIA GeForce RTX 4090")]));
+        assert!(strata_runs(&[card(AMD, 0x744C, "AMD Radeon RX 7900 XTX")]));
+        assert!(strata_runs(&[card(AMD, 0x7550, "AMD Radeon RX 9070 XT")]));
+        assert!(strata_runs(&[card(AMD, 0x1586, "AMD Radeon(TM) 8060S Graphics")]));
+        // Not in Strata's table, but its name says an architecture Strata runs.
+        assert!(strata_runs(&[card(AMD, 0x7499, "AMD Radeon RX 7600 XT")]));
+        assert!(strata_runs(&[card(AMD, 0x150F, "AMD Radeon 890M Graphics")]));
+        // An integrated Radeon of an architecture Strata has no Windows engine for, an RX 6500, and Intel.
+        assert!(!strata_runs(&[card(AMD, 0x15BF, "AMD Radeon 780M Graphics")]));
+        assert!(!strata_runs(&[card(AMD, 0x743F, "AMD Radeon RX 6500 XT")]));
+        assert!(!strata_runs(&[card(0x8086, 0xE20B, "Intel(R) Arc(TM) B580 Graphics"), card(0x8086, 0x7D55, "Intel(R) Arc(TM) Graphics")]));
+        assert!(!strata_runs(&[]));
+        // One card Strata runs among others is enough.
+        assert!(strata_runs(&[card(0x8086, 0x7D55, "Intel(R) UHD Graphics"), card(NVIDIA, 0x28E0, "NVIDIA GeForce RTX 4060 Laptop GPU")]));
+    }
+
     /// The archive of a release is picked by this computer, and taken only with a size and a SHA-256 from GitHub.
     #[test]
     fn a_published_release_is_read() {
@@ -3350,6 +3834,10 @@ mod tests {
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 27), Some("splash-1.9.0-arm64-macos27.tar.gz"));
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 26), Some("splash-1.9.0-arm64-macos26.tar.gz"));
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 15), None);
+        let strata = ["Strata-0.2.35-windows-x64-setup.exe", "strata-control-0.1.85-macos-arm64.tar.gz", "strata-control-0.1.85-windows-x86_64.zip", "strata-engine-0.1.85-windows-x86_64-cuda-cuda13.tar.gz"];
+        assert_eq!(strata_asset(strata.into_iter()), Some(("strata-control-0.1.85-windows-x86_64.zip", "0.1.85")));
+        assert_eq!(strata_asset(["strata-control-..-windows-x86_64.zip", "strata-control-1.x-windows-x86_64.zip"].into_iter()), None);
+        assert!(later(version(&Release { name: "strata-0.1.85".into(), ..strata_release() }), version(&strata_release())));
         assert_eq!(llama_asset("b9", "windows", "x86_64").as_deref(), Some("llama-b9-bin-win-vulkan-x64.zip"));
         assert_eq!(llama_asset("b9", "windows", "aarch64").as_deref(), Some("llama-b9-bin-win-cpu-arm64.zip"));
         assert_eq!(llama_asset("b9", "linux", "x86_64"), None);
@@ -3391,6 +3879,154 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
 http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
 "#;
+
+    /// A stand-in for Strata's Control: `strata.py` says whether an engine is installed and installs one, `setup.py`
+    /// installs a model as Strata's does, telling it in JSON lines, and `serve/server.py` answers at once and says it
+    /// has loaded a moment later. Each writes down how it was started.
+    const FAKE_STRATA: &str = r#"import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+if os.path.basename(here) == 'serve':
+    here = os.path.dirname(here)
+args = sys.argv[1:]
+with open(os.path.join(here, 'ran.log'), 'a') as log:
+    log.write(json.dumps({'program': os.path.basename(__file__), 'args': args, 'cwd': os.getcwd(), 'env': dict(os.environ)}) + '\n')
+def say(**said):
+    print(json.dumps(dict(schema_version=1, **said)), flush=True)
+engine = os.path.join(os.environ['STRATA_COMPONENTS_DIR'], 'engine', 'ok')
+name = os.path.basename(__file__)
+if name == 'strata.py' and args[:2] == ['components', 'engine']:
+    print(json.dumps({'schema_version': 1, 'ok': os.path.exists(engine)}))
+    sys.exit(0 if os.path.exists(engine) else 5)
+elif name == 'strata.py' and args[0] == 'update':
+    say(event='progress', phase='download', component='engine', label='strata-engine', done=500, total=1000)
+    os.makedirs(os.path.dirname(engine), exist_ok=True)
+    open(engine, 'w').close()
+    say(event='progress', phase='download', component='engine', label='strata-engine', done=1000, total=1000)
+    say(ok=True, results=[{'component': 'engine', 'status': 'installed', 'changed': True}], exit_code=0)
+elif name == 'setup.py':
+    model = args[args.index('--model') + 1]
+    data = args[args.index('--data-dir') + 1]
+    say(event='step', n=1, title='Download')
+    if model == 'Ultra':
+        say(event='error', message='There is not enough room on the disk.', hint='Free 41 GB and try again.', exit_code=3, kind='no_space')
+        sys.exit(3)
+    folder = os.path.join(data, 'models', 'qwen4-35b-a3b')
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, model + '.strata'), 'wb') as pack:
+        pack.write(b'x' * 2000)
+    say(event='progress', label=model + '.strata', done_bytes=2000, total_bytes=2000)
+    say(event='progress', label='Verifying ' + model + '.strata', done_bytes=2000, total_bytes=2000)
+    config = os.path.join(os.environ['STRATA_INSTALL_DIR'], 'strata-qwen4-35b-a3b-' + model.lower() + '.json')
+    with open(config, 'w') as made:
+        json.dump({'model_name': 'qwen4-35b-a3b', 'args': ['--context', args[args.index('--context') + 1]]}, made)
+    say(event='done', exit_code=0, run_config=config)
+elif name == 'server.py':
+    import http.server
+    port = int(args[args.index('--port') + 1])
+    began = time.time()
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            body = {'/health': {'status': 'ok', 'loaded': time.time() - began > 0.3, 'max_context': 65536, 'service': 'strata'}}.get(self.path)
+            if body is None:
+                self.send_response(404); self.end_headers(); return
+            data = json.dumps(body).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+    http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
+"#;
+
+    /// On Windows with a graphics card Strata runs on, Strata's Control is fetched once and checked, installs the
+    /// engine for the card once, and installs each model with its setup into the model's own folder, with all Strata
+    /// keeps of its own in Umbratic's folder; what its setup says of a failure is what the row says. The model is then
+    /// served by Strata's server, offline, from the configuration its setup wrote, once its health says it has loaded.
+    /// A GGUF of the person's own is not run.
+    #[tokio::test]
+    async fn strata_installs_its_engine_and_models_then_serves() {
+        if !Path::new("/usr/bin/python3").exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let pack = source.join("pack");
+        script(&pack.join("python/bin/python3"), "#!/bin/sh\nexec /usr/bin/python3 -I \"$@\"\n");
+        for program in ["strata.py", "setup.py", "serve/server.py"] {
+            std::fs::create_dir_all(pack.join(program).parent().unwrap()).unwrap();
+            std::fs::write(pack.join(program), FAKE_STRATA).unwrap();
+        }
+        // Strata's archive holds its files with no folder around them.
+        let archive = source.join("strata-control-0.1.84-windows-x86_64.zip");
+        let packed = std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(&pack).args(["python", "strata.py", "setup.py", "serve"]).status().unwrap();
+        assert!(packed.success());
+        let bytes = std::fs::read(&archive).unwrap();
+        let release = Release { name: "strata-0.1.84".into(), url: url(&archive), size: bytes.len() as u64, sha256: sha(&bytes) };
+        let root = dir.path().join("local");
+        let local = Local::new(root.clone(), Some(Catalog { engine: LocalEngine::Strata, release, models: strata_models() }));
+        local.held().graphics = Some(16 * GIB);
+
+        // What is offered: the three packs, recommended by the card each is made for, with the one context setup makes.
+        let compact = state(&local, "qwen4-35b-a3b-compact");
+        assert_eq!((compact.name.as_str(), compact.fit, compact.contexts.clone(), compact.kvs.clone()), ("Qwen4 35B A3B Compact", LocalFit::Good, vec![STRATA_CONTEXT], vec![8]));
+        assert_eq!(state(&local, "qwen4-35b-a3b-ultra").fit, LocalFit::Slow);
+        local.held().graphics = Some(4 * GIB);
+        assert_eq!(state(&local, "qwen4-35b-a3b-compact").fit, LocalFit::None);
+        assert!(local.download("qwen4-35b-a3b-compact").unwrap_err().contains("at least 6 GB"));
+        local.held().graphics = Some(16 * GIB);
+
+        local.download("qwen4-35b-a3b-compact").unwrap();
+        until("the install", || state(&local, "qwen4-35b-a3b-compact").state != LocalState::Downloading).await;
+        let compact = state(&local, "qwen4-35b-a3b-compact");
+        assert_eq!((compact.state, compact.error), (LocalState::Ready, None));
+        let control = root.join("engines/strata-0.1.84");
+        assert!(control.join("setup.py").is_file() && control.join(READY).is_file());
+        let model_dir = root.join("models/qwen4-35b-a3b-compact");
+        assert!(model_dir.join("models/qwen4-35b-a3b/Compact.strata").is_file() && model_dir.join("strata-qwen4-35b-a3b-compact.json").is_file());
+        let ran = started(&control.join("ran.log"));
+        let programs: Vec<(&str, &str)> = ran.iter().map(|run| (run["program"].as_str().unwrap(), run["args"][0].as_str().unwrap())).collect();
+        assert_eq!(programs, [("strata.py", "components"), ("strata.py", "update"), ("setup.py", "--yes")]);
+        let update: Vec<&str> = ran[1]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
+        assert_eq!(update, ["update", "--output", "jsonl", "--no-control", "--want-engine", "--yes"]);
+        let setup: Vec<&str> = ran[2]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
+        assert_eq!(
+            setup,
+            ["--yes", "--no-start", "--output", "jsonl", "--family", "qwen4-35b-a3b", "--model", "Compact", "--data-dir", model_dir.to_str().unwrap(), "--context", "131072"]
+        );
+        // Strata keeps all of its own in Umbratic's folder, and may download only while it installs.
+        let env = &ran[2]["env"];
+        assert_eq!(env["STRATA_COMPONENTS_DIR"], root.join("strata/components").to_str().unwrap());
+        assert_eq!(env["LOCALAPPDATA"], root.join("strata/local").to_str().unwrap());
+        assert_eq!(env["STRATA_INSTALL_DIR"], model_dir.to_str().unwrap());
+        assert_eq!(ran[2]["cwd"], std::fs::canonicalize(&control).unwrap().to_str().unwrap());
+        assert!(env.get("STRATA_NO_ACQUIRE").is_none() && ran[0]["env"]["STRATA_NO_ACQUIRE"] == "1");
+
+        // The engine is here now: the next model is installed without it.
+        local.download("qwen4-35b-a3b-balanced").unwrap();
+        until("the second install", || state(&local, "qwen4-35b-a3b-balanced").state != LocalState::Downloading).await;
+        assert_eq!(state(&local, "qwen4-35b-a3b-balanced").state, LocalState::Ready);
+        let programs: Vec<String> = started(&control.join("ran.log")).iter().map(|run| run["args"][0].as_str().unwrap().to_owned()).collect();
+        assert_eq!(programs[3..], ["components", "--yes"]);
+
+        // What setup says of a failure is what the row says.
+        local.download("qwen4-35b-a3b-ultra").unwrap();
+        until("the failed install", || state(&local, "qwen4-35b-a3b-ultra").state != LocalState::Downloading).await;
+        let ultra = state(&local, "qwen4-35b-a3b-ultra");
+        assert_eq!(ultra.state, LocalState::Failed);
+        assert_eq!(ultra.error.as_deref(), Some("Strata could not install the model: There is not enough room on the disk. Free 41 GB and try again."));
+
+        // Served from its configuration, offline, once its health says it has loaded.
+        let lease = local.lease("qwen4-35b-a3b-compact", |_: &str| {}).await.unwrap();
+        assert_eq!((lease.context, lease.efforts.clone()), (65_536, vec!["none".to_owned(), "low".into(), "medium".into(), "high".into()]));
+        let served = started(&control.join("ran.log")).into_iter().find(|run| run["program"] == "server.py").unwrap();
+        let args: Vec<&str> = served["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
+        let config = model_dir.join("strata-qwen4-35b-a3b-compact.json");
+        assert_eq!(args, ["--engine", "strata", "--config", config.to_str().unwrap(), "--host", "127.0.0.1", "--port", &lease.port.to_string(), "--offline"]);
+        assert_eq!(served["env"]["STRATA_NO_ACQUIRE"], "1");
+        drop(lease);
+        local.unload("qwen4-35b-a3b-compact").await.unwrap();
+
+        // A GGUF of the person's own is not run by Strata.
+        std::fs::write(source.join("mine.gguf"), b"GGUF").unwrap();
+        assert_eq!(local.import(&source.join("mine.gguf")).unwrap_err(), STRATA_OWN);
+    }
 
     fn started(path: &Path) -> Vec<Value> {
         std::fs::read_to_string(path).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()

@@ -29,8 +29,9 @@ export type ProviderId = 'claude' | 'codex' | 'antigravity' | 'grok' | 'opencode
 /** `local`: a model that runs on this computer (`LocalModel`), listed among OpenCode's once it is downloaded. */
 export type Model = {id: string; label: string; efforts: string[]; contextWindow?: number; fast: boolean; default: boolean; local?: boolean};
 
-/** What serves the local models on this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows. */
-export type LocalEngine = 'splash' | 'llamacpp';
+/** What serves the local models on this computer: Splash on a Mac with Apple silicon; on Windows Strata where the
+ * graphics card is one Strata is built for, and llama.cpp on any other. */
+export type LocalEngine = 'splash' | 'llamacpp' | 'strata';
 
 /**
  * Where a local model stands. `absent`: not on this computer, or only part of it after a download that was stopped

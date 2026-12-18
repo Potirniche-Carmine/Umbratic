@@ -58,12 +58,14 @@ pub struct Model {
     pub local: bool,
 }
 
-/// What serves the local models on this computer: Splash on a Mac with Apple silicon, llama.cpp on Windows.
+/// What serves the local models on this computer: Splash on a Mac with Apple silicon; on Windows Strata where the
+/// graphics card is one Strata is built for, and llama.cpp on any other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalEngine {
     Splash,
     Llamacpp,
+    Strata,
 }
 
 /// Where a local model stands on this computer.
@@ -122,8 +124,8 @@ pub struct LocalSupport {
     /// quarters of more), the rest being the system's; on Windows the same share of main memory, which a model has
     /// beside the graphics card's.
     pub room: u64,
-    /// The memory of the graphics card llama.cpp runs on, in bytes: as Windows says it until the engine is here to
-    /// list them, and 0 without one.
+    /// The memory of the graphics card llama.cpp or Strata runs on, in bytes: as Windows says it until llama.cpp is
+    /// here to list them, and 0 without one.
     pub graphics: u64,
 }
 
