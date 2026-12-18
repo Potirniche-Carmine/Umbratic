@@ -1,0 +1,11 @@
+// The feedback box: `npx wrangler deploy` from this folder. Reports are sealed before they arrive (README.md).
+{
+  "name": "umbratic-feedback",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-08",
+  "workers_dev": false,
+  "routes": [{"pattern": "feedback.umbratic.ai", "custom_domain": true}],
+  "d1_databases": [{"binding": "DB", "database_name": "umbratic-feedback", "database_id": "d69a61af-c253-4115-bc5b-8b77600c80f7"}],
+  "ratelimits": [{"name": "LIMIT", "namespace_id": "4401", "simple": {"limit": 3, "period": 60}}],
+  "observability": {"enabled": false}
+}

@@ -6,7 +6,7 @@
 import {fromBase64url} from './bytes';
 
 export type Pairing = {
-  /** The relay's origin, without a trailing slash: `https://relay.umbratic.ai`, or a computer's Tailscale address,
+  /** The relay's origin, without a trailing slash: `https://relay.example.com`, or a computer's Tailscale address,
    * `http://100.101.102.103:51820`. */
   relay: string;
   /** 16 bytes in base64url, as the link has it. */

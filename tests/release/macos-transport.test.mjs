@@ -21,9 +21,10 @@ test('the updater never requests plain HTTP', () => {
     assert.doesNotMatch(read(path), /["'`]http:\/\//, `${path} must use HTTPS.`);
 });
 
-test('the engine picks a free port, and the host keeps nothing in user defaults or HTTP storage', () => {
+test('the engine picks a free port, kept for an engine started again, and the host keeps nothing in user defaults or HTTP storage', () => {
   const delegate = read('macos/Umbratic-macOS/AppDelegate.mm');
-  assert.match(delegate, /@\[@"--owned", @"--port", @"0"\]/);
+  // 0 until the first engine answers, then the port it took, so the interface's reconnect finds an engine started again.
+  assert.match(delegate, /@\[@"--owned", @"--port", \[NSString stringWithFormat:@"%lu", \(unsigned long\)_enginePort\]\]/);
   assert.doesNotMatch(delegate, /NSUserDefaults|setFrameAutosaveName/);
   assert.match(delegate, /RCTSetCustomNSURLSessionConfigurationProvider/);
   assert.match(delegate, /ephemeralSessionConfiguration/);

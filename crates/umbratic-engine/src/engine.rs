@@ -1300,6 +1300,7 @@ impl Engine {
             settings: (*data.settings).clone(),
             drafts,
             draft_images,
+            recovered: self.store.recovered().is_some(),
             home: self.home.clone(),
             data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1627,6 +1628,19 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
+            // For the window on this computer alone, as remote control below: a phone's session never reaches these.
+            "logs.read" => {
+                let folder = crate::logging::folder(&self.data_dir);
+                let text = crate::logging::tail(&folder, 512 * 1024);
+                return answer(json!({"path": folder.to_string_lossy(), "text": text}));
+            }
+            "feedback.send" => {
+                let kind: String = given(params, "kind")?;
+                let message: String = given(params, "message")?;
+                let logs = params.get("logs").and_then(Value::as_bool).unwrap_or(false);
+                crate::feedback::send(&self.data_dir, &kind, &message, logs).await?;
+                return Ok(Value::Null);
+            }
             // Remote control, for the window on this computer alone: a phone's session never reaches these.
             "remote.get" => return self.remote.call(method, params).await,
             "remote.set" => return self.remote.call(method, params).await,
@@ -7149,8 +7163,9 @@ mod tests {
         let ch2 = snap["channels"].as_array().unwrap().iter().find(|c| c["id"] == two).unwrap();
         assert_eq!(ch1["team"]["agents"][0]["provider"], "codex");
         assert_eq!(ch1["team"]["agents"].as_array().unwrap().len(), 3);
-        assert_eq!(ch2["team"]["agents"][0]["provider"], "claude");
-        assert_eq!(ch2["team"]["agents"].as_array().unwrap().len(), 3);
+        // The other channel keeps the usual team, whichever CLIs this computer has.
+        assert_eq!(ch2["team"]["agents"], snap["team"]["agents"]);
+        assert_ne!(ch2["team"]["agents"], ch1["team"]["agents"]);
         // Changing global access propagates to channels with custom teams without overwriting their roster.
         engine.call("team.set", &json!({"lead": null, "workers": [null], "reviewer": null, "review": true, "access": "read"})).await.unwrap();
         let snap2 = engine.call("snapshot", &json!({})).await.unwrap();
@@ -7969,6 +7984,20 @@ mod tests {
         assert_eq!(after.browser_for(ProviderId::OpenCode, Access::Read).is_some(), !crate::sandbox::HERE);
         assert!(after.browser_for(ProviderId::OpenCode, Access::Full).is_some());
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["browser"]["downloaded"], true);
+    }
+
+    /// Data that cannot be read is moved aside, and the snapshot says so until the next start.
+    #[tokio::test]
+    async fn unreadable_data_is_said_in_the_snapshot() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("umbratic.sqlite"), vec![0x5au8; 8192]).unwrap();
+        let engine = Engine::start(&data, false).unwrap();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["recovered"], json!(true));
+        drop(engine);
+        let again = Engine::start(&data, false).unwrap();
+        assert_eq!(again.call("snapshot", &json!({})).await.unwrap()["recovered"], json!(false));
     }
 
     #[tokio::test]

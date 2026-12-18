@@ -71,6 +71,9 @@ static BOOL UmbraticTerminateAcked = NO;
 static NSDictionary *UmbraticPendingNotificationClick = nil;
 static BOOL UmbraticNotificationClickHeard = NO;
 
+// macos/Umbratic-macOS/AppDelegate.mm: starts the engine again on the interface's Try again.
+void UmbraticRestartEngine(void (^completion)(NSDictionary *engine));
+
 @class UmbraticWindow;
 static __weak UmbraticWindow *UmbraticActiveWindowModule = nil;
 
@@ -196,7 +199,7 @@ RCT_EXPORT_MODULE(UmbraticWindow)
 // Every method touches AppKit.
 - (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
 
-- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate", @"UmbraticNotificationClick", @"UmbraticDictation"]; }
+- (NSArray<NSString *> *)supportedEvents { return @[@"UmbraticShortcut", @"UmbraticWindowState", @"UmbraticWillTerminate", @"UmbraticNotificationClick", @"UmbraticDictation", @"UmbraticEngineStopped"]; }
 
 - (instancetype)init
 {
@@ -971,6 +974,17 @@ RCT_EXPORT_METHOD(notify:(NSDictionary *)notice)
 #pragma mark - Launch at login
 
 // The app itself as a login item (SMAppService, macOS 13 and later): System Settings › General › Login Items lists it.
+// The engine's Try again: its address once it answers, or null.
+RCT_EXPORT_METHOD(restartEngine:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  UmbraticRestartEngine(^(NSDictionary *engine) { resolve(engine ?: (id)kCFNull); });
+}
+
+- (void)tellEngineStopped
+{
+  if (_observing) [self sendEventWithName:@"UmbraticEngineStopped" body:@{}];
+}
+
 RCT_EXPORT_METHOD(getLaunchAtLogin:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
   resolve(@(SMAppService.mainAppService.status == SMAppServiceStatusEnabled));
@@ -1027,6 +1041,12 @@ void UmbraticNotificationClicked(NSDictionary *userInfo)
   UmbraticWindow *module = UmbraticActiveWindowModule;
   if (module) [module tellNotificationClick:target];
   else UmbraticPendingNotificationClick = target;
+}
+
+// Called from AppDelegate when the engine kept stopping and is left stopped.
+void UmbraticEngineStopped(void)
+{
+  [UmbraticActiveWindowModule tellEngineStopped];
 }
 
 // Called from AppDelegate applicationWillTerminate: so JS flushes any unsaved prompt drafts to SQLite before shutdown.

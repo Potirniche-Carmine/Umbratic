@@ -10,6 +10,8 @@ that can read none of it. Three programs follow this page: the relay (`relay/`),
 - There is no relay of Umbratic's, and Umbratic has no account, no sign-in and no server. A phone reaches a computer
   one of two ways, chosen in Settings › Remote: over the person's own Tailscale network, where the engine is its own
   relay and nothing stands between the two; or through a relay the person runs, which no one else's computer can use.
+  Settings offers the relay as two of its three ways, **Cloudflare** and **Your own server**, which differ only in
+  where the person runs it and the guide they are pointed to; an address on `workers.dev` is shown as Cloudflare.
 - Either way the session is sealed end to end between the phone and the engine. Over Tailscale that is on top of
   Tailscale's own encryption, so plain HTTP is used there.
 - The relay forwards sealed frames. It never holds a key that opens them, nor anything that lets it speak for a device:
@@ -41,8 +43,8 @@ From the pairing secret both ends take the **claim**, the 32 bytes the relay may
 `HKDF-SHA256(salt = empty, ikm = secret, info = "umbratic relay claim", 32)`.
 
 A computer's **code** is twelve digits of its Ed25519 public key, written `0000-0000-0000`: the first five bytes of
-`SHA-256("umbratic relay code\n" ‖ key)` as a big-endian number, modulo 10^12, with leading zeros. Settings shows it,
-and a relay that answers to that computer has a page at that code, `https://<relay>/0000-0000-0000`, and at no other:
+`SHA-256("umbratic relay code\n" ‖ key)` as a big-endian number, modulo 10^12, with leading zeros. Settings no longer shows it,
+since the engine checks a relay's answer before it keeps its address; a relay that answers to that computer has a page at that code, `https://<relay>/0000-0000-0000`, and at no other:
 opening it shows that the relay is that computer's. The code opens nothing else.
 
 ## The relay
@@ -210,8 +212,8 @@ room" describe, itself, and a phone on the same tailnet joins it there.
 
 ## A relay of your own
 
-The person runs `relay/` themselves (`relay/README.md` says where and how), with `OWNER` set to the key Settings
-shows, and gives Umbratic its address. The engine keeps the address once `GET /api/relay` there answers this computer.
+The person runs `relay/` themselves (`relay/README.md` says where and how), with `OWNER` set to the key the
+Relay address dialog shows, and gives Umbratic its address. The engine keeps the address once `GET /api/relay` there answers this computer.
 
 An address is only kept as an `https` origin, except `http://127.0.0.1` and `http://localhost` in a debug build.
 

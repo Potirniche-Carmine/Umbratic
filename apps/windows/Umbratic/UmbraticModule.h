@@ -1,5 +1,6 @@
 #pragma once
 #include "pch.h"
+#include <functional>
 
 namespace umbratic::windows {
 extern HWND mainWindow;
@@ -13,6 +14,10 @@ void RevealWindow();
 void OpenWindow();
 bool Quit();
 void StopEngine();
+// Main.cpp: the interface's Try again. Calls `done`, on another thread, with the engine's address or empty strings.
+void RestartEngine(std::function<void(std::string url, std::string key, std::string theme)> done);
+// Tells the interface the engine kept stopping and is not started again by itself.
+void NotifyEngineStopped();
 std::string DataDirectory();
 std::wstring SingleInstanceMutexName();
 std::filesystem::path LocalAppData();
@@ -58,6 +63,8 @@ struct UmbraticWindowModule {
   void AckTerminate() noexcept;
   REACT_METHOD(Notify, L"notify")
   void Notify(winrt::Microsoft::ReactNative::JSValueObject notice) noexcept;
+  REACT_METHOD(RestartEngineMethod, L"restartEngine")
+  void RestartEngineMethod(winrt::Microsoft::ReactNative::ReactPromise<winrt::Microsoft::ReactNative::JSValue> promise) noexcept;
   REACT_METHOD(GetLaunchAtLogin, L"getLaunchAtLogin")
   void GetLaunchAtLogin(winrt::Microsoft::ReactNative::ReactPromise<winrt::Microsoft::ReactNative::JSValue> promise) noexcept;
   REACT_METHOD(SetLaunchAtLogin, L"setLaunchAtLogin")

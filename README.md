@@ -15,7 +15,7 @@ Talk in a channel: the lead answers, hands the work to workers, a reviewer check
 - **Board and automations.** The **Board** (`⌘⇧H`) shows every task across channels under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
 - **Always on.** Closing the window keeps Umbratic running in the menu bar on macOS or the notification area on Windows, with system notifications when something needs you and **Launch at login** in **Settings › General**: made for a Mac or a mini PC that runs all day.
 - **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
-- **Local-first, private, no telemetry.** Umbratic has no account and no server, and collects no telemetry. Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database with automatic pre-migration backups (`backups/`) and automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
+- **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. **Send feedback** sends only what you write, when you click **Send**, encrypted on your computer so only Umbratic's maintainer can read it ([`feedback/`](feedback/README.md)). Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own on Cloudflare or a server of yours ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database that is copied to `backups/` before every schema upgrade (a file that cannot be read is moved there too, and Umbratic starts afresh), with automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
 The Docs, at [umbratic.ai/docs](https://umbratic.ai/docs/), cover every part of it, page by page.
 
@@ -72,12 +72,12 @@ git push origin v0.2.1
 
 The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac and the Windows PC still releases without GitHub's runners.
 
-### Diagnostic logging (opt-in)
+### Logs
 
-The engine runs quietly by default (`error` level only, no log files written, no telemetry). To enable verbose diagnostics when troubleshooting:
+The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two files of at most 2 MiB each) and sends nothing anywhere on its own. **Settings › About › Logs** copies them or opens the folder. For more detail when troubleshooting:
 
 - CLI flags: `--verbose` (`-v`), `--log-level <off|error|warn|info|debug|trace>`, `--log-file <path>`
-- Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=1` (writes size-capped rotating logs to `<data>/logs/engine.log`) or a custom path
+- Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=<path>`, or `UMBRATIC_LOG_FILE=off` for no file
 
 ### Repository layout
 
@@ -89,7 +89,7 @@ The engine runs quietly by default (`error` level only, no log files written, no
 
 ## Later
 
-Syncing channels between devices, and reaching your team from your phone.
+Syncing channels between devices.
 
 ## License
 

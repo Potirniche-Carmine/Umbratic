@@ -8,6 +8,7 @@ pub mod automations;
 pub mod browser;
 pub mod dictation;
 pub mod engine;
+pub mod feedback;
 pub mod finder;
 pub mod gguf;
 pub mod handoff;

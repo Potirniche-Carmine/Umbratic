@@ -41,12 +41,12 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
   settings: Settings; error: string | null;
-  providerList: Provider[]; version: string; dataPath: string;
+  providerList: Provider[]; version: string; dataPath: string; readLogs?: () => Promise<{path: string; text: string}>;
   /** A team is at work somewhere: a restart to update asks first. */
   working: boolean;
   recording: Recording | null; onRecord: (id: string | null) => void;
@@ -79,6 +79,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   const [refused, setRefused] = useState<string | null>(null);
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [lidAwake, setLidAwake] = useState(false);
+  const [logsCopied, setLogsCopied] = useState(false);
+  useEffect(() => { if (!logsCopied) return; const done = setTimeout(() => setLogsCopied(false), 1500); return () => clearTimeout(done); }, [logsCopied]);
   const [lidBusy, setLidBusy] = useState(false);
   /** Whether Umbratic opens at login, as the host says; null where it cannot. */
   const [loginLaunch, setLoginLaunch] = useState<boolean | null>(null);
@@ -259,10 +261,14 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Text selectable {...noFocusRing} style={styles.version}>Version {version}</Text>
       </View>
       <Group>
-        <Row label="Data" last
+        <Row label="Data" last={!readLogs}
           below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>}>
           {desktop ? <Button label="Open folder" icon="folder" onPress={() => openFolder(dataPath)} /> : null}
         </Row>
+        {readLogs ? <Row label="Logs" last>
+          <Button label={logsCopied ? 'Copied' : 'Copy'} icon={logsCopied ? 'check' : 'copy'} onPress={() => { void readLogs().then(logs => { copyText(logs.text); setLogsCopied(true); }, () => undefined); }} />
+          {desktop ? <Button label="Open folder" icon="folder" onPress={() => { void readLogs().then(logs => openFolder(logs.path), () => undefined); }} /> : null}
+        </Row> : null}
       </Group>
     </>;
   }
@@ -343,8 +349,10 @@ export function Group({children}: {children: ReactNode}) {
 }
 
 /** A setting: its name, a line on what it does, and its control at the right. A `danger` caption says what went wrong. */
-export function Row({label, caption, lines, children, last, below, danger}: {
+export function Row({label, caption, lines, children, last, below, danger, icon}: {
   label: string; caption?: string; danger?: boolean;
+  /** A mark before the name, such as a service's logo. */
+  icon?: ReactNode;
   /** How many lines the caption's longest wording takes: its room is kept, so a shorter one moves nothing. */
   lines?: number;
   children?: ReactNode; last?: boolean; below?: ReactNode;
@@ -352,6 +360,7 @@ export function Row({label, caption, lines, children, last, below, danger}: {
   const styles = useStyles();
   return <View style={[styles.row, last && styles.rowLast]}>
     <View style={styles.rowTop}>
+      {icon ? <View style={styles.rowIcon}>{icon}</View> : null}
       <View style={styles.rowCopy}>
         <Text style={styles.label}>{label}</Text>
         {caption ? <Text accessibilityRole={danger ? 'alert' : undefined} style={[styles.caption, lines ? {minHeight: 17 * lines} : null, danger && styles.captionDanger]}>{caption}</Text> : null}
@@ -493,6 +502,7 @@ const useStyles = themed(colors => StyleSheet.create({
   rowLast: {borderBottomWidth: 0},
   rowTop: {flexDirection: 'row', alignItems: 'center', gap: 16, minHeight: 30},
   rowCopy: {flex: 1, gap: 2},
+  rowIcon: {width: 22, height: 22, alignItems: 'center', justifyContent: 'center', marginRight: -4},
   label: {fontSize: 14, color: colors.text},
   caption: {fontSize: 12.5, lineHeight: 17, color: colors.muted},
   captionDanger: {color: colors.danger},

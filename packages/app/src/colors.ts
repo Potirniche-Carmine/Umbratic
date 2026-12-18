@@ -173,6 +173,9 @@ export const brandColors = {
   /** OpenCode's own favicon: a white frame on this ground, its inner block in `opencodeInner`. */
   opencode: '#131010',
   opencodeInner: '#5A5858',
+  /** Cloudflare's two oranges: the large cloud, and the small one beside it. */
+  cloudflare: '#F38020',
+  cloudflareLight: '#FAAE40',
   badgeLight: '#ffffff',
   badgeDark: '#000000',
   onBrand: '#ffffff',

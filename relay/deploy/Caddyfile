@@ -1,0 +1,5 @@
+# Caddy in front of the relay: HTTPS for your domain, with a certificate Caddy gets and renews by itself.
+# Put your own domain in place of relay.example.com, point its DNS at this server, and open ports 80 and 443.
+relay.example.com {
+	reverse_proxy 127.0.0.1:8787
+}

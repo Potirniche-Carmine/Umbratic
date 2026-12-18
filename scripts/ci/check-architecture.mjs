@@ -552,7 +552,8 @@ export function checkReleaseDocs(root = repositoryRoot) {
 }
 
 // `docs/remote.md` is the protocol the relay, the engine and the phone are each written against: no one of them can hold it.
-const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs/remote.md', 'relay/README.md']);
+// `relay/README.md` and `feedback/README.md` say how to run and read services that live apart from the app.
+const ALLOWED_MARKDOWN = new Set(['README.md', 'AGENTS.md', 'CHANGELOG.md', 'docs/remote.md', 'relay/README.md', 'feedback/README.md']);
 const ALLOWED_RELEASE_NOTE = /^docs\/releases\/\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\.md$/;
 const IGNORED_DIRS = new Set(['.git', '.claude', 'node_modules', 'target', 'build', '.build', 'dist', 'Pods', 'vendor', '.wrangler']);
 

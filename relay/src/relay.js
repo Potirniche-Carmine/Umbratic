@@ -1,7 +1,7 @@
 // @ts-check
 // The relay of remote control (docs/remote.md "The relay"): one Worker and one Durable Object, `Relay`, of which there is
-// a single instance. This file is the whole of it and is deployed as it is written, with no build: Umbratic uploads it
-// from Settings › Remote, and `npx wrangler deploy` uploads it from here. It imports nothing but `cloudflare:workers`.
+// a single instance. This file is the whole of it and is deployed as it is written, with no build: `npx wrangler deploy`
+// uploads it to Cloudflare from here, and `npm start` runs it on a server of your own. It imports nothing but `cloudflare:workers`.
 //
 // The Worker serves the page, checks a computer's signature, and passes what is left to the object; anything else it
 // answers itself. The object keeps the pairings in its storage and each pairing's room as sockets tagged with the

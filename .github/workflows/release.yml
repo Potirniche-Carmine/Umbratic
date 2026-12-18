@@ -3,9 +3,15 @@
 # hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts. Every push to main
 # makes such a trial build too, which keeps the build caches current: a tag's run can only use caches saved on main.
 #
+# Windows builds and signs in separate jobs. The build jobs run npm, cargo and the repository's build scripts with
+# only read access and no way to sign in to Azure. Only on a pushed tag, the signing jobs (in the "release"
+# environment, the only jobs that may ask GitHub for an OIDC token) take the unsigned zip, sign it with the
+# repository's own PowerShell and the Windows SDK, build and sign Setup, and check both. They build nothing and
+# install nothing but the Microsoft signing client that sign.ps1 fetches and checks against its pinned checksum.
+#
 # One-time setup. Nothing secret is in the repository: Windows signs in to Azure through GitHub's OIDC token,
-# and the Mac certificate and notary key are secrets of the "release" environment, which only v* tags (and
-# trial builds from main) can use.
+# and the Mac certificate and notary key are secrets of the "release" environment, which only v* tags (and the
+# macOS trial builds from main) can use.
 #
 # 1. GitHub: https://github.com/Potirniche-Carmine/Umbratic/settings/environments → "release" (or New
 #    environment "release") → Deployment branches and tags → Selected branches and tags → add a Tag rule "v*"
@@ -18,11 +24,12 @@
 #       Issuer https://token.actions.githubusercontent.com, Subject identifier
 #       repo:Potirniche-Carmine@86137383/Umbratic@1226020349:environment:release (this repository's GitHub
 #       sign-ins name its owner and itself by ID too), Name umbratic-release → Add.
-#    c. https://portal.azure.com/#@/resource/subscriptions/36aaaf05-877f-4d84-8bbc-8639e76711d4/resourceGroups/Relua/providers/Microsoft.CodeSigning/codeSigningAccounts/Relua/users
-#       → Access control (IAM) → Add → Add role assignment → "Artifact Signing Certificate Profile Signer" →
+#    c. In the Azure portal, open the Artifact Signing account that scripts/windows/sign.ps1 signs with →
+#       Access control (IAM) → Add → Add role assignment → "Artifact Signing Certificate Profile Signer" →
 #       Next → Select members → "Umbratic GitHub release" → Review + assign.
 #    d. In the GitHub "release" environment, add the environment variables AZURE_CLIENT_ID (a's client ID),
-#       AZURE_TENANT_ID (a's tenant ID) and AZURE_SUBSCRIPTION_ID (36aaaf05-877f-4d84-8bbc-8639e76711d4).
+#       AZURE_TENANT_ID (a's tenant ID) and AZURE_SUBSCRIPTION_ID (the subscription that holds the signing
+#       account).
 #
 # 3. Apple (Mac signing and notarization), on the Mac with `gh auth login` done:
 #    a. Keychain Access → login → My Certificates → right-click "Developer ID Application: …" → Export →
@@ -105,9 +112,16 @@ jobs:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          # Windows signs only after its build, so its Azure settings are checked here, at the start.
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
           for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER_ID; do
             [[ -n "${!name}" ]] || { echo "::error::The release environment has no $name secret. See the top of .github/workflows/release.yml."; exit 1; }
+          done
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID; do
+            [[ -n "${!name}" ]] || { echo "::error::The release environment has no $name variable. See the top of .github/workflows/release.yml."; exit 1; }
           done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,11 +201,10 @@ jobs:
     needs: check
     # Windows Server 2022 keeps Visual Studio 2022, which the build requires.
     runs-on: windows-2022
-    environment: release
     timeout-minutes: 240
+    # The build runs npm, cargo and their dependencies: no environment, no OIDC token, read access only.
     permissions:
       contents: read
-      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -200,16 +213,6 @@ jobs:
       run:
         shell: powershell
     steps:
-      - name: Check the Azure settings
-        if: env.SIGNED == 'true'
-        env:
-          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-        run: |
-          foreach ($name in 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID') {
-            if (-not [Environment]::GetEnvironmentVariable($name)) { Write-Output "::error::The release environment has no $name variable. See the top of .github/workflows/release.yml."; exit 1 }
-          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -223,7 +226,7 @@ jobs:
             ~/.cargo/registry
             target
           key: cargo-windows-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      # The image's Visual Studio 2022, Windows SDK, Inno Setup, Azure CLI and .NET serve the build as they are.
+      # The image's Visual Studio 2022, Windows SDK, Inno Setup and .NET serve the build as they are.
       - name: Install the Rust toolchain
         run: rustup toolchain install
       - name: Build
@@ -234,25 +237,87 @@ jobs:
           # The checks run once, with the x64 build.
           $checks = @{ SkipTests = ($env:ARCH -eq 'arm64') }
           .\scripts\windows\build.ps1 -Architecture $env:ARCH @checks
+      - name: Package, unsigned
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          .\scripts\windows\package.ps1 -Architecture $env:ARCH
+          .\scripts\windows\setup.ps1 -Architecture $env:ARCH
+          .\scripts\windows\verify-release.ps1 -Architecture $env:ARCH -Unsigned
+      - name: Keep the trial build
+        if: env.SIGNED != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-windows-${{ matrix.arch }}
+          path: dist/packages/Umbratic-windows-${{ matrix.arch }}*
+          if-no-files-found: error
+          retention-days: 14
+      # A release signs only this zip, in windows-sign; its Setup is built again there from the signed files.
+      - name: Hand the unsigned zip to signing
+        if: env.SIGNED == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-${{ matrix.arch }}
+          path: dist/packages/Umbratic-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-sign:
+    name: Sign Windows ${{ matrix.arch }}
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    environment: release
+    timeout-minutes: 60
+    # The only job that can sign in to Azure. It runs no npm, node or cargo: the repository's PowerShell, the
+    # image's Windows SDK, Inno Setup and Azure CLI, and the pinned signing client that sign.ps1 checks.
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Check the Azure settings
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          foreach ($name in 'AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID') {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { Write-Output "::error::The release environment has no $name variable. See the top of .github/workflows/release.yml."; exit 1 }
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/unsigned
       # Signing comes right after the sign-in: GitHub's sign-in token lasts minutes, so the signing token is
       # fetched at once and the Azure CLI hands that out for the rest of the job.
       - name: Sign in to Azure
-        if: env.SIGNED == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Fetch the signing token
-        if: env.SIGNED == 'true'
         run: az account get-access-token --resource https://codesigning.azure.net --output none
-      - name: Package (signs when releasing)
+      - name: Sign the package, then build and sign Setup
         env:
           ARCH: ${{ matrix.arch }}
         run: |
-          $sign = @{ Sign = ($env:SIGNED -eq 'true') }
-          .\scripts\windows\package.ps1 -Architecture $env:ARCH @sign
-          .\scripts\windows\setup.ps1 -Architecture $env:ARCH @sign
+          .\scripts\windows\sign-release.ps1 -Architecture $env:ARCH -Archive (Join-Path $env:RUNNER_TEMP "unsigned\Umbratic-windows-$env:ARCH.zip")
+          .\scripts\windows\setup.ps1 -Architecture $env:ARCH -Sign
+      - name: Check the signatures
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: .\scripts\windows\verify-release.ps1 -Architecture $env:ARCH
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-windows-${{ matrix.arch }}
@@ -262,7 +327,7 @@ jobs:
 
   publish:
     name: Publish the release
-    needs: [macos, windows]
+    needs: [macos, windows, windows-sign]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

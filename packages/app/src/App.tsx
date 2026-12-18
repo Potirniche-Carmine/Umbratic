@@ -16,7 +16,8 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {keyProps, onNotificationClick, setKeepAwake, windowReady} from './host';
+import {canRestartEngine, keyProps, onEngineStopped, onNotificationClick, restartEngine, setKeepAwake, windowReady} from './host';
+import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
@@ -31,6 +32,7 @@ import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Automation, BrowserSession, Channel, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {FeedbackDialog} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -68,11 +70,12 @@ const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 
-function Centered({children, detail}: {children: string; detail?: string}) {
+function Centered({children, detail, action}: {children: string; detail?: string; action?: React.ReactNode}) {
   const styles = useStyles();
   return <View style={styles.centered}>
     <Text style={styles.quiet}>{children}</Text>
     {detail ? <Text selectable style={styles.detail}>{detail}</Text> : null}
+    {action}
   </View>;
 }
 
@@ -101,9 +104,26 @@ function LoadingSpinner({label}: {label: string}) {
 /**
  * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
  * engine. `engineError` is the host's reason there is no engine, where it has one. `settings` is false only in the
- * website's demo, which has no Settings to open.
+ * website's demo, which has no Settings to open. When the engine stops, the host starts it again on the same address
+ * and key, and the socket reconnects by itself; only when it keeps stopping does the window say so, with Try again.
  */
 export default function App(props: {engine?: EngineProps; engineError?: string; settings?: boolean}) {
+  const [engine, setEngine] = useState(props.engine);
+  const [engineError, setEngineError] = useState(props.engineError);
+  const [starting, setStarting] = useState(false);
+  useEffect(() => onEngineStopped(() => {
+    setEngine(undefined);
+    setEngineError('It stopped each time it was started again.');
+  }), []);
+  const tryAgain = useCallback(() => {
+    setStarting(true);
+    void restartEngine().then(started => {
+      setStarting(false);
+      if (!started) return setEngineError('It did not start again.');
+      setEngineError(undefined);
+      setEngine(started as EngineProps);
+    });
+  }, []);
   // Uncloak the Windows host window once the initial themed React frame has committed to XAML.
   useEffect(() => {
     let second = 0;
@@ -115,13 +135,15 @@ export default function App(props: {engine?: EngineProps; engineError?: string; 
       if (second) cancelAnimationFrame(second);
     };
   }, []);
-  if (!props.engine) {
+  if (!engine) {
     return <ThemeProvider theme={DEFAULT_SETTINGS.theme}><Frame>
       <TitleBar crumbs={[]} />
-      <Centered detail={props.engineError}>The Umbratic engine did not start.</Centered>
+      <Centered detail={engineError} action={canRestartEngine
+        ? <Button label={starting ? 'Starting…' : 'Try again'} labels={['Try again', 'Starting…']} onPress={tryAgain} disabled={starting} />
+        : null}>The Umbratic engine did not start.</Centered>
     </Frame></ThemeProvider>;
   }
-  return <Main engine={props.engine} hasSettings={props.settings !== false} />;
+  return <Main engine={engine} hasSettings={props.settings !== false} />;
 }
 
 /** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
@@ -187,6 +209,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [settings.panelWidth]);
   const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const onFeedback = useCallback(() => setFeedbackOpen(true), []);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -317,7 +341,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   // changes: an open log asks for its steps again.
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
-  const notice = status === 'reconnecting' ? 'Reconnecting…' : null;
+  const notice = status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
@@ -809,7 +833,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onBack={navShown ? onBack : undefined}
       onForward={navShown ? onForward : undefined}
       onSearch={navShown ? onSearch : undefined}
-      searchTip={tip('Jump to a channel', 'channel.switch')} />
+      searchTip={tip('Jump to a channel', 'channel.switch')}
+      onFeedback={hasSettings && snapshot ? onFeedback : undefined} />
+    {feedbackOpen ? <FeedbackDialog onSend={actions.sendFeedback} onClose={() => setFeedbackOpen(false)} /> : null}
     <View style={styles.body}>
       {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
@@ -840,6 +866,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             providerList={snapshot.providers}
             version={snapshot.version}
             dataPath={snapshot.data}
+            readLogs={actions.readLogs}
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}

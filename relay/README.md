@@ -27,16 +27,16 @@ To someone who only found its address it shows nothing: every request is answere
 your computers, names a pairing the relay itself made, or asks for a computer's code. A made-up pairing never reaches
 the Durable Object, so a stranger cannot use up your day's frames.
 
-Settings › Remote shows a twelve-digit code beside your relay. The relay has a page at that code and nowhere else,
-`https://<your relay>/0000-0000-0000`, with the words "Umbratic relay" and the code: opening it shows the relay is this
-computer's. The address by itself, `/`, is 404.
+The address by itself, `/`, is 404. When you give Umbratic the address, it asks the relay whether it answers to this
+computer, and keeps the address only if it does.
 
 ## Setting it up
 
 You only need this if you are not using Tailscale: with Tailscale, Umbratic is its own relay and there is nothing to
 run. Here are three places a relay can live, easiest first. Each ends with an `https://` address, which you give
-Umbratic in **Settings › Remote** with **Add** beside **Relay address**. That dialog also shows this computer's key,
-the `OWNER` every way below asks for.
+Umbratic in **Settings › Remote**: click **Add** beside **Cloudflare** for the first, and beside **Your own server** for
+the other two. The **Relay address** dialog that opens shows **This computer's key** with **Copy**: that is the
+`OWNER` every way below asks for. Paste the address under **Address** and click **Use**.
 
 ### 1. Cloudflare
 
@@ -66,7 +66,10 @@ Any small Linux server with a domain name pointed at it. The relay runs on Cloud
 5. In another terminal: `caddy reverse-proxy --from relay.example.com --to 127.0.0.1:8787`, with your own domain.
 6. Give `https://relay.example.com` to Umbratic.
 
-To keep both running after you log out, run them under your system's service manager, such as systemd.
+To keep both running after you log out and across restarts, use the two files in [`deploy/`](deploy/):
+`umbratic-relay.service` runs the relay under systemd (put your key in it, and the folder you downloaded to), and
+`Caddyfile` is the same Caddy setup as step 5, for Caddy's own service (`/etc/caddy/Caddyfile`). The relay keeps its
+pairings in `/var/lib/umbratic-relay` there; back that folder up, or pair your phones again if it is lost.
 
 ### 3. A computer at home, through a tunnel
 
@@ -85,7 +88,7 @@ Whichever you choose, a relay with no key in `OWNER` answers 503 to everything.
 computer. On Cloudflare, change it under Workers › the relay › Settings › Variables, or deploy again with all of them:
 a `wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. On your own server, give
 `npm start` all of them, separated by commas. Each
-computer sees and removes only its own phones, and has its own page at its own code.
+computer sees and removes only its own phones.
 
 Taking a key out of `OWNER` cuts that computer off, and its phones with it, until it is put back.
 
