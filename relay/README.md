@@ -66,7 +66,10 @@ Any small Linux server with a domain name pointed at it. The relay runs on Cloud
 5. In another terminal: `caddy reverse-proxy --from relay.example.com --to 127.0.0.1:8787`, with your own domain.
 6. Give `https://relay.example.com` to Umbratic.
 
-To keep both running after you log out, run them under your system's service manager, such as systemd.
+To keep both running after you log out and across restarts, use the two files in [`deploy/`](deploy/):
+`umbratic-relay.service` runs the relay under systemd (put your key in it, and the folder you downloaded to), and
+`Caddyfile` is the same Caddy setup as step 5, for Caddy's own service (`/etc/caddy/Caddyfile`). The relay keeps its
+pairings in `/var/lib/umbratic-relay` there; back that folder up, or pair your phones again if it is lost.
 
 ### 3. A computer at home, through a tunnel
 

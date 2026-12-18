@@ -1,0 +1,22 @@
+# The relay as a systemd service, started at boot and again if it stops.
+# Copy to /etc/systemd/system/, put this computer's key in place of YOUR_KEY (several keys: comma-separated),
+# and set WorkingDirectory to the relay folder of your copy of the repository. Then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now umbratic-relay
+[Unit]
+Description=Umbratic relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=umbratic
+WorkingDirectory=/opt/umbratic/relay
+ExecStart=/usr/bin/env npm start -- --owner YOUR_KEY --state /var/lib/umbratic-relay
+StateDirectory=umbratic-relay
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
