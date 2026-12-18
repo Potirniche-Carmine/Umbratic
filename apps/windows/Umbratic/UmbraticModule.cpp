@@ -527,6 +527,19 @@ void UmbraticWindowModule::SetLaunchAtLogin(bool on, ReactPromise<bool> promise)
   promise.Resolve(on);
 }
 
+void UmbraticWindowModule::RestartEngineMethod(ReactPromise<JSValue> promise) noexcept {
+  context.UIDispatcher().Post([promise]() mutable {
+    RestartEngine([promise](std::string url, std::string key, std::string theme) mutable {
+      if (url.empty() || key.empty()) promise.Resolve(JSValue::Null.Copy());
+      else promise.Resolve(JSValueObject{{"url", url}, {"key", key}, {"theme", theme}});
+    });
+  });
+}
+
+void NotifyEngineStopped() {
+  if (windowContext.Handle()) windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticEngineStopped", JSValueObject{});
+}
+
 void NotifyWindowState(bool maximized) {
   if (windowContext.Handle()) {
     windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticWindowState", JSValueObject{{"maximized", maximized}});

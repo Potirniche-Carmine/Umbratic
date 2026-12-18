@@ -4,6 +4,10 @@
 //! how the app that started it finds it and gets the key everything on that socket is sealed with (`link.rs`).
 //! `--owned` is that app's: the engine ends when its stdin closes, so it never outlives the app. `--web` serves the
 //! browser preview of the interface from a folder and says which address to open.
+//!
+//! The app may choose the key itself, as 64 hex digits in `UMBRATIC_ENGINE_KEY` (in the environment, not on the
+//! command line, where other people on the computer could read it): when the engine stops unexpectedly, the app starts
+//! it again with that key and the same `--port`, and the interface's own reconnect finds it there.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,7 +37,14 @@ fn data_folder() -> PathBuf {
     }
 }
 
-async fn run() -> Result<(), String> {
+/// The key the app chose, taken out of the environment so no CLI the engine starts inherits it; a new one if none.
+fn chosen_key() -> Result<Key, String> {
+    let Some(chosen) = std::env::var_os("UMBRATIC_ENGINE_KEY") else { return Ok(Key::new()) };
+    std::env::remove_var("UMBRATIC_ENGINE_KEY");
+    chosen.to_str().and_then(Key::from_hex).ok_or_else(|| "UMBRATIC_ENGINE_KEY is not 64 hex digits.".to_owned())
+}
+
+async fn run(key: Result<Key, String>) -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--mcp-bridge") {
         return mcp::run_bridge().await;
     }
@@ -64,7 +75,7 @@ async fn run() -> Result<(), String> {
     }
     let data = data_folder();
     logging::init(log_level, log_file, &data);
-    let key = Key::new();
+    let key = key?;
     let engine = Engine::start(&data, owned)?;
     // An install that starts afresh opens on a channel of its own.
     if let Err(error) = engine.add_first_channel() {
@@ -167,13 +178,15 @@ fn main() -> ExitCode {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
         return ExitCode::from(runtime.block_on(ask::run_hook()));
     }
+    // Read before any other thread starts, as changing the environment is only safe then.
+    let key = chosen_key();
     let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
         .build()
         .expect("Failed to start Tokio runtime");
-    let ended = runtime.block_on(run());
+    let ended = runtime.block_on(run(key));
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();
     match ended {
