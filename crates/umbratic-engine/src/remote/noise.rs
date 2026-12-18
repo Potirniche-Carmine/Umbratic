@@ -452,6 +452,8 @@ mod tests {
         if std::env::var_os("UMBRATIC_WRITE_VECTORS").is_some() {
             std::fs::write(&path, &text).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), text, "run with UMBRATIC_WRITE_VECTORS=1 to write them again");
+        // Git on Windows checks the file out with its own line endings.
+        let kept = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
+        assert_eq!(kept, text, "run with UMBRATIC_WRITE_VECTORS=1 to write them again");
     }
 }
