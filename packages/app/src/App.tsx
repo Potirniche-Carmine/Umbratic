@@ -532,8 +532,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }), [actions, homePath]);
   const remote = useMemo(() => ({
     get: () => actions.remote('remote.get', {}), listen: actions.onRemote, set: (on: boolean) => actions.remote('remote.set', {on}),
-    signIn: () => actions.remote('remote.signIn', {}), cancelSignIn: () => actions.remote('remote.cancelSignIn', {}),
-    signOut: () => actions.remote('remote.signOut', {}), pair: () => actions.remote('remote.pair', {}),
+    cloudflare: (token: string) => actions.remote('remote.cloudflare', {token}), cancelSetup: () => actions.remote('remote.cancelSetup', {}),
+    relay: (origin: string) => actions.remote('remote.relay', {origin}), forget: () => actions.remote('remote.forget', {}),
+    pair: () => actions.remote('remote.pair', {}),
     cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),
   }), [actions]);
   const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);

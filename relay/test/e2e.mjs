@@ -1,12 +1,27 @@
-// End-to-end test of the relay against `npm run dev:test` (test/run.mjs starts it): accounts, the API, and the rooms,
-// as the engine and a phone would use them (docs/remote.md). Usage: BASE_URL=http://127.0.0.1:8799 node test/e2e.mjs
-import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+// End-to-end test of the relay against `npm run dev:test` (test/run.mjs starts it): the signed API, the page, pairing,
+// and the rooms, as the engine and a phone would use them (docs/remote.md "The relay").
+// Usage: BASE_URL=http://127.0.0.1:8799 node test/e2e.mjs
+//
+// There is one relay, so the tests share it: its clock only moves forward, and its day's count is set where a test
+// needs it. The daily limit and the next day come last.
+import { createHash, generateKeyPairSync, hkdfSync, randomBytes, sign } from "node:crypto";
+import { request as httpRequest } from "node:http";
 
 const BASE = (process.env.BASE_URL || "http://127.0.0.1:8799").replace(/\/$/, "");
 const WS = BASE.replace(/^http/, "ws");
-// wrangler.test.jsonc
-const SECRET = "local-test-secret-not-for-production-0123456789";
-const LIMITS = { dailyLiveSeconds: 7200, slowAfterSeconds: 120, slowEveryMs: 5000, pauseAfterSeconds: 600, maxFrameBytes: 65536, maxPhones: 3 };
+const LIMITS = {
+  maxFrameBytes: 65536,
+  maxPhones: 3,
+  dailyFrames: 1_600_000,
+  fastFrames: 800_000,
+  fastEveryMs: 250,
+  slowFrames: 1_400_000,
+  slowEveryMs: 1000,
+  lastEveryMs: 5000,
+  idleAfterSeconds: 120,
+  idleEveryMs: 5000,
+  pauseAfterSeconds: 600,
+};
 const DAY_MS = 86_400_000;
 
 let passed = 0;
@@ -26,21 +41,16 @@ function check(name, condition, detail) {
 // Helpers
 
 const b64u = (bytes) => Buffer.from(bytes).toString("base64url");
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let seq = 0;
-const newEmail = (tag) => `${tag}-${Date.now().toString(36)}-${seq++}@example.test`;
 
-async function api(method, path, { token, cookie, body, origin = BASE, headers = {} } = {}) {
-  const h = { ...headers };
-  if (token) h.Authorization = `Bearer ${token}`;
-  if (cookie) h.Cookie = cookie;
-  if (origin) h.Origin = origin;
-  let payload;
-  if (body !== undefined) {
-    h["Content-Type"] = "application/json";
-    payload = JSON.stringify(body);
-  }
-  const res = await fetch(BASE + path, { method, headers: h, body: payload });
+function keyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  return { publicKey: publicKey.export({ format: "jwk" }).x, privateKey };
+}
+
+async function http(method, path, { headers = {}, body } = {}) {
+  const res = await fetch(BASE + path, { method, headers, body });
   const text = await res.text();
   let json = null;
   try {
@@ -51,77 +61,73 @@ async function api(method, path, { token, cookie, body, origin = BASE, headers =
   return { status: res.status, headers: res.headers, json, text };
 }
 const code = (r) => r.json?.error?.code;
-const sql = async (query, params = []) => (await api("POST", "/test/sql", { body: { sql: query, params } })).json.results;
-const roomRequests = async () => (await api("GET", "/test/stats")).json.roomRequests;
-const advance = async (pairingId, ms) => api("POST", `/test/rooms/${pairingId}/clock`, { body: { advanceMs: ms } });
 
-/** Signs in on the pages with an emailed code: the session cookie. */
-async function webSignIn(email) {
-  const sent = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email, type: "sign-in" } });
-  if (sent.status !== 200) throw new Error(`code not sent: ${sent.status} ${sent.text}`);
-  const got = await api("GET", `/test/code?email=${encodeURIComponent(email)}`);
-  const res = await fetch(`${BASE}/api/auth/sign-in/email-otp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: BASE },
-    body: JSON.stringify({ email, otp: got.json.code }),
-  });
-  if (res.status !== 200) throw new Error(`sign-in failed: ${res.status} ${await res.text()}`);
-  return res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+// The /test/ routes (src/test-entry.js).
+const test = {
+  owner: (owner) => http("POST", "/test/owner", { body: JSON.stringify({ owner }) }),
+  advance: async (ms) => (await http("POST", "/test/clock", { body: JSON.stringify({ advanceMs: ms }) })).json.now,
+  now: async () => (await http("POST", "/test/clock", { body: JSON.stringify({ advanceMs: 0 }) })).json.now,
+  frames: (frames) => http("POST", "/test/frames", { body: JSON.stringify({ frames }) }),
+  count: async () => (await http("GET", "/test/count")).json,
+  requests: async () => (await http("GET", "/test/stats")).json.objectRequests,
+};
+
+/** The Authorization header of a computer's request (docs/remote.md "What a computer asks of it"). */
+function authorization(computer, method, path, body = "", time = Date.now()) {
+  const text = `umbratic-relay-api-v1\n${method}\n${path}\n${time}\n${b64u(sha256(Buffer.from(body, "utf8")))}`;
+  return `Umbratic ${computer.publicKey}.${time}.${b64u(sign(null, Buffer.from(text, "utf8"), computer.privateKey))}`;
 }
 
-/** Signs an engine in through the device flow, approved on the page by `cookie`: the bearer token. */
-async function engineSignIn(cookie) {
-  // Every test signs in from one address: Better Auth's per-address counts are reset so they do not run out.
-  await sql(`delete from "rateLimit"`);
-  const start = await api("POST", "/api/app/device/code", { body: {}, origin: null });
-  const looked = await api("GET", `/api/auth/device?user_code=${start.json.userCode}`, { cookie });
-  const approved = await api("POST", "/api/auth/device/approve", { cookie, body: { userCode: start.json.userCode } });
-  if (looked.status !== 200 || approved.status !== 200) throw new Error(`approve failed: ${looked.status} ${looked.text} ${approved.status} ${approved.text}`);
-  const token = await api("POST", "/api/app/device/token", { body: { deviceCode: start.json.deviceCode }, origin: null });
-  if (token.status !== 200) throw new Error(`token failed: ${token.status} ${token.text}`);
-  return token.json.token;
+/** A signed request by `computer`. */
+async function api(computer, method, path, body) {
+  const text = body === undefined ? "" : JSON.stringify(body);
+  const headers = { Authorization: authorization(computer, method, path, text) };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  return http(method, path, { headers, body: body === undefined ? undefined : text });
 }
 
-async function account(tag) {
-  const email = newEmail(tag);
-  const cookie = await webSignIn(email);
-  const token = await engineSignIn(cookie);
-  return { email, cookie, token };
-}
-
-function keyPair() {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return { publicKey: publicKey.export({ format: "jwk" }).x, privateKey };
-}
-
-async function desktop(acct, name = "Test Mac") {
-  const key = keyPair();
-  const r = await api("PUT", "/api/desktop", { token: acct.token, body: { publicKey: key.publicKey, name }, origin: null });
-  return { ...key, deviceId: r.json.deviceId };
-}
-
-/** A pairing of `desk`, with its claim. */
-async function pairing(acct, desk) {
-  const claim = randomBytes(32);
-  const claimHash = b64u(createHash("sha256").update(claim).digest());
-  const r = await api("POST", "/api/pairings", { token: acct.token, body: { deviceId: desk.deviceId, claimHash }, origin: null });
+/** A pairing made by `computer`, with its claim, taken from a secret as both ends take it. */
+async function pairing(computer) {
+  const secret = randomBytes(32);
+  const claim = Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), "umbratic relay claim", 32));
+  const r = await api(computer, "POST", "/api/pairings", { claimHash: b64u(sha256(claim)) });
   if (r.status !== 200) throw new Error(`pairing failed: ${r.status} ${r.text}`);
   return { pairingId: r.json.pairingId, expiresAt: r.json.expiresAt, claim: b64u(claim) };
 }
 
-async function claim(p, phone, name = "Test iPhone") {
-  return api("POST", `/api/pairings/${p.pairingId}/claim`, { body: { claim: p.claim, publicKey: phone.publicKey, name }, origin: null });
+function claim(p, phone, name = "Test iPhone") {
+  return http("POST", `/api/pairings/${p.pairingId}/claim`, {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ claim: p.claim, publicKey: phone.publicKey, name }),
+  });
 }
 
-/** A paired computer and phone of a new account. */
-async function paired(tag) {
-  const acct = await account(tag);
-  const desk = await desktop(acct);
-  const p = await pairing(acct, desk);
+/** A pairing of `computer`, claimed by a new phone. */
+async function paired(computer) {
+  const p = await pairing(computer);
   const phone = keyPair();
   const r = await claim(p, phone);
   if (r.status !== 200) throw new Error(`claim failed: ${r.status} ${r.text}`);
-  return { acct, desk, phone, p };
+  return { phone, p };
+}
+
+/** The status a WebSocket upgrade to `path` is answered with, without opening one. */
+function upgradeStatus(path) {
+  return new Promise((resolve) => {
+    const req = httpRequest(BASE + path, {
+      headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": randomBytes(16).toString("base64") },
+    });
+    req.on("response", (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on("upgrade", (res, socket) => {
+      socket.destroy();
+      resolve(res.statusCode);
+    });
+    req.on("error", () => resolve(null));
+    req.end();
+  });
 }
 
 /** A WebSocket with its messages in a queue. */
@@ -138,10 +144,6 @@ function connect(pairingId, role) {
     const i = waiters.findIndex((w) => w.pred(m));
     if (i >= 0) waiters.splice(i, 1)[0].resolve(m);
     else queue.push(m);
-  });
-  const opened = new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve);
-    ws.addEventListener("error", reject);
   });
   /** The next message that `pred` accepts, or null after `ms`. */
   const next = (pred = () => true, ms = 3000) => {
@@ -160,7 +162,7 @@ function connect(pairingId, role) {
     });
   };
   const closedWithin = (ms = 3000) => Promise.race([closed, sleep(ms).then(() => null)]);
-  return { ws, next, closed, closedWithin, opened, queue };
+  return { ws, next, closed, closedWithin, queue };
 }
 function tryJson(t) {
   try {
@@ -186,238 +188,362 @@ async function join(pairingId, role, privateKey) {
   return { c, joined };
 }
 
+/** A computer and phone of one pairing, both joined; the computer's first pace taken. */
+async function room(computer) {
+  const { phone, p } = await paired(computer);
+  const d = await join(p.pairingId, "desktop", computer.privateKey);
+  const ph = await join(p.pairingId, "phone", phone.privateKey);
+  await d.c.next(ofType("peer"));
+  const pace = await d.c.next(ofType("pace"));
+  return { phone, p, d, ph, pace };
+}
+
+async function remove(computer, p) {
+  return api(computer, "DELETE", `/api/pairings/${p.pairingId}`);
+}
+
 const frame = (n) => new Uint8Array(randomBytes(n));
 const same = (a, b) => a && b && a.length === b.length && Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
 
+/** A computer's code, as docs/remote.md "Keys" defines it. */
+function codeOf(publicKey) {
+  const hash = sha256(Buffer.concat([Buffer.from("umbratic relay code\n", "utf8"), Buffer.from(publicKey, "base64url")]));
+  const digits = (hash.readUIntBE(0, 5) % 1e12).toString().padStart(12, "0");
+  return `${digits.slice(0, 4)}-${digits.slice(4, 8)}-${digits.slice(8)}`;
+}
+
+const A = keyPair();
+const B = keyPair();
+const stranger = keyPair();
+
 // ---------------------------------------------------------------------------
-// Accounts
+// OWNER
 
 {
-  const email = newEmail("web");
-  const cookie = await webSignIn(email);
-  const me = await api("GET", "/api/me", { cookie });
-  check("sign-up: a code by email signs a new address in", me.status === 200 && me.json.email === email && me.json.plan === "free", me.json);
-  check("GET /api/me: the free plan's limits, as wrangler sets them", JSON.stringify(me.json.limits) === JSON.stringify(LIMITS), me.json.limits);
-  const twice = newEmail("twice");
-  const first = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email: twice, type: "sign-in" } });
-  const again = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email: twice, type: "sign-in" } });
-  check(
-    "a second code within two minutes is not sent",
-    first.json?.sent === true && again.status === 200 && again.json.sent === false && again.json.resend_in > 0,
-    again.json,
-  );
-  const foreign = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email, type: "sign-in" }, origin: "https://evil.example" });
-  check("a code asked from another origin is refused", foreign.status === 403, foreign.status);
-  const wrong = await fetch(`${BASE}/api/auth/sign-in/email-otp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: BASE },
-    body: JSON.stringify({ email: newEmail("nobody"), otp: "123456" }),
-  });
-  check("a wrong code does not sign in", wrong.status >= 400, wrong.status);
-  check("nobody signed in: GET /api/me is 401", (await api("GET", "/api/me")).status === 401);
-  const closed = await api("GET", "/api/auth/list-sessions", { cookie });
-  check("Better Auth's other routes are not reachable", closed.status === 404, closed.status);
-
-  // The daily cap on codes to addresses with no account: filled up, a new address is refused, a known one is not.
-  const who = `g:${createHmac("sha256", SECRET).update("new").digest("base64url")}`;
-  const hour = Math.floor(Date.now() / 1000 / 3600);
-  await sql("insert into limit_bucket (who, bucket, count) values (?, ?, 1000) on conflict (who, bucket) do update set count = 1000", [who, hour]);
-  const capped = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email: newEmail("capped"), type: "sign-in" } });
-  check("signup cap: a new address is refused once the day's codes are used", capped.status === 429 && code(capped) === "rate_limited", capped.json);
-  await sql("delete from limit_lock where who like 'w:%'");
-  await sql(`delete from "verification"`);
-  const known = await api("POST", "/api/auth/email-otp/send-verification-otp", { body: { email, type: "sign-in" } });
-  check("signup cap: an address with an account still gets its code", known.status === 200 && known.json.sent === true, known.json);
-  await sql("delete from limit_bucket where who = ?", [who]);
-
-  // The device flow.
-  const start = await api("POST", "/api/app/device/code", { body: {}, origin: null });
-  check(
-    "device flow: a code, its page and its timing",
-    start.status === 200 && /^[A-Z0-9]{8}$/.test(start.json.userCode) && start.json.verificationUrl === `${BASE}/device?code=${start.json.userCode}` &&
-      start.json.expiresIn > 0 && start.json.interval > 0 && typeof start.json.deviceCode === "string",
-    start.json,
-  );
-  const pending = await api("POST", "/api/app/device/token", { body: { deviceCode: start.json.deviceCode }, origin: null });
-  check("device flow: before approval, authorization_pending", code(pending) === "authorization_pending", pending.json);
-  const page = await fetch(`${BASE}/device?code=${start.json.userCode}`);
-  check("device flow: the page to approve on, with its strict CSP", page.status === 200 && /script-src 'self';/.test(page.headers.get("content-security-policy") ?? ""));
-  await api("GET", `/api/auth/device?user_code=${start.json.userCode}`, { cookie });
-  const approved = await api("POST", "/api/auth/device/approve", { cookie, body: { userCode: start.json.userCode } });
-  check("device flow: approved on the page", approved.status === 200, approved.text);
-  await sleep(5100);
-  const token = await api("POST", "/api/app/device/token", { body: { deviceCode: start.json.deviceCode }, origin: null });
-  check("device flow: the engine gets its token and the address", token.status === 200 && token.json.email === email && typeof token.json.token === "string", token.json);
-  const bearerMe = await api("GET", "/api/me", { token: token.json.token, origin: null });
-  check("device flow: the token signs the engine in", bearerMe.status === 200 && bearerMe.json.email === email);
-  const reused = await api("POST", "/api/app/device/token", { body: { deviceCode: start.json.deviceCode }, origin: null });
-  check("device flow: a device code gives one token", reused.status !== 200, reused.status);
-
-  const denyStart = await api("POST", "/api/app/device/code", { body: {}, origin: null });
-  await api("GET", `/api/auth/device?user_code=${denyStart.json.userCode}`, { cookie });
-  await api("POST", "/api/auth/device/deny", { cookie, body: { userCode: denyStart.json.userCode } });
-  const denied = await api("POST", "/api/app/device/token", { body: { deviceCode: denyStart.json.deviceCode }, origin: null });
-  check("device flow: denied on the page, access_denied", code(denied) === "access_denied" && denied.status === 403, denied.json);
-
-  const oldStart = await api("POST", "/api/app/device/code", { body: {}, origin: null });
-  await sql(`update "deviceCode" set "expiresAt" = ? where "deviceCode" = ?`, [new Date(Date.now() - 1000).toISOString(), oldStart.json.deviceCode]);
-  const expired = await api("POST", "/api/app/device/token", { body: { deviceCode: oldStart.json.deviceCode }, origin: null });
-  check("device flow: past its time, expired_token", code(expired) === "expired_token" && expired.status === 410, expired.json);
-
-  const out = await api("POST", "/api/app/sign-out", { token: token.json.token, body: {}, origin: null });
-  check("engine sign-out ends its session", out.status === 200 && (await api("GET", "/api/me", { token: token.json.token, origin: null })).status === 401, out.text);
+  await test.owner("");
+  const page = await http("GET", "/");
+  const apiCall = await api(A, "GET", "/api/relay");
+  const other = await http("GET", "/nothing");
+  check("OWNER empty: everything is 503", page.status === 503 && apiCall.status === 503 && other.status === 503 && code(page) === "unavailable", [page.status, apiCall.status, other.status]);
+  await test.owner("not-a-key, AAAA");
+  check("OWNER with no key that reads: 503", (await http("GET", "/")).status === 503);
+  // Spaces and commas both separate keys.
+  await test.owner(` ${A.publicKey},  ${B.publicKey}\n`);
+  check("OWNER with keys: the relay answers", (await api(A, "GET", "/api/relay")).status === 200);
 }
 
 // ---------------------------------------------------------------------------
-// Computers and pairings
+// The page
 
-const A = await account("a");
-const B = await account("b");
 {
-  const key = keyPair();
-  const first = await api("PUT", "/api/desktop", { token: A.token, body: { publicKey: key.publicKey, name: "Mac" }, origin: null });
-  const second = await api("PUT", "/api/desktop", { token: A.token, body: { publicKey: key.publicKey, name: "x".repeat(80) }, origin: null });
-  check("PUT /api/desktop: the same key again is the same device", first.status === 200 && first.json.deviceId === second.json.deviceId, [first.json, second.json]);
-  const named = await sql("select name from device where id = ?", [first.json.deviceId]);
-  check("a name is cut to 60 characters", named[0]?.name === "x".repeat(60), named);
-  const bad = await api("PUT", "/api/desktop", { token: A.token, body: { publicKey: "AAAA", name: "Mac" }, origin: null });
-  check("PUT /api/desktop: a key that is not 32 bytes is refused", bad.status === 400);
-  const noAuth = await api("PUT", "/api/desktop", { body: { publicKey: key.publicKey, name: "Mac" }, origin: null });
-  check("PUT /api/desktop: signed out, 401", noAuth.status === 401);
-  const other = await api("PUT", "/api/desktop", { token: B.token, body: { publicKey: key.publicKey, name: "Mac" }, origin: null });
-  check("another account putting the same key gets a device of its own", other.status === 200 && other.json.deviceId !== first.json.deviceId);
-
-  const deskA = { ...key, deviceId: first.json.deviceId };
-  const p = await pairing(A, deskA);
+  const before = await test.requests();
+  const res = await fetch(`${BASE}/`);
+  const body = await res.text();
+  const h = (n) => res.headers.get(n);
+  check("GET / answers a page", res.status === 200 && (h("content-type") ?? "").startsWith("text/html"), res.status);
   check(
-    "POST /api/pairings: an id of 16 bytes and five minutes",
-    /^[A-Za-z0-9_-]{21}[AQgw]$/.test(p.pairingId) && Math.abs(p.expiresAt - (Date.now() + 300_000)) < 10_000,
+    "the page's headers",
+    h("cache-control") === "no-store" &&
+      h("x-robots-tag") === "noindex, nofollow" &&
+      h("referrer-policy") === "no-referrer" &&
+      h("x-content-type-options") === "nosniff" &&
+      h("x-frame-options") === "DENY" &&
+      h("content-security-policy") === "default-src 'none'; style-src 'unsafe-inline'",
+    Object.fromEntries(res.headers),
+  );
+  const codes = [codeOf(A.publicKey), codeOf(B.publicKey)];
+  check("the page says Umbratic relay and the code of each computer", body.includes("Umbratic relay") && codes.every((c) => body.includes(c)), [codes, body]);
+  check("each code is twelve digits as 0000-0000-0000", codes.every((c) => /^[0-9]{4}-[0-9]{4}-[0-9]{4}$/.test(c)));
+  check("the page has no script, no form and no link", !/<script|<form|<a[\s>]|<link|href=|src=/i.test(body), body);
+  check("the page has no key on it", !body.includes(A.publicKey) && !body.includes(B.publicKey));
+  check("the page does not reach the Durable Object", (await test.requests()) === before);
+}
+
+// ---------------------------------------------------------------------------
+// Anything else is 404, from the Worker
+
+{
+  const before = await test.requests();
+  const id = b64u(randomBytes(16));
+  const answers = await Promise.all([
+    http("GET", "/nothing"),
+    http("POST", "/"),
+    http("GET", "/api"),
+    http("POST", "/api/relay"),
+    http("PUT", "/api/pairings"),
+    http("GET", `/api/pairings/${id}`),
+    http("GET", `/api/pairings/${id}/claim`),
+    http("GET", "/api/me"),
+    http("GET", "/test-not"),
+    http("GET", `/v1/rooms/${id}?role=phone`),
+  ]);
+  check("unknown paths and methods are 404", answers.every((r) => r.status === 404 && code(r) === "not_found"), answers.map((r) => r.status));
+  check("a room with another role is 404", (await upgradeStatus(`/v1/rooms/${id}?role=admin`)) === 404);
+  check("a room id that is not one is 404", (await upgradeStatus("/v1/rooms/not-an-id?role=phone")) === 404);
+  check("a claim on an id that is not one is 404", (await http("POST", "/api/pairings/xyz/claim", { body: "{}" })).status === 404);
+  check("none of them reached the Durable Object", (await test.requests()) === before);
+}
+
+// ---------------------------------------------------------------------------
+// The signature
+
+{
+  const before = await test.requests();
+  const none = await http("GET", "/api/relay");
+  check("no signature: unauthorized", none.status === 401 && code(none) === "unauthorized", none.json);
+  const unknown = await api(stranger, "GET", "/api/relay");
+  check("a key not in OWNER: unauthorized", unknown.status === 401 && code(unknown) === "unauthorized", unknown.json);
+  const otherPath = await http("GET", "/api/pairings", { headers: { Authorization: authorization(A, "GET", "/api/relay") } });
+  check("a signature over another path: unauthorized", otherPath.status === 401 && code(otherPath) === "unauthorized");
+  const otherMethod = await http("DELETE", `/api/pairings/${b64u(randomBytes(16))}`, {
+    headers: { Authorization: authorization(A, "GET", "/api/relay") },
+  });
+  check("a signature over another method: unauthorized", otherMethod.status === 401);
+  const signedBody = JSON.stringify({ claimHash: b64u(randomBytes(32)) });
+  const tampered = await http("POST", "/api/pairings", {
+    headers: { Authorization: authorization(A, "POST", "/api/pairings", signedBody), "Content-Type": "application/json" },
+    body: JSON.stringify({ claimHash: b64u(randomBytes(32)) }),
+  });
+  check("a body other than the one signed: unauthorized", tampered.status === 401 && code(tampered) === "unauthorized");
+  const asOther = authorization(A, "GET", "/api/relay").replace(A.publicKey, B.publicKey);
+  const swapped = await http("GET", "/api/relay", { headers: { Authorization: asOther } });
+  check("A's signature under B's key: unauthorized", swapped.status === 401);
+  const withQuery = await http("GET", "/api/relay?x=1", { headers: { Authorization: authorization(A, "GET", "/api/relay") } });
+  check("the query is signed too", withQuery.status === 401);
+  const garbled = await http("GET", "/api/relay", { headers: { Authorization: `Umbratic ${A.publicKey}.${Date.now()}.xyz` } });
+  check("a malformed header: unauthorized", garbled.status === 401);
+
+  const stale = Date.now() - 5 * 60_000 - 5_000;
+  const old = await http("GET", "/api/relay", { headers: { Authorization: authorization(A, "GET", "/api/relay", "", stale) } });
+  check(
+    "a time more than five minutes off: clock, with the relay's time as now",
+    old.status === 401 && code(old) === "clock" && typeof old.json.error.message === "string" && Math.abs(old.json.now - Date.now()) < 10_000,
+    old.json,
+  );
+  const ahead = await http("GET", "/api/relay", { headers: { Authorization: authorization(A, "GET", "/api/relay", "", Date.now() + 6 * 60_000) } });
+  check("ahead by more than five minutes: clock too", ahead.status === 401 && code(ahead) === "clock");
+  const staleWrong = await http("GET", "/api/relay", { headers: { Authorization: authorization(stranger, "GET", "/api/relay", "", stale) } });
+  check("a stale time from a key not in OWNER: unauthorized, not clock", staleWrong.status === 401 && code(staleWrong) === "unauthorized");
+  check("none of these reached the Durable Object", (await test.requests()) === before);
+
+  const near = Date.now() - 4 * 60_000;
+  const nearAnswer = await http("GET", "/api/relay", { headers: { Authorization: authorization(A, "GET", "/api/relay", "", near) } });
+  check("four minutes off is still within the window", nearAnswer.status === 200);
+  const header = authorization(A, "GET", "/api/pairings");
+  const first = await http("GET", "/api/pairings", { headers: { Authorization: header } });
+  const replay = await http("GET", "/api/pairings", { headers: { Authorization: header } });
+  check("a request sent again within the window does it again", first.status === 200 && replay.status === 200 && replay.text === first.text);
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/relay
+
+{
+  const a = await api(A, "GET", "/api/relay");
+  check(
+    "GET /api/relay: version, limits and frames",
+    a.status === 200 && typeof a.json.version === "string" && JSON.stringify(a.json.limits) === JSON.stringify(LIMITS) && Number.isInteger(a.json.frames),
+    a.json,
+  );
+  const b = await api(B, "GET", "/api/relay");
+  check("a request that reaches the Durable Object counts as 20 frames", b.json.frames - a.json.frames === 20, [a.json.frames, b.json.frames]);
+  const counted = await test.count();
+  check("and is written down at once", counted.stored.frames === counted.frames, counted);
+  check("answers carry no-store", a.headers.get("cache-control") === "no-store" && a.headers.get("x-content-type-options") === "nosniff");
+}
+
+// ---------------------------------------------------------------------------
+// Pairing
+
+{
+  const bad = await api(A, "POST", "/api/pairings", { claimHash: "AAAA" });
+  check("POST /api/pairings: a claimHash that is not 32 bytes is invalid", bad.status === 400 && code(bad) === "invalid", bad.json);
+  const notJson = await http("POST", "/api/pairings", { headers: { Authorization: authorization(A, "POST", "/api/pairings", "nope") }, body: "nope" });
+  check("POST /api/pairings: a body that is not JSON is invalid", notJson.status === 400 && code(notJson) === "invalid");
+
+  const now = await test.now();
+  const p = await pairing(A);
+  check(
+    "POST /api/pairings: an id of 16 bytes, and five minutes",
+    /^[A-Za-z0-9_-]{21}[AQgw]$/.test(p.pairingId) && Buffer.from(p.pairingId, "base64url").length === 16 && Math.abs(p.expiresAt - (now + 300_000)) < 5_000,
     p,
   );
+  check("GET /api/pairings: an unclaimed pairing is not listed", (await api(A, "GET", "/api/pairings")).json.pairings.length === 0);
+
   const phone = keyPair();
-  const wrong = await api("POST", `/api/pairings/${p.pairingId}/claim`, { body: { claim: b64u(randomBytes(32)), publicKey: phone.publicKey, name: "iPhone" }, origin: null });
-  check("claim: a wrong claim is refused, and says nothing of the pairing", wrong.status === 404 && code(wrong) === "not_found", wrong.json);
-  const unknown = await api("POST", `/api/pairings/${b64u(randomBytes(16))}/claim`, { body: { claim: p.claim, publicKey: phone.publicKey, name: "iPhone" }, origin: null });
-  check("claim: an unknown pairing is refused the same way", unknown.status === 404 && code(unknown) === "not_found");
-  const ok = await claim(p, phone);
-  check("claim: the right claim pairs the phone", ok.status === 200 && JSON.stringify(ok.json) === "{}", ok.json);
-  const again = await claim(p, phone);
-  check("claim: the same key claiming again is answered {}", again.status === 200);
+  const wrong = await claim({ ...p, claim: b64u(randomBytes(32)) }, phone);
+  check("claim: a wrong claim is not_found, and says nothing of the pairing", wrong.status === 404 && code(wrong) === "not_found", wrong.json);
+  const unknown = await claim({ ...p, pairingId: b64u(randomBytes(16)) }, phone);
+  check("claim: an unknown pairing is answered the same way", unknown.status === 404 && code(unknown) === "not_found" && unknown.text === wrong.text);
+  const short = await claim({ ...p, claim: "AAAA" }, phone);
+  check("claim: a claim that is not 32 bytes is not_found", short.status === 404 && code(short) === "not_found");
+  const badKey = await claim(p, { publicKey: "AAAA" });
+  check("claim: a key that is not 32 bytes is invalid", badKey.status === 400 && code(badKey) === "invalid");
+  const noName = await claim(p, phone, "  \u0000 ");
+  check("claim: an empty name is invalid", noName.status === 400 && code(noName) === "invalid");
+
+  const ok = await claim(p, phone, `Ada's\u0007 ${"x".repeat(80)}`);
+  check("claim: the right claim pairs the phone", ok.status === 200 && ok.text === "{}", ok.text);
+  const again = await claim(p, phone, "Other name");
+  check("claim: the same key claiming again is answered {}", again.status === 200 && again.text === "{}");
   const thief = await claim(p, keyPair());
-  check("claim: once only, another key is refused", thief.status === 409 && code(thief) === "taken", thief.json);
+  check("claim: another key is taken", thief.status === 409 && code(thief) === "taken", thief.json);
 
-  const late = await pairing(A, deskA);
-  await sql("update pairing set expires_at = ? where id = ?", [Date.now() - 1, late.pairingId]);
-  const tooLate = await claim(late, keyPair());
-  check("claim: past five minutes, expired", tooLate.status === 410 && code(tooLate) === "expired", tooLate.json);
-
-  const race = await pairing(A, deskA);
-  const results = await Promise.all([claim(race, keyPair()), claim(race, keyPair()), claim(race, keyPair())]);
-  const won = results.filter((r) => r.status === 200).length;
-  check("claim: of phones claiming at once, exactly one gets the pairing", won === 1 && results.filter((r) => r.status === 409).length === 2, results.map((r) => r.status));
-
-  const list = await api("GET", "/api/pairings", { token: A.token, origin: null });
+  const list = await api(A, "GET", "/api/pairings");
+  const row = list.json.pairings[0];
   check(
-    "GET /api/pairings: the claimed ones",
-    list.status === 200 && list.json.pairings.length === 2 && list.json.pairings.every((x) => x.deviceId === deskA.deviceId && typeof x.pairedAt === "number" && x.phoneName),
+    "GET /api/pairings: the claimed one, its phone's name and when",
+    list.status === 200 && list.json.pairings.length === 1 && row.pairingId === p.pairingId && Math.abs(row.pairedAt - now) < 60_000 && Object.keys(row).sort().join() === "pairedAt,pairingId,phoneName",
     list.json,
   );
-  const third = await pairing(A, deskA);
-  await claim(third, keyPair());
-  const fourth = await api("POST", "/api/pairings", { token: A.token, body: { deviceId: deskA.deviceId, claimHash: b64u(randomBytes(32)) }, origin: null });
-  check("maxPhones: a fourth phone is refused", fourth.status === 409 && code(fourth) === "too_many_phones", fourth.json);
+  check("a name is plain text cut to 60 characters", row.phoneName === `Ada's ${"x".repeat(54)}` && [...row.phoneName].length === 60, row.phoneName);
 
-  // One account never reaches another's.
-  const theirs = await api("DELETE", `/api/pairings/${p.pairingId}`, { token: B.token, origin: null });
-  check("another account cannot remove a pairing", theirs.status === 404);
-  const onTheirs = await api("POST", "/api/pairings", { token: B.token, body: { deviceId: deskA.deviceId, claimHash: b64u(randomBytes(32)) }, origin: null });
-  check("another account cannot pair someone else's computer", onTheirs.status === 404);
-  const bList = await api("GET", "/api/pairings", { token: B.token, origin: null });
-  check("another account sees none of them", bList.status === 200 && bList.json.pairings.length === 0);
+  // Two computers on one relay: each sees and removes only its own.
+  const bList = await api(B, "GET", "/api/pairings");
+  check("another computer of the relay does not see it", bList.status === 200 && bList.json.pairings.length === 0, bList.json);
+  const bRemove = await remove(B, p);
+  check("another computer cannot remove it", bRemove.status === 404 && code(bRemove) === "not_found");
+  check("and it is still there", (await api(A, "GET", "/api/pairings")).json.pairings.length === 1);
 
-  const byCookie = await api("DELETE", `/api/pairings/${p.pairingId}`, { cookie: A.cookie, origin: "https://evil.example" });
-  check("a cookie request from another origin cannot remove a pairing", byCookie.status === 403);
-  const removed = await api("DELETE", `/api/pairings/${third.pairingId}`, { cookie: A.cookie });
-  check("the account page removes a phone", removed.status === 200 && JSON.stringify(removed.json) === "{}");
-  const after = await api("GET", "/api/pairings", { token: A.token, origin: null });
-  check("a removed phone is no longer listed", after.json.pairings.length === 2 && !after.json.pairings.some((x) => x.pairingId === third.pairingId));
-  const delByEngine = await api("DELETE", "/api/account", { token: A.token, origin: null });
-  check("an account is not deleted with the engine's token", delByEngine.status === 403);
+  // Expired.
+  const late = await pairing(A);
+  await test.advance(300_001);
+  const tooLate = await claim(late, keyPair());
+  check("claim: past five minutes, expired", tooLate.status === 410 && code(tooLate) === "expired", tooLate.json);
+  const lateWrong = await claim({ ...late, claim: b64u(randomBytes(32)) }, keyPair());
+  check("claim: a wrong claim on an expired pairing is still not_found", lateWrong.status === 404);
+
+  // maxPhones, for one computer.
+  const [p2, p3, p4] = [await pairing(A), await pairing(A), await pairing(A)];
+  await claim(p2, keyPair());
+  await claim(p3, keyPair());
+  const fourth = await claim(p4, keyPair());
+  check("maxPhones: a fourth phone's claim is too_many_phones", fourth.status === 409 && code(fourth) === "too_many_phones", fourth.json);
+  const more = await api(A, "POST", "/api/pairings", { claimHash: b64u(randomBytes(32)) });
+  check("maxPhones: and so is a new pairing", more.status === 409 && code(more) === "too_many_phones", more.json);
+  const bMore = await api(B, "POST", "/api/pairings", { claimHash: b64u(randomBytes(32)) });
+  check("maxPhones is for one computer: the other may still pair", bMore.status === 200, bMore.json);
+
+  // Removing.
+  const removed = await remove(A, p3);
+  check("DELETE /api/pairings/:id: {}", removed.status === 200 && removed.text === "{}", removed.text);
+  const listed = (await api(A, "GET", "/api/pairings")).json.pairings.map((x) => x.pairingId);
+  check("a removed pairing is no longer listed", listed.length === 2 && !listed.includes(p3.pairingId), listed);
+  const twice = await remove(A, p3);
+  check("removing it again is {} again", twice.status === 200 && twice.text === "{}");
+  const byB = await remove(B, p3);
+  check("another computer removing it is not_found", byB.status === 404);
+  const reclaimed = await claim(p3, keyPair());
+  check("a removed pairing cannot be claimed", reclaimed.status === 404);
+  const never = await api(A, "DELETE", `/api/pairings/${b64u(randomBytes(16))}`);
+  check("removing one that never was is not_found", never.status === 404 && code(never) === "not_found");
+  const malformed = await api(A, "DELETE", "/api/pairings/nope");
+  check("removing an id that is not one is not_found", malformed.status === 404);
+
+  // At most eight wait to be claimed; the oldest makes way.
+  await remove(A, p);
+  await remove(A, p2);
+  const first = await pairing(A);
+  const d = await join(first.pairingId, "desktop", A.privateKey);
+  check("a computer joins its unclaimed pairing's room", d.joined?.json.peer === false, d.joined?.json);
+  const rest = [];
+  for (let i = 0; i < 8; i++) rest.push(await pairing(i % 2 ? A : B));
+  const pushed = await d.c.closedWithin();
+  check("a ninth unclaimed pairing removes the oldest, whose sockets close with 4403", pushed?.code === 4403, pushed);
+  const gone = await claim(first, keyPair());
+  check("and it cannot be claimed", gone.status === 404 && code(gone) === "not_found", gone.json);
+  const kept = await claim(rest[0], keyPair());
+  check("the next oldest is still there", kept.status === 200, kept.json);
+  for (const [i, x] of rest.entries()) await remove(i % 2 ? A : B, x);
+  check("every pairing of this part is removed", (await api(A, "GET", "/api/pairings")).json.pairings.length === 0 && (await api(B, "GET", "/api/pairings")).json.pairings.length === 0);
 }
 
 // ---------------------------------------------------------------------------
 // The room
 
 {
-  const before = await roomRequests();
-  const unknown = connect(b64u(randomBytes(16)), "desktop");
-  check("an unknown pairing is closed with 4403", (await unknown.closedWithin())?.code === 4403);
-  const garbage = connect("not-an-id", "phone");
-  check("an id that is not one is closed with 4403", (await garbage.closedWithin())?.code === 4403);
-  check("refused without reaching a room", (await roomRequests()) === before);
-  const noUpgrade = await api("GET", `/v1/rooms/${b64u(randomBytes(16))}?role=phone`);
-  check("a room without a WebSocket upgrade is 426", noUpgrade.status === 426);
+  const before = await test.requests();
+  const never = b64u(randomBytes(16));
+  check("a socket for an id the relay never had is answered 404", (await upgradeStatus(`/v1/rooms/${never}?role=desktop`)) === 404);
+  check("which reached the Durable Object", (await test.requests()) === before + 1);
+  const noUpgrade = await http("GET", `/v1/rooms/${never}?role=phone`);
+  check("a room without a WebSocket upgrade is 404", noUpgrade.status === 404);
 }
 
 {
-  const acct = await account("room");
-  const desk = await desktop(acct);
-  const p = await pairing(acct, desk);
+  const p = await pairing(A);
   const phone = keyPair();
   const early = connect(p.pairingId, "phone");
-  check("a phone before claiming is closed with 4401", (await early.closedWithin())?.code === 4401);
+  check("a phone before any claimed the pairing is closed with 4401", (await early.closedWithin())?.code === 4401);
 
   // The computer joins its new room before the phone claims, as pairing does.
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
+  const c = connect(p.pairingId, "desktop");
+  const challenge = await c.next(ofType("challenge"));
+  check("the room sends a challenge with a nonce of 32 bytes", Buffer.from(challenge.json.nonce, "base64url").length === 32, challenge.json);
+  const n0 = (await test.count()).frames;
+  c.ws.send(JSON.stringify({ type: "hello", signature: proof(A.privateKey, p.pairingId, "desktop", challenge.json.nonce) }));
+  const joined = await c.next(ofType("joined"));
   check(
-    "the computer proves its key and joins",
-    d.joined && d.joined.json.peer === false && JSON.stringify(d.joined.json.limits) === JSON.stringify(LIMITS) && d.joined.json.liveLeft === 7200,
-    d.joined?.json,
+    "the computer proves its key and joins: joined, with the limits and the frames left",
+    joined && joined.json.peer === false && JSON.stringify(joined.json.limits) === JSON.stringify(LIMITS) && joined.json.framesLeft === LIMITS.dailyFrames - n0 - 1,
+    [joined?.json, n0],
   );
-  const challenge = (await connect(p.pairingId, "desktop").next(ofType("challenge"))).json;
-  check("a challenge holds a nonce of 32 bytes", Buffer.from(challenge.nonce, "base64url").length === 32);
+  const d = { c, joined };
+  check("nothing more before the phone", (await d.c.next(() => true, 300)) === null);
 
   await claim(p, phone);
   const ph = await join(p.pairingId, "phone", phone.privateKey);
   check("the phone proves its key and joins, with the computer here", ph.joined?.json.peer === true, ph.joined?.json);
   check("the computer hears the phone came", (await d.c.next(ofType("peer")))?.json.here === true);
+  const firstPace = await d.c.next(ofType("pace"));
+  check("as soon as both are here the computer is told its pace", firstPace?.json.everyMs === 250, firstPace?.json);
+  check("the phone is told no pace", (await ph.c.next(ofType("pace"), 300)) === null);
 
   const out = frame(1000);
   ph.c.ws.send(out);
-  const got = await d.c.next(isBytes);
-  check("a binary frame reaches the computer unchanged", same(got?.bytes, out));
-  const back = frame(65536);
+  check("a binary frame reaches the computer unchanged", same((await d.c.next(isBytes))?.bytes, out));
+  const back = frame(LIMITS.maxFrameBytes);
   d.c.ws.send(back);
   check("a frame of maxFrameBytes reaches the phone unchanged", same((await ph.c.next(isBytes))?.bytes, back));
-  const empty = new Uint8Array([1, 0, 255]);
-  d.c.ws.send(empty);
-  check("small frames too", same((await ph.c.next(isBytes))?.bytes, empty));
+  const small = new Uint8Array([1, 0, 255]);
+  d.c.ws.send(small);
+  check("small frames too", same((await ph.c.next(isBytes))?.bytes, small));
+  const order = [frame(10), frame(20), frame(30)];
+  for (const f of order) ph.c.ws.send(f);
+  const got = [await d.c.next(isBytes), await d.c.next(isBytes), await d.c.next(isBytes)];
+  check("frames arrive in the order sent", got.every((g, i) => same(g?.bytes, order[i])));
 
+  const beforePing = (await test.count()).frames;
   ph.c.ws.send("ping");
-  check("ping is answered pong", (await ph.c.next((m) => m.text === "pong"))?.text === "pong");
+  d.c.ws.send("ping");
+  check("ping is answered pong", (await ph.c.next((m) => m.text === "pong"))?.text === "pong" && (await d.c.next((m) => m.text === "pong"))?.text === "pong");
+  check("and is not counted", (await test.count()).frames === beforePing);
 
   // A phone that joins again takes the place of its earlier socket.
   const ph2 = await join(p.pairingId, "phone", phone.privateKey);
   check("joining again closes the earlier socket with 4409", (await ph.c.closedWithin())?.code === 4409 && ph2.joined?.json.peer === true);
   check("the computer is told the phone is here, not that it left", (await d.c.next(ofType("peer")))?.json.here === true);
+  check("and nothing else", (await d.c.next(ofType("peer"), 300)) === null);
 
-  // Text after joining.
   ph2.c.ws.send("hello?");
   check("text other than ping after joining closes with 1008", (await ph2.c.closedWithin())?.code === 1008);
   check("the computer hears the phone left", (await d.c.next(ofType("peer")))?.json.here === false);
 
-  const lonely = frame(10);
-  d.c.ws.send(lonely);
+  d.c.ws.send(frame(10));
   check("a frame with no one there is dropped, and the sender told", (await d.c.next(ofType("peer")))?.json.here === false);
+  d.c.ws.send(frame(10));
+  check("told at most once a second", (await d.c.next(ofType("peer"), 300)) === null);
+  await sleep(1000);
+  d.c.ws.send(frame(10));
+  check("and again after a second", (await d.c.next(ofType("peer")))?.json.here === false);
 
   const big = await join(p.pairingId, "phone", phone.privateKey);
   await d.c.next(ofType("peer"));
-  big.c.ws.send(frame(65537));
+  big.c.ws.send(frame(LIMITS.maxFrameBytes + 1));
   check("a frame over maxFrameBytes closes its sender with 4413", (await big.c.closedWithin())?.code === 4413);
-  await d.c.next(ofType("peer"));
+  check("the computer hears it left", (await d.c.next(ofType("peer")))?.json.here === false);
 
-  // Bad proofs.
-  const stranger = keyPair();
+  // Proofs that do not hold.
   const c1 = connect(p.pairingId, "phone");
   const n1 = (await c1.next(ofType("challenge"))).json.nonce;
   c1.ws.send(JSON.stringify({ type: "hello", signature: proof(stranger.privateKey, p.pairingId, "phone", n1) }));
@@ -440,8 +566,12 @@ const B = await account("b");
   check("other text before joining closes with 4401", (await c5.closedWithin())?.code === 4401);
   const c6 = connect(p.pairingId, "desktop");
   const n6 = (await c6.next(ofType("challenge"))).json.nonce;
-  c6.ws.send(JSON.stringify({ type: "hello", signature: proof(desk.privateKey, b64u(randomBytes(16)), "desktop", n6) }));
+  c6.ws.send(JSON.stringify({ type: "hello", signature: proof(A.privateKey, b64u(randomBytes(16)), "desktop", n6) }));
   check("a signature for another pairing closes with 4401", (await c6.closedWithin())?.code === 4401);
+  const c7 = connect(p.pairingId, "desktop");
+  const n7 = (await c7.next(ofType("challenge"))).json.nonce;
+  c7.ws.send(JSON.stringify({ type: "hello", signature: proof(B.privateKey, p.pairingId, "desktop", n7) }));
+  check("another computer of the relay cannot join this pairing's room", (await c7.closedWithin())?.code === 4401);
   check("the computer heard none of it", (await d.c.next(() => true, 300)) === null);
 
   // At most four sockets wait to be proved; a fifth closes the oldest.
@@ -451,46 +581,90 @@ const B = await account("b");
     await w.next(ofType("challenge"));
     waiting.push(w);
   }
-  // The local runtime sends the close frame but leaves the connection open (README.md "What the tests do not show"),
+  // The local runtime sends the close frame but may leave the connection open (README.md "What the tests do not show"),
   // so the oldest is seen closing rather than closed.
-  await sleep(300);
+  const oldest = await waiting[0].closedWithin(500);
+  await sleep(100);
   check(
-    "a fifth waiting socket closes the oldest",
-    waiting[0].ws.readyState >= WebSocket.CLOSING && waiting.slice(1).every((w) => w.ws.readyState === WebSocket.OPEN),
-    waiting.map((w) => w.ws.readyState),
+    "a fifth waiting socket closes the oldest with 4401",
+    (oldest?.code === 4401 || waiting[0].ws.readyState >= WebSocket.CLOSING) && waiting.slice(1).every((w) => w.ws.readyState === WebSocket.OPEN),
+    [oldest, waiting.map((w) => w.ws.readyState)],
   );
   for (const w of waiting) w.ws.close();
 
-  // Revoking cuts both ends at once, and the room is refused from then on.
+  // Removing cuts both ends at once; a socket for it later is accepted and closed with 4403.
   const ph3 = await join(p.pairingId, "phone", phone.privateKey);
   await d.c.next(ofType("peer"));
-  const revoked = await api("DELETE", `/api/pairings/${p.pairingId}`, { token: acct.token, origin: null });
+  const removed = await remove(A, p);
   const [dc, pc] = await Promise.all([d.c.closedWithin(), ph3.c.closedWithin()]);
-  check("revoking closes both ends with 4403", revoked.status === 200 && dc?.code === 4403 && pc?.code === 4403, [revoked.status, dc, pc]);
-  const before = await roomRequests();
+  check("removing closes both ends with 4403", removed.status === 200 && dc?.code === 4403 && pc?.code === 4403, [removed.status, dc, pc]);
   const after = connect(p.pairingId, "desktop");
-  check("a revoked pairing is closed with 4403, without reaching its room", (await after.closedWithin())?.code === 4403 && (await roomRequests()) === before);
-  const notListed = await api("GET", "/api/pairings", { token: acct.token, origin: null });
-  check("a revoked pairing is not listed", notListed.json.pairings.length === 0);
+  check("a later socket for a removed pairing is accepted and closed with 4403", (await after.closedWithin())?.code === 4403);
+  check("and is not answered 404", (await upgradeStatus(`/v1/rooms/${p.pairingId}?role=phone`)) === 101);
 }
 
-// Pace and the idle pause.
+// A key taken out of OWNER takes its pairings with it.
 {
-  const { desk, phone, p } = await paired("pace");
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  let ph = await join(p.pairingId, "phone", phone.privateKey);
-  await d.c.next(ofType("peer"));
+  const { phone, p } = await paired(B);
+  await test.owner(A.publicKey);
+  const unauth = await api(B, "GET", "/api/pairings");
+  check("a computer no longer in OWNER: unauthorized", unauth.status === 401 && code(unauth) === "unauthorized");
+  check("its rooms are not found", (await upgradeStatus(`/v1/rooms/${p.pairingId}?role=phone`)) === 404);
+  check("the page shows only the codes left", !(await (await fetch(`${BASE}/`)).text()).includes(codeOf(B.publicKey)));
+  await test.owner(`${A.publicKey} ${B.publicKey}`);
+  const ph = await join(p.pairingId, "phone", phone.privateKey);
+  check("put back, its phone joins again", ph.joined?.json.peer === false, ph.joined?.json);
+  ph.c.ws.close();
+  await remove(B, p);
+}
 
-  await advance(p.pairingId, 121_000);
+// A flood from a device with a valid key.
+{
+  const { p, d, ph } = await room(A);
+  const tiny = frame(4);
+  for (let i = 0; i < 6000; i++) d.c.ws.send(tiny);
+  check("a socket that floods frames is closed with 4429", (await d.c.closedWithin(10_000))?.code === 4429);
+  check("the phone hears the computer left", (await ph.c.next(ofType("peer")))?.json.here === false);
+  ph.c.ws.close();
+  await remove(A, p);
+}
+
+// ---------------------------------------------------------------------------
+// Pace and the idle pause
+
+{
+  await test.frames(0);
+  const { phone, p, d, ph, pace } = await room(A);
+  check("below fastFrames the pace is fastEveryMs", pace?.json.everyMs === 250, pace?.json);
+
+  await test.advance(121_000);
   d.c.ws.send(frame(8));
-  const slow = await d.c.next(ofType("pace"));
-  check("after slowAfterSeconds without the phone, the computer is told to slow down", slow?.json.everyMs === 5000, slow?.json);
+  const idle = await d.c.next(ofType("pace"));
+  check("the phone sent nothing for idleAfterSeconds: idleEveryMs", idle?.json.everyMs === 5000, idle?.json);
   check("the frame still reaches the phone", (await ph.c.next(isBytes)) !== null);
+  d.c.ws.send(frame(8));
+  check("a pace is told only when it changes", (await d.c.next(ofType("pace"), 300)) === null);
   ph.c.ws.send(frame(8));
-  const fast = await d.c.next(ofType("pace"));
-  check("the phone's next frame ends that", fast?.json.everyMs === 0, fast?.json);
+  const awake = await d.c.next(ofType("pace"));
+  check("the phone's next frame ends the idle pace", awake?.json.everyMs === 250, awake?.json);
 
-  await advance(p.pairingId, 121_000);
+  await test.frames(LIMITS.fastFrames);
+  d.c.ws.send(frame(8));
+  check("from fastFrames: slowEveryMs", (await d.c.next(ofType("pace")))?.json.everyMs === 1000);
+  await test.advance(121_000);
+  d.c.ws.send(frame(8));
+  check("idle at slowEveryMs: idleEveryMs, the slower", (await d.c.next(ofType("pace")))?.json.everyMs === 5000);
+  ph.c.ws.send(frame(8));
+  check("awake again: slowEveryMs", (await d.c.next(ofType("pace")))?.json.everyMs === 1000);
+  await test.frames(LIMITS.slowFrames);
+  ph.c.ws.send(frame(8));
+  check("from slowFrames: lastEveryMs, told on the phone's frame too", (await d.c.next(ofType("pace")))?.json.everyMs === 5000);
+  await test.frames(0);
+  d.c.ws.send(frame(8));
+  check("and back to fastEveryMs with the count", (await d.c.next(ofType("pace")))?.json.everyMs === 250);
+
+  // A phone joining ends the idle pace.
+  await test.advance(121_000);
   d.c.ws.send(frame(8));
   await d.c.next(ofType("pace"));
   ph.c.ws.close();
@@ -498,164 +672,113 @@ const B = await account("b");
   const rejoined = await join(p.pairingId, "phone", phone.privateKey);
   await d.c.next(ofType("peer"));
   const resumed = await d.c.next(ofType("pace"));
-  check("a phone joining again ends a slow-down too", rejoined.joined && resumed?.json.everyMs === 0, resumed?.json);
-  ph = rejoined;
+  check("a phone joining ends the idle pace", rejoined.joined && resumed?.json.everyMs === 250, resumed?.json);
 
-  // Slowed again, a computer sending far more often than told is closed.
-  await advance(p.pairingId, 121_000);
-  d.c.ws.send(frame(8));
-  await d.c.next(ofType("pace"));
-  await advance(p.pairingId, 1_100);
-  d.c.ws.send(frame(8));
-  await advance(p.pairingId, 5_100);
-  d.c.ws.send(frame(8));
-  check("one send an interval is fine", (await d.c.closedWithin(300)) === null);
-  for (let i = 0; i < 4; i++) {
-    await advance(p.pairingId, 300);
-    d.c.ws.send(frame(8));
-  }
-  check("four sends in one interval close the computer with 4429", (await d.c.closedWithin())?.code === 4429);
-  check("the phone hears the computer left", (await ph.c.next(ofType("peer")))?.json.here === false);
+  // A computer joining again is told its pace afresh.
+  const d2 = await join(p.pairingId, "desktop", A.privateKey);
+  check("the computer joining again replaces its socket with 4409", (await d.c.closedWithin())?.code === 4409 && d2.joined?.json.peer === true);
+  check("and its new socket is told the pace", (await d2.c.next(ofType("pace")))?.json.everyMs === 250);
 
-  const d2 = await join(p.pairingId, "desktop", desk.privateKey);
-  check("the computer joins again", d2.joined?.json.peer === true);
-  ph.c.ws.send(frame(8));
+  // The pause.
+  rejoined.c.ws.send(frame(8));
   await d2.c.next(isBytes);
-  await advance(p.pairingId, 601_000);
-  ph.c.queue.length = 0;
+  await test.advance(601_000);
+  rejoined.c.queue.length = 0;
   d2.c.ws.send(frame(8));
-  const paused = await ph.c.closedWithin();
-  check("after pauseAfterSeconds without the phone, the computer's next frame pauses it with 4408", paused?.code === 4408, paused);
-  check("and the frame is not passed on", (await ph.c.next(isBytes, 200)) === null);
+  const paused = await rejoined.c.closedWithin();
+  check("after pauseAfterSeconds without the phone, the computer's next frame closes it with 4408", paused?.code === 4408, paused);
+  check("and that frame is not passed on", (await rejoined.c.next(isBytes, 200)) === null);
   check("the computer hears the phone left", (await d2.c.next(ofType("peer")))?.json.here === false);
+  check("the computer stays", d2.c.ws.readyState === WebSocket.OPEN);
   const back = await join(p.pairingId, "phone", phone.privateKey);
   check("a paused phone joins again when touched", back.joined?.json.peer === true);
   back.c.ws.close();
   d2.c.ws.close();
+  await sleep(200);
+  await remove(A, p);
 }
 
-// The daily live budget.
+// ---------------------------------------------------------------------------
+// The day's count
+
 {
-  const { acct, desk, phone, p } = await paired("live");
-  const userId = (await sql(`select id from "user" where email = ?`, [acct.email]))[0].id;
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  const ph = await join(p.pairingId, "phone", phone.privateKey);
-  await d.c.next(ofType("peer"));
-  // 90 seconds of live time, counted between frames, a gap at most 30 seconds.
-  for (let i = 0; i < 3; i++) {
-    await advance(p.pairingId, 30_000);
-    ph.c.ws.send(frame(8));
-    await d.c.next(isBytes);
+  await test.frames(0);
+  const { p, d, ph } = await room(A);
+  const start = await test.count();
+  for (let i = 0; i < 1100; i++) {
+    d.c.ws.send(frame(1));
+    ph.c.ws.send(frame(1));
   }
-  await advance(p.pairingId, 100_000);
-  ph.c.ws.send(frame(8));
-  await d.c.next(isBytes);
-  const day = (await sql("select day, ms from live_day where user_id = ?", [userId]))[0];
-  check("live time is added to the account's day about once a minute, not each frame", day && day.ms >= 60_000 && day.ms <= 120_000, day);
+  // Every frame arrives at the other end before the count is read.
+  let seen = 0;
+  for (; seen < 2200; seen++) {
+    const m = await (seen % 2 ? d : ph).c.next(isBytes, 5000);
+    if (!m) break;
+  }
+  const mid = await test.count();
+  check("every frame counted", mid.frames - start.frames === 2200 && seen === 2200, [start, mid, seen]);
+  check("written to storage once 2000 frames were counted, not each frame", mid.stored.frames - start.stored.frames >= 2000 && mid.stored.frames < mid.frames, [start, mid]);
   ph.c.ws.close();
   await d.c.next(ofType("peer"));
   await sleep(200);
-  const total = (await sql("select ms from live_day where user_id = ?", [userId]))[0].ms;
-  check("a gap counts at most 30 seconds, and leaving writes the rest", total >= 120_000 && total < 121_000, total);
+  const closed = await test.count();
+  check("and in full when a socket closes", closed.stored.frames === closed.frames, closed);
+  const relayFrames = (await api(A, "GET", "/api/relay")).json.frames;
+  check("GET /api/relay tells the same count", relayFrames === closed.frames + 20, [relayFrames, closed]);
+  d.c.ws.close();
+  await sleep(200);
+  await remove(A, p);
+}
 
-  // Another pairing of the same account starts from what the account used, so re-pairing does not reset the day.
-  const p2 = await pairing(acct, desk);
-  const phone2 = keyPair();
-  await claim(p2, phone2);
-  const fresh = await join(p2.pairingId, "phone", phone2.privateKey);
-  check("another room of the account knows the day's live time", [7079, 7080].includes(fresh.joined?.json.liveLeft), fresh.joined?.json);
-  fresh.c.ws.close();
+// The daily limit, and the next day.
+{
+  await test.frames(0);
+  const { phone, p, d, ph } = await room(A);
+  const second = await paired(B);
+  const dB = await join(second.p.pairingId, "desktop", B.privateKey);
+  const phB = await join(second.p.pairingId, "phone", second.phone.privateKey);
+  await dB.c.next(ofType("peer"));
 
-  // Nearly used up: the next frames cross it.
-  const roomDay = (await sql("select day from live_day where user_id = ?", [userId]))[0].day;
-  await sql("update live_day set ms = ? where user_id = ? and day = ?", [7_200_000 - 5_000, userId, roomDay]);
-  const ph2 = await join(p.pairingId, "phone", phone.privateKey);
-  check("joined says the live time left", ph2.joined?.json.liveLeft === 5, ph2.joined?.json);
-  await d.c.next(ofType("peer"));
-  await advance(p.pairingId, 10_000);
-  ph2.c.ws.send(frame(8));
-  const over = await ph2.c.closedWithin();
-  const until = (Math.floor(Date.now() / DAY_MS) + 1) * DAY_MS;
+  await test.frames(LIMITS.dailyFrames - 3);
+  ph.c.ws.send(frame(8));
+  ph.c.ws.send(frame(8));
+  await d.c.next(isBytes);
+  await d.c.next(isBytes);
+  check("below dailyFrames the phone stays", ph.c.ws.readyState === WebSocket.OPEN);
+  check("past slowFrames the pace is lastEveryMs", (await d.c.next(ofType("pace")))?.json.everyMs === 5000);
+  const now = await test.now();
+  const until = (Math.floor(now / DAY_MS) + 1) * DAY_MS;
+  d.c.ws.send(frame(8));
+  const [over, overB] = await Promise.all([ph.c.closedWithin(), phB.c.closedWithin()]);
   let reason = null;
   try {
     reason = JSON.parse(over?.reason ?? "");
   } catch {}
-  check("past dailyLiveSeconds the phone is closed with 4429 and the day's end", over?.code === 4429 && reason?.until >= until, over);
+  check("at dailyFrames the phone's socket closes with 4429 and the next UTC day", over?.code === 4429 && reason?.until === until, [over, until]);
+  check("every phone's, in every pairing", overB?.code === 4429 && JSON.parse(overB.reason).until === until, overB);
+  check("their computers hear the phones left", (await d.c.next(ofType("peer")))?.json.here === false && (await dB.c.next(ofType("peer")))?.json.here === false);
+  check("the computers stay", d.c.ws.readyState === WebSocket.OPEN && dB.c.ws.readyState === WebSocket.OPEN);
   const refused = await join(p.pairingId, "phone", phone.privateKey);
   const again = await refused.c.closedWithin();
-  check("and cannot join until the day ends", refused.joined === null && again?.code === 4429, again);
-  check("the computer may stay", d.c.ws.readyState === WebSocket.OPEN);
-  d.c.ws.close();
-}
+  check("a phone cannot join until the next day", refused.joined === null && again?.code === 4429 && JSON.parse(again.reason).until === until, again);
+  const stillApi = await api(A, "GET", "/api/relay");
+  check("the computer can still ask the relay, which tells the count", stillApi.status === 200 && stillApi.json.frames >= LIMITS.dailyFrames, stillApi.json);
 
-// Frames that arrive while the room writes its minute down.
-{
-  const { acct, desk, phone, p } = await paired("burst");
-  const userId = (await sql(`select id from "user" where email = ?`, [acct.email]))[0].id;
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  const ph = await join(p.pairingId, "phone", phone.privateKey);
+  // The next UTC day: the count begins again.
+  await test.advance(until - now + 1000);
+  const fresh = await join(p.pairingId, "phone", phone.privateKey);
+  check("on the next UTC day a phone joins again", fresh.joined?.json.peer === true, fresh.joined?.json);
+  check("and the count began again", fresh.joined?.json.framesLeft > LIMITS.dailyFrames - 1000, fresh.joined?.json.framesLeft);
+  const today = await api(A, "GET", "/api/relay");
+  check("GET /api/relay counts the new day", today.json.frames < 1000, today.json);
+  const counted = await test.count();
+  check("and storage holds the new day", counted.stored.day === Math.floor((until + 1000) / DAY_MS) && counted.day === counted.stored.day, counted);
   await d.c.next(ofType("peer"));
-  for (let i = 0; i < 3; i++) {
-    await advance(p.pairingId, 30_000);
-    for (let n = 0; n < 100; n++) (n % 2 ? ph : d).c.ws.send(frame(8));
-    await sleep(300);
-  }
-  ph.c.ws.close();
-  await sleep(500);
-  const total = (await sql("select ms from live_day where user_id = ?", [userId]))[0].ms;
-  check("a minute of live time is counted once, however many frames arrive as it is written", total >= 90_000 && total < 95_000, total);
-  d.c.ws.close();
-}
-
-// A flood from a device with a valid key.
-{
-  const { desk, phone, p } = await paired("flood");
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  const ph = await join(p.pairingId, "phone", phone.privateKey);
-  await d.c.next(ofType("peer"));
-  const small = frame(4);
-  for (let i = 0; i < 6000; i++) d.c.ws.send(small);
-  check("a socket that floods frames is closed with 4429", (await d.c.closedWithin(10_000))?.code === 4429);
-  ph.c.ws.close();
-}
-
-// The hourly clean-up ends a pairing nobody claimed, and tells its room.
-{
-  const acct = await account("cron");
-  const desk = await desktop(acct);
-  const p = await pairing(acct, desk);
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  await sql("update pairing set expires_at = ? where id = ?", [Date.now() - 1, p.pairingId]);
-  const ran = await api("POST", "/test/cron", { body: {} });
-  const closed = await d.c.closedWithin();
-  check("an unclaimed pairing past its time is ended, and its computer closed with 4403", closed?.code === 4403, [d.joined?.json, ran.status, ran.text, closed]);
-}
-
-// Deleting the account takes everything with it, and cuts its rooms.
-{
-  const { acct, desk, phone, p } = await paired("gone");
-  const d = await join(p.pairingId, "desktop", desk.privateKey);
-  const ph = await join(p.pairingId, "phone", phone.privateKey);
-  const foreign = await api("DELETE", "/api/account", { cookie: acct.cookie, origin: "https://evil.example" });
-  check("an account cannot be deleted from another origin", foreign.status === 403);
-  const del = await api("DELETE", "/api/account", { cookie: acct.cookie });
-  const [dc, pc] = await Promise.all([d.c.closedWithin(), ph.c.closedWithin()]);
-  check("deleting the account closes its rooms with 4403", del.status === 200 && dc?.code === 4403 && pc?.code === 4403, [del.status, dc, pc]);
-  check("and signs the engine out", (await api("GET", "/api/me", { token: acct.token, origin: null })).status === 401);
-  const rows = await sql("select (select count(*) from device where public_key = ?) as d, (select count(*) from pairing where id = ?) as p", [desk.publicKey, p.pairingId]);
-  check("its computers and pairings are gone", rows[0].d === 0 && rows[0].p === 0, rows);
-  const mail = await sql("select count(*) as n from outbox where subject like '%deleted%'");
-  check("a last email says so", mail[0].n >= 1);
-}
-
-// The pages.
-{
-  const home = await fetch(`${BASE}/`);
-  const csp = home.headers.get("content-security-policy") ?? "";
-  check("/ goes out with a strict CSP and no outside script", home.status === 200 && csp.includes("default-src 'none'") && csp.includes("script-src 'self';"), csp);
-  check("/ is not stored", home.headers.get("cache-control") === "no-store, no-transform" && home.headers.get("x-frame-options") === "DENY");
-  const body = await home.text();
-  check("/ loads only its own scripts", [...body.matchAll(/<script[^>]*src="([^"]+)"/g)].every((m) => m[1].startsWith("/")) && !/<script>/.test(body));
+  const pace = await d.c.next(ofType("pace"));
+  check("the computer's pace is fastEveryMs again", pace?.json.everyMs === 250, pace?.json);
+  fresh.c.ws.send(frame(16));
+  check("and frames pass", (await d.c.next(isBytes)) !== null);
+  for (const s of [fresh, d, dB]) s.c.ws.close();
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

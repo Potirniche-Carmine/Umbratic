@@ -1,28 +1,111 @@
 # Umbratic relay
 
-The relay of remote control, at `https://relay.umbratic.ai`: one Cloudflare Worker for accounts, the API and the two
-pages, and one Durable Object room for each pairing of a computer and a phone. It forwards sealed frames and can read
-none of them. What it does is [docs/remote.md](../docs/remote.md); change that page in the same commit as this code.
+The relay of remote control: how a phone reaches Umbratic on a computer when the two are not on the same network. Each
+person runs their own, on their own Cloudflare account, and it answers only to the computers whose keys it was set up
+with. There is no relay of Umbratic's, and no account. What it does is [docs/remote.md](../docs/remote.md); change that
+page in the same commit as this code.
 
-It is its own package, not a workspace of the repository: `npm ci` here, not at the root.
+It is one Cloudflare Worker and one Durable Object, and the whole of it is one file, `src/relay.js`, deployed as it is
+written, with no build and nothing to install.
+
+## What it sees
+
+It passes sealed frames between a computer and its phones. It never holds a key that opens them, nor anything that lets
+it speak for a device: it is set up with public keys only, and holds no secret.
+
+It can see:
+
+- the public keys of your computers (`OWNER`) and of the phones paired with them, and each phone's name;
+- when a device is connected, and how many frames it sends and how long they are;
+- the addresses devices connect from, as any web server does. It keeps none of them, and logs nothing.
+
+It cannot see what you ask, what the agents answer, your files, or anything else inside a frame. Reaching the relay does
+not give access to a computer: a phone must also hold a key the computer took when it was paired, and even a paired
+phone may call only what Umbratic lists for phones.
+
+Its page, at its address, shows the words "Umbratic relay" and a twelve-digit code for each computer it answers to. The
+same code is in Settings › Remote, so you can tell by eye that a relay is yours. The code is not a secret.
+
+## Setting it up
+
+You need a Cloudflare account; the free plan is enough. Either way it ends up at an address of yours, such as
+`https://umbratic-relay-x7k2m9qa.<you>.workers.dev`.
+
+**From Umbratic.** In Settings › Remote, click **Connect** beside **Cloudflare**, then **Create token**, which opens
+Cloudflare's form for an API token with the one permission it needs filled in: editing Workers scripts on your account.
+Create it and paste it into Umbratic. Umbratic uploads this relay as a Worker with a random name, sets `OWNER` to this computer's key, turns on its `workers.dev`
+address and waits until it answers. The token is used for that and then dropped: it is never written down.
+
+**By hand.** Deploy this folder yourself, then give Umbratic its address in Settings › Remote:
+
+- With the button: [Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/Potirniche-Carmine/Umbratic/tree/main/relay).
+  Set `OWNER` to the key Settings › Remote shows: where the form asks for it, or afterwards in Cloudflare (Workers ›
+  the relay › Settings › Variables).
+- With Wrangler: from this folder, `npm ci`, `npx wrangler login`, then
+  `npx wrangler deploy --var OWNER:<the key Settings › Remote shows>`. It prints the address.
+
+Either way, a relay with no key in `OWNER` answers 503 to everything.
+
+## A second computer
+
+`OWNER` takes several keys, separated by spaces or commas: the key of each computer, from Settings › Remote on that
+computer. Change it in Cloudflare (Workers › the relay › Settings › Variables) or deploy again with all of them: a
+`wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. Each
+computer sees and removes only its own phones; the page shows a code for each.
+
+Taking a key out of `OWNER` cuts that computer off, and its phones with it, until it is put back.
+
+## Removing it
+
+Delete the Worker in Cloudflare (Workers › the relay › Settings › Delete). That removes its storage and every pairing with
+it. Forgetting the relay in Settings › Remote does not delete it.
+
+## Limits
+
+The relay keeps one person's use inside Cloudflare's free plan, whose limits are for one UTC day and are refused past,
+never billed. It counts the **frames** devices send it, from every device together, for the UTC day; a request that
+reaches the Durable Object counts as twenty. As the count rises the computer is told to send less often, and at the day's
+limit phones are turned away until the next UTC day.
+
+| Limit | Value | |
+| --- | --- | --- |
+| `maxFrameBytes` | 65536 | |
+| `maxPhones` | 3 | paired with one computer |
+| `dailyFrames` | 1 600 000 | frames a day, from every device together |
+| `fastFrames`, `fastEveryMs` | 800 000, 250 | below `fastFrames`, the computer sends at most every 250 ms |
+| `slowFrames`, `slowEveryMs` | 1 400 000, 1000 | from `fastFrames` to `slowFrames` |
+| `lastEveryMs` | 5000 | from `slowFrames` to `dailyFrames` |
+| `idleAfterSeconds`, `idleEveryMs` | 120, 5000 | the phone sent nothing for that long |
+| `pauseAfterSeconds` | 600 | the phone sent nothing for that long: it is paused until touched |
+
+Why these fit:
+
+| Cloudflare's limit a day | What uses it | The most a relay uses |
+| --- | --- | --- |
+| 100 000 Durable Object requests | frames, 20 to a request, and requests | 80 000, at `dailyFrames` |
+| 13 000 GB-s of Durable Object duration | the one object while it runs, at 128 MB | 11 060 were it awake every second of the day; it sleeps between frames |
+| 100 000 Worker requests | sockets opening and the requests above | a few hundred |
+| 100 000 rows written | the day's count, kept once every 2000 frames and when a socket closes | under 2000 |
+
+A phone joined all day beside a computer that sends every 250 ms without a break makes 345 600 frames, a fifth of
+`dailyFrames`: the slower paces are for a day of long answers and pictures on top of that. Two relays on one Cloudflare
+account share its free plan.
+
+Besides those: at most eight pairings wait to be claimed at once, at most four sockets of a pairing wait to prove their
+key, and a socket that sends more than 2048 frames at once, or more than 512 a second after that, is closed.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `src/index.ts` | The Worker: routes, the way into a room, the hourly clean-up |
-| `src/room.ts` | `Room`, the Durable Object of one pairing |
-| `src/auth.ts` | Better Auth on D1: email code, bearer, device flow, Turnstile, the signup cap |
-| `src/api.ts` | `/api/me`, `/api/desktop`, `/api/pairings` |
-| `src/deletion.ts`, `src/cron.ts` | Deleting an account; the hourly clean-up |
-| `src/env.ts` | Bindings, vars, and the free plan's limits, read in one place |
-| `src/limits.ts`, `src/http.ts`, `src/log.ts`, `src/mail.ts` | Taken from Relua's API |
-| `src/pages.ts`, `public/` | `/` (sign in, paired phones, sign out, delete the account) and `/device` (approve a computer) |
-| `src/test-entry.ts`, `wrangler.test.jsonc` | The relay for local tests, with `/test/` routes; never deployed |
-| `migrations/` | D1 |
+| `src/relay.js` | The relay: the Worker and the Durable Object `Relay`. What is deployed, and what Umbratic uploads |
+| `wrangler.jsonc` | For deploying it by hand, on the free plan |
+| `src/test-entry.js`, `wrangler.test.jsonc` | The relay for local tests, with `/test/` routes; never deployed |
 | `scripts/dev-test.mjs`, `test/` | The local relay for tests, and the tests |
 
-## Local development and tests
+## Local tests
+
+It is its own package, not a workspace of the repository: `npm ci` here, not at the root.
 
 ```sh
 cd relay
@@ -30,112 +113,42 @@ npm ci
 npm test            # type check, then the end-to-end tests against a local relay
 ```
 
-`npm test` first builds what `wrangler deploy` would upload and fails if it holds any of the test routes, then starts the
-local relay below on a free port with a new database and runs `test/e2e.mjs` against it.
+`npm test` first checks that `src/relay.js` imports nothing but `cloudflare:workers`, holds none of the test routes and
+builds with `wrangler.jsonc`, then starts the local relay below on a free port with new storage and runs `test/e2e.mjs`
+against it. The tests sign as computers with Node's Ed25519 and compute each code on their own.
 
 Serving on a port needs local port binding: in a sandboxed shell, run it outside the sandbox or allow local binding.
 
 ### Local relay for tests
 
 ```sh
-npm run dev:test -- --port 8799 [--state <folder>]
+npm run dev:test -- --port 8799 [--owner <key>,<key>] [--state <folder>]
 ```
 
-Serves `wrangler.test.jsonc` (`src/test-entry.ts`) at `http://127.0.0.1:8799` with a local D1, migrated first. The
-database lives in a new folder each time unless `--state` names one to keep. It prints `ready http://127.0.0.1:8799`
-once it answers, then `state <folder>`, and stops when it is stopped. The engine's end-to-end test and the iPhone
-simulator use it with `UMBRATIC_RELAY=http://127.0.0.1:8799`.
+Serves `wrangler.test.jsonc` (`src/test-entry.js`) at `http://127.0.0.1:8799`, with `OWNER` set to `--owner`. Its
+storage lives in a new folder each time unless `--state` names one to keep. It prints `ready http://127.0.0.1:8799`
+once it answers, then `state <folder>`, and stops when it is stopped. A debug build of Umbratic takes
+`http://127.0.0.1:8799` as a relay's address (docs/remote.md "Setting a relay up").
 
-Email is not sent: it is kept in the local database. On top of the relay it answers, on 127.0.0.1 only:
+On top of the relay it answers, on 127.0.0.1 only:
 
 | Request | Answer |
 | --- | --- |
-| `GET /test/code?email=<address>` | `{code}`, the last sign-in code emailed to that address |
-| `POST /test/sql {sql, params}` | `{results}` of one statement on the local database |
-| `POST /test/rooms/:id/clock {advanceMs}` | Moves that room's clock forward, for pace, pause and the daily budget |
-| `POST /test/cron` | Runs the hourly clean-up now |
-| `GET /test/stats` | `{roomRequests}`, connections passed on to a room |
+| `POST /test/owner {owner}` | Sets `OWNER` until the relay stops |
+| `POST /test/clock {advanceMs}` | Moves the relay's clock forward: `{now}` |
+| `POST /test/frames {frames}` | Sets the day's frame count, for the paces and the daily limit |
+| `GET /test/count` | `{day, frames, stored}`: the day's count, and what storage keeps of it |
+| `GET /test/stats` | `{objectRequests}`, requests passed on to the Durable Object |
 
-To sign a computer in by hand: start signing in from the engine, open the page it shows, enter any address, read the
-code with `curl 'http://127.0.0.1:8799/test/code?email=you@example.test'`, and approve.
-
-None of this can be switched on in production: `wrangler.jsonc` names `src/index.ts`, which never imports
-`src/test-entry.ts`, and `npm test` checks the deployed bundle for it. The test config holds its own secret and
-higher rate limits, and captures email.
+None of this exists in production: `wrangler.jsonc` names `src/relay.js`, which never imports `src/test-entry.js`, and
+`npm test` checks it.
 
 ### What the tests do not show
 
-- Hibernation and eviction. The room keeps what must outlive hibernation on its sockets and writes live time to
-  storage and D1 once a minute of it; the local runtime does not hibernate the way production does, so this is
-  checked by reading the code, not by a test.
-- A fifth waiting socket: locally the oldest is sent its close frame but the connection is left open, so the test
-  checks that it is closing, not its close code.
-- Turnstile and sending email: both are off locally. Turnstile is checked against Cloudflare's siteverify, and email
-  goes through Cloudflare Email Sending, only in production.
-- The rate limiters' production values, which the test config raises.
-
-## Deploying
-
-The relay runs at `relay.umbratic.ai`, on the Cloudflare account that holds the zone `umbratic.ai`. What was made
-there, once:
-
-- The D1 database `umbratic-relay`, whose id is in `wrangler.jsonc`.
-- The Turnstile widget "Umbratic relay sign-in" for the hostname `relay.umbratic.ai`, whose site key is in
-  `wrangler.jsonc` and whose secret is the Worker's `TURNSTILE_SECRET_KEY`.
-- The Email Sending domain `mail.umbratic.ai`, with its DNS records (below).
-- The two secrets (below).
-
-To put a change out, with `npx wrangler login` done:
-
-1. `npx wrangler d1 migrations apply umbratic-relay --remote`, if `migrations/` has a new file.
-2. `npx wrangler deploy`. This uploads the Worker and the `Room` class, and keeps `relay.umbratic.ai` attached as a
-   custom domain (Cloudflare made its DNS record and certificate). `workers_dev` and preview URLs are off, so that
-   domain is the only way in.
-3. `curl -i https://relay.umbratic.ai/api/me` answers 401 with `{"error":{"code":"unauthorized",…}}`.
-
-The account needs the Workers Paid plan (spending limits and `limits.cpu_ms` need it). Only in the dashboard:
-
-- *Billing > Spend Management*: a Workers spending limit. It covers Workers requests and CPU time after the
-  included usage; past it Cloudflare refuses new invocations (visitors see error 1103). It is not an exact cap:
-  reporting lags, so usage can run past it. It does **not** cover Durable Objects, D1 or other products, whose
-  charges keep accruing; what bounds the rooms is the relay's own limits (docs/remote.md).
-- *Manage Account > Billing > Billable Usage*: a budget alert on the account's usage-based spend, with an email
-  to someone who reads it. It only emails, once per crossing per billing period; it stops nothing. It covers the
-  whole account, rooms and D1 included, which is why it is the one to have.
-
-### Secrets
-
-Set with `npx wrangler secret put <NAME>`, never committed:
-
-- `BETTER_AUTH_SECRET`: signs sessions and keys the rate limit counts; `openssl rand -base64 32`. Without one at
-  least 32 characters long the relay answers 503 to everything. Changing it signs everyone out.
-- `TURNSTILE_SECRET_KEY`: Turnstile's secret; with `TURNSTILE_SITE_KEY` set, sign-in on the pages asks for it.
-  Without it the check is skipped.
-
-### Email
-
-Sign-in codes come from `EMAIL_FROM`, `login@mail.umbratic.ai`, through Cloudflare Email Sending (`EMAIL_PROVIDER` is
-`cloudflare`), by the `EMAIL` binding, which may send from that address only. `mail.umbratic.ai` is a sending domain
-of the zone, with Cloudflare's records under it: the bounce address's MX and SPF at `cf-bounce`, DKIM at
-`cf-bounce._domainkey`, and DMARC. The account may send 1000 emails a day; `SIGNUP_CODES_PER_DAY` (500) is the day's
-ceiling on codes to addresses with no account, kept well under that.
-
-To send through Amazon SES instead, as Relua does: set `EMAIL_PROVIDER` to `ses` and `AWS_REGION`, verify the domain
-in SES with DKIM, and set the secrets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of an IAM user that may only
-`ses:SendEmail` from that address.
-
-## Limits
-
-The free plan's limits are vars in `wrangler.jsonc`, read only in `src/env.ts`: `DAILY_LIVE_SECONDS` 7200,
-`SLOW_AFTER_SECONDS` 120, `SLOW_EVERY_MS` 5000, `PAUSE_AFTER_SECONDS` 600, `MAX_FRAME_BYTES` 65536, `MAX_PHONES` 3. If
-any is missing or not a whole number above zero the relay answers 503 rather than run without it.
-
-Besides those: rate limiters per connecting address for signing in (120 a minute), room connections (60 a minute) and
-claims (20 a minute), and per account for the API (600 a minute); per account a day, 50 pairings and 20 new
-computers, and at most 20 computers; sign-in codes counted as Relua counts them; in a room, at most four sockets
-waiting to be proved, 2048 frames at once and 512 a second per socket.
-
-## The log
-
-One JSON line per API request and per event, through `src/log.ts` only, kept seven days by Workers Logs. Invocation
-logs are off. No line holds an address (IP or email), an id, a key, a code, a token, a device's name or a body.
+- Hibernation and eviction. The relay keeps on each socket what must outlive hibernation, its own part of the day's
+  count among it, and builds the count again from storage and the sockets when it wakes; the local runtime does not
+  hibernate the way production does, so this is checked by reading the code, not by a test. An eviction drops the
+  sockets too, and with them at most 2000 frames of the count.
+- Cloudflare's own limits and its CPU time for each event: the local runtime enforces neither.
+- A fifth waiting socket: locally the oldest may be sent its close frame while its connection is left open, so the test
+  accepts a socket that is closing as well as one closed with 4401.

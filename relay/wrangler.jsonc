@@ -1,75 +1,23 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // The relay of remote control (docs/remote.md, README.md). This is what is deployed: its entry is src/index.ts, which
-  // has none of the test routes (src/test-entry.ts, wrangler.test.jsonc).
+  // The relay of remote control (docs/remote.md "The relay", README.md), for a person who runs their own on a free
+  // Cloudflare account. What is deployed is src/relay.js as it is written, which has none of the test routes
+  // (src/test-entry.js, wrangler.test.jsonc).
   "name": "umbratic-relay",
-  "main": "src/index.ts",
+  "main": "src/relay.js",
   "compatibility_date": "2026-11-14",
-  "compatibility_flags": ["nodejs_compat"],
-  // Reached only at its own domain: no workers.dev address and no preview addresses.
-  "workers_dev": false,
+  // Reached at its workers.dev address, or at a domain of the person's they add themselves. No preview addresses.
+  "workers_dev": true,
   "preview_urls": false,
-  "routes": [{ "pattern": "relay.umbratic.ai", "custom_domain": true }],
-  "assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "html_handling": "auto-trailing-slash",
-    "not_found_handling": "none",
-    // The two pages go out through the Worker with their security headers (src/pages.ts); scripts and styles are
-    // served as they are, with the headers in public/_headers.
-    "run_worker_first": ["/", "/device", "/api/*", "/v1/*"]
-  },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "umbratic-relay",
-      "database_id": "b54971d7-220e-4056-afc3-0486d807d051",
-      "migrations_dir": "migrations"
-    }
-  ],
   "durable_objects": {
-    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
-  // Cloudflare Email Sending sends the sign-in codes (src/mail.ts), and only from the one address.
-  "send_email": [{ "name": "EMAIL", "allowed_sender_addresses": ["login@mail.umbratic.ai"] }],
-  // Counted per Cloudflare location, so approximate. Keys are a connecting address or an account id, never logged.
-  "ratelimits": [
-    { "name": "AUTH_LIMITER", "namespace_id": "2001", "simple": { "limit": 120, "period": 60 } },
-    { "name": "API_LIMITER", "namespace_id": "2002", "simple": { "limit": 600, "period": 60 } },
-    { "name": "ROOM_LIMITER", "namespace_id": "2003", "simple": { "limit": 60, "period": 60 } },
-    { "name": "CLAIM_LIMITER", "namespace_id": "2004", "simple": { "limit": 20, "period": 60 } }
-  ],
-  "triggers": { "crons": ["23 * * * *"] },
-  // Workers Logs keeps what src/log.ts writes for seven days. Invocation logs stay off: they would keep each request's
-  // address, headers and connecting address, which the log never holds. No traces.
-  "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
-    "logs": { "enabled": true, "invocation_logs": false },
-    "traces": { "enabled": false }
-  },
-  // At most this much CPU time for one request (and one room event).
-  "limits": { "cpu_ms": 1000 },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  // Nothing is logged.
+  "observability": { "enabled": false },
   "vars": {
-    "PUBLIC_URL": "https://relay.umbratic.ai",
-    "EMAIL_MODE": "send",
-    "EMAIL_FROM": "Umbratic <login@mail.umbratic.ai>",
-    "EMAIL_PROVIDER": "cloudflare",
-    // Sign-in codes emailed in any 24 hours to addresses with no account yet, from everyone together (src/auth.ts):
-    // the ceiling on what a flood of made-up addresses can send and cost. Keep it well under the sending quota, which
-    // is 1000 a day.
-    "SIGNUP_CODES_PER_DAY": "500",
-    // The free plan (docs/remote.md "Limits on the free plan"), read in one place (src/env.ts limits).
-    "DAILY_LIVE_SECONDS": "7200",
-    "SLOW_AFTER_SECONDS": "120",
-    "SLOW_EVERY_MS": "5000",
-    "PAUSE_AFTER_SECONDS": "600",
-    "MAX_FRAME_BYTES": "65536",
-    "MAX_PHONES": "3",
-    // Turnstile on the sign-in pages: the widget "Umbratic relay sign-in"; its secret is TURNSTILE_SECRET_KEY (README.md).
-    "TURNSTILE_SITE_KEY": "0x4AAAAAAG1DvPRGATJgJ82z"
+    // The Ed25519 public keys of the computers it answers to, as Settings › Remote shows them, separated by spaces or
+    // commas. Empty, the relay answers 503 to everything.
+    "OWNER": ""
   }
-  // Secrets (`npx wrangler secret put <NAME>`, never committed; README.md "Secrets"): BETTER_AUTH_SECRET and
-  // TURNSTILE_SECRET_KEY.
 }

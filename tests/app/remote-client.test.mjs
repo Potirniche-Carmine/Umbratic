@@ -85,7 +85,7 @@ class Room {
       const proof = utf8(`umbratic-relay-v1\n${this.pairingId}\nphone\n${socket.nonce}`);
       if (!verify(this.phoneKey, proof, fromBase64url(said.signature))) { socket.shut(4401); return; }
       socket.joined = true;
-      socket.say(JSON.stringify({type: 'joined', peer: this.computerHere, limits: {}, liveLeft: 3600}));
+      socket.say(JSON.stringify({type: 'joined', peer: this.computerHere, limits: {}, framesLeft: 1_600_000}));
       return;
     }
     const frame = new Uint8Array(data);
@@ -94,7 +94,7 @@ class Room {
     if (kind === 1 || kind === 2) {
       const handshake = responder({prologue: utf8(`umbratic-remote-v1\n${this.pairingId}`), s: this.computerSecret, psk: kind === 1 ? this.secret : null});
       const said = JSON.parse(fromUtf8(handshake.readMessage(body)));
-      assert.deepEqual(said, {v: 1, name: 'Phone'});
+      assert.deepEqual(said, {v: 1, name: 'Phone', batch: true});
       if (kind === 2) assert.deepEqual(handshake.remoteStatic, this.phoneStatic);
       this.phoneStatic = handshake.remoteStatic;
       const answer = handshake.writeMessage(utf8(JSON.stringify({v: 1, name: 'Mac', version: '0.3.0'})));
@@ -146,7 +146,6 @@ test('pairing: claim, hello, the first handshake with the secret, then a later s
   assert.equal(engine.status, 'open');
   assert.equal(engine.state.kind, 'ready');
   assert.deepEqual(engine.state.computer, {name: 'Mac', version: '0.3.0'});
-  assert.equal(engine.state.liveLeft, 3600);
   assert.equal(kept[0].claimed, true);
   const paired = kept[kept.length - 1];
   assert.equal(paired.secret, null);
@@ -192,6 +191,30 @@ test('requests, chunked answers, events and behind', async () => {
   room.peer(false);
   await assert.rejects(waiting, /not reachable/);
   await assert.rejects(engine.call('board', {}), /not reachable/);
+  engine.close();
+});
+
+test('a batch delivers each event in order, as if it came alone, and skips what is not an event', async () => {
+  const room = new Room();
+  const {engine} = start(room);
+  for (let i = 0; i < 4; i++) await flush();
+  const heard = [];
+  engine.on('message', data => heard.push(['message', data]));
+  engine.on('activity', data => heard.push(['activity', data]));
+  let behind = 0;
+  engine.onBehind(() => { behind++; heard.push(['behind']); });
+  room.send(room.current, {batch: [
+    {event: 'message', data: {id: 'a'}},
+    7, null, 'text', {id: 5, ok: true, result: 'not an event'}, {batch: [{event: 'message', data: {id: 'nested'}}]},
+    {event: 'behind', data: null},
+    {event: 'activity', data: {channelId: 'c'}},
+    {event: 'message', data: {id: 'b'}},
+  ]});
+  assert.deepEqual(heard, [['message', {id: 'a'}], ['behind'], ['activity', {channelId: 'c'}], ['message', {id: 'b'}]]);
+  assert.equal(behind, 1);
+  // A single event still comes as it did.
+  room.send(room.current, {event: 'message', data: {id: 'c'}});
+  assert.deepEqual(heard.at(-1), ['message', {id: 'c'}]);
   engine.close();
 });
 

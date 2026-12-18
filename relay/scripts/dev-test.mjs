@@ -1,10 +1,10 @@
-// Serves the relay on this computer for tests: `npm run dev:test -- --port 8799 [--state <folder>]`.
+// Serves the relay on this computer for tests: `npm run dev:test -- --port 8799 [--owner <keys>] [--state <folder>]`.
 //
-// It runs wrangler.test.jsonc (src/test-entry.ts) with a local D1 database, migrated first, in a folder of its own: a
-// new empty one each time unless --state names one to keep. Email is not sent; a test reads a sign-in code with
-// `GET /test/code?email=<address>` (README.md "Local relay for tests"). Prints `ready http://127.0.0.1:<port>` once it
-// answers, and stops the server when it is stopped.
-import { spawn, spawnSync } from "node:child_process";
+// It runs wrangler.test.jsonc (src/test-entry.js) in a folder of its own: a new empty one each time unless --state
+// names one to keep. --owner sets OWNER, the keys separated by commas; a test may also set it with `POST /test/owner`
+// (README.md "Local relay for tests"). Prints `ready http://127.0.0.1:<port>` once it answers, and stops the server
+// when it is stopped.
+import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,6 +23,11 @@ if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   console.error("--port must be a port number");
   process.exit(2);
 }
+const owner = arg("owner");
+if (owner !== undefined && !/^[A-Za-z0-9_,-]+$/.test(owner)) {
+  console.error("--owner must be keys in base64url, separated by commas");
+  process.exit(2);
+}
 const state = arg("state") ? resolve(arg("state")) : mkdtempSync(join(tmpdir(), "umbratic-relay-"));
 mkdirSync(state, { recursive: true });
 const origin = `http://127.0.0.1:${port}`;
@@ -36,21 +41,12 @@ const env = {
   CLOUDFLARE_ACCOUNT_ID: "",
 };
 
-const migrate = spawnSync(
-  process.execPath,
-  [WRANGLER, "d1", "migrations", "apply", "umbratic-relay", "--local", "--config", CONFIG, "--persist-to", state],
-  { cwd: ROOT, env, encoding: "utf8", input: "y\n" },
-);
-if (migrate.status !== 0) {
-  console.error(migrate.stdout, migrate.stderr);
-  process.exit(1);
-}
-
 const server = spawn(
   process.execPath,
   [
     WRANGLER, "dev", "--config", CONFIG, "--ip", "127.0.0.1", "--port", String(port), "--persist-to", state,
-    "--var", `PUBLIC_URL:${origin}`, "--show-interactive-dev-session=false", "--log-level", process.env.RELAY_LOG_LEVEL ?? "warn",
+    ...(owner ? ["--var", `OWNER:${owner}`] : []),
+    "--show-interactive-dev-session=false", "--log-level", process.env.RELAY_LOG_LEVEL ?? "warn",
   ],
   { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
 );

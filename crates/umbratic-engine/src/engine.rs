@@ -1630,9 +1630,10 @@ impl Engine {
             // Remote control, for the window on this computer alone: a phone's session never reaches these.
             "remote.get" => return self.remote.call(method, params).await,
             "remote.set" => return self.remote.call(method, params).await,
-            "remote.signIn" => return self.remote.call(method, params).await,
-            "remote.cancelSignIn" => return self.remote.call(method, params).await,
-            "remote.signOut" => return self.remote.call(method, params).await,
+            "remote.cloudflare" => return self.remote.call(method, params).await,
+            "remote.cancelSetup" => return self.remote.call(method, params).await,
+            "remote.relay" => return self.remote.call(method, params).await,
+            "remote.forget" => return self.remote.call(method, params).await,
             "remote.pair" => return self.remote.call(method, params).await,
             "remote.cancelPair" => return self.remote.call(method, params).await,
             "remote.revoke" => return self.remote.call(method, params).await,
