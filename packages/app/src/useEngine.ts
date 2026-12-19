@@ -4,7 +4,7 @@ import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraft
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier} from './notify';
-import {keepNotes, tellNote, tellStream} from './notes';
+import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
 import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, DiscoveredComputer, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, TailnetComputer, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
@@ -52,6 +52,23 @@ function clearLiveContexts() {
   const ids = Array.from(liveContextMap.keys());
   liveContextMap.clear();
   for (let i = 0; i < ids.length; i++) notifyLiveContext(ids[i]);
+}
+
+function clearLiveContextsExcept(keep: Set<string>) {
+  if (liveContextMap.size === 0) return;
+  const gone: string[] = [];
+  for (const id of liveContextMap.keys()) {
+    if (!keep.has(id)) gone.push(id);
+  }
+  for (let i = 0; i < gone.length; i++) {
+    liveContextMap.delete(gone[i]);
+    notifyLiveContext(gone[i]);
+  }
+}
+
+function deleteLiveContext(channelId: string) {
+  if (!liveContextMap.delete(channelId)) return;
+  notifyLiveContext(channelId);
 }
 
 /** Subscribes to live context-window usage for one channel, falling back to `initial` from the snapshot. */
@@ -261,16 +278,42 @@ function sameMessageList(a: Message[], b: Message[]): boolean {
   return true;
 }
 
+function sameTask(left: Task, right: Task): boolean {
+  return left.id === right.id && left.status === right.status && left.updatedAt === right.updatedAt
+    && left.replies === right.replies && left.resumesAt === right.resumesAt && left.rootSeq === right.rootSeq
+    && left.title === right.title && left.landing?.status === right.landing?.status
+    && left.landing?.filesChanged === right.landing?.filesChanged
+    && left.landing?.error === right.landing?.error;
+}
+
 function sameTaskList(a: Task[] | undefined, b: Task[]): boolean {
   if (a === b) return true;
   if (!a || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
+    if (!sameTask(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function sameSchedule(a: Schedule, b: Schedule): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'once' && b.kind === 'once') return a.at === b.at;
+  if (a.kind === 'daily' && b.kind === 'daily') return a.time === b.time;
+  if (a.kind === 'every' && b.kind === 'every') return a.minutes === b.minutes;
+  if (a.kind === 'weekly' && b.kind === 'weekly') return a.time === b.time && sameStrings(a.days, b.days);
+  return false;
+}
+
+function sameAutomations(a: Automation[], b: Automation[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
     const left = a[i], right = b[i];
-    if (left.id !== right.id || left.status !== right.status || left.updatedAt !== right.updatedAt
-      || left.replies !== right.replies || left.resumesAt !== right.resumesAt || left.rootSeq !== right.rootSeq
-      || left.title !== right.title || left.landing?.status !== right.landing?.status
-      || left.landing?.filesChanged !== right.landing?.filesChanged
-      || left.landing?.error !== right.landing?.error) {
+    if (left.id !== right.id || left.channelId !== right.channelId || left.title !== right.title
+      || left.prompt !== right.prompt || left.nextRun !== right.nextRun || left.lastRun !== right.lastRun
+      || left.paused !== right.paused || left.createdAt !== right.createdAt
+      || !sameSchedule(left.schedule, right.schedule) || !sameStrings(left.skills, right.skills)) {
       return false;
     }
   }
@@ -428,8 +471,15 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
   const inFlightByIdRef = useRef<Map<string, Message[]>>(new Map());
   /** Bounded LRU cache of fetched agent step pages, keyed by `channelId:runId:handle`. */
   const stepsCacheRef = useRef<Map<string, CachedSteps>>(new Map());
+  /** Buffered incoming steps for cached logs, flushed periodically to avoid O(S^2) array cloning on live bursts. */
+  const pendingStepsCacheRef = useRef<Map<string, Step[]>>(new Map());
+  const pendingStepsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** In-flight `steps` RPC promises keyed by request params so sibling views don't issue duplicate queries. */
+  const inFlightStepsRef = useRef<Map<string, Promise<Step[]>>>(new Map());
   /** The agent logs on screen, whose live steps this socket hears: counted, as the chat and the panel can show one log at once, and re-applied across reconnects. */
   const watchedStepsRef = useRef<Map<string, {target: {channelId: string; runId: string; handle: string}; count: number}>>(new Map());
+  const lastWatchedKeyRef = useRef<string | null>(null);
+  const watchFlushScheduledRef = useRef(false);
   /** The browser session currently being streamed in this window, re-applied across reconnects. */
   const watchedBrowserRef = useRef<string | null>(null);
 
@@ -461,10 +511,44 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     return out;
   }, []);
 
+  const flushPendingStepsCache = useCallback(() => {
+    if (pendingStepsTimerRef.current !== null) {
+      clearTimeout(pendingStepsTimerRef.current);
+      pendingStepsTimerRef.current = null;
+    }
+    const pending = pendingStepsCacheRef.current;
+    if (pending.size === 0) return;
+    const cache = stepsCacheRef.current;
+    for (const [key, queued] of pending) {
+      const entry = cache.get(key);
+      if (!entry || !queued.length) continue;
+      const existing = entry.steps;
+      let lastId = existing.length > 0 ? existing[existing.length - 1].id : -Infinity;
+      const added: Step[] = [];
+      let needsSort = false;
+      for (let i = 0; i < queued.length; i++) {
+        const step = queued[i];
+        if (step.id > lastId) {
+          added.push(step);
+          lastId = step.id;
+        } else if (!existing.some(item => item.id === step.id) && !added.some(item => item.id === step.id)) {
+          added.push(step);
+          needsSort = true;
+        }
+      }
+      if (!added.length) continue;
+      const merged = existing.concat(added);
+      if (needsSort) merged.sort((a, b) => a.id - b.id);
+      cache.set(key, {steps: merged, hasMore: entry.hasMore});
+    }
+    pending.clear();
+  }, []);
+
   const cacheSteps = useCallback((runId: string, handle: string, steps: Step[], hasMore: boolean, channelId?: string) => {
     const id = channelId ?? openRef.current;
     if (!id) return;
     const key = stepCacheKey(id, runId, handle);
+    pendingStepsCacheRef.current.delete(key);
     const cache = stepsCacheRef.current;
     cache.delete(key);
     cache.set(key, {steps, hasMore});
@@ -475,6 +559,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
   }, []);
 
   const cachedSteps = useCallback((runId: string, handle: string, channelId?: string): CachedSteps | null => {
+    flushPendingStepsCache();
     const id = channelId ?? openRef.current;
     if (!id) return null;
     const key = stepCacheKey(id, runId, handle);
@@ -484,7 +569,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     stepsCacheRef.current.delete(key);
     stepsCacheRef.current.set(key, hit);
     return hit;
-  }, []);
+  }, [flushPendingStepsCache]);
 
   const fail = useCallback((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)), []);
   useEffect(() => {
@@ -509,6 +594,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     inFlightByIdRef.current.set(id, []);
     const cached = messagesCacheRef.current.get(id);
     if (cached) {
+      // Promote to MRU so recently visited channels are not evicted by older ones.
+      messagesCacheRef.current.delete(id);
+      messagesCacheRef.current.set(id, cached);
       setMessagesById(prev => (prev[id] === cached ? prev : pruneOpenMessages({...prev, [id]: cached}, id)));
       const cachedHasMore = hasMoreCacheRef.current.get(id) ?? false;
       setHasMoreById(prev => (prev[id] === cachedHasMore ? prev : {...prev, [id]: cachedHasMore}));
@@ -520,9 +608,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     call('channels.open', afterSeq !== undefined
       ? {id, includeLast: false, afterSeq}
       : {id, includeLast: false, limit: CHANNEL_MESSAGE_PAGE}).then(result => {
-      if (openTicketByIdRef.current.get(id) !== ticket || id !== openRef.current) return;
+      if (openTicketByIdRef.current.get(id) !== ticket) return;
       const inFlight = inFlightByIdRef.current.get(id) ?? [];
-      inFlightByIdRef.current.set(id, []);
+      inFlightByIdRef.current.delete(id);
+      if (id !== openRef.current) return;
       const base = afterSeq !== undefined && cached ? mergeMessages(cached, result.messages) : result.messages;
       const merged = mergeMessages(base, inFlight);
       if (afterSeq === undefined) {
@@ -538,6 +627,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       });
       setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
       keepNotes(id, result.activity);
+      keepSpeeds(id, result.activity);
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
         const currentAct = prev[id] ?? EMPTY_ACTIVITY;
@@ -547,6 +637,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
     }, cause => {
       if (openTicketByIdRef.current.get(id) === ticket) {
+        inFlightByIdRef.current.delete(id);
         setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
       }
       fail(cause);
@@ -613,11 +704,12 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     hydrateDraftImages(next.draftImages ?? [], liveIds);
     snapshotRef.current = next;
     setSnapshot(next);
-    clearLiveContexts();
+    clearLiveContextsExcept(liveIds);
     for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
       if (!liveIds.has(cachedId)) {
         messagesCacheRef.current.delete(cachedId);
         hasMoreCacheRef.current.delete(cachedId);
+        inFlightByIdRef.current.delete(cachedId);
       }
     }
     setMessagesById(prev => {
@@ -725,14 +817,24 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
+      clearLiveContexts();
       stepsCacheRef.current.clear();
+      pendingStepsCacheRef.current.clear();
+      if (pendingStepsTimerRef.current !== null) {
+        clearTimeout(pendingStepsTimerRef.current);
+        pendingStepsTimerRef.current = null;
+      }
+      inFlightStepsRef.current.clear();
       // Drop message cache on reconnect/behind resync so the next open fetches a full consistent view.
       messagesCacheRef.current.clear();
       hasMoreCacheRef.current.clear();
+      inFlightByIdRef.current.clear();
       if (hasLoadedOnceRef.current) setReloads(count => count + 1);
       hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
-      engine.call('steps.watch', {targets: Array.from(watchedStepsRef.current.values(), entry => entry.target)}).catch(() => undefined);
+      const targets = Array.from(watchedStepsRef.current.values(), entry => entry.target);
+      lastWatchedKeyRef.current = targets.map(t => stepCacheKey(t.channelId, t.runId, t.handle)).sort().join('\0');
+      engine.call('steps.watch', {targets}).catch(() => undefined);
       if (watchedBrowserRef.current) {
         engine.call('browser.watch', {id: watchedBrowserRef.current}).catch(() => undefined);
       }
@@ -748,7 +850,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       ]).then(([board, autoList, liveBrowsers]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
-        setAutomations(autoList);
+        setAutomations(prev => (sameAutomations(prev, autoList) ? prev : autoList));
         setBrowsers(prev => (prev.length === 0 && liveBrowsers.length === 0 ? prev : liveBrowsers));
       }, fail);
     };
@@ -762,18 +864,24 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
-      engine.on('automations', setAutomations),
+      engine.on('automations', list => setAutomations(prev => (sameAutomations(prev, list) ? prev : list))),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
       engine.on('stream', item => tellStream(item.channelId, item.handle, item.text)),
       engine.on('message', message => {
         const id = message.channelId;
         if (message.main && message.from !== 'user') tellStream(id, message.from, '');
         const cached = messagesCacheRef.current.get(id);
+        if (id !== openRef.current) {
+          // Update background cached channel in place so background traffic does not evict recently visited chats.
+          if (cached) {
+            const next = appendMessage(cached, message);
+            if (next !== cached) messagesCacheRef.current.set(id, next);
+          }
+          return;
+        }
         if (cached) rememberMessages(id, appendMessage(cached, message));
-        if (id !== openRef.current) return;
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
-        else inFlightByIdRef.current.set(id, [message]);
         setMessagesById(prev => {
           const list = prev[id] ?? EMPTY_MESSAGES;
           const next = appendMessage(list, message);
@@ -787,7 +895,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         const cached = messagesCacheRef.current.get(id);
         if (cached) {
           const next = cached.filter(item => item.id !== messageId);
-          if (next.length !== cached.length) rememberMessages(id, next);
+          if (next.length !== cached.length) {
+            if (id === openRef.current) rememberMessages(id, next);
+            else messagesCacheRef.current.set(id, next);
+          }
         }
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) {
@@ -804,9 +915,14 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         });
       }),
       engine.on('cleared', ({channelId: id}) => {
+        deleteLiveContext(id);
         messagesCacheRef.current.delete(id);
         hasMoreCacheRef.current.delete(id);
-        for (const key of Array.from(stepsCacheRef.current.keys())) if (key.startsWith(`${id}:`)) stepsCacheRef.current.delete(key);
+        inFlightByIdRef.current.delete(id);
+        const prefix = `${id}:`;
+        for (const key of Array.from(stepsCacheRef.current.keys())) if (key.startsWith(prefix)) stepsCacheRef.current.delete(key);
+        for (const key of Array.from(pendingStepsCacheRef.current.keys())) if (key.startsWith(prefix)) pendingStepsCacheRef.current.delete(key);
+        for (const key of Array.from(inFlightStepsRef.current.keys())) if (key.startsWith(prefix)) inFlightStepsRef.current.delete(key);
         setMessagesById(({[id]: _gone, ...kept}) => kept);
         setHasMoreById(({[id]: _gone, ...kept}) => kept);
         setTasksById(({[id]: _gone, ...kept}) => kept);
@@ -815,22 +931,24 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       }),
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
-        const entry = stepsCacheRef.current.get(key);
-        if (!entry) return;
-        const len = entry.steps.length;
-        const last = len > 0 ? entry.steps[len - 1] : null;
-        if (last && (step.id === last.id || (step.id < last.id && entry.steps.some(item => item.id === step.id)))) return;
-        stepsCacheRef.current.set(key, {steps: [...entry.steps, step], hasMore: entry.hasMore});
+        if (!stepsCacheRef.current.has(key)) return;
+        let bucket = pendingStepsCacheRef.current.get(key);
+        if (!bucket) { bucket = []; pendingStepsCacheRef.current.set(key, bucket); }
+        bucket.push(step);
+        if (pendingStepsTimerRef.current === null) {
+          pendingStepsTimerRef.current = setTimeout(flushPendingStepsCache, 150);
+        }
       }),
       engine.on('activity', item => {
         const id = item.channelId;
         tellNote(id, item);
+        tellSpeed(id, item);
         if (!item.working) tellStream(id, item.handle, '');
         if (id !== openRef.current) return;
         setActivityById(prev => {
           const map = prev[id] ?? EMPTY_ACTIVITY;
           const existing = map[item.handle];
-          if (existing && existing.working === item.working && (existing.speed ?? undefined) === (item.speed ?? undefined)) return prev;
+          if (existing && existing.working === item.working) return prev;
           return {...prev, [id]: {...map, [item.handle]: item}};
         });
       }),
@@ -840,6 +958,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
           // A channel not opened yet keeps the tasks it is heard of: enough to know one waits on the person.
           if (!list) return {...prev, [task.channelId]: [task]};
           const index = list.findIndex(item => item.id === task.id);
+          if (index >= 0 && sameTask(list[index], task)) return prev;
           const next = index >= 0 ? list.map(item => (item.id === task.id ? task : item)) : [...list, task];
           return {...prev, [task.channelId]: next};
         });
@@ -860,10 +979,17 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       configureDraftSaver(null);
       configureDraftImageStore(null);
       readKeptPicturesWith(null);
+      if (pendingStepsTimerRef.current !== null) {
+        clearTimeout(pendingStepsTimerRef.current);
+        pendingStepsTimerRef.current = null;
+      }
+      pendingStepsCacheRef.current.clear();
+      lastWatchedKeyRef.current = null;
+      watchFlushScheduledRef.current = false;
       offs.forEach(off => off());
       if (!phone) engine.close();
     };
-  }, [engine, remote, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages]);
+  }, [engine, remote, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages, flushPendingStepsCache]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);
@@ -905,7 +1031,6 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         if (id !== openRef.current) return;
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
-        else inFlightByIdRef.current.set(id, [message]);
         setMessagesById(prev => {
           const list = prev[id] ?? EMPTY_MESSAGES;
           const next = appendMessage(list, message);
@@ -945,13 +1070,20 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     loadSteps(runId: string, handle: string, options?: {limit?: number; beforeId?: number}, channelId?: string): Promise<Step[]> {
       const id = channelId ?? openRef.current;
       if (!id) return Promise.resolve([]);
-      return call('steps', {
+      const reqKey = `${id}:${runId}:${handle}:${options?.limit ?? ''}:${options?.beforeId ?? ''}`;
+      const existing = inFlightStepsRef.current.get(reqKey);
+      if (existing) return existing;
+      const promise = call('steps', {
         channelId: id,
         runId,
         handle,
         ...(options?.limit !== undefined ? {limit: options.limit} : null),
         ...(options?.beforeId !== undefined ? {beforeId: options.beforeId} : null),
+      }).finally(() => {
+        if (inFlightStepsRef.current.get(reqKey) === promise) inFlightStepsRef.current.delete(reqKey);
       });
+      inFlightStepsRef.current.set(reqKey, promise);
+      return promise;
     },
     cachedSteps,
     cacheSteps,
@@ -961,12 +1093,23 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       if (!id) return () => undefined;
       const watched = watchedStepsRef.current;
       const key = stepCacheKey(id, target.runId, target.handle);
-      const tell = () => { engine?.call('steps.watch', {targets: Array.from(watched.values(), entry => entry.target)}).catch(() => undefined); };
+      const schedule = () => {
+        if (!engine || watchFlushScheduledRef.current) return;
+        watchFlushScheduledRef.current = true;
+        queueMicrotask(() => {
+          watchFlushScheduledRef.current = false;
+          const targets = Array.from(watched.values(), entry => entry.target);
+          const nextKey = targets.map(t => stepCacheKey(t.channelId, t.runId, t.handle)).sort().join('\0');
+          if (nextKey === lastWatchedKeyRef.current) return;
+          lastWatchedKeyRef.current = nextKey;
+          engine.call('steps.watch', {targets}).catch(() => undefined);
+        });
+      };
       const entry = watched.get(key);
       if (entry) entry.count++;
       else {
         watched.set(key, {target: {channelId: id, runId: target.runId, handle: target.handle}, count: 1});
-        tell();
+        schedule();
       }
       let watching = true;
       return () => {
@@ -975,7 +1118,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         const now = watched.get(key);
         if (!now || --now.count > 0) return;
         watched.delete(key);
-        tell();
+        schedule();
       };
     },
     loadEarlierMessages,
@@ -1226,12 +1369,14 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
  * computer's engine: it stays while the window shows another computer. Every answer is the whole list.
  */
 export function useEnvironments(props: EngineProps | undefined) {
-  const engine = useMemo(() => (props ? new Engine(props.url, props.key) : null), [props?.url, props?.key]);
+  const engine = useMemo(() => (props ? new Engine(props.url, props.key, {events: ['environments']}) : null), [props?.url, props?.key]);
   const [environments, setEnvironments] = useState<Environment[]>([]);
   useEffect(() => {
     if (!engine) return;
+    const refresh = () => { engine.call('environments.list', {}).then(setEnvironments, () => undefined); };
     const offs = [
-      engine.onStatus(next => { if (next === 'open') engine.call('environments.list', {}).then(setEnvironments, () => undefined); }),
+      engine.onStatus(next => { if (next === 'open') refresh(); }),
+      engine.onBehind(refresh),
       engine.on('environments', setEnvironments),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };

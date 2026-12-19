@@ -78,6 +78,8 @@ const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_PROVIDERS: Provider[] = [];
+const EMPTY_BROWSERS: BrowserSession[] = [];
+const ROSTER_VIEW: PanelView = {kind: 'roster'};
 
 function Centered({children, detail, action, onPress}: {children: string; detail?: string; action?: React.ReactNode; onPress?: () => void}) {
   const styles = useStyles();
@@ -155,10 +157,19 @@ export default function App(props: {engine?: EngineProps; engineError?: string; 
   return <Main engine={engine} hasSettings={props.settings !== false} />;
 }
 
-/** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
+/** The window's background, where Escape/Enter land when nothing else has the focus, and the layer menus draw in. */
 function Frame({children}: {children: React.ReactNode}) {
   const styles = useStyles();
-  return <View style={styles.root} {...keyProps(['Escape', 'Enter'], ({key}) => (key === 'Escape' ? pressEscape() : pressConfirm()))}>
+  const escapeActive = useEscapeActive();
+  const confirmActive = useConfirmActive();
+  const frameKeys = useMemo(() => {
+    const wanted: string[] = [];
+    if (escapeActive) wanted.push('Escape');
+    if (confirmActive) wanted.push('Enter');
+    // Bubble rather than capture on Windows so focused inputs (like the composer) receive Enter before the root view.
+    return keyProps(wanted, ({key}) => (key === 'Escape' ? pressEscape() : pressConfirm()), {capture: false});
+  }, [escapeActive, confirmActive]);
+  return <View style={styles.root} {...frameKeys}>
     <PortalHost>{children}</PortalHost>
   </View>;
 }
@@ -273,6 +284,7 @@ type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string};
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
   return {
+    channelId,
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channelId),
     listen: actions.onStep,
     cached: (runId, handle) => actions.cachedSteps(runId, handle, channelId),
@@ -329,7 +341,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   useEffect(() => {
     if (settings.panelWidth != null) setPanelWidth(settings.panelWidth);
   }, [settings.panelWidth]);
-  const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
+  const [panelView, setPanelView] = useState<PanelView>(ROSTER_VIEW);
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const onFeedback = useCallback(() => setFeedbackOpen(true), []);
@@ -404,24 +416,55 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   const channelId = channel?.id ?? null;
   // A channel opens on its members, or on the task a Board card was opened for.
   const taskToOpen = useRef<string | null>(null);
+  const hasSnapshot = !!snapshot;
   useEffect(() => {
     const taskId = taskToOpen.current;
     taskToOpen.current = null;
-    setPanelView(taskId ? {kind: 'task', taskId} : {kind: 'roster'});
+    setPanelView(taskId ? {kind: 'task', taskId} : prev => (prev.kind === 'roster' ? prev : ROSTER_VIEW));
   }, [channelId]);
   useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
-  useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
+  useEffect(() => { updates.setAutomatic(hasSnapshot && settings.checkUpdates); }, [hasSnapshot, settings.checkUpdates]);
   useEffect(() => { if (!away) setKeepAwake(settings.keepAwake); }, [away, settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;
+  const snapshotTeam = snapshot?.team;
   // A channel with a task waiting on the person waits on them in the sidebar, on the Board and for the shortcuts.
-  const channels = useMemo(() => (snapshot ? withWaitingTasks(snapshot.channels, tasksById) : undefined), [snapshot?.channels, tasksById]);
+  const prevChannelsRef = useRef<Channel[] | undefined>(undefined);
+  const channels = useMemo(() => {
+    if (!snapshot?.channels) { prevChannelsRef.current = undefined; return undefined; }
+    const next = withWaitingTasks(snapshot.channels, tasksById);
+    const prev = prevChannelsRef.current;
+    if (prev && prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevChannelsRef.current = next;
+    return next;
+  }, [snapshot?.channels, tasksById]);
   const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
   const tasks = channelId ? (tasksById[channelId] ?? EMPTY_TASKS) : EMPTY_TASKS;
-  const channelBrowsers = useMemo(() => (channelId ? browsers.filter(item => item.channelId === channelId) : []), [browsers, channelId]);
+  const prevBrowsersRef = useRef<BrowserSession[]>(EMPTY_BROWSERS);
+  const channelBrowsers = useMemo(() => {
+    if (!channelId || !browsers.length) { prevBrowsersRef.current = EMPTY_BROWSERS; return EMPTY_BROWSERS; }
+    const next = browsers.filter(item => item.channelId === channelId);
+    if (!next.length) { prevBrowsersRef.current = EMPTY_BROWSERS; return EMPTY_BROWSERS; }
+    const prev = prevBrowsersRef.current;
+    if (prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevBrowsersRef.current = next;
+    return next;
+  }, [browsers, channelId]);
   const liveBrowser = useMemo(() => (openBrowser ? channelBrowsers.find(item => item.id === openBrowser.id) ?? null : null), [openBrowser, channelBrowsers]);
   useEffect(() => {
     if (liveBrowser) setOpenBrowser(prev => (prev && prev.id === liveBrowser.id && prev.url === liveBrowser.url && prev.title === liveBrowser.title ? prev : liveBrowser));
@@ -521,7 +564,6 @@ function Screens({api, hasSettings, environments, elsewhere}: {
 
   const atHome = !!snapshot && !connect && (homeChosen || !channel);
   const inMain = !!snapshot && !connect && !atHome && !!channel;
-  const hasSnapshot = !!snapshot;
 
   // Track visited Home/channel destinations for Back / Forward toolbar navigation and prune removed channels.
   useEffect(() => {
@@ -878,24 +920,29 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     if (channelId) actions.setTeam(setup, channelId);
   }, [actions, channelId]);
 
-  const panelHome = useMemo(() => {
-    if (!snapshot || !channel) return null;
-    return dm
-      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
-        onRename={can('channels.rename') ? actions.renameChannel : undefined} onArchive={can('dms.archive') ? actions.archiveChats : undefined}
-        onDelete={can('channels.remove') ? onDeleteChats : undefined} onMenu={setChatsMenuOpen} />
-      : <Members channelId={channel.id} team={channelTeam ?? snapshot.team} userName={settings.userName} providers={snapshot.providers}
-        latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
-        onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
-  }, [snapshot, channel, channelTeam, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, can]);
+  const dmPanelHome = useMemo(() => {
+    if (!dm) return null;
+    return <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} paused={settingsPaused} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
+      onRename={can('channels.rename') ? actions.renameChannel : undefined} onArchive={can('dms.archive') ? actions.archiveChats : undefined}
+      onDelete={can('channels.remove') ? onDeleteChats : undefined} onMenu={setChatsMenuOpen} />;
+  }, [dm, actions.pastChats, actions.onChannels, actions.renameChannel, actions.archiveChats, settingsPaused, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, can]);
+
+  const channelPanelHome = useMemo(() => {
+    if (!snapshotTeam || !providers || !channel || dm) return null;
+    return <Members channelId={channel.id} team={channelTeam ?? snapshotTeam} userName={settings.userName} providers={providers}
+      latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
+      onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
+  }, [snapshotTeam, providers, channel, channelTeam, dm, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, onClosePanel, can]);
+
+  const panelHome = hasSnapshot ? (dm ? dmPanelHome : channelPanelHome) : null;
 
   const panelSide = useMemo(() => {
-    if (!snapshot || !channel) return null;
+    if (!providers || !channel) return null;
     if (openedTask && panelView.kind === 'diff') {
       return <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={onBackToOpenedTask} onClose={onClosePanel} />;
     }
     if (openedTask) {
-      return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
+      return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={providers}
         activity={activity} steps={stepsSource} userName={settings.userName} paused={settingsPaused} changes={changes}
         onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={fileOpener} />;
     }
@@ -903,7 +950,13 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} onOpenFile={openFile} />;
     }
     return null;
-  }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+  }, [providers, channel, dm, openedTask, panelView.kind, actions.taskDiff, actions.setNotes, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+
+  const canGit = can('channels.git');
+  const composerAbove = useMemo(
+    () => askRow ?? <>{canGit ? gitRow : null}{feedbackLink ? <><View style={styles.grow} />{feedbackLink}</> : null}</>,
+    [askRow, canGit, gitRow, feedbackLink, styles.grow],
+  );
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
     here: thisComputer({macos, windows}), list: environments.list, open: environments.open,
@@ -967,7 +1020,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={askRow ?? <>{can('channels.git') ? gitRow : null}{feedbackLink ? <><View style={styles.grow} />{feedbackLink}</> : null}</>} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
+          above={composerAbove} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
           onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

@@ -29,10 +29,11 @@ type Asking = {kind: 'rename'; chat: Channel} | {kind: 'delete'; chats: Channel[
  * at the foot. A chat's menu renames, archives or deletes it; a folder's archives or deletes all its chats. The
  * engine is asked again whenever a chat changes; what is done here shows at once.
  */
-export const PastChats = memo(function PastChats({chat, load, listen, onOpen, onNewChat, onClose, onRename, onArchive, onDelete, onMenu}: {
+export const PastChats = memo(function PastChats({chat, load, listen, paused = false, onOpen, onNewChat, onClose, onRename, onArchive, onDelete, onMenu}: {
   chat: Channel;
   load: (seat: Pick<Seat, 'provider' | 'model'>) => Promise<Channel[]>;
   listen: (heard: (channel?: Channel) => void) => () => void;
+  paused?: boolean;
   onOpen: (id: string) => void; onNewChat: () => void; onClose: () => void;
   /** All three absent for another computer's chats, which are only listed and opened. */
   onRename?: (id: string, name: string) => void;
@@ -61,7 +62,11 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
       load({provider, model}).then(list => {
         if (asked !== edits.current) return;
         lastLoaded.set(at, list);
-        if (live) { setLoaded({key: at, chats: list}); setNow(Date.now()); }
+        if (live) {
+          setLoaded({key: at, chats: list});
+          const ts = Date.now();
+          setNow(prev => (ts - prev >= 60_000 ? ts : prev));
+        }
       }, () => undefined);
     };
     ask();
@@ -114,7 +119,7 @@ export const PastChats = memo(function PastChats({chat, load, listen, onOpen, on
   const editable = !!(onRename && onArchive && onDelete);
   const run = (action: () => void) => () => { setMenu(null); action(); };
 
-  const row = (item: Channel) => <ChatRow key={item.id} item={item} current={item.id === chat.id} now={now} menuOpen={menu?.kind === 'chat' && menu.chat.id === item.id}
+  const row = (item: Channel) => <ChatRow key={item.id} item={item} current={item.id === chat.id} now={now} paused={paused} menuOpen={menu?.kind === 'chat' && menu.chat.id === item.id}
     onOpen={onOpen} onMenu={editable ? openChatMenu : undefined} />;
 
   return <>
@@ -188,8 +193,8 @@ function MoreButton({label, shown, open, onPress, style}: {label: string; shown:
 }
 
 /** A chat: its name, a worktree's mark, its dot, and how long ago it was last at, or ⋯ for its menu. */
-const ChatRow = memo(function ChatRow({item, current, now, menuOpen, onOpen, onMenu}: {
-  item: Channel; current: boolean; now: number; menuOpen: boolean;
+const ChatRow = memo(function ChatRow({item, current, now, paused, menuOpen, onOpen, onMenu}: {
+  item: Channel; current: boolean; now: number; paused?: boolean; menuOpen: boolean;
   onOpen: (id: string) => void; onMenu?: (item: Channel, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -208,7 +213,7 @@ const ChatRow = memo(function ChatRow({item, current, now, menuOpen, onOpen, onM
         pressed && {opacity: 0.75}]}>
       <Text selectable={false} numberOfLines={1} style={[styles.name, current && styles.nameCurrent]}>{item.name}</Text>
       {item.worktree ? <Text selectable={false} style={styles.mark}>Worktree</Text> : null}
-      {state ? <StatusDot state={state} size={7} /> : null}
+      {state ? <StatusDot state={state} size={7} paused={paused} /> : null}
       <Text selectable={false} style={[styles.time, shown && styles.hidden]}>{since(lastAt(item), now)}</Text>
     </Pressable>
     {onMenu ? <MoreButton label={item.name} shown={shown} open={menuOpen} onPress={menu} /> : null}

@@ -97,6 +97,9 @@ export type ComposerProps = {
   remote?: boolean;
 };
 
+const EMPTY_IMAGES: (ImageAttachment & {id: number})[] = [];
+const EMPTY_FOUND: {query: string; files: Found[]} = {query: '', files: []};
+
 /** Dictation engine & microphone selection passed from App. */
 export type DictationControls = {
   engine: DictationEngine;
@@ -496,7 +499,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
   const closeImagePreview = useCallback(() => setPreviewImageUri(null), []);
   const nextImageId = useRef(0);
-  const withIds = (list: ImageAttachment[]) => list.map(image => ({...image, id: ++nextImageId.current}));
+  const withIds = (list: ImageAttachment[]) => (list.length ? list.map(image => ({...image, id: ++nextImageId.current})) : EMPTY_IMAGES);
   const [images, setImages] = useState<(ImageAttachment & {id: number})[]>(() => withIds(draftImagesOf(channelId)));
   const imagesRef = useRef(images);
   imagesRef.current = images;
@@ -711,7 +714,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     sent.current = false;
     setDraft(nextDraft);
     setOnListLine(isMarkdownListLine(nextDraft, nextDraft.length));
-    setImages(nextImages);
+    setImages(prev => (nextImages.length ? nextImages : prev.length ? EMPTY_IMAGES : prev));
     setSelection(undefined);
     setHeight(MIN_HEIGHT);
     setPlusAnchor(null);
@@ -952,7 +955,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     markDraftCleared(channelId);
     setDraft('');
     setOnListLine(false);
-    setImages([]);
+    setImages(prev => (prev.length ? EMPTY_IMAGES : prev));
     setHeight(MIN_HEIGHT);
     onSend(body, attached.length ? attached : undefined, opposite && working ? {queue: !queueMessages} : undefined);
     setTimeout(() => { sent.current = false; }, 100);
@@ -975,7 +978,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const named = token?.query;
   // The files the engine found for what was typed. Until it answers what is typed now, those it found before that still
   // match stay, so the list does not jump; a late answer to something typed before is left out.
-  const [found, setFound] = useState<{query: string; files: Found[]}>({query: '', files: []});
+  const [found, setFound] = useState<{query: string; files: Found[]}>(EMPTY_FOUND);
   const findRef = useRef(0);
   useEffect(() => {
     const asked = ++findRef.current;
@@ -985,7 +988,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }, FIND_PAUSE);
     return () => clearTimeout(wait);
   }, [named, onFindFiles]);
-  useEffect(() => { setFound({query: '', files: []}); }, [channelId]);
+  useEffect(() => { setFound(prev => (prev.query || prev.files.length ? EMPTY_FOUND : prev)); }, [channelId]);
   const files = useMemo(() => {
     if (!named || !onFindFiles) return [];
     if (found.query === named) return found.files;

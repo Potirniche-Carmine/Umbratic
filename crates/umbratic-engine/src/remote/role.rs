@@ -97,7 +97,10 @@ pub fn computer_event(line: &str) -> Option<(String, Option<String>)> {
     if COMPUTER_BLOCKED_EVENTS.contains(&name) {
         return None;
     }
-    if !matches!(name, "snapshot" | "stream" | "activity" | "channel" | "context") {
+    if name == "snapshot" {
+        return Some((line.to_owned(), Some("snapshot".to_owned())));
+    }
+    if !matches!(name, "stream" | "activity" | "channel" | "context") {
         return Some((line.to_owned(), None));
     }
     let parsed: Value = serde_json::from_str(line).ok()?;

@@ -14,6 +14,9 @@
 - A message one chat's agent sends another now shows as one line, **Message from** and that chat's name: click the name to open that chat, or the line to read the message. It steers the chat's work instead of waiting as a queued message.
 - A subagent shows its reasoning effort beside its model, as **Claude Opus 5.5 · Medium**, and an agent can choose a subagent's effort when it starts one.
 - Subagents' reports always reach the agent that started them, even when you send it a message while they work.
+- Switching between chats and running several models with subagents at once is much faster and smoother: tool steps batch onto a background database writer, opening a chat no longer waits behind writes, the background **Environments** link no longer streams every agent's steps, inactive chats stop sending live streams and extra re-renders, and working-dot animations share one clock that pauses while the window is unfocused.
+- On Windows, right-clicking a chat or folder in **Chats** (and channels, **Environments**, or automations on the **Board**) now opens its menu with **Rename…**, **Archive**, and **Delete…** instead of doing nothing.
+- On Windows, pressing <kbd>Enter</kbd> in the message box now sends the message when **Send with Enter** is turned on in **Settings › General**, instead of being swallowed by the window.
 
 ## [0.3.3](docs/releases/0.3.3.md)
 

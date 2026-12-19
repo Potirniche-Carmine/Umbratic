@@ -114,3 +114,64 @@ export function listenStream(channelId: string | null | undefined, handle: strin
     if (set.size === 0) streamListeners.delete(at);
   };
 }
+
+/** Live local-model generation speed (`tok/s`) per `(channelId, handle)`, kept outside React state so 1 Hz speed ticks
+ * only re-render the header displaying that agent instead of the whole app tree. */
+const speeds = new Map<string, number>();
+const speedListeners = new Map<string, Set<() => void>>();
+
+function notifySpeed(at: string) {
+  const scoped = speedListeners.get(at);
+  if (scoped) for (const listener of scoped) listener();
+}
+
+export function tellSpeed(channelId: string, doing: {handle: string; working: boolean; speed?: number | null}) {
+  const at = key(channelId, doing.handle);
+  const next = doing.working && typeof doing.speed === 'number' && doing.speed > 0 ? doing.speed : undefined;
+  if (speeds.get(at) === next) return;
+  if (next !== undefined) speeds.set(at, next);
+  else speeds.delete(at);
+  notifySpeed(at);
+}
+
+export function keepSpeeds(channelId: string, all: {handle: string; working: boolean; speed?: number | null}[]) {
+  const prefix = `${channelId}\n`;
+  const next = new Map<string, number>();
+  for (let i = 0; i < all.length; i++) {
+    const doing = all[i];
+    if (doing.working && typeof doing.speed === 'number' && doing.speed > 0) next.set(key(channelId, doing.handle), doing.speed);
+  }
+  for (const [at, prev] of speeds) {
+    if (!at.startsWith(prefix)) continue;
+    const val = next.get(at);
+    if (val === undefined) {
+      speeds.delete(at);
+      notifySpeed(at);
+    } else if (val !== prev) {
+      speeds.set(at, val);
+      notifySpeed(at);
+    }
+  }
+  for (const [at, val] of next) {
+    if (!speeds.has(at)) {
+      speeds.set(at, val);
+      notifySpeed(at);
+    }
+  }
+}
+
+export function speedOf(channelId: string | null | undefined, handle: string): number | undefined {
+  return channelId && handle ? speeds.get(key(channelId, handle)) : undefined;
+}
+
+export function listenSpeed(channelId: string | null | undefined, handle: string, heard: () => void): () => void {
+  if (!channelId || !handle) return () => {};
+  const at = key(channelId, handle);
+  let set = speedListeners.get(at);
+  if (!set) { set = new Set(); speedListeners.set(at, set); }
+  set.add(heard);
+  return () => {
+    set.delete(heard);
+    if (set.size === 0) speedListeners.delete(at);
+  };
+}

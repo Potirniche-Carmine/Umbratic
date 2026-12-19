@@ -132,6 +132,8 @@ export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>, tasks: Ta
   return !!channel.waiting || !!channel.asking || !!tasks?.some(taskNeedsYou);
 }
 
+const waitingChannelCache = new WeakMap<Channel, Channel>();
+
 /**
  * The channels as the sidebar and the Board show them: one with a task waiting on the person waits as if its lead had asked.
  * The same objects when nothing changes, so what draws them does not draw again.
@@ -141,7 +143,12 @@ export function withWaitingTasks(channels: Channel[], tasksById: Record<string, 
   const out = channels.map(channel => {
     if (channel.waiting || channel.pausedUntil || !needsYou(channel, tasksById[channel.id])) return channel;
     changed = true;
-    return {...channel, waiting: 'question' as const};
+    let derived = waitingChannelCache.get(channel);
+    if (!derived) {
+      derived = {...channel, waiting: 'question' as const};
+      waitingChannelCache.set(channel, derived);
+    }
+    return derived;
   });
   return changed ? out : channels;
 }

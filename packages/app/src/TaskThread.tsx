@@ -15,7 +15,7 @@ import {authorModelSummary, roleLabel} from './team';
 import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
 import {Face, PanelHeaderButton} from './ThreadsPanel';
-import {Steps, useNote, useSteps, type StepsSource} from './Work';
+import {Steps, useNote, useSpeed, useSteps, type StepsSource} from './Work';
 
 const MIN_REPLY = 20;
 const MAX_REPLY = 120;
@@ -160,7 +160,8 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
   }, [messages]);
   const model = authorModelSummary(task.author, task.handle, agents, providers);
   const working = task.status === 'working';
-  const liveSpeed = working ? (activity[task.handle]?.speed ?? task.author.speed) : task.author.speed;
+  const liveRate = useSpeed(channelId, working ? task.handle : '');
+  const liveSpeed = working ? (liveRate ?? activity[task.handle]?.speed ?? task.author.speed) : task.author.speed;
   const sub = liveSpeed ? `${model} \u00b7 ${speedWords(liveSpeed)}` : model;
   const person = userName?.trim() || 'You';
   // Who is at it now: its worker, else the reviewer checking its work.

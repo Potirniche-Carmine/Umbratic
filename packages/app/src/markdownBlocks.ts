@@ -106,6 +106,7 @@ export function parseBlocks(source: string): Block[] {
   let indents: number[] = [];
   const flush = () => { if (paraText !== null) { blocks.push({type: 'paragraph', text: paraText}); paraText = null; } };
   let pos = 0;
+  let nextPipe = -2;
   while (pos <= total) {
     let nl = text.indexOf('\n', pos);
     if (nl < 0) nl = total;
@@ -235,8 +236,8 @@ export function parseBlocks(source: string): Block[] {
       }
     }
     // A row with a pipe opens a table when the line under it is a delimiter row with as many cells.
-    const pipe = text.indexOf('|', lead);
-    if (pipe >= 0 && pipe < nl && nl < total) {
+    if (nextPipe !== -1 && nextPipe < lead) nextPipe = text.indexOf('|', lead);
+    if (nextPipe >= 0 && nextPipe < nl && nl < total) {
       let nextEnd = text.indexOf('\n', nl + 1);
       if (nextEnd < 0) nextEnd = total;
       const under = text.slice(nl + 1, nextEnd);

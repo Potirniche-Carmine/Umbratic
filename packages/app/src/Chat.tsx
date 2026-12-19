@@ -4,7 +4,7 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, hoverProps, isScrolling, noFocusRing, noteScrolling, useHoverCursor} from './host';
+import {copyText, cursorStyle, desktop, hoverProps, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
@@ -59,29 +59,59 @@ function cachedQuestion(body: string): AskedQuestion {
   return parsed;
 }
 
-/** A dot that breathes while the team works. */
+const PULSE_VALUE = new Animated.Value(0.35);
+const LIVE_PULSE_STYLE = {opacity: PULSE_VALUE};
+const STILL_PULSE_STYLE = {opacity: 0.9};
+let pulseCount = 0;
+let pulseFocused = true;
+let pulseLoop: Animated.CompositeAnimation | null = null;
+let pulseOffBlur: (() => void) | null = null;
+let pulseOffReturn: (() => void) | null = null;
+
+function syncPulseLoop() {
+  if (pulseCount > 0 && pulseFocused) {
+    if (!pulseLoop) {
+      PULSE_VALUE.setValue(0.35);
+      pulseLoop = Animated.loop(Animated.sequence([
+        Animated.timing(PULSE_VALUE, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+        Animated.timing(PULSE_VALUE, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+      ]));
+      pulseLoop.start();
+    }
+  } else if (pulseLoop) {
+    pulseLoop.stop();
+    pulseLoop = null;
+    PULSE_VALUE.setValue(0.9);
+  }
+}
+
+function retainPulse(): () => void {
+  if (pulseCount++ === 0 && desktop) {
+    pulseOffBlur = onWindowBlur(() => { pulseFocused = false; syncPulseLoop(); });
+    pulseOffReturn = onReturn(() => { pulseFocused = true; syncPulseLoop(); });
+  }
+  syncPulseLoop();
+  return () => {
+    pulseCount = Math.max(0, pulseCount - 1);
+    if (pulseCount === 0) {
+      pulseOffBlur?.();
+      pulseOffReturn?.();
+      pulseOffBlur = null;
+      pulseOffReturn = null;
+      pulseFocused = true;
+    }
+    syncPulseLoop();
+  };
+}
+
+/** A dot that breathes while the team works, sharing one animation clock across all visible dots. */
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
   const {colors} = useTheme();
   const reduced = useReducedMotion();
   const still = reduced || paused;
-  const value = useRef(new Animated.Value(still ? 0.9 : 0.35)).current;
-  useEffect(() => {
-    if (still) {
-      value.setValue(0.9);
-      return;
-    }
-    value.setValue(0.35);
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-      Animated.timing(value, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-    ]));
-    loop.start();
-    return () => loop.stop();
-  }, [value, still]);
-  // Keep `value` permanently bound to the Animated.View so toggling `paused` never detaches its native animated node.
-  return <Animated.View style={{opacity: value}}>
-    <CircleDot size={size} color={color ?? colors.working} />
-  </Animated.View>;
+  useEffect(() => (still ? undefined : retainPulse()), [still]);
+  const dot = <CircleDot size={size} color={color ?? colors.working} />;
+  return still ? <View style={STILL_PULSE_STYLE}>{dot}</View> : <Animated.View style={LIVE_PULSE_STYLE}>{dot}</Animated.View>;
 }
 
 /**
@@ -393,7 +423,7 @@ const DmLive = memo(function DmLive({channelId, name, paused, onOpenFile}: {
   const streamed = useStream(channelId, 'lead');
   return <>
     <Line live paused={paused} text={note ? `${name} · ${note}` : `${name} is working…`} />
-    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} onFilePress={onOpenFile} /></View> : null}
+    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} streaming onFilePress={onOpenFile} /></View> : null}
   </>;
 });
 
@@ -688,14 +718,43 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
   const [shownThreads, setShownThreads] = useState(INITIAL_THREADS);
+  const [prevChannelId, setPrevChannelId] = useState(channelId);
+  // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
+  const measuredHeights = useRef<Map<string, number>>(new Map());
+  const lastY = useRef(0);
+  const height = useRef(0);
+  const contentHeightRef = useRef(0);
+  const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
+  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
+  const channelChanged = prevChannelId !== channelId;
+  if (channelChanged) {
+    setPrevChannelId(channelId);
+    if (shownThreads !== INITIAL_THREADS) setShownThreads(INITIAL_THREADS);
+    measuredHeights.current.clear();
+    atBottom.current = true;
+    lastY.current = 0;
+    anchorAdjustRef.current = null;
+  }
+  const activeShownThreads = channelChanged ? INITIAL_THREADS : shownThreads;
   const person = userName?.trim() || 'You';
 
-  useEffect(() => {
-    setShownThreads(INITIAL_THREADS);
-  }, [channelId]);
-
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
-  const main = useMemo(() => (direct ? null : messages.filter(message => message.main)), [direct, messages]);
+  // Keep the previous array identity when only non-main task-thread messages changed.
+  const prevMainRef = useRef<Message[] | null>(null);
+  const main = useMemo(() => {
+    if (direct) { prevMainRef.current = null; return null; }
+    const next = messages.filter(message => message.main);
+    const prev = prevMainRef.current;
+    if (prev && prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevMainRef.current = next;
+    return next;
+  }, [direct, messages]);
   const placed = useMemo(() => (main ? placeTasks(main, tasks) : null), [main, tasks]);
   const automationsById = useMemo(() => {
     if (!automations?.length) return null;
@@ -705,11 +764,14 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [automations]);
 
   const lead = agents[0];
+  const dmProviders = direct ? providers : undefined;
+  const dmMessages = direct ? messages : undefined;
+  const dmRuns = direct ? precomputedRuns : undefined;
   // Build historical threads without depending on `working`, so starting/stopping a run never reparses the chat.
   const {baseThreads, nextModel, lastRunId, liveWork} = useMemo(() => {
-    const runs = main ? groupRuns(main) : (precomputedRuns ?? groupRuns(messages));
+    const runs = main ? groupRuns(main) : (dmRuns ?? groupRuns(dmMessages ?? []));
     // In a DM the model that starts with a run is named over it, in a thread of its own.
-    const starts = direct ? modelStarts(runs, lead, providers) : null;
+    const starts = direct && dmProviders ? modelStarts(runs, lead, dmProviders) : null;
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
     let before: Extract<Block, {type: 'message'}> | null = null;
@@ -772,7 +834,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     }
     const lastRun = runs.length ? runs[runs.length - 1] : null;
     return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: lastRun?.id ?? null, liveWork: direct && lastRun ? dmLive(lastRun) : null};
-  }, [main, precomputedRuns, messages, direct, lead?.provider, lead?.model, providers]);
+  }, [main, dmRuns, dmMessages, direct, lead?.provider, lead?.model, dmProviders]);
 
   const threads = useMemo(() => {
     if (!working || !baseThreads.length || !lastRunId) return baseThreads;
@@ -786,20 +848,15 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [baseThreads, working, lastRunId, liveWork]);
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
-  const hiddenCount = Math.max(0, threads.length - shownThreads);
+  const hiddenCount = Math.max(0, threads.length - activeShownThreads);
   const visibleThreads = useMemo(
     () => (hiddenCount > 0 ? threads.slice(hiddenCount) : threads),
     [threads, hiddenCount],
   );
   const virtualize = visibleThreads.length > VIRTUALIZE_THREADS_AT;
 
-  // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
-  const measuredHeights = useRef<Map<string, number>>(new Map());
   const [measureVersion, setMeasureVersion] = useState(0);
   const measureRaf = useRef<number>(0);
-  useEffect(() => {
-    measuredHeights.current.clear();
-  }, [channelId]);
   useEffect(() => () => { if (measureRaf.current) cancelAnimationFrame(measureRaf.current); }, []);
 
   const offsets = useMemo(() => {
@@ -827,11 +884,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     }
   }, []);
 
-  const lastY = useRef(0);
-  const height = useRef(0);
-  const contentHeightRef = useRef(0);
-  const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
-  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
+  if (channelChanged) {
+    const len = visibleThreads.length;
+    const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
+    if (windowRange[0] !== start || windowRange[1] !== len) setWindowRange([start, len]);
+  }
   const offsetsRef = useRef(offsets);
   offsetsRef.current = offsets;
   const visibleLenRef = useRef(visibleThreads.length);
@@ -848,14 +905,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     const nextEnd = Math.min(total, threadIndexAt(offs, bottomBound) + 1);
     setWindowRange(prev => (prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]));
   }, []);
-
-  useEffect(() => {
-    atBottom.current = true;
-    lastY.current = 0;
-    anchorAdjustRef.current = null;
-    const len = visibleLenRef.current;
-    setWindowRange([Math.max(0, len - INITIAL_WINDOW_TAIL), len]);
-  }, [channelId]);
 
   useEffect(() => {
     if (!virtualize) return;
@@ -890,11 +939,12 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     return false;
   };
   useEffect(() => {
+    if (loading && !seen.current.keys) return;
     if (!threads.length && !seen.current.keys) return;
     const keys = seen.current.keys ?? (seen.current.keys = new Set());
     for (const thread of threads) for (const block of thread.blocks) keys.add(block.key);
     if (landing) keys.add(`landing-${landing.runId}`);
-  }, [threads, landing]);
+  }, [threads, landing, loading]);
 
   // Only scrolling up lets go of the end, and the first step up does, so new work coming in never pulls the person
   // back down while they start to read up. Moving up while held at the very end is the chat shrinking under it, not

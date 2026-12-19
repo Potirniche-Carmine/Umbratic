@@ -16,7 +16,7 @@ import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, t
 import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, authorModelSummary, leadWaitNote, roleLabel} from './team';
 import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
-import {Steps, useNote, useSteps, type StepsSource} from './Work';
+import {Steps, useNote, useSpeed, useSteps, type StepsSource} from './Work';
 
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
@@ -362,8 +362,15 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
   const agent = agents.find(item => item.handle === handle);
   const {provider, name: displayName} = whoIs(handle, run, agents, providers, seen);
   const effort = agent ? agentEffortLabel(agent, providers) : null;
-  const activeSpeed = seen[handle]?.working ? seen[handle]?.speed : undefined;
-  const lastSpeed = run?.messages ? [...run.messages].reverse().find(m => m.from === handle && m.author?.speed)?.author?.speed : undefined;
+  const liveRate = useSpeed(channelId, seen[handle]?.working ? handle : '');
+  const activeSpeed = seen[handle]?.working ? (liveRate ?? seen[handle]?.speed) : undefined;
+  let lastSpeed: number | undefined;
+  if (run?.messages) {
+    for (let i = run.messages.length - 1; i >= 0; i--) {
+      const m = run.messages[i];
+      if (m.from === handle && m.author?.speed) { lastSpeed = m.author.speed; break; }
+    }
+  }
   const speed = activeSpeed ?? lastSpeed;
   const headerSub = [effort, speed ? speedWords(speed) : null].filter(Boolean).join(' \u00b7 ');
 
