@@ -26,7 +26,7 @@ use crate::model::TailnetComputer;
 pub const TAILNET_PAIR_PORT: u16 = 47311;
 /// How long Tailscale's program, a computer's hello, and a pairing asked of it may take.
 const CLI_WITHIN: Duration = Duration::from_secs(3);
-const HELLO_WITHIN: Duration = Duration::from_millis(1500);
+const HELLO_WITHIN: Duration = Duration::from_secs(4);
 const PAIR_WITHIN: Duration = Duration::from_secs(10);
 /// How long this computer's own Tailscale user is taken as known.
 const OWN_USER_LASTS: Duration = Duration::from_secs(30);

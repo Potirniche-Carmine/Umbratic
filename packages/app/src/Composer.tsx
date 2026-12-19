@@ -9,7 +9,7 @@ import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
-import {caretAfter, continueMarkdownList} from './listEdit';
+import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
 import {joinSpeech, steadySpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
@@ -491,6 +491,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [mentionsClosed, setMentionsClosed] = useState(false);
   /** Where the caret was last told to be: a caret moved without typing re-reads the `@token` it is in. */
   const [, setCaretSeen] = useState(-1);
+  const [onListLine, setOnListLine] = useState(() => isMarkdownListLine(draft, draft.length));
   const plusMeasureRef = useRef(0);
   const [previewImageUri, setPreviewImageUri] = useState<string | null>(null);
   const closeImagePreview = useCallback(() => setPreviewImageUri(null), []);
@@ -709,6 +710,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     imagesRef.current = nextImages;
     sent.current = false;
     setDraft(nextDraft);
+    setOnListLine(isMarkdownListLine(nextDraft, nextDraft.length));
     setImages(nextImages);
     setSelection(undefined);
     setHeight(MIN_HEIGHT);
@@ -819,11 +821,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [stopDictation]);
   // Escape ends dictation first, wherever the focus is.
   useEscape(endDictation, dictating);
-  // The system's dictation stops when the window loses the focus, and the model's is stopped then: the microphone is
-  // not left open behind another app.
+  // The system's dictation stops when the window loses the focus; only clear its button state.
+  // Local model dictation stays on until explicitly stopped, even while another app or Settings is open.
   useEffect(() => {
     if (!desktop || !dictating) return;
-    return onWindowBlur(() => { if (finishDictationRef.current) finishDictationRef.current(); else stopDictation(false); });
+    return onWindowBlur(() => { if (!finishDictationRef.current) stopDictation(false); });
   }, [dictating, stopDictation]);
 
   const change = (text: string) => {
@@ -846,7 +848,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       dictationInterimRef.current = '';
     }
     const prev = draftRef.current;
-    const edited = continueMarkdownList(prev, text, caretRef.current);
+    const edited = continueMarkdownList(prev, text, caretRef.current) ?? startMarkdownList(prev, text, caretRef.current);
     if (edited) {
       draftRef.current = edited.text;
       caretRef.current = edited.cursor;
@@ -854,6 +856,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       pendingCaretScrollRef.current = true;
       if (web) pendingWebScrollRef.current = true;
       setDraft(edited.text);
+      setOnListLine(isMarkdownListLine(edited.text, edited.cursor));
       if (edited.cursor !== edited.text.length || web) applyCursor(edited.cursor);
       return;
     }
@@ -863,6 +866,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     caretRef.current = caret;
     selectionRef.current = {start: caret, end: caret};
     setDraft(text);
+    setOnListLine(isMarkdownListLine(text, caret));
   };
 
   const appendImages = useCallback((pasted: ImageAttachment[]) => {
@@ -934,7 +938,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   /** `opposite`: sent the other way than Queue messages says, while the team works. */
   const send = (opposite = false) => {
-    const body = draftRef.current.replace(/\r\n?/g, '\n').trim();
+    const body = normalizeMarkdownLists(draftRef.current.replace(/\r\n?/g, '\n')).trim();
     const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
     if (!body && attached.length === 0) return;
     stopDictation();
@@ -947,6 +951,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setSelection(undefined);
     markDraftCleared(channelId);
     setDraft('');
+    setOnListLine(false);
     setImages([]);
     setHeight(MIN_HEIGHT);
     onSend(body, attached.length ? attached : undefined, opposite && working ? {queue: !queueMessages} : undefined);
@@ -1153,6 +1158,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
       if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
     }
+    if (key === 'Tab' && !mod) {
+      const edited = indentMarkdownList(draftRef.current, caretRef.current, shift);
+      if (edited) {
+        draftRef.current = edited.text;
+        caretRef.current = edited.cursor;
+        selectionRef.current = {start: edited.cursor, end: edited.cursor};
+        setDraft(edited.text);
+        setOnListLine(isMarkdownListLine(edited.text, edited.cursor));
+        applyCursor(edited.cursor);
+        return true;
+      }
+      if (isMarkdownListLine(draftRef.current, caretRef.current)) return true;
+    }
     if (key === 'Enter') {
       // Send with Enter: Enter sends, ⌘↩ sends the other way. Off: ⌘↩ sends, ⇧⌘↩ sends the other way. A new line is
       // the field's own.
@@ -1174,9 +1192,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const wanted: WantedKey[] = sendWithEnter
       ? ['Escape', 'Enter', {key: 'Enter', mod: true}]
       : ['Escape', {key: 'Enter', mod: true}, {key: 'Enter', mod: true, shift: true}];
+    const listKeys: WantedKey[] = onListLine && !offering ? ['Tab', {key: 'Tab', shift: true}] : [];
     const choosing: WantedKey[] = ['ArrowUp', 'ArrowDown', 'Tab', ...(sendWithEnter ? [] : ['Enter'])];
-    return keyProps(offering ? [...wanted, ...choosing] : wanted, info => onKeyRef.current(info));
-  }, [sendWithEnter, offering]);
+    return keyProps(offering ? [...wanted, ...choosing] : [...wanted, ...listKeys], info => onKeyRef.current(info));
+  }, [sendWithEnter, offering, onListLine]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
@@ -1282,19 +1301,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             const nextSel = event.nativeEvent.selection;
             selectionRef.current = nextSel;
             caretRef.current = nextSel.end;
+            setOnListLine(isMarkdownListLine(draftRef.current, nextSel.end));
             if (token !== null || draft.includes('@')) {
               setCaretSeen(nextSel.start === nextSel.end ? nextSel.end : -1);
             }
             if (selection) setSelection(undefined);
           }}
           onFocus={() => { setFocused(true); onFocus?.(); }}
-          // Dictation ends when the field loses the focus: the system's has by then, and the model's is stopped. Not
-          // in a browser, where a click on the mic takes the focus from the field first, and would start it again.
+          // System dictation stops when the field loses focus; only clear its button state.
+          // Local model dictation stays on until explicitly stopped (even if focus leaves for Settings or another app).
           onBlur={() => {
             setFocused(false);
             if (!desktop || !dictating) return;
-            if (finishDictationRef.current) finishDictationRef.current();
-            else stopDictation(false);
+            if (!finishDictationRef.current) stopDictation(false);
           }}
           onKeyPress={onKeyPress} {...desktopKeys}
           {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste, hideVerticalScrollIndicator: true} : {})}
@@ -1335,18 +1354,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               <CircleFill size={28} fill={empty ? colors.ink : colors.fill}>
                 <View style={empty ? styles.stopSquare : styles.stopSquareMuted} />
               </CircleFill>
-            </Hoverable>
-          </Tip>
-        ) : null}
-        {/* Not focusable: a click must leave the focus in the field, whose dictation would otherwise end under it. The
-            X ends dictation as the mic and Esc do, keeping the words, and sits left of the mic so nothing else moves. */}
-        {dictating ? (
-          <Tip text="Stop dictation">
-            <Hoverable accessibilityRole="button" focusable={false} accessibilityLabel="Stop dictation" hitSlop={6} onPress={endDictation}
-              style={({pressed}) => [styles.mic, pressed && {opacity: 0.72}]}>
-              {({hovered}) => <CircleFill size={28} fill={hovered ? colors.fill : 'transparent'}>
-                <Icon name="close" color={hovered ? colors.text : colors.secondary} size={16} stroke={1.8} />
-              </CircleFill>}
             </Hoverable>
           </Tip>
         ) : null}

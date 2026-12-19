@@ -386,6 +386,8 @@ struct Item {
     person: bool,
     /// The id of the person's message it is, while it waits for the lead's next turn.
     message: Option<String>,
+    /// True when the person sent this message to steer (not queue) a turn that is being interrupted or drained.
+    steered: bool,
     /// Optional oneshot channel waiting for this turn's final reply (from `umbratic_message_peer`).
     peer_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     /// Chain of peer channel IDs that led to this turn, used to prevent cycles and bound hop depth.
@@ -394,7 +396,11 @@ struct Item {
 
 impl Item {
     fn plain(text: String, images: Vec<MessageImage>, person: bool, message: Option<String>) -> Self {
-        Self { text, images, person, message, peer_reply: None, peer_chain: Vec::new() }
+        Self { text, images, person, message, steered: false, peer_reply: None, peer_chain: Vec::new() }
+    }
+
+    fn steered(text: String, images: Vec<MessageImage>, message: String) -> Self {
+        Self { text, images, person: true, message: Some(message), steered: true, peer_reply: None, peer_chain: Vec::new() }
     }
 }
 
@@ -1117,16 +1123,21 @@ impl Engine {
         working || held(&self.runs).contains_key(id)
     }
 
+    fn pending_of(run: &Run) -> Pending {
+        let queued: Vec<String> = run.waiting.iter().filter(|item| !item.steered).filter_map(|item| item.message.clone()).collect();
+        let (mut sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
+        let live_unread = !sent.is_empty();
+        let interrupting = run.waiting.iter().any(|item| item.steered && item.message.is_some());
+        sent.extend(run.waiting.iter().filter(|item| item.steered).filter_map(|item| item.message.clone()));
+        let send_now = !queued.is_empty() || (live_unread && run.resumes && !interrupting);
+        Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
+    }
+
     /// What became of the person's messages written while each channel's lead worked, in the run under way.
     fn pending(&self) -> HashMap<String, Pending> {
         let mut pending: HashMap<String, Pending> = held(&self.runs)
             .iter()
-            .map(|(id, run)| {
-                let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
-                let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
-                (id.clone(), Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None })
-            })
+            .map(|(id, run)| (id.clone(), Self::pending_of(run)))
             .collect();
         for (id, asks) in held(&self.asks).iter() {
             pending.entry(id.clone()).or_default().asking =
@@ -1181,12 +1192,7 @@ impl Engine {
 
     fn pending_for(&self, id: &str) -> Pending {
         let mut pending = match held(&self.runs).get(id) {
-            Some(run) => {
-                let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
-                let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
-                Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
-            }
+            Some(run) => Self::pending_of(run),
             None => Pending::default(),
         };
         if let Some(asks) = held(&self.asks).get(id) {
@@ -3011,7 +3017,12 @@ impl Engine {
                         let read =
                             !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
                         if !read {
-                            run.waiting.push(Item::plain(text, images, true, Some(message.id.clone())));
+                            let item = if want_queue {
+                                Item::plain(text, images, true, Some(message.id.clone()))
+                            } else {
+                                Item::steered(text, images, message.id.clone())
+                            };
+                            run.waiting.push(item);
                             // Steering on a CLI without live stdin intake interrupts the running turn as soon as its session can resume.
                             if !want_queue {
                                 if run.resumes {
@@ -5784,6 +5795,7 @@ impl Engine {
                         images: Vec::new(),
                         person: true,
                         message: Some(msg.id.clone()),
+                        steered: false,
                         peer_reply: tx,
                         peer_chain: next_chain,
                     });
@@ -5818,6 +5830,7 @@ impl Engine {
                         images: Vec::new(),
                         person: true,
                         message: Some(msg.id.clone()),
+                        steered: false,
                         peer_reply: tx,
                         peer_chain: next_chain,
                     });
@@ -6403,7 +6416,7 @@ impl Drop for Live<'_> {
         let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
         run.live = None;
         run.read.extend(read);
-        let unread = unread.into_iter().map(|written| Item::plain(written.body, written.images, true, Some(written.id)));
+        let unread = unread.into_iter().map(|written| Item::steered(written.body, written.images, written.id));
         run.waiting.splice(0..0, unread);
     }
 }
@@ -7804,18 +7817,23 @@ mod tests {
         // What waits stays for the turn that starts next.
         assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
 
-        // Steering on a non-live CLI interrupts immediately once a session is resumable.
+        // Steering on a non-live CLI interrupts immediately once a session is resumable, and stays in `sent` (never
+        // flashing in `queued` or showing the queued bar).
         let notified2 = interrupt.notified();
         tokio::pin!(notified2);
         notified2.as_mut().enable();
         engine.call("send", &json!({"channelId": id, "body": "steer now", "queue": false})).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), notified2).await.unwrap();
-
-        // Cancelling a queued message removes it from the queue and deletes its chat row, returning its body.
         let ids = message_ids(&engine, &id);
+        let after_steer = engine.single_channel(&id).unwrap();
+        assert_eq!(after_steer.queued, [ids[0].clone()]);
+        assert_eq!(after_steer.sent, [ids[1].clone()]);
+
+        // Cancelling a pending message removes it and deletes its chat row, returning its body.
         let removed = engine.call("send.cancel", &json!({"channelId": id, "messageId": ids[1]})).await.unwrap();
         assert_eq!(removed, json!("steer now"));
         assert_eq!(engine.single_channel(&id).unwrap().queued, [ids[0].clone()]);
+        assert!(engine.single_channel(&id).unwrap().sent.is_empty());
         assert_eq!(message_ids(&engine, &id), [ids[0].clone()]);
     }
 

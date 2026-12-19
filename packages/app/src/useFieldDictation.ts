@@ -52,7 +52,7 @@ export function useFieldDictation({speech, text, setText, focus}: {
   useEscape(done, dictating);
   useEffect(() => {
     if (!desktop || !dictating) return;
-    return onWindowBlur(() => { if (finish.current) finish.current(); else stop(false); });
+    return onWindowBlur(() => { if (!finish.current) stop(false); });
   }, [dictating, stop]);
 
   const toggle = () => {
@@ -138,12 +138,11 @@ export function useFieldDictation({speech, text, setText, focus}: {
     heard.current = '';
     interim.current = '';
   };
-  /** The field lost the focus: the system's dictation has stopped by then, and the model's is ended. Not in a browser,
-   * where a click on the mic takes the focus first. */
+  /** The field lost the focus: the system's dictation has stopped by then. Local model dictation stays on until
+   * explicitly stopped. */
   const blurred = () => {
     if (!desktop || !dictating) return;
-    if (finish.current) finish.current();
-    else stop(false);
+    if (!finish.current) stop(false);
   };
 
   return {available: !!speech || canDictate(), dictating, loading, toggle, stop, typed, blurred};

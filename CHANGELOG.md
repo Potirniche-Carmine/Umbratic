@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.4](docs/releases/0.3.4.md)
+
+- Dictation no longer shows a separate **X** button beside the microphone: click the microphone button again to stop dictation and keep everything you said in the box.
+- Local model dictation now stays on until you stop it, even while you switch to another app, open **Settings**, or click elsewhere in Umbratic.
+- Starting a bulleted (`- `, `* `, `+ `) or numbered (`1. `, `1) `) list in the message box now indents it cleanly, and <kbd>Tab</kbd> / <kbd>Shift</kbd><kbd>Tab</kbd> indents and outdents list items while keeping clean Markdown when sent.
+- Messages sent to steer an agent while it works no longer flash the queued message bar or shift the layout while the running turn interrupts.
+- **Add environment** waits longer for computers on your Tailscale account to answer when they first wake up.
+
 ## [0.3.3](docs/releases/0.3.3.md)
 
 - **Environments**, below **Direct Messages** in the sidebar, lets you use Umbratic on another computer, such as a mini PC, from this window, with the agents working there. On that computer, turn on **Remote control** in **Settings › Remote** and click **Pair a device**. Here, click **+** beside **Environments** (**Add environment**), paste the link it shows, and click **Add**. Its channels, direct messages and Board then open in this window: read the chats, send messages, stop the agents and answer what they ask, as from the iPhone app. Click **This Mac** (**This PC** on Windows) to come back. What goes between the two is encrypted from end to end, as with a phone.
