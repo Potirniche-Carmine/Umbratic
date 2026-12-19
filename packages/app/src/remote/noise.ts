@@ -1,9 +1,13 @@
 /**
- * The two Noise handshakes of remote control (`docs/remote.md`, Session), exact to the Noise Protocol Framework
- * (revision 34): `Noise_IK_25519_AESGCM_SHA256`, and `Noise_IKpsk2_25519_AESGCM_SHA256` for the first session
- * of a pairing. The phone is the initiator; the responder is here for tests and the scripted computer.
+ * The Noise handshakes of remote control (`docs/remote.md`, Session), exact to the Noise Protocol Framework
+ * (revision 34):
+ * - `Noise_IK_25519_AESGCM_SHA256` for every session after pairing.
+ * - `Noise_IKpsk2_25519_AESGCM_SHA256` for the first session from a QR / link (computer's key known).
+ * - `Noise_XXpsk0_25519_AESGCM_SHA256` for the first session from a 16-word phrase (computer's key learned).
+ * The phone or joining desktop is the initiator; the responder is here for tests and the scripted computer.
  *
- *   IK:  <- s  ...  -> e, es, s, ss   <- e, ee, se        (psk2: the psk token closes the second message)
+ *   IK:     <- s  ...  -> e, es, s, ss   <- e, ee, se            (psk2 closes message 2)
+ *   XXpsk0:            -> psk, e         <- e, ee, s, es   -> s, se
  */
 import {x25519} from '@noble/curves/ed25519';
 import {gcm} from '@noble/ciphers/aes';
@@ -113,53 +117,70 @@ type KeyPair = {secret: Uint8Array; public: Uint8Array};
 function keyPair(secret: Uint8Array): KeyPair { return {secret, public: x25519.getPublicKey(secret)}; }
 function dh(secret: Uint8Array, publicKey: Uint8Array): Uint8Array { return x25519.getSharedSecret(secret, publicKey); }
 
-const MESSAGES: string[][] = [['e', 'es', 's', 'ss'], ['e', 'ee', 'se']];
+const IK_MESSAGES: string[][] = [['e', 'es', 's', 'ss'], ['e', 'ee', 'se']];
+const XXPSK0_MESSAGES: string[][] = [['psk', 'e'], ['e', 'ee', 's', 'es'], ['s', 'se']];
+
+export type HandshakePattern = 'IK' | 'XXpsk0';
 
 export type HandshakeOptions = {
   prologue: Uint8Array;
   /** This end's static X25519 secret. */
   s: Uint8Array;
-  /** With a psk: `IKpsk2`; without: `IK`. 32 bytes. */
+  /** With `IK` + psk: `IKpsk2`; with `IK` without psk: `IK`; with `XXpsk0`: required 32-byte psk. */
   psk?: Uint8Array | null;
+  /** The handshake pattern: defaults to `IK` (`IK` / `IKpsk2`). */
+  pattern?: HandshakePattern;
   /** The ephemeral secret, for test vectors; fresh random bytes otherwise. */
   e?: Uint8Array;
 };
 
-/** One handshake, as initiator or responder. After both messages, `split` gives the two directions' keys. */
+/** One handshake, as initiator or responder. After all messages, `split` gives the two directions' keys. */
 export class Handshake {
   private state: SymmetricState;
   private sKey: KeyPair;
   private eKey: KeyPair | null = null;
   private psk: Uint8Array | null;
+  private pattern: HandshakePattern;
+  private messages: string[][];
   private given: Uint8Array | undefined;
   private index = 0;
-  /** The other end's static key: known to the initiator from the start, to the responder after message 1. */
+  /** The other end's static key: known from the start in `IK` (initiator), learned from `s` in `XXpsk0` or responder. */
   remoteStatic: Uint8Array | null;
   private remoteEphemeral: Uint8Array | null = null;
 
   constructor(readonly initiator: boolean, options: HandshakeOptions & {rs?: Uint8Array}) {
+    this.pattern = options.pattern ?? 'IK';
     this.psk = options.psk ?? null;
     if (this.psk && this.psk.length !== 32) throw new Error('A psk is 32 bytes.');
-    this.state = new SymmetricState(`Noise_${this.psk ? 'IKpsk2' : 'IK'}_25519_AESGCM_SHA256`);
+    if (this.pattern === 'XXpsk0' && !this.psk) throw new Error('XXpsk0 needs a 32-byte psk.');
+    const name = this.pattern === 'XXpsk0'
+      ? 'Noise_XXpsk0_25519_AESGCM_SHA256'
+      : `Noise_${this.psk ? 'IKpsk2' : 'IK'}_25519_AESGCM_SHA256`;
+    this.messages = this.pattern === 'XXpsk0' ? XXPSK0_MESSAGES : IK_MESSAGES;
+    this.state = new SymmetricState(name);
     this.sKey = keyPair(options.s);
     this.given = options.e;
     this.state.mixHash(options.prologue);
-    // The responder's static key is known before the first message.
-    this.remoteStatic = initiator ? (options.rs ?? null) : null;
-    if (initiator && (!this.remoteStatic || this.remoteStatic.length !== DHLEN)) throw new Error('IK needs the responder\'s static key.');
-    this.state.mixHash(initiator ? this.remoteStatic! : this.sKey.public);
+    if (this.pattern === 'IK') {
+      // The responder's static key is known before the first message.
+      this.remoteStatic = initiator ? (options.rs ?? null) : null;
+      if (initiator && (!this.remoteStatic || this.remoteStatic.length !== DHLEN)) throw new Error('IK needs the responder\'s static key.');
+      this.state.mixHash(initiator ? this.remoteStatic! : this.sKey.public);
+    } else {
+      this.remoteStatic = null;
+    }
   }
 
-  /** The handshake hash, once both messages went. */
+  /** The handshake hash, once all messages went. */
   get hash(): Uint8Array { return this.state.h; }
 
-  /** Whether both messages went. */
-  get done(): boolean { return this.index >= 2; }
+  /** Whether all handshake messages went. */
+  get done(): boolean { return this.index >= this.messages.length; }
 
   private tokens(): string[] {
-    const tokens = MESSAGES[this.index];
+    const tokens = this.messages[this.index];
     if (!tokens) throw new Error('The handshake is over.');
-    return this.index === 1 && this.psk ? [...tokens, 'psk'] : tokens;
+    return this.pattern === 'IK' && this.index === 1 && this.psk ? [...tokens, 'psk'] : tokens;
   }
 
   private dhOf(token: string): Uint8Array {
@@ -173,7 +194,7 @@ export class Handshake {
   }
 
   writeMessage(payload: Uint8Array): Uint8Array {
-    if ((this.index === 0) !== this.initiator) throw new Error('Not this end\'s turn.');
+    if ((this.index % 2 === 0) !== this.initiator) throw new Error('Not this end\'s turn.');
     const parts: Uint8Array[] = [];
     for (const token of this.tokens()) {
       if (token === 'e') {
@@ -198,7 +219,7 @@ export class Handshake {
 
   /** The payload of the other end's message. Throws when it does not open: the handshake is then of no use. */
   readMessage(message: Uint8Array): Uint8Array {
-    if ((this.index === 0) === this.initiator) throw new Error('Not the other end\'s turn.');
+    if ((this.index % 2 === 0) === this.initiator) throw new Error('Not the other end\'s turn.');
     if (message.length > MAX_MESSAGE) throw new Error('A Noise message is at most 65535 bytes.');
     let at = 0;
     const take = (n: number) => {
@@ -226,7 +247,7 @@ export class Handshake {
     return payload;
   }
 
-  /** The keys for what the initiator sends and what the responder sends, after both messages. */
+  /** The keys for what the initiator sends and what the responder sends, after all messages. */
   split(): {send: CipherState; receive: CipherState} {
     if (!this.done) throw new Error('The handshake is not over.');
     const [one, two] = this.state.split();
@@ -240,4 +261,12 @@ export function initiator(options: HandshakeOptions & {rs: Uint8Array}): Handsha
 
 export function responder(options: HandshakeOptions): Handshake {
   return new Handshake(false, options);
+}
+
+export function initiatorPhrase(options: Omit<HandshakeOptions, 'pattern' | 'psk'> & {psk: Uint8Array}): Handshake {
+  return new Handshake(true, {...options, pattern: 'XXpsk0'});
+}
+
+export function responderPhrase(options: Omit<HandshakeOptions, 'pattern' | 'psk'> & {psk: Uint8Array}): Handshake {
+  return new Handshake(false, {...options, pattern: 'XXpsk0'});
 }

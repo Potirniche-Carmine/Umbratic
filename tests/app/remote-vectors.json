@@ -83,8 +83,51 @@
           "plaintext": "{\"event\":\"message\",\"data\":{\"body\":\"héllo\"}}"
         }
       ]
+    },
+    {
+      "computerEphemeral": "REREREREREREREREREREREREREREREREREREREREREQ",
+      "computerStatic": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM",
+      "computerStaticPublic": "ew1H2TQn-DERYHgcfHM_2J-IlwrvSQ2KoO4ZpMuKGxQ",
+      "frame1": "BQ-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gCik3aLuMC3jeR0moz-pwyIaKCjv8pYbasJdxrH3BuQMTmL9jZB_xIqO7SRYM",
+      "frame2": "Bv8u5FYB7BtnMQx3kEBFha5pczHu4cH4zyQZcxwf_z5r8XoO-B_4QPG0sq4nfksqmuyC8qNlD6XhK1F2Q2F5jNk_Fgp7tbymYtpKM1NmqLik1H3j7aLLjKH1NeJm1wruVZDz5KNrJ84ka4SavsovYyw1d0S9CjUc1T87XV_UzZ4jPxR4WPeSytXl0grtap5nyOT0C-Hfr-ipFmiKyvgDVO0ku3ESCWbBvg",
+      "frame3": "BwZTB5lRC6cw040Z6x86OQGdKrgxNLjr3u7kVyKwo6G0dJDQOBt85OC6QdQXEztPYhtbMEMEjye8_rnziIyLr68",
+      "kind": 5,
+      "pairingId": "AAECAwQFBgcICQoLDA0ODw",
+      "payload1": "{\"v\":1,\"name\":\"Ada's Laptop\"}",
+      "payload2": "{\"v\":1,\"name\":\"Ada's Mac\",\"version\":\"0.3.3\",\"dns\":\"ada-mac.tail.ts.net\"}",
+      "phoneEphemeral": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "phoneStatic": "ERERERERERERERERERERERERERERERERERERERERERE",
+      "phoneStaticPublic": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+      "prologue": "umbratic-remote-v1\nAAECAwQFBgcICQoLDA0ODw",
+      "protocol": "Noise_XXpsk0_25519_AESGCM_SHA256",
+      "psk": "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU",
+      "transport": [
+        {
+          "frame": "BHLr1M_0sw6zEO_zb4Ph9G-DcJFvoI1lM7fsHJYc-aUDUd7-gUQlqSBx-JK5fdomvwr-GBErs4w5Ug",
+          "from": "phone",
+          "plaintext": "{\"id\":1,\"method\":\"snapshot\",\"params\":{}}"
+        },
+        {
+          "frame": "BC7OSoduaYgpfrrvu4FlN5NtFvsF04tQPO3zoIf4HV4MDkgfW3sCQUKdn0tROSXeyvw",
+          "from": "computer",
+          "plaintext": "{\"id\":1,\"ok\":true,\"result\":null}"
+        }
+      ]
     }
   ],
+  "phrases": {
+    "relay": {
+      "pairingId": "AQIDBAUGBwg",
+      "phrase": "egg angle carpet sailor ant bright jaguar clown rhino degree ticket magnet cereal six fair grape",
+      "secret": "t2KjpKBWHVi8wlJ0Zn8YUQJmOSR7qqMO0qRFOBXsod0"
+    },
+    "tailscale": {
+      "pairingId": "5puVcQtY7P6KCx6pIvbPCg",
+      "phrase": "chest oasis kid waist bell lily angle bolt hall sand august clay puzzle amber basket berry",
+      "relay": "http://100.101.102.103:24512",
+      "secret": "Ruqz8T6BEs3-tQm6TyJhAe0HcLbPVJttKbuCzk7Ct1Q"
+    }
+  },
   "signature": {
     "devicePrivate": "ZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmY",
     "devicePublic": "NLTZBDFWy23PC-sKKUm3VZyUDSvLbb6MU6mzAnjjp0Y",

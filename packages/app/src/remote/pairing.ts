@@ -1,27 +1,29 @@
 /**
- * The pairing link the computer shows as a QR (`docs/remote.md`, Pairing):
- * `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`.
- * Read by hand: Hermes may have no full `URL`.
+ * Pairing input: a 16-word pairing phrase (`phrase.ts`), or the `umbratic://pair?…` link shown as a QR code
+ * (`docs/remote.md`, Pairing). Read by hand: Hermes may have no full `URL`.
  */
 import {fromBase64url} from './bytes';
+import {parsePhrase} from './phrase';
 
 export type Pairing = {
   /** The relay's origin, without a trailing slash: `https://relay.example.com`, or a computer's Tailscale address,
-   * `http://100.101.102.103:51820`. */
+   * `http://100.101.102.103:24512`. */
   relay: string;
-  /** 16 bytes in base64url, as the link has it. */
+  /** 16 bytes (or 8 bytes for a short-id relay phrase) in base64url. */
   pairingId: string;
-  computerKey: Uint8Array;
+  /** The computer's X25519 public key (known from a QR link, or null for a 16-word phrase until learned via XXpsk0). */
+  computerKey: Uint8Array | null;
   secret: Uint8Array;
+  /** Optional Tailscale MagicDNS hostname (saved when entered explicitly so IP changes auto-recover). */
+  computerDns?: string;
 };
 
 const PREFIX = 'umbratic://pair?';
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
-/** The relay's origin as `r` gives it, or null. Only `https`, except `http` to a Tailscale address (`100.64.0.0/10`)
- * or a private LAN IPv4 address (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, where the session is sealed end to
- * end with Noise on top), and to `127.0.0.1` and `localhost` in a debug build; any port. No user, path, query or
- * fragment. */
+/** The relay's origin as `r` gives it, or null. Only `https`, except `http` to a Tailscale address (`100.64.0.0/10`,
+ * where Tailscale encrypts between the devices and the session is sealed end to end on top), and to `127.0.0.1` and
+ * `localhost` in a debug build; any port. No user, path, query or fragment. */
 export function relayOrigin(text: string, debug: boolean): string | null {
   const match = /^(https?):\/\/([^/?#@\s]+)\/?$/i.exec(text);
   if (!match) return null;
@@ -31,34 +33,58 @@ export function relayOrigin(text: string, debug: boolean): string | null {
   const [, host, port] = hostPort;
   if (port !== undefined && (Number(port) < 1 || Number(port) > 65535 || port[0] === '0')) return null;
   if (!HOST.test(host) || host.length > 253) return null;
-  if (scheme === 'http' && !tailscale(host) && !privateLan(host) && !(debug && (host === '127.0.0.1' || host === 'localhost'))) return null;
+  if (scheme === 'http' && !tailscale(host) && !(debug && (host === '127.0.0.1' || host === 'localhost'))) return null;
   return `${scheme}://${host}${port ? `:${port}` : ''}`;
 }
 
-function ipv4Octets(host: string): number[] | null {
-  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)?.slice(1);
-  if (!parts || parts.some(octet => (octet.length > 1 && octet[0] === '0') || Number(octet) > 255)) return null;
-  return parts.map(Number);
-}
-
 /** Whether the host is an IPv4 address in Tailscale's range, `100.64.0.0/10`: 100.64.x.x to 100.127.x.x. */
+export function isTailscaleIp(host: string): boolean {
+  return tailscale(host);
+}
+
 function tailscale(host: string): boolean {
-  const octets = ipv4Octets(host);
-  return !!octets && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
+  const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)?.slice(1);
+  if (!octets || octets.some(octet => (octet.length > 1 && octet[0] === '0') || Number(octet) > 255)) return false;
+  return octets[0] === '100' && Number(octets[1]) >= 64 && Number(octets[1]) <= 127;
 }
 
-/** Whether the host is a private RFC-1918 local-network IPv4 address. */
-function privateLan(host: string): boolean {
-  const octets = ipv4Octets(host);
-  if (!octets) return false;
-  const [a, b] = octets;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+/** Whether a stored relay origin points straight to a computer over Tailscale (or debug loopback), not an external relay. */
+export function isTailscaleOrigin(relay: string): boolean {
+  const match = /^http:\/\/([^:/?#\s]+)(?::\d{1,5})?$/i.exec(relay);
+  if (!match) return false;
+  const host = match[1].toLowerCase();
+  return tailscale(host) || host === '127.0.0.1' || host === 'localhost';
 }
 
-/** Whether `text` looks like a 16-word Brave-Sync-style pairing phrase (16 ASCII words). */
-export function looksLikePairPhrase(text: string): boolean {
-  const words = text.trim().split(/[\s,-]+/).filter(Boolean);
-  return words.length === 16 && words.every(word => /^[a-zA-Z]{3,12}$/.test(word));
+/** Normalizes a user-typed relay address (`relay.example.com` -> `https://relay.example.com`), returning null if invalid. */
+export function normalizeRelayAddress(text: string, debug: boolean): string | null {
+  const trimmed = text.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return relayOrigin(trimmed, debug);
+  const hostOnly = trimmed.split(':')[0].toLowerCase();
+  const scheme = tailscale(hostOnly) || (debug && (hostOnly === '127.0.0.1' || hostOnly === 'localhost')) ? 'http' : 'https';
+  return relayOrigin(`${scheme}://${trimmed}`, debug);
+}
+
+/** Parses an optional manual Tailscale override (`100.x.y.z`, `my-pc.tailnet.ts.net`, or with `:port` / `http://`). */
+export function parseAddressOverride(text: string, fallbackPort: number): {host: string; port: number; scheme: 'http' | 'https' | null} | null {
+  const trimmed = text.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  let scheme: 'http' | 'https' | null = null;
+  let rest = trimmed;
+  const withScheme = /^(https?):\/\/(.+)$/i.exec(trimmed);
+  if (withScheme) {
+    scheme = withScheme[1].toLowerCase() as 'http' | 'https';
+    rest = withScheme[2];
+  }
+  if (/[/?#@\s]/.test(rest)) return null;
+  const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(rest.toLowerCase());
+  if (!hostPort) return null;
+  const host = hostPort[1].replace(/\.+$/, '');
+  const port = hostPort[2] !== undefined ? Number(hostPort[2]) : fallbackPort;
+  if (!host || !HOST.test(host) || host.length > 253) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || (hostPort[2] && hostPort[2][0] === '0')) return null;
+  return {host, port, scheme};
 }
 
 /** What a pairing link says, or null for anything the page does not allow. */
@@ -82,8 +108,64 @@ export function parsePairLink(text: string, debug: boolean): Pairing | null {
   const id = fromBase64url(pairingId);
   const computerKey = fromBase64url(params.get('k') ?? '');
   const secret = fromBase64url(params.get('s') ?? '');
-  if (!relay || id?.length !== 16 || computerKey?.length !== 32 || secret?.length !== 32) return null;
+  if (!relay || (id?.length !== 16 && id?.length !== 8) || computerKey?.length !== 32 || secret?.length !== 32) return null;
   return {relay, pairingId, computerKey, secret};
+}
+
+export type PairInputResult =
+  | {ok: true; pairing: Pairing}
+  | {ok: false; error: string; needsAddress?: boolean; needsResolve?: {host: string; port: number}};
+
+/** Parses either a 16-word pairing phrase or an `umbratic://pair?…` link, applying an optional address override. */
+export function parsePairInput(
+  text: string,
+  options: {address?: string; resolvedIp?: string | null; debug?: boolean} = {},
+): PairInputResult {
+  const debug = options.debug ?? false;
+  const trimmed = text.trim();
+  if (!trimmed) return {ok: false, error: 'Enter the 16-word pairing phrase from your other computer.'};
+  if (trimmed.startsWith(PREFIX) || /^umbratic:\/\//i.test(trimmed)) {
+    const parsed = parsePairLink(trimmed, debug);
+    return parsed ? {ok: true, pairing: parsed} : {ok: false, error: 'That pairing link is not valid.'};
+  }
+  const phrase = parsePhrase(trimmed, debug);
+  if (!phrase.ok) return {ok: false, error: phrase.error};
+  const address = options.address?.trim() ?? '';
+  if (phrase.value.kind === 'relay') {
+    if (!address) return {ok: false, needsAddress: true, error: 'Enter your relay address to pair.'};
+    const relay = normalizeRelayAddress(address, debug);
+    if (!relay) return {ok: false, needsAddress: true, error: 'Enter a valid relay address, like relay.example.com.'};
+    return {ok: true, pairing: {relay, pairingId: phrase.value.pairingId, computerKey: null, secret: phrase.value.secret}};
+  }
+  // Tailscale or debug loopback phrase: already carries its IP & port, with optional custom address/hostname override.
+  let relay = phrase.value.relay;
+  let computerDns: string | undefined;
+  if (address) {
+    const override = parseAddressOverride(address, phrase.value.port);
+    if (!override) return {ok: false, error: 'Enter a Tailscale IP, MagicDNS name, or https:// address.'};
+    if (override.scheme === 'https') {
+      const origin = relayOrigin(`https://${override.host}${address.includes(':') && !address.endsWith('://') ? `:${override.port}` : ''}`, debug);
+      if (!origin) return {ok: false, error: 'Enter a valid address.'};
+      relay = origin;
+    } else if (tailscale(override.host) || (debug && (override.host === '127.0.0.1' || override.host === 'localhost'))) {
+      relay = `http://${override.host}:${override.port}`;
+    } else if (options.resolvedIp && (tailscale(options.resolvedIp) || (debug && options.resolvedIp === '127.0.0.1'))) {
+      relay = `http://${options.resolvedIp}:${override.port}`;
+      computerDns = override.host;
+    } else {
+      return {ok: false, needsResolve: {host: override.host, port: override.port}, error: `Could not find ${override.host} on Tailscale.`};
+    }
+  }
+  return {
+    ok: true,
+    pairing: {
+      relay,
+      pairingId: phrase.value.pairingId,
+      computerKey: null,
+      secret: phrase.value.secret,
+      ...(computerDns ? {computerDns} : null),
+    },
+  };
 }
 
 /** The relay's host, for asking "Pair with <host>?". */

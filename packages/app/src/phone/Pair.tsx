@@ -1,30 +1,44 @@
-import React, {useCallback, useRef, useState} from 'react';
+import React, {useCallback, useMemo, useRef, useState} from 'react';
 import {Clipboard, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Logo} from '../Connect';
+import {parsePhrase} from '../remote/phrase';
 import {themed, useTheme} from '../theme';
 import {canScan, ScannerView} from './native';
 import {GlyphButton, WideButton} from './ui';
 
 /**
- * The first screen while the phone is paired with no computer: scan the code the computer shows, or paste its link.
- * `onLink` asks before it pairs; it returns false for text that is no pairing link.
+ * The first screen while the phone is paired with no computer: scan the QR code the computer shows, or enter its
+ * 16-word pairing phrase (or paste a pairing link). `onLink` asks before pairing; returns an error message or null.
  */
-export function Pair({onLink, error}: {onLink: (text: string) => boolean; error?: string | null}) {
+export function Pair({onLink, error}: {onLink: (text: string, address?: string) => string | null; error?: string | null}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [mode, setMode] = useState<'start' | 'scan' | 'paste'>('start');
+  const [mode, setMode] = useState<'start' | 'scan' | 'phrase'>('start');
   const [text, setText] = useState('');
-  const [wrong, setWrong] = useState(false);
+  const [address, setAddress] = useState('');
+  const [wrong, setWrong] = useState<string | null>(null);
   const [denied, setDenied] = useState(false);
   const seen = useRef<string | null>(null);
 
-  const submit = useCallback((value: string) => {
-    const ok = onLink(value.trim());
-    setWrong(!ok);
-    return ok;
+  const isRelayPhrase = useMemo(() => {
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.startsWith('umbratic://')) return false;
+    const decoded = parsePhrase(trimmed, __DEV__);
+    return decoded.ok && decoded.value.kind === 'relay';
+  }, [text]);
+
+  const submit = useCallback((value: string, relayAddress?: string) => {
+    const why = onLink(value.trim(), relayAddress?.trim() || undefined);
+    setWrong(why);
+    return why === null;
   }, [onLink]);
 
   const paste = useCallback(() => {
-    Clipboard.getString().then(value => { setText(value); if (value) submit(value); }, () => undefined);
+    Clipboard.getString().then(value => {
+      if (!value) return;
+      setText(value);
+      setWrong(null);
+      if (value.trim().startsWith('umbratic://pair?')) submit(value);
+    }, () => undefined);
   }, [submit]);
 
   if (mode === 'scan' && ScannerView) {
@@ -46,26 +60,32 @@ export function Pair({onLink, error}: {onLink: (text: string) => boolean; error?
   return <View style={styles.root}>
     <View style={styles.middle}>
       <Logo style={styles.logo} />
-      {mode === 'paste'
+      {mode === 'phrase'
         ? <View style={styles.paste}>
-          <TextInput value={text} onChangeText={value => { setText(value); setWrong(false); }} autoFocus autoCapitalize="none" autoCorrect={false}
-            placeholder="umbratic://pair?…" placeholderTextColor={colors.placeholder} returnKeyType="done" onSubmitEditing={() => submit(text)}
-            style={[styles.field, wrong && {borderColor: colors.danger}]} accessibilityLabel="Pairing link" />
-          {wrong ? <Text style={styles.wrong}>Not a pairing link</Text> : null}
+          <TextInput value={text} onChangeText={value => { setText(value.replace(/[\r\n]+/g, ' ')); setWrong(null); }}
+            autoFocus multiline autoCapitalize="none" autoCorrect={false}
+            placeholder="Enter 16-word pairing phrase" placeholderTextColor={colors.placeholder}
+            style={[styles.field, styles.phraseField, wrong && {borderColor: colors.danger}]} accessibilityLabel="Pairing phrase" />
+          {isRelayPhrase ? <TextInput value={address} onChangeText={value => { setAddress(value); setWrong(null); }}
+            autoCapitalize="none" autoCorrect={false} keyboardType="url"
+            placeholder="Relay address (relay.example.com)" placeholderTextColor={colors.placeholder}
+            returnKeyType="done" onSubmitEditing={() => submit(text, address)}
+            style={styles.field} accessibilityLabel="Relay address" /> : null}
+          {wrong ? <Text style={styles.wrong}>{wrong}</Text> : null}
         </View>
         : null}
       {error ? <Text style={styles.wrong}>{error}</Text> : null}
       {denied ? <Text style={styles.wrong}>Camera not allowed</Text> : null}
     </View>
     <View style={styles.buttons}>
-      {mode === 'paste'
+      {mode === 'phrase'
         ? <>
-          <WideButton label="Pair" onPress={() => submit(text)} />
+          <WideButton label="Pair" onPress={() => submit(text, address)} />
           <WideButton plain label="Paste" onPress={paste} />
         </>
         : <>
           {canScan ? <WideButton label="Scan" onPress={() => { seen.current = null; setMode('scan'); }} /> : null}
-          <WideButton plain={canScan} label="Paste a link" onPress={() => { setMode('paste'); paste(); }} />
+          <WideButton plain={canScan} label="Enter phrase" onPress={() => { setMode('phrase'); setWrong(null); }} />
         </>}
     </View>
   </View>;
@@ -75,8 +95,9 @@ const useStyles = themed(colors => StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg, paddingHorizontal: 24, paddingBottom: 16},
   middle: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20},
   logo: {width: 56, height: 70},
-  paste: {alignSelf: 'stretch', gap: 8},
+  paste: {alignSelf: 'stretch', gap: 10},
   field: {minHeight: 50, borderRadius: 12, borderWidth: 1, borderColor: colors.inputBorder, backgroundColor: colors.raised, color: colors.text, fontSize: 16, paddingHorizontal: 14},
+  phraseField: {minHeight: 92, paddingVertical: 12, textAlignVertical: 'top'},
   wrong: {fontSize: 15, color: colors.danger, textAlign: 'center'},
   buttons: {gap: 10},
   scan: {flex: 1, backgroundColor: colors.shadow},

@@ -234,7 +234,8 @@ static EngineConnection StartEngine(unsigned port) {
   auto environment = EngineEnvironment();
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_HIDE;
   startup.hStdInput = inRead;
   startup.hStdOutput = outWrite;
   startup.hStdError = errWrite ? errWrite : outWrite;

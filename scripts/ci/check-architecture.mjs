@@ -406,9 +406,9 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     // Ignore unit test modules for source-level checks.
     const prod = source.split(/#\[cfg\((?:all\()?test\b/)[0];
 
-    // TcpListener::bind must bind strictly to 127.0.0.1. The one exception is direct remote control
-    // (docs/remote.md "Over Tailscale"): remote/direct.rs listens on the Tailscale or private LAN address, after checking it is one.
-    const tailnet = rel === 'crates/umbratic-engine/src/remote/direct.rs' && prod.includes('if !in_tailnet(tailnet) && !in_private_lan(tailnet) {');
+    // TcpListener::bind must bind strictly to 127.0.0.1. The one exception is remote control over Tailscale
+    // (docs/remote.md "Over Tailscale"): remote/direct.rs listens on the Tailscale address, after checking it is one.
+    const tailnet = rel === 'crates/umbratic-engine/src/remote/direct.rs' && prod.includes('if !in_tailnet(tailnet) {');
     for (const m of prod.matchAll(/TcpListener::bind\(([^)]+)\)/g)) {
       if (!m[1].includes('"127.0.0.1"') && !(tailnet && m[1] === '(tailnet, port')) {
         errors.push(`${rel}: TcpListener::bind(${m[1]}) must bind only to 127.0.0.1.`);

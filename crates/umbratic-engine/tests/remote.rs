@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::remote::noise::{self, Channel};
-use umbratic_engine::remote::{b64, unb64};
+use umbratic_engine::remote::{b64, phrase, unb64};
 
 const BRAIN: &str = r#"
 last_line=$(printf '%s\n' "$prompt" | tail -n 1)
@@ -901,6 +901,54 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     // Removed, it is cut off; and with Tailscale no longer used nothing is kept or served.
     let revoked = call(&engine, "remote.revoke", json!({"id": phone_id})).await;
     assert!(revoked["phones"].as_array().unwrap().is_empty());
+
+    // 16-word pairing phrase over Tailscale: Noise_XXpsk0 handshake learns the computer's key, then reconnects with Noise_IK.
+    let phrase_pairing = call(&engine, "remote.pair", json!({})).await;
+    let words = phrase_pairing["pairing"]["phrase"].as_str().expect("Tailscale pairing has a 16-word phrase").to_owned();
+    assert_eq!(words.split_whitespace().count(), 16);
+    let (phrase_port, phrase_id, phrase_secret) = match phrase::decode(&words, true).unwrap() {
+        phrase::Decoded::Loopback { port, pairing_id, secret } => (port, pairing_id, secret),
+        other => panic!("expected loopback phrase in debug test, got {other:?}"),
+    };
+    assert_eq!(format!("http://127.0.0.1:{phrase_port}"), own);
+    let mut laptop = Phone {
+        origin: own.clone(),
+        pairing: phrase_id.clone(),
+        device: SigningKey::from_bytes(&rand32()),
+        session: rand32(),
+        computer: [0u8; 32],
+        socket: None,
+        channel: None,
+        next: 0,
+        heard: Vec::new(),
+        batched: Default::default(),
+        batches: 0,
+    };
+    assert_eq!(laptop.claim(&phrase_secret).await, 200);
+    let joined = laptop.join().await;
+    laptop.wait_for_computer(joined).await;
+    let (frame1, init) = noise::initiate_phrase(&phrase_id, &laptop.session, &phrase_secret, None, br#"{"v":1,"name":"Test Laptop","batch":true,"kind":"computer"}"#).unwrap();
+    laptop.socket.as_mut().unwrap().send(Message::Binary(frame1.into())).await.unwrap();
+    let frame2 = laptop.binary(Duration::from_secs(10)).await.expect("PHRASE_REPLY");
+    let (learned_key, said, frame3, channel) = init.finish(&frame2, b"").unwrap();
+    let said: Value = serde_json::from_slice(&said).unwrap();
+    assert!(said["name"].is_string() && said["role"] == "computer");
+    laptop.computer = learned_key;
+    laptop.channel = Some(channel);
+    laptop.socket.as_mut().unwrap().send(Message::Binary(frame3.into())).await.unwrap();
+    assert_eq!(laptop.ask("snapshot", json!({})).await["ok"], true);
+    assert_eq!(laptop.ask("remote.get", json!({})).await["ok"], false, "pairing controls stay local even with computer role");
+    let paired_laptop = until(&engine, "laptop paired via 16-word phrase", |state| state["phones"].as_array().unwrap().len() == 1 && state["phones"][0]["name"] == "Test Laptop").await;
+    assert_eq!(paired_laptop["phones"][0]["id"], phrase_id);
+    // Subsequent reconnect uses plain Noise_IK with the learned computer key and preserves computer role.
+    laptop.close().await;
+    let joined = laptop.join().await;
+    laptop.wait_for_computer(joined).await;
+    laptop.handshake(noise::HELLO_SESSION, None).await;
+    assert_eq!(laptop.ask("board", json!({})).await["ok"], true);
+    assert_eq!(laptop.ask("browse", json!({"path": data.display().to_string()})).await["ok"], true);
+    laptop.close().await;
+
     let stopped = call(&engine, "remote.forget", json!({})).await;
     assert!(stopped["relay"].is_null());
     assert!(!data.join("remote/direct.json").exists());

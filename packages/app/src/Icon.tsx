@@ -21,7 +21,6 @@ import {__iconData as UpIcon} from 'lucide-react-native/icons/corner-left-up';
 import {__iconData as DownloadIcon} from 'lucide-react-native/icons/download';
 import {__iconData as EraserIcon} from 'lucide-react-native/icons/eraser';
 import {__iconData as NotesIcon} from 'lucide-react-native/icons/notebook-text';
-import {__iconData as FeedbackIcon} from 'lucide-react-native/icons/message-square';
 import {__iconData as ExternalIcon} from 'lucide-react-native/icons/external-link';
 import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
 import {__iconData as FolderIcon} from 'lucide-react-native/icons/folder';
@@ -130,6 +129,14 @@ function ChatDotsGlyph({size = 16, color = 'currentColor', strokeWidth, accessib
   </Svg>;
 }
 
+/** Pixel-snapped 16x16 speech bubble with two writing lines, for the title bar's Feedback button. */
+function FeedbackGlyph({size = 16, color = 'currentColor', strokeWidth, accessible = false}: GlyphProps) {
+  return <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" accessible={accessible}>
+    <Path d="M4.25 2.75h7.5a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-2.5 2.5h-7L1.75 13.75V5.25a2.5 2.5 0 0 1 2.5-2.5Z" stroke={color} strokeWidth={strokeWidth ?? 1.5} strokeLinecap="round" strokeLinejoin="round" />
+    <Path d="M5.25 6h5.5M5.25 8.5h3.75" stroke={color} strokeWidth={strokeWidth ?? 1.45} strokeLinecap="round" />
+  </Svg>;
+}
+
 /** Three filled dots, each a whole number of the screen's pixels across and the same room apart, so they come out round
  * and alike at every size. Lucide's are drawn as tiny rings, which fall apart when they are fitted to the pixels. */
 function MoreGlyph({size = 16, color = 'currentColor', accessible = false}: GlyphProps) {
@@ -155,7 +162,7 @@ function BoardGlyph({size = 16, color = 'currentColor', strokeWidth, accessible 
 const drawings = {
   archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
-  copy: CopyIcon, download: DownloadIcon, feedback: FeedbackIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
+  copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
@@ -165,13 +172,13 @@ const drawings = {
 
 /** The glyphs drawn here: the microphone, settings cogwheel (un-snapped Lucide geometry), and pixel-snapped 16-unit toolbar icons. */
 const glyphs = {
-  mic: MicIcon, micOff: MicOffIcon, settings: SettingsGlyph, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, search: SearchGlyph,
+  mic: MicIcon, micOff: MicOffIcon, settings: SettingsGlyph, arrowLeft: ArrowLeftGlyph, arrowRight: ArrowRightGlyph, board: BoardGlyph, more: MoreGlyph, chatDots: ChatDotsGlyph, feedback: FeedbackGlyph, search: SearchGlyph,
   panelLeft: PanelLeftGlyph, panelLeftOpen: PanelLeftOpenGlyph, panelRight: PanelRightGlyph, panelRightOpen: PanelRightOpenGlyph,
 };
 
 export type IconName = keyof typeof drawings | keyof typeof glyphs;
 
-const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'board', 'more']);
+const snapped = new Set<IconName>(['panelLeft', 'panelLeftOpen', 'panelRight', 'panelRightOpen', 'arrowLeft', 'arrowRight', 'search', 'chatDots', 'feedback', 'board', 'more']);
 
 /** The outlines already fitted, by icon, size and the screen's pixels: a list of rows draws the same few many times. */
 const fitted = new Map<string, {d: string; box: number; line: number}>();

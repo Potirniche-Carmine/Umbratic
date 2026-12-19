@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {alreadyAdded, canCall, defaultName, deviceName, namedAfter, REMOTE_METHODS, remoteWords, tailnetDetail, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, deviceName, environmentPresence, isTailscaleEnvironment, namedAfter, REMOTE_METHODS, remoteWords, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -84,19 +84,19 @@ test('the link says how it stands until it is up', () => {
   assert.equal(remoteWords({kind: 'failed'}, 'Mini'), 'Could not pair');
 });
 
-test('a tailnet computer is already added when a pairing reaches its address', () => {
-  const list = [{pairing: {relay: 'http://100.101.102.103:51820'}}, {pairing: null}, {pairing: {relay: 'http://[fd7a:115c::1]:51820'}}];
-  assert.equal(alreadyAdded({address: '100.101.102.103'}, list), true);
-  assert.equal(alreadyAdded({address: '100.101.102.10'}, list), false);
-  assert.equal(alreadyAdded({address: '100.101.102.1'}, [{pairing: {relay: 'http://100.101.102.103:51820'}}]), false);
-  assert.equal(alreadyAdded({address: 'fd7a:115c::1'}, list), true);
-  assert.equal(alreadyAdded({address: '100.101.102.103'}, [{pairing: {relay: 'https://relay.example.com'}}]), false);
-  assert.equal(alreadyAdded({address: '100.101.102.103'}, []), false);
+test('tailscale environments are distinguished from external relays for background warming', () => {
+  assert.equal(isTailscaleEnvironment({pairing: {relay: 'http://100.101.102.103:24512'}}), true);
+  assert.equal(isTailscaleEnvironment({pairing: {relay: 'http://127.0.0.1:24512'}}), true);
+  assert.equal(isTailscaleEnvironment({pairing: {relay: 'https://relay.example.com'}}), false);
+  assert.equal(isTailscaleEnvironment({pairing: null}), false);
 });
 
-test('a tailnet computer shows its host only where that is not its name', () => {
-  assert.equal(tailnetDetail({name: 'Mini PC', host: 'mini-pc'}), 'mini-pc');
-  assert.equal(tailnetDetail({name: 'mini-pc', host: 'mini-pc'}), null);
-  assert.equal(tailnetDetail({name: 'Studio', host: 'studio'}), null);
-  assert.equal(tailnetDetail({name: 'Studio', host: ' '}), null);
+test('environment presence maps link states to green/red/connecting sidebar dots', () => {
+  assert.equal(environmentPresence(undefined), undefined);
+  assert.equal(environmentPresence({kind: 'ready'}), 'online');
+  assert.equal(environmentPresence({kind: 'connecting'}), 'connecting');
+  assert.equal(environmentPresence({kind: 'connecting', unreachable: true}), 'offline');
+  assert.equal(environmentPresence({kind: 'offline'}), 'offline');
+  assert.equal(environmentPresence({kind: 'paused'}), 'offline');
+  assert.equal(environmentPresence({kind: 'unpaired'}), 'offline');
 });

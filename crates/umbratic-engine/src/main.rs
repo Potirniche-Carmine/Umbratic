@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! `umbratic-engine [--port <n>] [--web <folder>] [--owned]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
 //!
 //! Prints one line when it is listening, `{"url": "ws://127.0.0.1:<port>/ws", "key": "<64 hex digits>"}`, which is
@@ -172,7 +173,34 @@ async fn terminated() {
     std::future::pending().await
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_if_interactive() {
+    // Release builds use the Windows GUI subsystem so launching the engine from Umbratic.exe (or from a CLI as
+    // `--mcp-bridge` / `--ask`) never allocates or flashes a console window. When run directly in a terminal without
+    // redirected stdout (e.g. `--web`), attach to the parent console so its output still appears there.
+    let owned_or_helper = std::env::args().skip(1).any(|arg| matches!(arg.as_str(), "--owned" | "--mcp-bridge" | "--ask"));
+    if owned_or_helper {
+        return;
+    }
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> isize;
+        fn AttachConsole(pid: u32) -> i32;
+    }
+    // SAFETY: standard Win32 handle query and optional console attach before any worker threads start.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out == 0 || out == -1 {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console_if_interactive();
     // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--ask") {

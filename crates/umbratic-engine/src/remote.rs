@@ -10,12 +10,10 @@
 
 pub mod direct;
 pub mod environments;
-pub mod lan;
 pub mod noise;
 pub mod phrase;
 pub mod relay;
 pub mod role;
-pub mod tailnet;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -39,7 +37,7 @@ use zeroize::Zeroizing;
 use crate::engine::Engine;
 use crate::model::{Remote as State, RemotePairing, RemotePhone, RemoteRelay, RemoteRelayKind, RemoteStatus};
 use crate::server::{Inbound, Outbound, Outgoing, Role};
-use noise::{Channel, CHUNK, HELLO_PAIRING, HELLO_SESSION};
+use noise::{Channel, CHUNK, HELLO_PAIRING, HELLO_PHRASE, HELLO_SESSION, PHRASE_FINISH};
 use relay::{Api, Failure};
 
 type Answer<T = Value> = Result<T, String>;
@@ -55,8 +53,6 @@ const SILENT_AT_MOST: Duration = Duration::from_secs(90);
 const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// Failed pairing handshakes after which the pairing ends.
 const MOST_FAILURES: u32 = 3;
-/// How many pairings asked for by the person's other computers over Tailscale wait at once; the oldest makes way.
-const MOST_ASKED: usize = 3;
 
 pub fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -267,22 +263,12 @@ struct Pairing {
     id: String,
     rows: Vec<String>,
     link: String,
-    /// Short 6-character code (`XXX-XXX`) for manual IP/LAN pairing while this pairing is open.
-    code: String,
-    /// 16-word pairing phrase encoding direct IP + port + secret, when a direct Tailscale or LAN address is active.
     phrase: Option<String>,
-    /// Ephemeral secret bytes carried inside `phrase` (used to verify proof and AES-GCM-seal the link).
-    phrase_secret: Option<[u8; 11]>,
-    /// Failed code/phrase exchange guesses against this pairing (locked after `MOST_EXCHANGE_FAILURES`).
-    exchange_failures: u32,
     expires_at: i64,
-    /// The room's connection, which goes on as the device's once it is paired.
+    /// The room's connection, which goes on as the phone's once it is paired.
     task: Option<Task>,
     _expiry: Task,
 }
-
-/// Failed code/phrase exchange attempts after which the code/phrase is rejected until a new pairing is opened.
-const MOST_EXCHANGE_FAILURES: u32 = 5;
 
 #[derive(Default)]
 struct Inner {
@@ -292,11 +278,9 @@ struct Inner {
     serving: Option<Serving>,
     /// This computer's Tailscale address, while its own relay is served there.
     tailnet: Option<Ipv4Addr>,
-    /// This computer's private LAN address, while its own relay and discovery beacon are served there.
-    lan: Option<Ipv4Addr>,
+    /// This computer's Tailscale MagicDNS name, when Tailscale reports one.
+    tailnet_dns: Option<String>,
     pairing: Option<Pairing>,
-    /// Pairings another computer of the person's asked for over Tailscale (`remote/tailnet.rs`): not shown, oldest first.
-    asked: Vec<Pairing>,
     links: HashMap<String, Link>,
     keeper: Option<Task>,
     /// Connecting has begun and not got as far as the rooms.
@@ -440,7 +424,6 @@ impl Remote {
             pairing: inner.pairing.as_ref().map(|pairing| RemotePairing {
                 rows: pairing.rows.clone(),
                 link: pairing.link.clone(),
-                code: pairing.code.clone(),
                 phrase: pairing.phrase.clone(),
                 expires_at: pairing.expires_at,
             }),
@@ -540,8 +523,8 @@ impl Remote {
             } else {
                 inner.starting = false;
                 inner.tailnet = None;
-                inner.lan = None;
-                vec![(inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.asked), std::mem::take(&mut inner.links), inner.keeper.take())]
+                inner.tailnet_dns = None;
+                vec![(inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
             };
             (gone, on && (inner.kept.relay.is_some() || inner.kept.tailscale.is_some()))
         };
@@ -611,6 +594,11 @@ impl Remote {
         }
     }
 
+    /// The in-process direct relay when using Tailscale.
+    fn direct_own(&self) -> Option<Arc<direct::Direct>> {
+        held(&self.inner).serving.as_ref().map(|serving| serving.own.clone())
+    }
+
     /// The relay's API as this computer asks it, when it has a relay.
     fn api(&self) -> Option<Api> {
         Some(Api::new(&self.origin()?, &identity(&self.folder).ok()?.device))
@@ -646,73 +634,54 @@ impl Remote {
         Ok(())
     }
 
-    /// Serves the engine's own relay on this computer's Tailscale and local Wi-Fi (LAN) addresses, following them as
-    /// networks change, along with the pairing port and LAN discovery beacon.
+    /// Serves the engine's own relay on this computer's Tailscale address, and follows that address as Tailscale
+    /// starts, stops or gives another.
     async fn watch_tailnet(self: Arc<Self>, own: Arc<direct::Direct>, port: u16) {
-        let answering = Arc::new(tailnet::Answering::new(computer_name(), self.pair_maker(), Some(self.pair_exchanger())));
-        let mut serving: Option<(Ipv4Addr, Task, Task)> = None;
-        let mut lan_serving: Option<(Ipv4Addr, Task, Task, Task)> = None;
+        let mut serving: Option<(Ipv4Addr, Task)> = None;
         loop {
             let found = direct::tailscale_address().await;
-            let mut changed = false;
-            if serving.as_ref().map(|(ip, _, _)| *ip) != found {
-                // The earlier address's listeners end before others begin.
+            if serving.as_ref().map(|(ip, _)| *ip) != found {
+                // The earlier address's listener ends before another begins.
                 serving = None;
+                let mut dns = None;
                 if let Some(ip) = found {
                     let relay = if ip.is_loopback() {
                         // A test's stand-in for the address: this computer's own listener already serves it.
                         Some(Task(None))
                     } else {
-                        direct::listen(ip, port).await.ok().map(|listener| Task::spawn(own.clone().serve(listener)))
+                        match direct::listen(ip, port).await {
+                            Ok(listener) => Some(Task::spawn(own.clone().serve(listener))),
+                            Err(error) => {
+                                crate::log_warn!("remote", "port {port} on Tailscale address {ip} could not be bound: {error}");
+                                None
+                            }
+                        }
                     };
                     if let Some(relay) = relay {
-                        // Pairing with the person's other computers, on its fixed port; without it, links still work.
-                        let pairing = match tailnet::listen(ip).await {
-                            Ok(listener) => Task::spawn(tailnet::serve(answering.clone(), listener)),
-                            Err(error) => {
-                                crate::log_warn!("remote", "port {} on the Tailscale address cannot be used for pairing: {error}", tailnet::pair_port());
-                                Task(None)
-                            }
-                        };
-                        serving = Some((ip, relay, pairing));
+                        dns = direct::tailscale_dns_name().await;
+                        serving = Some((ip, relay));
                     }
                 }
-                held(&self.inner).tailnet = serving.as_ref().map(|(ip, _, _)| *ip);
-                changed = true;
-            }
-            let found_lan = if cfg!(debug_assertions) && found.is_some_and(|ip| ip.is_loopback()) {
-                None
-            } else {
-                direct::lan_address().filter(|ip| Some(*ip) != found)
-            };
-            if lan_serving.as_ref().map(|(ip, _, _, _)| *ip) != found_lan {
-                lan_serving = None;
-                if let Some(ip) = found_lan {
-                    if let Ok(relay_listener) = direct::listen(ip, port).await {
-                        let relay = Task::spawn(own.clone().serve(relay_listener));
-                        let pairing = match tailnet::listen(ip).await {
-                            Ok(listener) => Task::spawn(tailnet::serve(answering.clone(), listener)),
-                            Err(_) => Task(None),
-                        };
-                        let beacon = Task::spawn(lan::serve_beacon(computer_name(), computer_name(), ip, tailnet::pair_port()));
-                        lan_serving = Some((ip, relay, pairing, beacon));
-                    }
+                {
+                    let mut inner = held(&self.inner);
+                    inner.tailnet = serving.as_ref().map(|(ip, _)| *ip);
+                    inner.tailnet_dns = dns;
                 }
-                held(&self.inner).lan = lan_serving.as_ref().map(|(ip, _, _, _)| *ip);
-                changed = true;
-            }
-            if changed {
                 self.changed();
             }
-            nap(Duration::from_secs(10)).await;
+            nap(if serving.is_some() { Duration::from_secs(10) } else { Duration::from_secs(2) }).await;
         }
     }
 
     async fn connect(&self) -> Result<(), Failure> {
-        let api = self.api().ok_or_else(|| Failure::Network("no relay".into()))?;
         self.tell_revoked().await;
-        let listed = api.ask("GET", "/api/pairings", None).await?;
-        let claimed: Vec<String> = listed["pairings"].as_array().map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        let claimed: Vec<String> = if let Some(own) = self.direct_own() {
+            own.list_claimed_ids()
+        } else {
+            let api = self.api().ok_or_else(|| Failure::Network("no relay".into()))?;
+            let listed = api.ask("GET", "/api/pairings", None).await?;
+            listed["pairings"].as_array().map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+        };
         let remote = self.me();
         {
             let mut inner = held(&self.inner);
@@ -743,6 +712,15 @@ impl Remote {
     async fn tell_revoked(&self) {
         let ids = held(&self.inner).kept.revoking.clone();
         if ids.is_empty() {
+            return;
+        }
+        if let Some(own) = self.direct_own() {
+            for id in &ids {
+                own.remove_pairing_direct(id);
+            }
+            let mut inner = held(&self.inner);
+            inner.kept.revoking.retain(|kept| !ids.contains(kept));
+            self.save(&inner.kept);
             return;
         }
         let Some(api) = self.api() else { return };
@@ -777,8 +755,8 @@ impl Remote {
         }
         identity(&self.folder)?;
         let bytes = random32();
-        // Among the ports no service is registered for.
-        let port = 49152 + u16::from_be_bytes([bytes[0], bytes[1]]) % 16384;
+        // Outside Windows' Hyper-V/WSL2 dynamic reservation range (49152-65535) and common dev ports.
+        let port = 20000 + u16::from_be_bytes([bytes[0], bytes[1]]) % 16384;
         {
             let mut inner = held(&self.inner);
             if inner.kept.relay.is_some() || inner.kept.tailscale.is_some() {
@@ -845,14 +823,14 @@ impl Remote {
             inner.kept.relay = None;
             inner.kept.tailscale = None;
             inner.tailnet = None;
-            inner.lan = None;
+            inner.tailnet_dns = None;
             // Without the relay it cannot be told any more; the phones are out all the same.
             inner.kept.revoking.clear();
             inner.kept.phones.clear();
             inner.starting = false;
             inner.error = None;
             self.save(&inner.kept);
-            (inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.asked), std::mem::take(&mut inner.links), inner.keeper.take())
+            (inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
         };
         drop(gone);
         // What the engine's own relay kept of the phones goes with it.
@@ -873,151 +851,60 @@ impl Remote {
         }
     }
 
-    /// Starts pairing a phone: a secret for one phone, its claim posted, the room joined and the QR shown.
+    /// Starts pairing a device: a secret for one device, its claim posted, the room joined, and the phrase & QR shown.
     async fn pair(&self) -> Answer<()> {
         let reached = self.reached()?;
         self.cancel_pair();
-        let pairing = self.make_pairing(&reached, true).await?;
+        let pairing = self.make_pairing(&reached).await?;
         let mut inner = held(&self.inner);
         inner.error = None;
         inner.pairing = Some(pairing);
         Ok(())
     }
 
-    /// A pairing another computer of the person's asked for over Tailscale: made as `remote.pair` makes one, but not
-    /// shown, and answered with its link. At most `MOST_ASKED` wait at once; the oldest makes way.
-    async fn pair_asked(&self, by: &str) -> Answer<String> {
-        {
-            let inner = held(&self.inner);
-            if !(inner.kept.on && inner.kept.relay.is_none() && inner.kept.tailscale.is_some() && inner.tailnet.is_some()) {
-                return Err("Remote control with Tailscale is not on there.".to_owned());
-            }
-        }
-        let reached = self.reached()?;
-        let pairing = self.make_pairing(&reached, false).await?;
-        let link = pairing.link.clone();
-        let oldest: Vec<String> = {
-            let mut inner = held(&self.inner);
-            if !inner.kept.on {
-                return Err("Remote control with Tailscale is not on there.".to_owned());
-            }
-            inner.asked.push(pairing);
-            let over = inner.asked.len().saturating_sub(MOST_ASKED);
-            inner.asked.iter().take(over).map(|pairing| pairing.id.clone()).collect()
-        };
-        for gone in oldest {
-            self.end_pairing(&gone, None);
-        }
-        crate::log_info!("remote", "{by} asked over Tailscale to pair with this computer");
-        Ok(link)
-    }
-
-    /// Makes [`tailnet::Answering`]'s pairings with this remote control, for as long as it is there.
-    fn pair_maker(self: &Arc<Self>) -> tailnet::MakePairing {
-        let remote = Arc::downgrade(self);
-        Arc::new(move |name| {
-            let remote = remote.clone();
-            Box::pin(async move {
-                let remote = remote.upgrade().ok_or("Remote control with Tailscale is not on there.")?;
-                remote.pair_asked(&name).await
-            })
-        })
-    }
-
-    /// Exchanges an active shown pairing's 6-character code or 16-word phrase proof for its pairing link.
-    fn pair_exchanger(self: &Arc<Self>) -> tailnet::ExchangePairing {
-        let remote = Arc::downgrade(self);
-        Arc::new(move |peer_ip, code, proof, by| {
-            let remote = remote.upgrade().ok_or("Remote control is not on there.")?;
-            let mut inner = held(&remote.inner);
-            let lan_ip = inner.lan;
-            let direct_port = inner.kept.tailscale;
-            let Some(pairing) = inner.pairing.as_mut() else {
-                return Err("No pairing is open on that computer. Open Settings › Remote › Pair a device there.".to_owned());
-            };
-            if now() >= pairing.expires_at {
-                return Err("That pairing code has expired. Open Pair a device again on the other computer.".to_owned());
-            }
-            if pairing.exchange_failures >= MOST_EXCHANGE_FAILURES {
-                return Err("Too many wrong attempts. Close and reopen Pair a device on the other computer.".to_owned());
-            }
-            // Rewrite the relay origin when a LAN peer pairs directly over local Wi-Fi.
-            let link_for_peer = |raw_link: &str| -> String {
-                if direct::in_private_lan(peer_ip) {
-                    if let (Some(lan), Some(port)) = (lan_ip, direct_port) {
-                        if let Some(rest) = raw_link.strip_prefix("umbratic://pair?v=1&r=") {
-                            if let Some(amp) = rest.find('&') {
-                                let lan_origin = format!("http://{lan}:{port}");
-                                return format!("umbratic://pair?v=1&r={}{}", encode(&lan_origin), &rest[amp..]);
-                            }
-                        }
-                    }
-                }
-                raw_link.to_owned()
-            };
-            if let Some(given_proof) = proof {
-                let expected = pairing
-                    .phrase_secret
-                    .as_ref()
-                    .map(|secret| {
-                        let used: &[u8] = if tailnet::pair_port() == tailnet::TAILNET_PAIR_PORT { &secret[..] } else { &secret[..9] };
-                        (b64(&phrase::proof(used)), used.to_vec())
-                    });
-                if let Some((expected_b64, secret_bytes)) = expected {
-                    if crate::mcp::ct_eq(given_proof.trim().as_bytes(), expected_b64.as_bytes()) {
-                        let link = link_for_peer(&pairing.link);
-                        let sealed = phrase::seal_link(&secret_bytes, &link);
-                        crate::log_info!("remote", "{by} exchanged pairing phrase from {peer_ip}");
-                        return Ok(json!({"sealed": sealed}));
-                    }
-                }
-                pairing.exchange_failures += 1;
-                return Err("That pairing phrase did not match. Check the words and try again.".to_owned());
-            }
-            if let Some(given_code) = code {
-                let clean = phrase::normalize_code(&given_code);
-                let expected = phrase::normalize_code(&pairing.code);
-                if !clean.is_empty() && crate::mcp::ct_eq(clean.as_bytes(), expected.as_bytes()) {
-                    let link = link_for_peer(&pairing.link);
-                    crate::log_info!("remote", "{by} exchanged pairing code from {peer_ip}");
-                    return Ok(json!({"link": link}));
-                }
-                pairing.exchange_failures += 1;
-                return Err("That pairing code did not match.".to_owned());
-            }
-            Err("Enter the pairing code or phrase.".to_owned())
-        })
-    }
-
     /// A pairing: a secret for one device, its claim posted, and the room joined, waiting to be claimed until it
-    /// expires. `shown`: with its QR, short 6-character code, and 16-word phrase (when reachable directly).
-    async fn make_pairing(&self, reached: &str, shown: bool) -> Answer<Pairing> {
+    /// expires. Produces both a 16-word pairing phrase (when supported) and a QR link.
+    async fn make_pairing(&self, reached: &str) -> Answer<Pairing> {
         let identity = identity(&self.folder)?;
-        let api = self.api().ok_or("Choose Tailscale or a relay first.")?;
-        let secret = random32();
-        let claim = Zeroizing::new(noise::claim(&secret));
-        let answer = api.ask("POST", "/api/pairings", Some(&json!({"claimHash": b64(&noise::claim_hash(&claim))}))).await.map_err(|failure| failure.shown())?;
-        let id = answer["pairingId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("The relay's answer could not be read.")?.to_owned();
-        let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
-        let link = pairing_link(reached, &id, &identity.session_public(), &secret);
-        let rows = if shown { qr_rows(&link) } else { Vec::new() };
-        let code = phrase::fresh_code();
-        let (phrase_text, phrase_secret) = if shown {
-            let direct_ip = {
+        let (id, secret, expires_at, phrase) = if let Some(own) = self.direct_own() {
+            let rand = random32();
+            let raw_secret: [u8; 14] = rand[..14].try_into().expect("14 bytes");
+            let secret = Zeroizing::new(phrase::derive_secret(&raw_secret));
+            let derived_id = phrase::derive_pairing_id(&raw_secret);
+            let claim = Zeroizing::new(noise::claim(&secret));
+            let (id, relay_expires) = own.create_pairing(&noise::claim_hash(&claim), Some(&derived_id))?;
+            let expires_at = relay_expires.min(now() + PAIRING_LASTS);
+            let (tailnet, port) = {
                 let inner = held(&self.inner);
-                inner.tailnet.or(inner.lan)
+                (inner.tailnet, inner.kept.tailscale)
             };
-            if let Some(ip) = direct_ip {
-                let mut raw_secret = [0u8; 11];
-                raw_secret.copy_from_slice(&random32()[..11]);
-                let encoded = phrase::encode_phrase(ip, tailnet::pair_port(), &raw_secret);
-                (encoded, Some(raw_secret))
-            } else {
-                (None, None)
-            }
+            let phrase = match (tailnet, port) {
+                (Some(ip), Some(port)) if direct::in_tailnet(ip) => phrase::encode_tailscale(ip, port, &raw_secret),
+                (Some(ip), Some(port)) if cfg!(debug_assertions) && ip.is_loopback() => phrase::encode_loopback(port, &raw_secret),
+                _ => None,
+            };
+            (id, secret, expires_at, phrase)
         } else {
-            (None, None)
+            let api = self.api().ok_or("Choose Tailscale or a relay first.")?;
+            let rand = random32();
+            let raw_secret: [u8; 10] = rand[..10].try_into().expect("10 bytes");
+            let secret = Zeroizing::new(phrase::derive_secret(&raw_secret));
+            let claim = Zeroizing::new(noise::claim(&secret));
+            let answer = api
+                .ask("POST", "/api/pairings", Some(&json!({"claimHash": b64(&noise::claim_hash(&claim)), "short": true})))
+                .await
+                .map_err(|failure| failure.shown())?;
+            let id = answer["pairingId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                .ok_or("The relay's answer could not be read.")?
+                .to_owned();
+            let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
+            let phrase = unb64(&id).and_then(|bytes| <[u8; 8]>::try_from(bytes).ok()).map(|short_id| phrase::encode_relay(&short_id, &raw_secret));
+            (id, secret, expires_at, phrase)
         };
+        let link = pairing_link(reached, &id, &identity.session_public(), &secret);
+        let rows = qr_rows(&link);
         let remote = self.me();
         let (pairing_id, secret) = (id.clone(), Some(secret));
         let task = Task::spawn(async move { remote.link(pairing_id, None, secret).await });
@@ -1027,7 +914,7 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis((expires_at - now()).max(0) as u64)).await;
             remote.end_pairing(&expiry_id, None);
         });
-        Ok(Pairing { id, rows, link, code, phrase: phrase_text, phrase_secret, exchange_failures: 0, expires_at, task: Some(task), _expiry: expiry })
+        Ok(Pairing { id, rows, link, phrase, expires_at, task: Some(task), _expiry: expiry })
     }
 
     fn cancel_pair(&self) {
@@ -1037,7 +924,7 @@ impl Remote {
         }
     }
 
-    /// Ends a pairing under way: the relay is told, and the QR goes. Why is shown only for the pairing on screen.
+    /// Ends a pairing under way: the relay is told, and the phrase & QR go.
     fn end_pairing(&self, id: &str, why: Option<&str>) {
         let gone = {
             let mut inner = held(&self.inner);
@@ -1046,13 +933,13 @@ impl Remote {
                     inner.error = Some(why.to_owned());
                 }
                 pairing
-            } else if let Some(at) = inner.asked.iter().position(|pairing| pairing.id == id) {
-                inner.asked.remove(at)
             } else {
                 return;
             }
         };
-        if let Some(api) = self.api() {
+        if let Some(own) = self.direct_own() {
+            own.remove_pairing_direct(id);
+        } else if let Some(api) = self.api() {
             let id = id.to_owned();
             Task::spawn(async move {
                 let _ = api.ask("DELETE", &format!("/api/pairings/{}", encode(&id)), None).await;
@@ -1068,11 +955,7 @@ impl Remote {
     fn paired(&self, id: &str, key: &[u8; 32], name: &str, computer: bool) -> bool {
         {
             let mut inner = held(&self.inner);
-            let found = match inner.pairing.take_if(|pairing| pairing.id == id) {
-                Some(pairing) => Some(pairing),
-                None => inner.asked.iter().position(|pairing| pairing.id == id).map(|at| inner.asked.remove(at)),
-            };
-            let Some(mut pairing) = found else { return false };
+            let Some(mut pairing) = inner.pairing.take_if(|pairing| pairing.id == id) else { return false };
             let task = pairing.task.take().expect("a pairing's connection runs until it is paired");
             let at = now();
             inner.kept.phones.push(Phone { id: id.to_owned(), name: cut(name), key: b64(key), paired_at: at, seen_at: Some(at), computer });
@@ -1361,7 +1244,7 @@ impl Remote {
                                         }
                                         continue;
                                     };
-                                    // A later session is only for the very phone this pairing took.
+                                    // A later session is only for the very device this pairing took.
                                     if kind == HELLO_SESSION && *phone != Some(answering.phone) {
                                         continue;
                                     }
@@ -1371,12 +1254,16 @@ impl Remote {
                                     // A peer's role is decided when it pairs: a paired phone cannot later ask for computer control.
                                     let computer = if kind == HELLO_PAIRING { said["kind"] == "computer" } else { self.is_computer(id) };
                                     let key = answering.phone;
-                                    let reply = json!({
+                                    let mut reply_obj = json!({
                                         "v": 1,
                                         "name": computer_name(),
                                         "version": env!("CARGO_PKG_VERSION"),
                                         "role": if computer { "computer" } else { "phone" },
-                                    }).to_string();
+                                    });
+                                    if let Some(dns) = held(&self.inner).tailnet_dns.clone() {
+                                        reply_obj["dns"] = json!(dns);
+                                    }
+                                    let reply = reply_obj.to_string();
                                     let Some((frame, channel)) = answering.reply(reply.as_bytes()) else { continue };
                                     // A message 1 begins the session again, whatever went before.
                                     session = Some(Session::Opening { channel, pairing: kind == HELLO_PAIRING, phone: key, name, batch, computer });
@@ -1385,9 +1272,53 @@ impl Remote {
                                         return Ended::Network;
                                     }
                                 }
+                                HELLO_PHRASE => {
+                                    let Some(psk) = secret.as_deref() else { continue };
+                                    let Some(answering) = noise::answer_phrase(rest, id, &identity.session, psk) else {
+                                        *failures += 1;
+                                        if *failures >= MOST_FAILURES {
+                                            return Ended::Failed;
+                                        }
+                                        continue;
+                                    };
+                                    let said: Value = serde_json::from_slice(&answering.payload).unwrap_or_default();
+                                    let name = said["name"].as_str().unwrap_or("Device").to_owned();
+                                    let batch = said["batch"] == true;
+                                    let computer = said["kind"] == "computer";
+                                    let mut reply_obj = json!({
+                                        "v": 1,
+                                        "name": computer_name(),
+                                        "version": env!("CARGO_PKG_VERSION"),
+                                        "role": if computer { "computer" } else { "phone" },
+                                    });
+                                    if let Some(dns) = held(&self.inner).tailnet_dns.clone() {
+                                        reply_obj["dns"] = json!(dns);
+                                    }
+                                    let reply = reply_obj.to_string();
+                                    let Some((frame, finishing)) = answering.reply(reply.as_bytes()) else { continue };
+                                    session = Some(Session::FinishingPhrase { finishing, name, batch, computer });
+                                    held_back = Held::default();
+                                    if sink.send(Message::Binary(frame.into())).await.is_err() {
+                                        return Ended::Network;
+                                    }
+                                }
+                                PHRASE_FINISH => {
+                                    let Some(Session::FinishingPhrase { finishing, name, batch, computer }) = session.take() else {
+                                        return broken(&mut sink).await;
+                                    };
+                                    let Some((key, _payload, channel)) = finishing.finish(&bytes) else {
+                                        *failures += 1;
+                                        if *failures >= MOST_FAILURES {
+                                            return Ended::Failed;
+                                        }
+                                        return broken(&mut sink).await;
+                                    };
+                                    session = Some(Session::Opening { channel, pairing: true, phone: key, name, batch, computer });
+                                }
                                 CHUNK => {
                                     let opened = match session.as_mut() {
                                         Some(Session::Opening { channel, .. } | Session::Live { channel, .. }) => channel.open(&bytes),
+                                        Some(Session::FinishingPhrase { .. }) => return broken(&mut sink).await,
                                         // Sent before the phone heard that this end joined again: of the session before.
                                         None => continue,
                                     };
@@ -1500,6 +1431,8 @@ enum Next {
 }
 
 enum Session {
+    /// Phrase handshake (`Noise_XXpsk0`) waiting for message 3 (`PHRASE_FINISH`).
+    FinishingPhrase { finishing: noise::FinishingPhrase, name: String, batch: bool, computer: bool },
     /// The handshake is done, and the peer's first chunk is still to open.
     Opening { channel: Channel, pairing: bool, phone: [u8; 32], name: String, batch: bool, computer: bool },
     /// `batch`: the peer reads what was held back as one message.

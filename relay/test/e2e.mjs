@@ -800,5 +800,27 @@ const stranger = keyPair();
   for (const s of [fresh, d, dB]) s.c.ws.close();
 }
 
+// Short 8-byte pairing ids (for 16-word pairing phrases): created with short: true, claimed, and joined.
+{
+  const secret = randomBytes(32);
+  const claimBytes = Buffer.from(hkdfSync("sha256", secret, Buffer.alloc(0), "umbratic relay claim", 32));
+  const made = await api(B, "POST", "/api/pairings", { claimHash: b64u(sha256(claimBytes)), short: true });
+  check("POST /api/pairings with short: true makes an 8-byte (11-char) pairingId", made.status === 200 && made.json?.pairingId?.length === 11, made.json);
+  const phone = keyPair();
+  const claimed = await claim({ pairingId: made.json.pairingId, claim: b64u(claimBytes) }, phone, "Laptop");
+  check("short pairingId can be claimed", claimed.status === 200, claimed.status);
+  const beforeFake = await test.requests();
+  const fakeShort = b64u(randomBytes(8));
+  const bogus = await claim({ pairingId: fakeShort, claim: b64u(claimBytes) }, phone, "Laptop");
+  check("forged 8-byte pairingId is rejected with 404 without reaching the Durable Object", bogus.status === 404 && (await test.requests()) === beforeFake, bogus.status);
+  const d = await join(made.json.pairingId, "desktop", B.privateKey);
+  const ph = await join(made.json.pairingId, "phone", phone.privateKey);
+  check("short pairingId room connects both ends", d.joined?.json.type === "joined" && ph.joined?.json.peer === true, [d.joined?.json, ph.joined?.json]);
+  d.c.ws.close();
+  ph.c.ws.close();
+  const removed = await remove(B, made.json);
+  check("short pairingId can be removed", removed.status === 200, removed.status);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

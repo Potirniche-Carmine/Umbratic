@@ -246,7 +246,8 @@ bool UseEmbeddedDefaultPolicy(Path const& executable) {
   auto command = Quote(executable.wstring()) + L" -NoLogo -NoProfile -NonInteractive -Command " + Quote(query);
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_HIDE;
   startup.hStdInput = input.get();
   startup.hStdOutput = writePipe.get();
   startup.hStdError = writePipe.get();
@@ -301,6 +302,8 @@ handle Launch(Path const& transaction, std::wstring const& mode, JsonObject cons
     L" -RequestFile " + Quote((transaction / L"request.json").wstring());
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESHOWWINDOW;
+  startup.wShowWindow = SW_HIDE;
   PROCESS_INFORMATION info{};
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, transaction.c_str(), &startup, &info))
     throw std::runtime_error("The update helper could not start. Check your Windows app policy and try again.");

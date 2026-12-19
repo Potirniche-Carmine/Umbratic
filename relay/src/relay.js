@@ -94,13 +94,16 @@ const MAX_NAME = 60;
 const CLOSE = { notProved: 4401, removed: 4403, paused: 4408, elsewhere: 4409, tooLong: 4413, limit: 4429, policy: 1008 };
 
 /**
- * A pairing id is 16 bytes: ID_RANDOM at random, then the first ID_MARK bytes of their HMAC-SHA256 under the relay's
- * mark key. The Worker tells by the mark that the relay made an id, so a made-up one never reaches the object.
+ * A pairing id is 16 bytes (`ID_RANDOM` at random + `ID_MARK` HMAC bytes), or 8 bytes when `short: true`
+ * (`SHORT_ID_RANDOM` + `SHORT_ID_MARK`) for 16-word pairing phrases. The Worker tells by the mark that the
+ * relay made an id, so a made-up one never reaches the object.
  */
 const ID_RANDOM = 10;
 const ID_MARK = 6;
-/** A pairing id: 16 bytes in base64url, whose last character carries two spare bits. */
-const PAIRING_ID_RE = /^[A-Za-z0-9_-]{21}[AQgw]$/;
+const SHORT_ID_RANDOM = 4;
+const SHORT_ID_MARK = 4;
+/** A pairing id: 16 bytes (22 base64url chars) or 8 bytes (11 base64url chars), canonical unpadded form. */
+const PAIRING_ID_RE = /^(?:[A-Za-z0-9_-]{21}[AQgw]|[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048])$/;
 // ASCII and C1 controls, line and paragraph separators, and invisible format characters.
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200d\u2028\u2029\u2060-\u2065\u206a-\u206f\ufeff]/g;
 
@@ -168,7 +171,7 @@ async function route(request, env) {
     const json = parseJson(body);
     const claimHash = fromBase64url(json.claimHash, 32);
     if (!claimHash) throw new Refusal(400, "invalid", "claimHash must be 32 bytes in base64url.");
-    return answer(await relay(env).createPairing(key, base64url(claimHash)));
+    return answer(await relay(env).createPairing(key, base64url(claimHash), json.short === true));
   }
   const one = /^\/api\/pairings\/([^/]+)$/.exec(path);
   if (one && method === "DELETE") {
@@ -209,8 +212,9 @@ let markKey = null;
  * @param {string} id
  */
 async function ours(env, id) {
-  const raw = fromBase64url(id, ID_RANDOM + ID_MARK);
+  const raw = fromBase64url(id, ID_RANDOM + ID_MARK) ?? fromBase64url(id, SHORT_ID_RANDOM + SHORT_ID_MARK);
   if (!raw) return false;
+  const [randLen, markLen] = raw.length === ID_RANDOM + ID_MARK ? [ID_RANDOM, ID_MARK] : [SHORT_ID_RANDOM, SHORT_ID_MARK];
   markKey ??= relay(env)
     .markKey()
     .then(importMarkKey);
@@ -222,9 +226,9 @@ async function ours(env, id) {
     markKey = null;
     throw e;
   }
-  const mark = await markOf(key, raw.subarray(0, ID_RANDOM));
+  const mark = await markOf(key, raw.subarray(0, randLen), markLen);
   let diff = 0;
-  for (let i = 0; i < ID_MARK; i++) diff |= mark[i] ^ raw[ID_RANDOM + i];
+  for (let i = 0; i < markLen; i++) diff |= mark[i] ^ raw[randLen + i];
   return diff === 0;
 }
 
@@ -483,17 +487,19 @@ export class Relay extends DurableObject {
    * POST /api/pairings
    * @param {string} owner
    * @param {string} claimHash
+   * @param {boolean} [short]
    * @returns {Promise<Answer>}
    */
-  async createPairing(owner, claimHash) {
+  async createPairing(owner, claimHash, short = false) {
     const now = this.now();
     this.request(now);
     const all = this.pairings();
     if (all.filter(([, p]) => p.owner === owner && p.phoneKey !== null).length >= LIMITS.maxPhones) return tooManyPhones();
     const waiting = all.filter(([, p]) => p.phoneKey === null).sort((a, b) => a[1].createdAt - b[1].createdAt);
     for (const [id] of waiting.slice(0, Math.max(0, waiting.length - MAX_UNCLAIMED + 1))) this.remove(id, all);
-    const raw = crypto.getRandomValues(new Uint8Array(ID_RANDOM + ID_MARK));
-    raw.set(await markOf(await importMarkKey(this.mark()), raw.subarray(0, ID_RANDOM)), ID_RANDOM);
+    const [randLen, markLen] = short ? [SHORT_ID_RANDOM, SHORT_ID_MARK] : [ID_RANDOM, ID_MARK];
+    const raw = crypto.getRandomValues(new Uint8Array(randLen + markLen));
+    raw.set(await markOf(await importMarkKey(this.mark()), raw.subarray(0, randLen), markLen), randLen);
     const pairingId = base64url(raw);
     /** @type {Pairing} */
     const pairing = { owner, claimHash, createdAt: now, expiresAt: now + PAIRING_TTL_MS, phoneKey: null, phoneName: null, pairedAt: null };
@@ -1028,12 +1034,13 @@ function importMarkKey(raw) {
 }
 
 /**
- * The mark of a pairing id's random bytes: the first ID_MARK bytes of their HMAC-SHA256.
+ * The mark of a pairing id's random bytes: the first `length` bytes of their HMAC-SHA256.
  * @param {CryptoKey} key
  * @param {Uint8Array} random
+ * @param {number} [length]
  */
-async function markOf(key, random) {
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, random)).subarray(0, ID_MARK);
+async function markOf(key, random, length = ID_MARK) {
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, random)).subarray(0, length);
 }
 
 /**

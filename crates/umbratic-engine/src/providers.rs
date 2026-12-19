@@ -315,36 +315,39 @@ async fn shell_path() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-async fn reg_path(key: &str) -> String {
-    let mut command = Command::new("reg");
-    command
-        .args(["query", key, "/v", "Path"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .creation_flags(0x0800_0000);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(3), command.output()).await else { return String::new() };
-    let text = String::from_utf8_lossy(&output.stdout);
-    // `reg query` prints `    Path    REG_EXPAND_SZ    <value>`.
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("Path").or_else(|| trimmed.strip_prefix("PATH")).or_else(|| trimmed.strip_prefix("path")) {
-            let rest = rest.trim_start();
-            if let Some((_, value)) = rest.split_once(char::is_whitespace) {
-                return value.trim().to_owned();
-            }
-        }
+fn reg_path(root: isize, subkey: &str) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
     }
-    String::new()
+    // RRF_RT_REG_SZ alone reads REG_SZ and automatically expands REG_EXPAND_SZ (`%SystemRoot%` etc.) without spawning `reg.exe`.
+    // Passing RRF_RT_REG_EXPAND_SZ without RRF_NOEXPAND causes RegGetValueW to fail with ERROR_INVALID_PARAMETER.
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = wide(subkey);
+    let value = wide("Path");
+    let mut bytes = 0u32;
+    // SAFETY: `subkey` and `value` are NUL-terminated UTF-16 strings; first call queries required byte size.
+    if unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) } != 0 || bytes == 0 || bytes > 1 << 20 {
+        return String::new();
+    }
+    let mut data = vec![0u8; bytes as usize];
+    // SAFETY: `data` has `bytes` bytes allocated for the queried string value.
+    if unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr(), &mut bytes) } != 0 {
+        return String::new();
+    }
+    let units: Vec<u16> = data[..bytes as usize].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&unit| unit != 0).collect();
+    String::from_utf16_lossy(&units)
 }
 
 #[cfg(windows)]
 async fn shell_path() -> Vec<PathBuf> {
-    // Re-read User and Machine PATH from the registry in parallel instead of launching PowerShell.
-    let (user, machine) = tokio::join!(
-        reg_path(r"HKCU\Environment"),
-        reg_path(r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-    );
+    // Read User and Machine PATH directly from the registry so startup spawns no `reg.exe` or PowerShell consoles.
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    let user = reg_path(HKEY_CURRENT_USER, "Environment");
+    let machine = reg_path(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
     let combined = if user.is_empty() {
         machine
     } else if machine.is_empty() {

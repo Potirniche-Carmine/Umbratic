@@ -27,9 +27,9 @@ use tokio::sync::mpsc;
 
 use super::{b64, cut, key32, noise, now, random32, relay, unb64, write_private};
 
-/// The longest frame passed on, and the most phones paired, as a relay has them.
+/// The longest frame passed on, and the most devices paired directly over Tailscale.
 const MAX_FRAME_BYTES: usize = 65536;
-const MAX_PHONES: usize = 3;
+const MAX_PHONES: usize = 16;
 /// How long a pairing waits to be claimed, and how many wait at once.
 const PAIRING_LASTS: i64 = 5 * 60 * 1000;
 const MAX_UNCLAIMED: usize = 8;
@@ -43,23 +43,6 @@ const MAX_WAITING: usize = 4;
 /// Whether an address is one Tailscale gives a device: 100.64.0.0/10.
 pub fn in_tailnet(ip: Ipv4Addr) -> bool {
     ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
-}
-
-/// Whether an address is a private local-network IPv4 address (RFC 1918: 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12).
-pub fn in_private_lan(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
-}
-
-/// This computer's primary private LAN IPv4 address, if it is on a local Wi-Fi or Ethernet network.
-/// Sends no packet: connecting a UDP socket asks the OS which local interface would route outward.
-pub fn lan_address() -> Option<Ipv4Addr> {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if in_private_lan(ip) => Some(ip),
-        _ => None,
-    }
 }
 
 /// Where Tailscale's own program is, on the systems it is installed in other places than the PATH.
@@ -158,13 +141,106 @@ async fn tailscale_address_with(programs: &[PathBuf]) -> Option<Ipv4Addr> {
             return Some(ip);
         }
     }
-    // No packet is sent: connecting a UDP socket only asks the system which of its addresses it would send from.
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(100, 100, 100, 100), 53)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if in_tailnet(ip) => Some(ip),
-        _ => None,
+    // On Windows, binding `0.0.0.0:0` can trigger a Windows Defender Firewall prompt, so rely on `tailscale.exe` there.
+    #[cfg(not(windows))]
+    {
+        // No packet is sent: connecting a UDP socket only asks the system which of its addresses it would send from.
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((Ipv4Addr::new(100, 100, 100, 100), 53)).ok()?;
+        return match socket.local_addr().ok()?.ip() {
+            IpAddr::V4(ip) if in_tailnet(ip) => Some(ip),
+            _ => None,
+        };
     }
+    #[cfg(windows)]
+    None
+}
+
+/// Parses `Self.DNSName` (without trailing dot) from `tailscale status --json`.
+fn dns_name_from_status(status: &Value) -> Option<String> {
+    let raw = status["Self"]["DNSName"].as_str()?.trim().trim_end_matches('.');
+    (!raw.is_empty()).then(|| raw.to_ascii_lowercase())
+}
+
+/// Matches a host (short name or MagicDNS name) against `tailscale status --json`, returning its `100.64.0.0/10` IPv4.
+fn resolve_from_status(status: &Value, host: &str) -> Option<Ipv4Addr> {
+    let wanted = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let ip_of = |node: &Value| -> Option<Ipv4Addr> {
+        node["TailscaleIPs"].as_array()?.iter().filter_map(|v| v.as_str()?.parse::<Ipv4Addr>().ok()).find(|ip| in_tailnet(*ip))
+    };
+    let matches_node = |node: &Value| -> bool {
+        let dns = node["DNSName"].as_str().unwrap_or_default().trim().trim_end_matches('.').to_ascii_lowercase();
+        let short_dns = dns.split('.').next().unwrap_or_default();
+        let name = node["HostName"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+        (!dns.is_empty() && (dns == wanted || short_dns == wanted)) || (!name.is_empty() && name == wanted)
+    };
+    if matches_node(&status["Self"]) {
+        if let Some(ip) = ip_of(&status["Self"]) {
+            return Some(ip);
+        }
+    }
+    if let Some(peers) = status["Peer"].as_object() {
+        for peer in peers.values() {
+            if matches_node(peer) {
+                if let Some(ip) = ip_of(peer) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn tailscale_status_json() -> Option<Value> {
+    for program in tailscale_programs() {
+        if let Some(said) = tailscale_said(&program, &["status", "--json"], Duration::from_secs(5)).await {
+            if let Ok(status) = serde_json::from_str::<Value>(&said) {
+                return Some(status);
+            }
+        }
+    }
+    None
+}
+
+/// This computer's MagicDNS name (without trailing dot), when Tailscale reports one.
+pub async fn tailscale_dns_name() -> Option<String> {
+    if cfg!(debug_assertions) {
+        if let Ok(dns) = std::env::var("UMBRATIC_TAILSCALE_DNS") {
+            let trimmed = dns.trim().trim_end_matches('.').to_ascii_lowercase();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+    }
+    let status = tailscale_status_json().await?;
+    dns_name_from_status(&status)
+}
+
+/// Resolves a Tailscale IPv4 address or MagicDNS hostname to a `100.64.0.0/10` IPv4 (or loopback in debug builds).
+/// Used when a user enters a custom Tailscale hostname or when a paired computer's Tailscale IP changes.
+pub async fn resolve_tailnet_host(host: &str) -> Option<Ipv4Addr> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return None;
+    }
+    if let Ok(ip) = clean.parse::<Ipv4Addr>() {
+        return (in_tailnet(ip) || (cfg!(debug_assertions) && ip.is_loopback())).then_some(ip);
+    }
+    if cfg!(debug_assertions) && clean.eq_ignore_ascii_case("localhost") {
+        return Some(Ipv4Addr::LOCALHOST);
+    }
+    if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((clean, 0))).await {
+        for addr in addrs {
+            if let IpAddr::V4(ip) = addr.ip() {
+                if in_tailnet(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    let status = tailscale_status_json().await?;
+    resolve_from_status(&status, clean)
 }
 
 /// This computer's Tailscale address, while Tailscale is running and signed in: what its own program says
@@ -179,11 +255,11 @@ pub async fn tailscale_address() -> Option<Ipv4Addr> {
     tailscale_address_with(&tailscale_programs()).await
 }
 
-/// Listens on this computer's Tailscale or private LAN address: the only non-loopback addresses the engine ever
-/// listens on, only while the person uses direct remote control, and never a public address.
+/// Listens on this computer's Tailscale address: the one address besides this computer's own that the engine ever
+/// listens on, only while the person uses Tailscale for remote control, and never one that is not Tailscale's.
 pub async fn listen(tailnet: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
-    if !in_tailnet(tailnet) && !in_private_lan(tailnet) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a Tailscale or private LAN address"));
+    if !in_tailnet(tailnet) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a Tailscale address"));
     }
     TcpListener::bind((tailnet, port)).await
 }
@@ -324,6 +400,40 @@ impl Direct {
         owner.verify(relay::request_text(method, path, at, body).as_bytes(), &Signature::from_bytes(&signature)).is_ok()
     }
 
+    /// Creates a pairing in-process (avoiding loopback HTTP/curl spawns for Tailscale).
+    /// When `preferred_id` is `Some`, uses that exact pairing id; otherwise generates a random 16-byte id.
+    pub fn create_pairing(&self, claim_hash: &[u8; 32], preferred_id: Option<&str>) -> Result<(String, i64), String> {
+        let mut inner = held(self);
+        if inner.pairings.values().filter(|pairing| pairing.phone_key.is_some()).count() >= MAX_PHONES {
+            return Err(format!("A computer can have at most {MAX_PHONES} devices. Remove one to pair another."));
+        }
+        let mut waiting: Vec<(String, i64)> = inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_none()).map(|(id, pairing)| (id.clone(), pairing.made_at)).collect();
+        waiting.sort_by_key(|(_, made_at)| *made_at);
+        for (id, _) in waiting.iter().take((waiting.len() + 1).saturating_sub(MAX_UNCLAIMED)) {
+            self.forget(&mut inner, id);
+        }
+        let id = preferred_id.map(str::to_owned).unwrap_or_else(|| b64(&random32()[..16]));
+        let made_at = now();
+        let expires_at = made_at + PAIRING_LASTS;
+        inner.pairings.insert(id.clone(), Pairing { claim_hash: b64(claim_hash), made_at, expires_at, ..Pairing::default() });
+        Ok((id, expires_at))
+    }
+
+    /// The ids of all claimed pairings currently stored in this direct relay.
+    pub fn list_claimed_ids(&self) -> Vec<String> {
+        held(self).pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_some()).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Removes a pairing in-process, closing any active room sockets with 4403 and persisting the change.
+    pub fn remove_pairing_direct(&self, id: &str) -> bool {
+        let mut inner = held(self);
+        let removed = self.forget(&mut inner, id);
+        if removed {
+            self.save(&inner);
+        }
+        removed
+    }
+
     /// Removes a pairing: both ends are cut off with 4403.
     fn forget(&self, inner: &mut Inner, id: &str) -> bool {
         let known = inner.pairings.remove(id).is_some();
@@ -348,7 +458,7 @@ async fn about(State(direct): State<Arc<Direct>>, headers: HeaderMap) -> Respons
 }
 
 fn too_many() -> Response {
-    refusal(StatusCode::CONFLICT, "too_many_phones", &format!("A computer can have at most {MAX_PHONES} phones. Remove one to pair another."))
+    refusal(StatusCode::CONFLICT, "too_many_phones", &format!("A computer can have at most {MAX_PHONES} devices. Remove one to pair another."))
 }
 
 async fn make(State(direct): State<Arc<Direct>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -357,19 +467,10 @@ async fn make(State(direct): State<Arc<Direct>>, headers: HeaderMap, body: axum:
     }
     let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
     let Some(claim_hash) = asked["claimHash"].as_str().and_then(key32) else { return refusal(StatusCode::BAD_REQUEST, "invalid", "claimHash must be 32 bytes in base64url.") };
-    let mut inner = held(&direct);
-    if inner.pairings.values().filter(|pairing| pairing.phone_key.is_some()).count() >= MAX_PHONES {
-        return too_many();
+    match direct.create_pairing(&claim_hash, None) {
+        Ok((id, expires_at)) => reply(StatusCode::OK, json!({"pairingId": id, "expiresAt": expires_at})),
+        Err(_) => too_many(),
     }
-    let mut waiting: Vec<(String, i64)> = inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_none()).map(|(id, pairing)| (id.clone(), pairing.made_at)).collect();
-    waiting.sort_by_key(|(_, made_at)| *made_at);
-    for (id, _) in waiting.iter().take((waiting.len() + 1).saturating_sub(MAX_UNCLAIMED)) {
-        direct.forget(&mut inner, id);
-    }
-    let id = b64(&random32()[..16]);
-    let made_at = now();
-    inner.pairings.insert(id.clone(), Pairing { claim_hash: b64(&claim_hash), made_at, expires_at: made_at + PAIRING_LASTS, ..Pairing::default() });
-    reply(StatusCode::OK, json!({"pairingId": id, "expiresAt": made_at + PAIRING_LASTS}))
 }
 
 async fn list(State(direct): State<Arc<Direct>>, headers: HeaderMap) -> Response {
@@ -582,6 +683,29 @@ mod tests {
         drop(inner);
         Direct::erase(folder.path());
         assert!(held(&Direct::new([7; 32], folder.path())).pairings.is_empty());
+    }
+
+    #[test]
+    fn resolves_tailnet_hostnames_and_dns_from_status() {
+        let status = json!({
+            "Self": {
+                "HostName": "Ada-MacBook",
+                "DNSName": "ada-macbook.tail123.ts.net.",
+                "TailscaleIPs": ["100.70.1.2", "fd7a:115c:a1e0::1"],
+            },
+            "Peer": {
+                "k1": {
+                    "HostName": "Work-PC",
+                    "DNSName": "work-pc.tail123.ts.net.",
+                    "TailscaleIPs": ["100.99.4.5"],
+                }
+            }
+        });
+        assert_eq!(dns_name_from_status(&status).as_deref(), Some("ada-macbook.tail123.ts.net"));
+        assert_eq!(resolve_from_status(&status, "work-pc.tail123.ts.net."), Some(Ipv4Addr::new(100, 99, 4, 5)));
+        assert_eq!(resolve_from_status(&status, "Work-PC"), Some(Ipv4Addr::new(100, 99, 4, 5)));
+        assert_eq!(resolve_from_status(&status, "ada-macbook"), Some(Ipv4Addr::new(100, 70, 1, 2)));
+        assert_eq!(resolve_from_status(&status, "unknown-host"), None);
     }
 
     #[test]
