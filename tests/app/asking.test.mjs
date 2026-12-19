@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {answersAtOnce, answersOf, askLine, ready} from '../../packages/app/src/asking.ts';
+import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
 
 const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
 const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
@@ -46,4 +46,12 @@ test('Send is ready once every question has an answer', () => {
   assert.equal(ready([one, many], {0: ['Postgres']}, {1: 'Fuzzing'}), true);
   assert.equal(ready([one, many], {0: ['Postgres'], 1: ['Lint']}, {}), true);
   assert.deepEqual(answersOf([one, many], {0: ['Postgres'], 1: ['Lint']}, {}), {'Which database?': 'Postgres', 'Which checks?': 'Lint'});
+});
+
+test('the next question without an answer comes after the one answered, going round', () => {
+  assert.equal(nextUnanswered([one, many, one], {0: ['Postgres']}, {}, 0), 1);
+  assert.equal(nextUnanswered([one, many, one], {0: ['Postgres'], 1: ['Lint']}, {}, 1), 2);
+  assert.equal(nextUnanswered([one, many, one], {2: ['SQLite']}, {}, 2), 0);
+  assert.equal(nextUnanswered([one, many], {0: ['Postgres']}, {1: 'Fuzzing'}, 0), null);
+  assert.equal(nextUnanswered([one], {}, {0: 'DuckDB'}, 0), null);
 });

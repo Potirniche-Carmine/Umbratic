@@ -24,3 +24,9 @@ export function steadySpeech(shown: string, heard: string): string {
   const before = words(shown);
   return now.length <= before.length && now.every((word, index) => word === before[index]) ? shown : heard;
 }
+
+/** What a field shows while a browser dictates into it: what it held, then the words heard for good, then those it
+ * may still change. */
+export function spokenAfter(base: string, heard: string, interim: string): string {
+  return joinSpeech(base, joinSpeech(heard, interim));
+}

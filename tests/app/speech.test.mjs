@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {joinSpeech, steadySpeech} from '../../packages/app/src/speech.ts';
+import {joinSpeech, spokenAfter, steadySpeech} from '../../packages/app/src/speech.ts';
 
 test('joinSpeech puts what was said after what the box held, a space between them', () => {
   assert.equal(joinSpeech('', 'Hello there.'), 'Hello there.');
@@ -30,4 +30,12 @@ test('steadySpeech keeps the words shown when the model writes less of them for 
   assert.equal(steadySpeech('Ça va bien', 'ça va'), 'Ça va bien');
   // Nothing shown yet: nothing is kept.
   assert.equal(steadySpeech('', ''), '');
+});
+
+test('spokenAfter puts the words heard, then those still changing, after what the field held', () => {
+  assert.equal(spokenAfter('', '', ''), '');
+  assert.equal(spokenAfter('Use', 'Postgres', ''), 'Use Postgres');
+  assert.equal(spokenAfter('Use', 'Postgres', 'with'), 'Use Postgres with');
+  assert.equal(spokenAfter('Use ', '', 'Postgres'), 'Use Postgres');
+  assert.equal(spokenAfter('Kept', '', '  '), 'Kept');
 });

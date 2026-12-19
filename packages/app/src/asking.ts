@@ -36,3 +36,12 @@ export function answersOf(questions: AskQuestion[], chosen: Record<number, strin
 export function ready(questions: AskQuestion[], chosen: Record<number, string[]>, other: Record<number, string>): boolean {
   return questions.length > 0 && questions.every((question, index) => !!answerOf(question, chosen[index], other[index]));
 }
+
+/** The question after `from` that still has no answer, going round to the first; null when every one has one. */
+export function nextUnanswered(questions: AskQuestion[], chosen: Record<number, string[]>, other: Record<number, string>, from: number): number | null {
+  for (let step = 1; step <= questions.length; step++) {
+    const index = (from + step) % questions.length;
+    if (!answerOf(questions[index], chosen[index], other[index])) return index;
+  }
+  return null;
+}

@@ -713,10 +713,10 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   // A question to the person in its own words takes that place too, as a card of its options.
   const askRow = useMemo(() => {
     if (!asking || !channelId) return null;
-    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions}
+    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={away ? undefined : speech}
       onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
     return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
-  }, [asking, channelId, actions]);
+  }, [asking, channelId, actions, away, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const cancelQueued = useCallback((messageId: string) => {

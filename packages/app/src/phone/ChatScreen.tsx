@@ -1,7 +1,7 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
-import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
-import {ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {answersAtOnce, answersOf, askLine, ready} from '../asking';
+import React, {memo, useCallback, useMemo, useState} from 'react';
+import {Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
 import {mono} from '../colors';
@@ -9,11 +9,13 @@ import {Icon} from '../Icon';
 import {Markdown} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
+import {joinSpeech} from '../speech';
 import {statusWord, taskName, taskThread} from '../tasks';
 import {authorModelSummary, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
-import {canRecord, cancelRecording, pickPhotos, startRecording, stopRecording} from './native';
+import {dictationHint, MicButton, useDictation} from './Dictation';
+import {pickPhotos} from './native';
 import {Bar, GlyphButton, TARGET} from './ui';
 
 const NO_MESSAGES: Message[] = [];
@@ -66,7 +68,8 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     </View>
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}
     {channel.asking?.questions?.length
-      ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} onAnswer={props.onAllow} />
+      ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} connected={props.connected}
+        onAnswer={props.onAllow} onTranscribe={props.onTranscribe} />
       : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
     <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onTranscribe={props.onTranscribe} />
   </View>;
@@ -91,59 +94,116 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
   </View>;
 });
 
-/** What an agent asks the person in its own words: each question's options, Other for their own answer, and Send
- * unless one tap on the one question answers it. The X dismisses it. */
-const Questions = memo(function Questions({asking, questions, onAnswer}: {
-  asking: Asking; questions: AskQuestion[]; onAnswer: (id: string, allow: boolean, answers?: Record<string, string>) => void;
+/** What an agent asks the person in its own words, one question at a time: its header (tabs across the top when
+ * there are several), its options as numbered rows (boxes to tick when several may be chosen), and last a field for
+ * their own answer, typed or said. One tap answers the one question; with several, a choice moves on to the next one
+ * still open and Send sends them all. The X dismisses it. */
+const Questions = memo(function Questions({asking, questions, connected, onAnswer, onTranscribe}: {
+  asking: Asking; questions: AskQuestion[]; connected: boolean;
+  onAnswer: (id: string, allow: boolean, answers?: Record<string, string>) => void; onTranscribe?: (audio: string) => Promise<string>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [chosen, setChosen] = useState<Record<number, string[]>>({});
-  // A question's Other field is open while it has an entry here.
+  // What the person wrote under each question, which counts as its Other answer while it is not empty.
   const [other, setOther] = useState<Record<number, string>>({});
+  const [at, setAt] = useState(0);
   const [busy, setBusy] = useState(false);
-  const atOnce = answersAtOnce(questions);
-  const send = (picked: Record<number, string[]>, written: Record<number, string>) => {
-    if (busy || !ready(questions, picked, written)) return;
+  const question = questions[at];
+  const multi = question.multiSelect;
+  const written = other[at] ?? '';
+  // What is written replaces a single choice, and comes after the chosen ones where several may be chosen.
+  const write = (index: number, next: (before: string) => string) => {
+    setOther(current => ({...current, [index]: next(current[index] ?? '')}));
+    if (!questions[index].multiSelect) setChosen(current => ({...current, [index]: []}));
+  };
+  const dictation = useDictation(onTranscribe, connected, said => write(at, before => joinSpeech(before.trimEnd(), said)));
+  const answered = (index: number) => ready([questions[index]], {0: chosen[index] ?? []}, {0: other[index] ?? ''});
+  const send = (picked: Record<number, string[]>, typed: Record<number, string>) => {
+    if (busy || !ready(questions, picked, typed)) return;
     setBusy(true);
-    onAnswer(asking.id, true, answersOf(questions, picked, written));
+    onAnswer(asking.id, true, answersOf(questions, picked, typed));
   };
-  const close = (index: number) => { const next = {...other}; delete next[index]; return next; };
-  const pick = (index: number, label: string) => {
-    const multi = questions[index].multiSelect;
-    const current = chosen[index] ?? [];
-    const next = {...chosen, [index]: multi ? (current.includes(label) ? current.filter(item => item !== label) : [...current, label]) : [label]};
-    const written = multi ? other : close(index);
-    setChosen(next);
-    setOther(written);
-    if (atOnce) send(next, written);
+  const moveOn = (picked: Record<number, string[]>, typed: Record<number, string>) => {
+    const next = nextUnanswered(questions, picked, typed, at);
+    if (next !== null && next !== at) setAt(next);
   };
-  const toggleOther = (index: number) => {
-    if (index in other) { setOther(close(index)); return; }
-    setOther({...other, [index]: ''});
-    if (!questions[index].multiSelect) setChosen({...chosen, [index]: []});
+  const pick = (label: string) => {
+    const current = chosen[at] ?? [];
+    const picked = {...chosen, [at]: multi ? (current.includes(label) ? current.filter(item => item !== label) : [...current, label]) : [label]};
+    const typed = multi ? other : {...other, [at]: ''};
+    setChosen(picked);
+    setOther(typed);
+    if (multi) return;
+    if (answersAtOnce(questions)) send(picked, typed);
+    else moveOn(picked, typed);
   };
-  const option = (index: number, label: string, selected: boolean, onPress: () => void) =>
-    <Pressable key={label} accessibilityRole="button" accessibilityLabel={`${label}: ${questions[index].question}`} accessibilityState={{selected, disabled: busy}}
-      disabled={busy} onPress={onPress} style={({pressed}) => [styles.option, {backgroundColor: selected ? colors.ink : colors.fill}, pressed && styles.pressed]}>
-      <Text style={[styles.optionLabel, {color: selected ? colors.onInk : colors.text}]}>{label}</Text>
-    </Pressable>;
-  return <View accessibilityRole="alert" style={styles.ask}>
-    <View style={styles.dismiss}>
+  const submit = () => {
+    if (ready(questions, chosen, other)) send(chosen, other);
+    else if (answered(at)) moveOn(chosen, other);
+  };
+  const several = questions.length > 1;
+  const allReady = ready(questions, chosen, other);
+  const pill = (label: string, current: boolean, done: boolean) =>
+    <View style={[styles.pill, {backgroundColor: current ? colors.ink : colors.fill}]}>
+      {done ? <Icon name="check" size={13} color={current ? colors.onInk : colors.secondary} /> : null}
+      <Text numberOfLines={1} style={[styles.pillLabel, {color: current ? colors.onInk : colors.secondary}]}>{label}</Text>
+    </View>;
+  const head = several
+    ? <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.head} contentContainerStyle={styles.tabs}>
+      {questions.map((item, index) => {
+        const label = item.header || `Question ${index + 1}`;
+        const done = answered(index);
+        return <Pressable key={index} accessibilityRole="tab" accessibilityLabel={done ? `${label}, answered` : label}
+          accessibilityState={{selected: index === at}} onPress={() => setAt(index)} style={({pressed}) => [styles.tab, pressed && styles.pressed]}>
+          {pill(label, index === at, done)}
+        </Pressable>;
+      })}
+    </ScrollView>
+    : question.header ? <View style={[styles.head, styles.tab]}>{pill(question.header, false, false)}</View> : null;
+  const title = <Text style={[styles.question, !head && styles.titleBeside]}>{question.question}</Text>;
+  const mark = (on: boolean, number: number) => multi
+    ? <View style={[styles.tick, on ? {backgroundColor: colors.ink, borderColor: colors.ink} : {borderColor: colors.faint}]}>
+      {on ? <Icon name="check" size={14} color={colors.onInk} /> : null}
+    </View>
+    : <View style={[styles.number, {backgroundColor: on ? colors.ink : colors.tag}]}>
+      <Text style={[styles.numberLabel, {color: on ? colors.onInk : colors.tagText}]}>{number}</Text>
+    </View>;
+  return <View accessibilityRole="alert" style={styles.questions}>
+    <View style={styles.top}>
+      {head ?? title}
       <GlyphButton name="close" label={`Dismiss: ${questions[0].question}`} size={16} color={colors.muted} disabled={busy}
         onPress={() => { setBusy(true); onAnswer(asking.id, false); }} />
     </View>
-    {questions.map((question, index) => <View key={index} style={styles.questionBlock}>
-      {question.header ? <Text style={[styles.questionHeader, index === 0 && styles.clearsX]}>{question.header}</Text> : null}
-      <Text style={[styles.askLine, index === 0 && !question.header && styles.clearsX]}>{question.question}</Text>
-      {question.options.map(item => option(index, item.label, !!chosen[index]?.includes(item.label), () => pick(index, item.label)))}
-      {option(index, 'Other\u2026', index in other, () => toggleOther(index))}
-      {index in other ? <TextInput autoFocus editable={!busy} value={other[index]} placeholder="Your answer" placeholderTextColor={colors.faint}
-        accessibilityLabel={`Your answer: ${question.question}`} returnKeyType="send" onChangeText={text => setOther({...other, [index]: text})}
-        onSubmitEditing={() => send(chosen, other)} style={styles.otherField} /> : null}
-    </View>)}
-    {!atOnce || Object.keys(other).length ? <Pressable accessibilityRole="button" accessibilityLabel={`Send answers: ${questions[0].question}`}
-      accessibilityState={{disabled: busy || !ready(questions, chosen, other)}} disabled={busy || !ready(questions, chosen, other)} onPress={() => send(chosen, other)}
-      style={({pressed}) => [styles.askButton, {backgroundColor: colors.ink}, (busy || !ready(questions, chosen, other)) && styles.micDisabled, pressed && styles.pressed]}>
+    <ScrollView style={styles.body} contentContainerStyle={styles.bodyInside} keyboardShouldPersistTaps="handled">
+      {head ? title : null}
+      {question.options.map((item, index) => {
+        const on = !!chosen[at]?.includes(item.label);
+        return <Pressable key={item.label} accessibilityRole={multi ? 'checkbox' : 'button'}
+          accessibilityLabel={item.description ? `${item.label}, ${item.description}` : item.label}
+          accessibilityState={multi ? {checked: on, disabled: busy} : {selected: on, disabled: busy}} disabled={busy} onPress={() => pick(item.label)}
+          style={({pressed}) => [styles.option, (on || pressed) && {backgroundColor: colors.fill}]}>
+          {mark(on, index + 1)}
+          <View style={styles.optionText}>
+            <Text style={styles.optionLabel}>{item.label}</Text>
+            {item.description ? <Text style={styles.optionNote}>{item.description}</Text> : null}
+          </View>
+          {on && !multi ? <Icon name="check" size={18} color={colors.text} /> : null}
+        </Pressable>;
+      })}
+      <View style={[styles.option, !!written.trim() && {backgroundColor: colors.fill}]}>
+        {mark(!!written.trim(), question.options.length + 1)}
+        <View style={styles.own}>
+          <TextInput editable={!busy} value={written} onChangeText={text => write(at, () => text)} onSubmitEditing={submit}
+            placeholder={dictationHint(dictation, 'Type something…')} placeholderTextColor={colors.placeholder}
+            returnKeyType={several && !allReady ? 'next' : 'send'} accessibilityLabel={`Your own answer: ${question.question}`} style={styles.ownField} />
+          {dictation.available ? <MicButton dictation={dictation} /> : null}
+        </View>
+      </View>
+      {dictation.error ? <Text accessibilityRole="alert" style={styles.micError} onPress={dictation.clearError}>{dictation.error}</Text> : null}
+    </ScrollView>
+    {!answersAtOnce(questions) || written.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={`Send answers: ${questions[0].question}`}
+      accessibilityState={{disabled: busy || !allReady}} disabled={busy || !allReady} onPress={() => send(chosen, other)}
+      style={({pressed}) => [styles.sendAll, {backgroundColor: colors.ink}, (busy || !allReady) && styles.off, pressed && styles.pressed]}>
       <Text style={[styles.askLabel, {color: colors.onInk}]}>Send</Text>
     </Pressable> : null}
   </View>;
@@ -158,9 +218,7 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onT
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [photos, setPhotos] = useState<ImageAttachment[]>([]);
-  const [micState, setMicState] = useState<'idle' | 'recording' | 'transcribing'>('idle');
-  const [micError, setMicError] = useState<string | null>(null);
-  useEffect(() => () => { void cancelRecording(); }, []);
+  const dictation = useDictation(onTranscribe, connected, said => setText(before => joinSpeech(before.trimEnd(), said)));
   const empty = !text.trim() && !photos.length;
   const send = () => {
     if (empty) return;
@@ -173,32 +231,10 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onT
       if (picked.length) setPhotos(current => [...current, ...picked].slice(0, MOST_PHOTOS));
     }, () => undefined);
   };
-  const toggleMic = () => {
-    if (!onTranscribe || !connected || micState === 'transcribing') return;
-    setMicError(null);
-    if (micState === 'idle') {
-      startRecording().then(() => setMicState('recording'), cause => setMicError(cause instanceof Error ? cause.message : String(cause)));
-      return;
-    }
-    setMicState('transcribing');
-    stopRecording()
-      .then(audio => {
-        if (!audio) return '';
-        return onTranscribe(audio);
-      })
-      .then(said => {
-        const clean = said.trim();
-        if (clean) setText(prev => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean));
-        setMicState('idle');
-      }, cause => {
-        setMicError(cause instanceof Error ? cause.message : String(cause));
-        setMicState('idle');
-      });
-  };
   const stop = working && empty;
   const off = !connected || (!stop && empty);
   return <View style={styles.composer}>
-    {micError ? <Text accessibilityRole="alert" style={styles.micError} onPress={() => setMicError(null)}>{micError}</Text> : null}
+    {dictation.error ? <Text accessibilityRole="alert" style={styles.micError} onPress={dictation.clearError}>{dictation.error}</Text> : null}
     {photos.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.photos}>
       {photos.map((photo, index) => <View key={index}>
         <Image source={{uri: photo.uri}} style={styles.photo} accessibilityLabel="Photo" />
@@ -211,18 +247,9 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onT
     <View style={styles.box}>
       <GlyphButton name="plus" label="Add photos" size={22} color={colors.muted} disabled={photos.length >= MOST_PHOTOS} onPress={addPhotos} />
       <TextInput value={text} onChangeText={setText} multiline
-        placeholder={micState === 'transcribing' ? 'Transcribing…' : micState === 'recording' ? 'Listening…' : 'Message'}
+        placeholder={dictationHint(dictation, 'Message')}
         placeholderTextColor={colors.placeholder} style={styles.field} accessibilityLabel="Message" />
-      {canRecord && onTranscribe ? (
-        <Pressable accessibilityRole="button"
-          accessibilityLabel={micState === 'recording' ? 'Stop dictation' : micState === 'transcribing' ? 'Transcribing dictation' : 'Dictate'}
-          disabled={!connected || micState === 'transcribing'} onPress={toggleMic}
-          style={({pressed}) => [styles.micBtn, micState === 'recording' && {backgroundColor: colors.ink}, (!connected || micState === 'transcribing') && styles.micDisabled, pressed && styles.pressed]}>
-          {micState === 'transcribing'
-            ? <ActivityIndicator size="small" color={colors.secondary} />
-            : <Icon name="mic" size={19} color={micState === 'recording' ? colors.onInk : colors.muted} />}
-        </Pressable>
-      ) : null}
+      {dictation.available ? <View style={styles.micAt}><MicButton dictation={dictation} /></View> : null}
       <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={off}
         onPress={stop ? onStop : send} style={({pressed}) => [styles.send, {backgroundColor: off ? colors.fill : colors.ink}, pressed && styles.pressed]}>
         {stop ? <View style={[styles.stop, {backgroundColor: off ? colors.faint : colors.onInk}]} /> : <Icon name="arrowUp" size={18} color={off ? colors.faint : colors.onInk} />}
@@ -272,14 +299,30 @@ const useStyles = themed(colors => StyleSheet.create({
   askButtons: {flexDirection: 'row', gap: 8},
   askButton: {flex: 1, minHeight: TARGET, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12},
   askLabel: {fontSize: 16, fontWeight: '600'},
-  dismiss: {position: 'absolute', top: 2, right: 2, zIndex: 1},
-  clearsX: {marginRight: 32},
-  questionBlock: {gap: 8},
-  questionHeader: {fontSize: 13, fontWeight: '500', color: colors.muted},
-  option: {minHeight: TARGET, borderRadius: 10, justifyContent: 'center', paddingHorizontal: 14, paddingVertical: 10},
-  optionLabel: {fontSize: 16, fontWeight: '500'},
-  otherField: {minHeight: TARGET, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.composer,
-    paddingHorizontal: 12, fontSize: 17, color: colors.text},
+  questions: {maxHeight: '70%', marginHorizontal: 12, marginBottom: 8, paddingHorizontal: 10, paddingTop: 2, paddingBottom: 10, gap: 4,
+    borderRadius: 16, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  top: {flexDirection: 'row', alignItems: 'flex-start', marginRight: -6},
+  head: {flex: 1},
+  tabs: {gap: 6, paddingRight: 6},
+  tab: {minHeight: TARGET, justifyContent: 'center', alignItems: 'flex-start'},
+  pill: {height: 28, flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 11, borderRadius: 14},
+  pillLabel: {fontSize: 13, fontWeight: '600', maxWidth: 160},
+  question: {fontSize: 17, fontWeight: '500', color: colors.text, paddingHorizontal: 4, paddingBottom: 6},
+  titleBeside: {flex: 1, paddingTop: 11},
+  body: {flexGrow: 0, flexShrink: 1},
+  bodyInside: {gap: 2},
+  option: {minHeight: TARGET, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 8, paddingVertical: 8, borderRadius: 12},
+  number: {width: 24, height: 24, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
+  numberLabel: {fontSize: 13, fontWeight: '600'},
+  tick: {width: 22, height: 22, borderRadius: 6, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center'},
+  optionText: {flex: 1, gap: 2},
+  optionLabel: {fontSize: 16, fontWeight: '500', color: colors.text},
+  optionNote: {fontSize: 14, color: colors.secondary},
+  own: {flex: 1, minHeight: TARGET, flexDirection: 'row', alignItems: 'center', paddingLeft: 12, paddingRight: 4, borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.composer},
+  ownField: {flex: 1, minHeight: TARGET, paddingVertical: 10, fontSize: 16, color: colors.text},
+  sendAll: {minHeight: TARGET, marginTop: 6, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12},
+  off: {opacity: 0.45},
   composer: {paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline, backgroundColor: colors.bg},
   photos: {gap: 8, paddingHorizontal: 4, paddingBottom: 8},
   photo: {width: 64, height: 64, borderRadius: 10, backgroundColor: colors.fill},
@@ -287,8 +330,7 @@ const useStyles = themed(colors => StyleSheet.create({
   box: {flexDirection: 'row', alignItems: 'flex-end', gap: 4, borderRadius: 22, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.composer, paddingRight: 4},
   field: {flex: 1, minHeight: TARGET, maxHeight: 160, paddingTop: 12, paddingBottom: 12, fontSize: 17, color: colors.text},
   micError: {marginBottom: 6, fontSize: 13, color: colors.danger, paddingHorizontal: 4},
-  micBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', marginBottom: 4},
-  micDisabled: {opacity: 0.45},
+  micAt: {marginBottom: 4},
   send: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', marginBottom: 4},
   stop: {width: 12, height: 12, borderRadius: 2},
   task: {padding: 16, gap: 18, paddingBottom: 40},

@@ -182,7 +182,7 @@ function SideGrip({active}: {active: boolean}) {
   return <Animated.View style={[styles.sideGrip, {opacity}]} />;
 }
 
-function DictateGlyph({active, loading, hovered, available}: {active: boolean; loading?: boolean; hovered: boolean; available: boolean}) {
+export function DictateGlyph({active, loading, hovered, available}: {active: boolean; loading?: boolean; hovered: boolean; available: boolean}) {
   const {colors} = useTheme();
   const reduce = useReducedMotion();
   const pulse = useRef(new Animated.Value(1)).current;
