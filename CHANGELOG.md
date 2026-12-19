@@ -9,6 +9,7 @@
 - While the model on this computer takes dictation, the message box now keeps up with you: the caret and scroll follow the newest words, and the faint words no longer blink or jump back as it listens.
 - While dictating, an **X** appears beside the microphone in the message box. Click it to stop dictation and keep everything you said in the box, without sending.
 - When Claude asks you a question, the question now shows over the message box with its options to click, **Other…** to type your own answer, **Send** when there are several questions, and an **X** to dismiss it, on your computer and on iPhone, on every **Access** mode. Before, it showed as a request to use AskUserQuestion with **Allow** and **Don't allow**, and the answer never reached Claude.
+- A message you send to steer the team while it works now shows in the chat as sent, with **Send now** under it instead of **Sent**, in place of the **1 message steering** bar over the message box. Click **Send now** to stop the turn under way and have the lead read it at once. Once the lead has read it, it says **Read**. Queued messages keep their bar.
 
 ## [0.3.2](docs/releases/0.3.2.md)
 

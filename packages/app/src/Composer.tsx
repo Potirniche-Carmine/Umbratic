@@ -34,7 +34,7 @@ export type ComposerHandle = {
   putDraft: (text: string) => void;
 };
 
-/** One queued or unread steered message shown in the bar above the composer. */
+/** One queued message shown in the bar above the composer. */
 export type PendingMessageItem = {id: string; preview: string};
 
 export type ComposerProps = {
@@ -52,8 +52,6 @@ export type ComposerProps = {
   onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => void; onStop: () => void;
   /** The person's messages waiting for the lead's next turn, oldest first. */
   queuedItems?: PendingMessageItem[];
-  /** Steered messages sent to a live CLI that it has not read yet, oldest first. */
-  steeredItems?: PendingMessageItem[];
   /** Hands what is queued to the lead now, or interrupts the running turn so pending messages go next. */
   onSendNow?: () => void;
   /** Pulls one queued message back out of the queue into the composer for editing. */
@@ -458,7 +456,7 @@ function DictationMenu({anchor, controls, devices, onClose}: {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
-  queuedItems, steeredItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
+  queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
   goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -1221,15 +1219,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
   const queuedCount = queuedItems?.length ?? 0;
-  const steeredCount = steeredItems?.length ?? 0;
-  const showQueued = queuedCount > 0;
-  const showSteered = !showQueued && steeredCount > 0;
-  const barItems = showQueued ? queuedItems! : showSteered ? steeredItems! : null;
-  const latestItem = barItems && barItems.length > 0 ? barItems[barItems.length - 1] : null;
-  const previewItem = barItems && barItems.length > 0 ? barItems[0] : null;
-  const barLabel = showQueued
-    ? (queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`)
-    : (steeredCount === 1 ? '1 message steering' : `${steeredCount} messages steering`);
+  const barItems = queuedCount > 0 ? queuedItems! : null;
+  const latestItem = barItems ? barItems[barItems.length - 1] : null;
+  const previewItem = barItems ? barItems[0] : null;
+  const barLabel = queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
     {/* The line over the box, as wide as it: the git buttons or an agent's permission question. It keeps its room
@@ -1245,19 +1238,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         {previewItem?.preview ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.queuePreview}>{previewItem.preview}</Text> : null}
       </View>
       <View style={styles.queueActions}>
-        {onSendNow ? <Tip text={showQueued ? 'Send now' : 'Interrupt and send now'}>
-          <Hoverable accessibilityRole="button" accessibilityLabel={showQueued ? 'Send now' : 'Interrupt and send now'} hitSlop={4} onPress={onSendNow}
+        {onSendNow ? <Tip text="Send now">
+          <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
           </Hoverable>
         </Tip> : null}
-        {showQueued && onEditQueued ? <Tip text="Edit queued message">
+        {onEditQueued ? <Tip text="Edit queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
           </Hoverable>
         </Tip> : null}
-        {showQueued && onCancelQueued ? <Tip text="Remove queued message">
+        {onCancelQueued ? <Tip text="Remove queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Remove queued message" hitSlop={4} onPress={() => onCancelQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.8} />}

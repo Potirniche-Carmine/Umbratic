@@ -729,7 +729,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     });
   }, [actions, channelId]);
   const pendingComposer = useMemo(() => {
-    if (!channel || (!channel.queued.length && !channel.sent.length)) return {queued: undefined, steered: undefined};
+    if (!channel?.queued.length) return {queued: undefined};
     const byId = new Map<string, Message>();
     for (const msg of messages) byId.set(msg.id, msg);
     const previewOf = (id: string): PendingMessageItem => {
@@ -741,10 +741,9 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
     };
     return {
-      queued: channel.queued.length ? channel.queued.map(previewOf) : undefined,
-      steered: channel.sent.length ? channel.sent.map(previewOf) : undefined,
+      queued: channel.queued.map(previewOf),
     };
-  }, [channel?.queued, channel?.sent, messages]);
+  }, [channel?.queued, messages]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = channel?.folder ?? null;
@@ -941,7 +940,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
-            queued={channel.queued} sent={channel.sent} read={channel.read} />
+            queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
             onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
@@ -957,7 +956,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={can('files.find') ? onFindFiles : undefined}
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
-          queuedItems={pendingComposer.queued} steeredItems={pendingComposer.steered}
+          queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={askRow ?? (can('channels.git') ? gitRow : null)} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
