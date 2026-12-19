@@ -514,8 +514,7 @@ const searchTasks: Script = {
   waits: ['worker-1'],
   changes: {
     'worker-2': {
-      blocked: 'Your folder has unsaved changes in src/layout/Header.tsx, which these changes also change. Save or undo them there, then press Try again.',
-      diff: `${[
+      diff:`${[
         patch('src/search/SearchBox.tsx', '@@ -0,0 +1,9 @@',
           "+import {useSearch} from './useSearch';",
           '+',

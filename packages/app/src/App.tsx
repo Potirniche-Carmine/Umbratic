@@ -37,7 +37,7 @@ import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPair
 import {parsePairLink} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
-import {FeedbackDialog} from './FeedbackDialog';
+import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -329,6 +329,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const onFeedback = useCallback(() => setFeedbackOpen(true), []);
+  const feedbackLink = useMemo(() => (hasSettings ? <FeedbackLink onPress={onFeedback} /> : null), [hasSettings, onFeedback]);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -918,9 +919,12 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
-    body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
-      onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />;
+    body = <View style={styles.main}>
+      <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
+        paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
+        onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />
+      {feedbackLink ? <View style={styles.boardFeedback}>{feedbackLink}</View> : null}
+    </View>;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const shownError = error ?? teamError;
@@ -959,7 +963,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={askRow ?? (can('channels.git') ? gitRow : null)} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
+          above={askRow ?? <>{can('channels.git') ? gitRow : null}{feedbackLink ? <><View style={styles.grow} />{feedbackLink}</> : null}</>} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
           onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
@@ -987,8 +991,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       onBack={navShown ? onBack : undefined}
       onForward={navShown ? onForward : undefined}
       onSearch={navShown ? onSearch : undefined}
-      searchTip={tip('Jump to a channel', 'channel.switch')}
-      onFeedback={hasSettings && snapshot ? onFeedback : undefined} />
+      searchTip={tip('Jump to a channel', 'channel.switch')} />
     {feedbackOpen ? <FeedbackDialog onSend={actions.sendFeedback} onClose={() => setFeedbackOpen(false)} /> : null}
     <View style={styles.body}>
       {(navShown || away) && sidebarOpen && <Sidebar channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS} dms={dms} currentId={channelId} homeOpen={atHome}
@@ -1072,6 +1075,8 @@ const useStyles = themed(colors => StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   body: {flex: 1, flexDirection: 'row', overflow: 'hidden'},
   main: {flex: 1, minWidth: 0},
+  grow: {flex: 1},
+  boardFeedback: {position: 'absolute', right: 16, bottom: 14},
   settingsOverlay: {...StyleSheet.absoluteFillObject, zIndex: 2},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatColumn: {flex: 1, minWidth: 0, backgroundColor: colors.bg},

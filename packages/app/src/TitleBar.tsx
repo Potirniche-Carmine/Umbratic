@@ -82,7 +82,7 @@ export const TitleBar = memo(function TitleBar({
   crumbs, notice, onNotice,
   sidebarOpen, onToggleSidebar, sidebarTip,
   canBack = false, canForward = false, onBack, onForward,
-  onSearch, searchTip, onFeedback,
+  onSearch, searchTip,
 }: {
   crumbs: string[];
   notice?: string | null;
@@ -91,7 +91,6 @@ export const TitleBar = memo(function TitleBar({
   sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
   canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
   onSearch?: () => void; searchTip?: string;
-  onFeedback?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
@@ -112,14 +111,11 @@ export const TitleBar = memo(function TitleBar({
         </Text>
       </React.Fragment>)}
     </View> : null}
-    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${!!onToggleSidebar}/${!!onSearch}/${!!onFeedback}`} />
+    <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${!!onToggleSidebar}/${!!onSearch}`} />
     {notice && onNotice ? <Hoverable accessibilityRole="button" accessibilityLabel={notice} onPress={onNotice} style={({pressed}) => pressed && {opacity: 0.7}}>
       {({hovered}) => <Text selectable={false} style={[styles.notice, hovered && {color: colors.text}]}>{notice}</Text>}
     </Hoverable>
       : notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
-    {onFeedback ? <View style={[styles.rightControls, notice ? styles.afterNotice : null]}>
-      <BarButton icon="feedback" label="Send feedback" tip="Send feedback" onPress={onFeedback} />
-    </View> : null}
     {windows ? <WindowControls /> : null}
   </View>;
 });
@@ -136,8 +132,6 @@ const useStyles = themed(colors => StyleSheet.create({
   crumbParent: {color: colors.secondary, fontWeight: '400'},
   dragSpace: {flex: 1, alignSelf: 'stretch', minWidth: 24},
   notice: {fontSize: 12, color: colors.muted},
-  rightControls: {flexDirection: 'row', alignItems: 'center', marginRight: windows ? 6 : -6},
-  afterNotice: {marginLeft: 10},
   captionGroup: {flexDirection: 'row', alignSelf: 'stretch', alignItems: 'stretch'},
   captionButton: {width: 46, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center'},
   closeHover: {backgroundColor: colors.closeHover},
