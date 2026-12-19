@@ -32,7 +32,7 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, TailnetComputer, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, DiscoveredComputer, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {parsePairLink} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
@@ -168,11 +168,13 @@ function Frame({children}: {children: React.ReactNode}) {
 type Switcher = {
   list: Environment[]; open: string | null; onOpen: (id: string | null) => void;
   add: (link: string) => Promise<string | null>; rename: (id: string, name: string) => void; remove: (id: string) => void;
-  tailnet: () => Promise<TailnetComputer[]>; pairTailnet: (address: string) => Promise<string>;
+  discover: () => Promise<DiscoveredComputer[]>; pairTailnet: (address: string) => Promise<string>;
+  pairByCode: (address: string, code: string, port?: number) => Promise<string>;
+  pairByPhrase: (phrase: string) => Promise<string>;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, and Go on. */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; resume: () => void};
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -184,7 +186,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, addEnvironment, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, addEnvironment, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // This computer's settings as last seen: the window keeps its look and layout on another computer.
   const [here, setHere] = useState<Settings | null>(null);
@@ -211,8 +213,8 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     list: environments, open: shown?.id ?? null, onOpen: setOpenId, add,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-    tailnet: tailnetComputers, pairTailnet,
-  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet]);
+    discover: discoverComputers, pairTailnet, pairByCode, pairByPhrase,
+  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase]);
   if (shown && pairing) {
     return <RemoteMain key={shown.id} environment={shown} pairing={pairing} here={here} theme={here?.theme ?? engine.theme ?? DEFAULT_SETTINGS.theme}
       environments={switcher} update={updateEnvironment} />;
@@ -243,7 +245,7 @@ function RemoteMain({environment, pairing, here, theme, environments, update}: {
   const id = environment.id;
   // One link for this environment; what it changes of the pairing is kept, but does not make another.
   const link = useMemo(() => new RemoteEngine({
-    pairing, name: deviceName(here?.userName ?? '', {macos, windows}),
+    pairing, name: deviceName(here?.userName ?? '', {macos, windows}), kind: 'computer',
     onPairing: updated => { if (updated) updateRef.current(id, {pairing: updated}).catch(() => undefined); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [id]);
@@ -253,14 +255,15 @@ function RemoteMain({environment, pairing, here, theme, environments, update}: {
   const environmentRef = useRef(environment);
   environmentRef.current = environment;
   const computer = state.kind === 'ready' ? state.computer?.name : null;
+  const fullControl = state.computer?.role === 'computer';
   useEffect(() => {
     const name = namedAfter(environmentRef.current, computer);
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
   const api = useEngine(useMemo(() => ({link}), [link]));
-  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, resume: () => link.resume()}), [state, environment.name, here, link]);
+  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, fullControl, resume: () => link.resume()}), [state, environment.name, here, fullControl, link]);
   return <ThemeProvider theme={theme} syncNative><Frame>
-    <Screens api={api} hasSettings={false} environments={environments} elsewhere={elsewhere} />
+    <Screens api={api} hasSettings={fullControl} environments={environments} elsewhere={elsewhere} />
   </Frame></ThemeProvider>;
 }
 
@@ -300,7 +303,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
   } = api;
   const away = !!elsewhere;
-  const can = useCallback((method: keyof Methods) => canCall(away, method), [away]);
+  const fullControl = !!elsewhere?.fullControl;
+  const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
   // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
   const [viewed, setViewed] = useState<Partial<Settings>>({});
   const here = elsewhere?.here;
@@ -964,7 +968,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={askRow ?? <>{can('channels.git') ? gitRow : null}{feedbackLink ? <><View style={styles.grow} />{feedbackLink}</> : null}</>} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away} />
+          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
@@ -996,7 +1000,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     <View style={styles.body}>
       {(navShown || away) && sidebarOpen && <Sidebar channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot?.providers ?? EMPTY_PROVIDERS} userName={settings.userName}
-        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={hasSettings ? onOpenUpdates : undefined}
+        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={hasSettings && !away ? onOpenUpdates : undefined}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={can('channels.create') ? onNewChannel : undefined}
         onRename={can('channels.rename') ? onRenameChannel : undefined} onMarkRead={onMarkRead} onClear={can('channels.clear') ? onClearChannel : undefined}
         onRemove={can('channels.remove') ? onRemoveChannel : undefined}
@@ -1016,7 +1020,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
-            remote={remoteControl}
+            remote={away ? undefined : remoteControl}
+            awayName={away ? elsewhere?.name : undefined}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
@@ -1025,7 +1030,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
             providerList={snapshot.providers}
             version={snapshot.version}
             dataPath={snapshot.data}
-            readLogs={actions.readLogs}
+            readLogs={away ? undefined : actions.readLogs}
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}
@@ -1057,7 +1062,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
     {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} list={environments.list}
-      tailnet={environments.tailnet} pairTailnet={environments.pairTailnet} onClose={close} />}
+      discover={environments.discover} pairTailnet={environments.pairTailnet}
+      pairByCode={environments.pairByCode} pairByPhrase={environments.pairByPhrase} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}

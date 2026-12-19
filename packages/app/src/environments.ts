@@ -55,9 +55,19 @@ export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'tasks.diff', 'dictation.transcribe',
 ];
 
-/** Whether the engine the window talks to does `method`: this computer's does all, another computer only its list. */
-export function canCall(remote: boolean, method: keyof Methods): boolean {
-  return !remote || REMOTE_METHODS.includes(method);
+/** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */
+export const LOCAL_ONLY_METHODS: readonly (keyof Methods)[] = [
+  'remote.get', 'remote.set', 'remote.tailscale', 'remote.relay', 'remote.forget', 'remote.pair', 'remote.cancelPair', 'remote.revoke',
+  'environments.list', 'environments.add', 'environments.update', 'environments.remove', 'environments.tailnet', 'environments.discover', 'environments.pairTailnet', 'environments.pairCode', 'environments.pairPhrase',
+  'dictation.start', 'dictation.stop', 'dictation.devices', 'feedback.send',
+];
+
+/** Whether the engine the window talks to does `method`: this computer's does all; a remote desktop Environment with
+ * full control does everything except local-host pairing/mic controls; an older 0.3.3 host falls back to the phone list. */
+export function canCall(remote: boolean, method: keyof Methods, fullControl = false): boolean {
+  if (!remote) return true;
+  if (fullControl) return !LOCAL_ONLY_METHODS.includes(method);
+  return REMOTE_METHODS.includes(method);
 }
 
 /** How this window is laid out and behaves: this computer's, kept as they are while another computer is open. */

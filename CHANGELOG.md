@@ -6,7 +6,8 @@
 - Local model dictation now stays on until you stop it, even while you switch to another app, open **Settings**, or click elsewhere in Umbratic.
 - Starting a bulleted (`- `, `* `, `+ `) or numbered (`1. `, `1) `) list in the message box now indents it cleanly, and <kbd>Tab</kbd> / <kbd>Shift</kbd><kbd>Tab</kbd> indents and outdents list items while keeping clean Markdown when sent.
 - Messages sent to steer an agent while it works no longer flash the queued message bar or shift the layout while the running turn interrupts.
-- **Add environment** waits longer for computers on your Tailscale account to answer when they first wake up.
+- **Add environment** now discovers computers on both Tailscale and local Wi-Fi, shows online Tailscale peers that still need **Remote control** turned on, and lets you pair with a 16-word pairing phrase, a manual IP address or hostname with a 6-character code, or a pairing link (**Settings › Remote › Pair a device** shows the code and 16-word phrase alongside the QR and link).
+- Paired desktop **Environments** now have full remote control over the other computer's coding agents and workspace: open **Settings › Connections** to install, update, or sign in to CLIs remotely, manage local models, create channels, browse remote folders, change the team, and land or push git changes, while pairing and microphone controls stay local.
 - Questions from any coding agent (including multi-question prompts) now render in the same numbered-option card with **Recommended** badges, previous/next arrows (<kbd>←</kbd> / <kbd>→</kbd>) and tabs to step between questions, auto-advance after picking an answer, and a compact answered card without duplicating your clicked choice as a separate chat message.
 - **Send feedback** moved out of the title bar: click **Leave feedback** at the right of the line above the message box, or at the bottom right of the **Board**.
 

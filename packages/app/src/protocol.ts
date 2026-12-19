@@ -631,7 +631,7 @@ export type RemoteRelay = {kind: RemoteRelayKind; origin: string | null};
 
 export type RemoteRelayKind = 'tailscale' | 'address';
 
-export type RemotePairing = {rows: string[]; link: string; expiresAt: number};
+export type RemotePairing = {rows: string[]; link: string; code: string; phrase: string | null; expiresAt: number};
 
 export type RemotePhone = {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null};
 
@@ -642,6 +642,9 @@ export type Environment = {id: string; name: string; pairing: unknown};
 
 /** Another computer of the person's on their Tailscale network, signed in to the same account, with Umbratic there answering pairing. */
 export type TailnetComputer = {address: string; name: string; host: string};
+
+/** A computer discovered on Tailscale (answering or not yet answering) or on local Wi-Fi (`environments.discover`). */
+export type DiscoveredComputer = {address: string; name: string; host: string; via: string; ready: boolean; port: number};
 
 export type Snapshot = {
   providers: Provider[];
@@ -733,9 +736,9 @@ export type Message = {
   runId: string;
   /** Rises by one per message in a channel. */
   seq: number;
-  /** "user" or an agent's handle. */
+  /** "user", an agent's handle, or "peer" for another chat's agent. */
   from: string;
-  /** Agents' handles, or ["user"]. */
+  /** Agents' handles, or ["user"]. A message another chat's agent sent ("peer") is ["lead", that chat's id]. */
   to: string[];
   kind: MessageKind;
   /** Shown in the main chat. The rest is the sub-agent threads of its run. */
@@ -1096,7 +1099,10 @@ export type Methods = {
   'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   'environments.tailnet': {params: {}; result: TailnetComputer[]};
+  'environments.discover': {params: {}; result: DiscoveredComputer[]};
   'environments.pairTailnet': {params: {address: string}; result: {link: string}};
+  'environments.pairCode': {params: {address: string; code: string; port?: number}; result: {link: string}};
+  'environments.pairPhrase': {params: {phrase: string}; result: {link: string}};
 };
 
 export type Events = {

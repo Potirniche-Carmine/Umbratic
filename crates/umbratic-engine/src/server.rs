@@ -91,11 +91,13 @@ async fn talk(door: Door, socket: WebSocket) {
     converse(door.engine, Role::Window, WindowIn { incoming, opener }, WindowOut { out, sealer, binary }).await;
 }
 
-/// Who is at the other end of a session: a window on this computer, or a phone through the relay (`remote.rs`),
-/// which may do and hear only what `remote/role.rs` lists.
+/// Who is at the other end of a session: a window on this computer, another paired desktop computer
+/// (`Role::Computer`), or a phone through the relay (`Role::Phone`), which may do and hear only what
+/// `remote/role.rs` lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Window,
+    Computer,
     Phone,
 }
 
@@ -195,6 +197,10 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                 }
                 match role {
                     Role::Window => outbound.send(Outgoing::Event { line: &event.line, subject: None }).await,
+                    Role::Computer => match crate::remote::role::computer_event(&event.line) {
+                        Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
+                        None => continue,
+                    },
                     Role::Phone => match crate::remote::role::event(&event.line) {
                         Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
                         None => continue,
@@ -218,7 +224,12 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                     browser_watch = Some(engine.register_browser_watcher());
                 }
                 let method = request["method"].as_str().unwrap_or_default();
-                if role == Role::Phone && !crate::remote::role::allowed(method) {
+                let denied = match role {
+                    Role::Window => false,
+                    Role::Computer => !crate::remote::role::computer_allowed(method),
+                    Role::Phone => !crate::remote::role::allowed(method),
+                };
+                if denied {
                     let refused = crate::remote::role::refusal(&request["id"]);
                     if !outbound.send(Outgoing::Answer(&refused)).await {
                         break;
@@ -258,6 +269,10 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                     let method = request["method"].as_str().unwrap_or_default();
                     let wire = match role {
                         Role::Window => engine.call_wire(&request["id"], method, &request["params"]).await,
+                        Role::Computer => {
+                            let params = crate::remote::role::computer_narrow(method, &request["params"]);
+                            crate::remote::role::computer_answer(engine.call_wire(&request["id"], method, &params).await)
+                        }
                         Role::Phone => match crate::remote::role::narrow(&engine, method, &request["params"]).await {
                             Ok(params) => crate::remote::role::answer(method, engine.call_wire(&request["id"], method, &params).await),
                             Err(error) => json!({"id": request["id"], "ok": false, "error": error}).to_string(),

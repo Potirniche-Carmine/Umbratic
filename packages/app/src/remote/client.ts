@@ -62,7 +62,7 @@ export type RemoteKind = 'connecting' | 'offline' | 'ready' | 'paused' | 'replac
 export type RemoteState = {
   kind: RemoteKind;
   until?: number | null;
-  computer?: {name: string; version: string} | null;
+  computer?: {name: string; version: string; role?: 'computer' | 'phone'} | null;
   message?: string;
 };
 
@@ -86,8 +86,10 @@ export type Timers = {
 
 export type RemoteOptions = {
   pairing: StoredPairing;
-  /** This phone's name, as the computer lists it. */
+  /** This device's name, as the computer lists it. */
   name: string;
+  /** `'computer'` when pairing from another desktop Umbratic window (full remote control); defaults to `'phone'`. */
+  kind?: 'phone' | 'computer';
   socket?: (url: string) => WebSocketLike;
   fetch?: (url: string, init: {method: string; headers: Record<string, string>; body: string}) => Promise<{ok: boolean; status: number; text(): Promise<string>}>;
   timers?: Timers;
@@ -329,18 +331,25 @@ export class RemoteEngine implements EngineLink {
     });
     this.session = {handshake, pairing: !!psk, assembler: new Assembler(MAX_FROM_COMPUTER)};
     this.setState({kind: 'connecting'});
-    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify({v: 1, name: this.options.name, batch: true}))));
+    const hello = this.options.kind === 'computer'
+      ? {v: 1, name: this.options.name, batch: true, kind: 'computer'}
+      : {v: 1, name: this.options.name, batch: true};
+    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify(hello))));
   }
 
   private binary(kind: number, body: Uint8Array) {
     const session = this.session;
     if (kind === HELLO_ANSWER) {
       if (!session || session.receive) throw new Error('An answer to no handshake.');
-      const said = JSON.parse(fromUtf8(session.handshake.readMessage(body))) as {name?: unknown; version?: unknown};
+      const said = JSON.parse(fromUtf8(session.handshake.readMessage(body))) as {name?: unknown; version?: unknown; role?: unknown};
       const {send, receive} = session.handshake.split();
       session.send = send;
       session.receive = receive;
-      const computer = {name: typeof said.name === 'string' ? said.name.slice(0, 60) : '', version: typeof said.version === 'string' ? said.version : ''};
+      const computer = {
+        name: typeof said.name === 'string' ? said.name.slice(0, 60) : '',
+        version: typeof said.version === 'string' ? said.version : '',
+        ...(said.role === 'computer' ? {role: 'computer' as const} : {}),
+      };
       if (session.pairing || this.pairing.computerName !== computer.name) {
         // The computer took this phone's key: the secret has done its work.
         this.keep({...this.pairing, secret: session.pairing ? null : this.pairing.secret, computerName: computer.name});

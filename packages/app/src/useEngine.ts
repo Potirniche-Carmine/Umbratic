@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, TailnetComputer, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, DiscoveredComputer, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, TailnetComputer, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -1248,8 +1248,16 @@ export function useEnvironments(props: EngineProps | undefined) {
       removeEnvironment: (id: string) => call('environments.remove', {id}),
       /** This computer's Tailscale peers with Umbratic answering; none where Tailscale is not here. */
       tailnetComputers: () => (engine ? engine.call('environments.tailnet', {}) : Promise.resolve<TailnetComputer[]>([])),
+      /** Discovers Tailscale peers (answering or not yet answering) and local Wi-Fi computers. */
+      discoverComputers: () => (engine ? engine.call('environments.discover', {}) : Promise.resolve<DiscoveredComputer[]>([])),
       /** Asks a computer on the tailnet for a pairing: its link, as Settings › Remote › Pair a device shows it. */
       pairTailnet: (address: string) => (engine ? engine.call('environments.pairTailnet', {address})
+        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
+      /** Exchanges a 6-character code with a computer by IP or hostname (Tailscale or local Wi-Fi). */
+      pairByCode: (address: string, code: string, port?: number) => (engine ? engine.call('environments.pairCode', {address, code, ...(port ? {port} : {})})
+        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
+      /** Exchanges a 16-word Brave-Sync-style pairing phrase for a pairing link. */
+      pairByPhrase: (phrase: string) => (engine ? engine.call('environments.pairPhrase', {phrase})
         : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
     };
   }, [engine]);

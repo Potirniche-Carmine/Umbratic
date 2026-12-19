@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parsePairLink, relayHost, relayOrigin} from '../../packages/app/src/remote/pairing.ts';
+import {looksLikePairPhrase, parsePairLink, relayHost, relayOrigin} from '../../packages/app/src/remote/pairing.ts';
 import {toBase64url} from '../../packages/app/src/remote/bytes.ts';
 
 const id = toBase64url(new Uint8Array(16).fill(1));
@@ -25,13 +25,13 @@ test('http only to this computer, and only in a debug build', () => {
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), true).relay, origin);
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), false), null, origin);
   }
-  for (const origin of ['http://relay.example.com', 'http://192.168.1.2:8787', 'http://localhost.evil.com', 'http://127.0.0.1.evil.com']) {
+  for (const origin of ['http://relay.example.com', 'http://8.8.8.8:8787', 'http://localhost.evil.com', 'http://127.0.0.1.evil.com']) {
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), true), null, origin);
   }
 });
 
-test('http to a Tailscale address, in any build', () => {
-  for (const origin of ['http://100.64.0.1', 'http://100.101.102.103:51820', 'http://100.127.255.255:8787']) {
+test('http to a Tailscale or private LAN address, in any build', () => {
+  for (const origin of ['http://100.64.0.1', 'http://100.101.102.103:51820', 'http://100.127.255.255:8787', 'http://192.168.1.2:51820', 'http://10.0.0.5:51820', 'http://172.16.0.9:51820']) {
     assert.equal(relayOrigin(origin, false), origin);
     assert.equal(relayOrigin(`${origin}/`, true), origin);
   }
@@ -39,12 +39,15 @@ test('http to a Tailscale address, in any build', () => {
   assert.equal(read.relay, 'http://100.101.102.103:51820');
   assert.equal(read.pairingId, id);
   assert.equal(relayHost(read.relay), '100.101.102.103:51820');
-  for (const origin of ['http://192.168.1.2', 'http://100.63.0.1', 'http://100.128.0.1', 'http://100.64.0.1.evil.com',
+  for (const origin of ['http://172.32.0.1', 'http://100.63.0.1', 'http://100.128.0.1', 'http://100.64.0.1.evil.com',
     'http://100.64.0', 'http://100.064.0.1', 'http://100.64.0.256', 'http://100.64.0.1:0', 'http://100.64.0.1/path',
     'http://user@100.64.0.1', 'http://tailnet.ts.net', 'http://relay.example.com']) {
     assert.equal(relayOrigin(origin, true), null, origin);
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), false), null, origin);
   }
+  assert.equal(looksLikePairPhrase('acorn agate alder amber anchor anise anvil apple apron arbor arrow aspen atlas attic badge baker'), true);
+  assert.equal(looksLikePairPhrase('only three words'), false);
+  assert.equal(looksLikePairPhrase('umbratic://pair?v=1'), false);
 });
 
 test('anything else is refused', () => {

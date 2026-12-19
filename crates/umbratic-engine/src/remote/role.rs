@@ -49,9 +49,67 @@ const PROVIDER_KEPT: &[&str] = &[
 ];
 const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 
+/// Methods reserved for a window on this computer itself: never allowed from another paired computer.
+const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
+const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send"];
+/// Events that stay on the host computer alone.
+const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "dictation"];
+
 /// Whether a phone may call `method` at all.
 pub fn allowed(method: &str) -> bool {
     METHODS.iter().any(|(name, _)| *name == method)
+}
+
+/// Whether another paired desktop computer (`Role::Computer`) may call `method`: full desktop management
+/// (CLIs/install/sign-in, channels, folders, team, settings, git, local models), keeping only pairing/remote/mic
+/// controls local to the host computer.
+pub fn computer_allowed(method: &str) -> bool {
+    !method.is_empty()
+        && !COMPUTER_BLOCKED_PREFIXES.iter().any(|prefix| method.starts_with(prefix))
+        && !COMPUTER_BLOCKED.contains(&method)
+}
+
+/// Params a paired desktop computer's request is run with: opening a channel never changes the active chat on the host's
+/// own window.
+pub fn computer_narrow(method: &str, params: &Value) -> Value {
+    if method == "channels.open" {
+        if let Some(mut map) = params.as_object().cloned() {
+            map.insert("setCurrent".to_owned(), Value::Bool(false));
+            return Value::Object(map);
+        }
+    }
+    params.clone()
+}
+
+/// An answer as a paired desktop computer is sent it: bounded by `MOST_FROM_COMPUTER` without redacting CLI sign-in
+/// details that a desktop peer needs to connect or manage runners remotely.
+pub fn computer_answer(wire: String) -> String {
+    if wire.len() <= MOST_FROM_COMPUTER {
+        return wire;
+    }
+    let id = serde_json::from_str::<Value>(&wire).map(|answer| answer["id"].clone()).unwrap_or(Value::Null);
+    json!({"id": id, "ok": false, "error": "That answer is too long to send to another device."}).to_string()
+}
+
+/// An event as a paired desktop computer hears it, keeping pacing subjects for high-frequency streams.
+pub fn computer_event(line: &str) -> Option<(String, Option<String>)> {
+    let name = event_name(line)?;
+    if COMPUTER_BLOCKED_EVENTS.contains(&name) {
+        return None;
+    }
+    if !matches!(name, "snapshot" | "stream" | "activity" | "channel" | "context") {
+        return Some((line.to_owned(), None));
+    }
+    let parsed: Value = serde_json::from_str(line).ok()?;
+    let data = &parsed["data"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let subject = match name {
+        "snapshot" => "snapshot".to_owned(),
+        "stream" | "activity" => format!("{name}\n{}\n{}", text(&data["channelId"]), text(&data["handle"])),
+        "channel" => format!("channel\n{}", text(&data["id"])),
+        _ => format!("context\n{}", text(&data["channelId"])),
+    };
+    Some((line.to_owned(), Some(subject)))
 }
 
 /// A refusal as the answer to a request.
@@ -334,15 +392,33 @@ mod tests {
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.
     #[tokio::test]
     async fn other_computers_are_kept_from_a_device() {
-        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.tailnet", "environments.pairTailnet"] {
+        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.tailnet", "environments.discover", "environments.pairTailnet", "environments.pairCode", "environments.pairPhrase"] {
             assert!(!allowed(method), "{method}");
+            assert!(!computer_allowed(method), "{method}");
         }
         let data = tempfile::tempdir().unwrap();
         let engine = Engine::start(data.path(), false).unwrap();
         assert_eq!(narrow(&engine, "environments.list", &json!({})).await, Err(REFUSED.to_owned()));
         let line = format!(r#"{{"event":"environments","data":{}}}"#, json!([{"id": "a", "name": "Mini PC", "pairing": {"deviceKey": "secret"}}]));
         assert!(event(&line).is_none());
+        assert!(computer_event(&line).is_none());
         assert!(!SNAPSHOT_KEPT.contains(&"environments") && !SNAPSHOT_EMPTIED.contains(&"environments"));
+    }
+
+    /// A paired desktop computer manages CLIs, channels, team, settings, git and local models, while pairing and mic
+    /// controls stay local to the host.
+    #[test]
+    fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download"] {
+            assert!(computer_allowed(ok), "{ok}");
+        }
+        for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send"] {
+            assert!(!computer_allowed(denied), "{denied}");
+        }
+        assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));
+        assert!(computer_event(r#"{"event":"remote","data":{}}"#).is_none());
+        assert!(computer_event(r#"{"event":"dictation","data":{}}"#).is_none());
+        assert!(computer_event(r#"{"event":"local","data":{}}"#).is_some());
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {since} from './attention';
-import {brandColors, lightColors} from './colors';
+import {brandColors, lightColors, mono} from './colors';
 import {Button, CommandBox, Switch} from './controls';
 import {ConfirmDialog, Dialog, DialogSheet, SingleLineInput} from './Dialog';
 import {copyText, openLink} from './host';
@@ -172,13 +172,41 @@ function seen(at: number, now: number): string {
   return ago === 'now' ? 'just now' : `${ago} ago`;
 }
 
-/** The QR, and under it the link it holds, to copy and open on the phone where the camera cannot read the QR. */
+/** The QR, short 6-character code, 16-word pairing phrase (when directly reachable), and pairing link. */
 function PairDialog({pairing, onClose}: {pairing: RemotePairing; onClose: () => void}) {
   const styles = useStyles();
+  const [copied, setCopied] = useState<'code' | 'phrase' | null>(null);
+  const words = pairing.phrase ? pairing.phrase.split(/\s+/).filter(Boolean) : [];
+  const copy = (kind: 'code' | 'phrase', value: string) => {
+    copyText(value);
+    setCopied(kind);
+    setTimeout(() => setCopied(current => (current === kind ? null : current)), 1600);
+  };
   return <Dialog title="Pair a device" onClose={onClose} style={styles.pairing} actions={<Button label="Done" primary onPress={onClose} />}>
     <View style={styles.qrBox}><Qr rows={pairing.rows} /></View>
+    {pairing.code ? <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Pairing code (for local Wi-Fi or IP address)</Text>
+      <View style={styles.codeRow}>
+        <Text selectable style={styles.codeValue}>{pairing.code}</Text>
+        <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'}
+          onPress={() => copy('code', pairing.code)} />
+      </View>
+    </View> : null}
+    {words.length === 16 ? <View style={styles.field}>
+      <View style={styles.phraseHead}>
+        <Text style={styles.fieldLabel}>Or type these 16 words on another computer</Text>
+        <Button label={copied === 'phrase' ? 'Copied' : 'Copy'} icon={copied === 'phrase' ? 'check' : 'copy'} quiet
+          onPress={() => copy('phrase', pairing.phrase!)} />
+      </View>
+      <View style={styles.phraseGrid}>
+        {words.map((word, index) => <View key={index} style={styles.phraseWord}>
+          <Text selectable={false} style={styles.phraseNum}>{index + 1}</Text>
+          <Text selectable style={styles.phraseText}>{word}</Text>
+        </View>)}
+      </View>
+    </View> : null}
     <View style={styles.field}>
-      <Text style={styles.fieldLabel}>Or copy this link to your iPhone or another computer</Text>
+      <Text style={styles.fieldLabel}>Or copy this link</Text>
       <CommandBox command={pairing.link} label="the pairing link" lines={1} onCopy={() => copyText(pairing.link)} />
     </View>
   </Dialog>;
@@ -223,10 +251,19 @@ function Qr({rows}: {rows: string[]}) {
 const useStyles = themed(colors => StyleSheet.create({
   // Wide enough for a key, 43 characters, beside its Copy button.
   keyed: {width: 480},
-  pairing: {width: 360},
+  pairing: {width: 440},
   qrBox: {alignItems: 'center', alignSelf: 'center', borderRadius: 12, overflow: 'hidden'},
   field: {gap: 6},
   fieldLabel: {fontSize: 12.5, color: colors.muted},
+  codeRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingHorizontal: 12, paddingVertical: 8,
+    borderRadius: 10, backgroundColor: colors.code, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  codeValue: {fontFamily: mono, fontSize: 18, fontWeight: '600', letterSpacing: 2, color: colors.text},
+  phraseHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  phraseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 10, borderRadius: 10, backgroundColor: colors.code,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  phraseWord: {width: '23%', flexDirection: 'row', alignItems: 'baseline', gap: 5},
+  phraseNum: {fontSize: 11, color: colors.faint, fontVariant: ['tabular-nums'], minWidth: 14, textAlign: 'right'},
+  phraseText: {fontFamily: mono, fontSize: 13, color: colors.text},
   lead: {marginRight: 'auto'},
   footer: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
 }));

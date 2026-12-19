@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{computer_name, cut, held, make_folder, tailnet, unb64, write_private, Answer};
-use crate::model::{Environment, TailnetComputer};
+use super::{computer_name, cut, direct, held, lan, make_folder, tailnet, unb64, write_private, Answer};
+use crate::model::{DiscoveredComputer, Environment, TailnetComputer};
 
 /// The most computers kept, and the longest a pairing may be, as JSON.
 const MOST: usize = 16;
@@ -45,9 +45,39 @@ impl Environments {
         tailnet::computers(&self.tailscale, &tailnet::dial).await
     }
 
+    /// Answers `environments.discover`: Tailscale peers (both answering and not yet answering) plus local Wi-Fi peers.
+    pub async fn discover(&self) -> Vec<DiscoveredComputer> {
+        let (mut ts, lan_peers) = tokio::join!(
+            tailnet::discover_tailnet(&self.tailscale, &tailnet::dial),
+            lan::discover(direct::lan_address())
+        );
+        for lan_peer in lan_peers {
+            let duplicate_ready = ts.iter().any(|existing| {
+                existing.ready && (existing.name.eq_ignore_ascii_case(&lan_peer.name) || (!lan_peer.host.is_empty() && existing.host.eq_ignore_ascii_case(&lan_peer.host)))
+            });
+            if !duplicate_ready {
+                // If an offline Tailscale entry has the same name, replace it with the live LAN entry.
+                ts.retain(|existing| !existing.name.eq_ignore_ascii_case(&lan_peer.name));
+                ts.push(lan_peer);
+            }
+        }
+        ts.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.address.cmp(&b.address)));
+        ts
+    }
+
     /// Answers `environments.pairTailnet`: the link the computer at `address` gives this one, by its name.
     pub async fn pair_tailnet(&self, address: &str) -> Answer<String> {
         tailnet::pair_with(&self.tailscale, &tailnet::dial, address, &computer_name()).await
+    }
+
+    /// Answers `environments.pairCode`: exchanges a 6-character pairing code with a computer at `address`.
+    pub async fn pair_code(&self, address: &str, code: &str, port: Option<u16>) -> Answer<String> {
+        tailnet::pair_by_code(address, code, port, &computer_name()).await
+    }
+
+    /// Answers `environments.pairPhrase`: exchanges a 16-word Brave-Sync-style pairing phrase for its link.
+    pub async fn pair_phrase(&self, phrase: &str) -> Answer<String> {
+        tailnet::pair_by_phrase(phrase, &computer_name()).await
     }
 
     /// Answers `environments.add`, `.update` and `.remove` with the whole list as it is after.

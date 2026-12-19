@@ -1679,9 +1679,20 @@ impl Engine {
             "environments.update" => return self.environments_changed(method, params),
             "environments.remove" => return self.environments_changed(method, params),
             "environments.tailnet" => return answer(self.environments.tailnet().await),
+            "environments.discover" => return answer(self.environments.discover().await),
             "environments.pairTailnet" => {
                 let address: String = given(params, "address")?;
                 return answer(json!({"link": self.environments.pair_tailnet(&address).await?}));
+            }
+            "environments.pairCode" => {
+                let address: String = given(params, "address")?;
+                let code: String = given(params, "code")?;
+                let port: Option<u16> = params["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+                return answer(json!({"link": self.environments.pair_code(&address, &code, port).await?}));
+            }
+            "environments.pairPhrase" => {
+                let phrase: String = given(params, "phrase")?;
+                return answer(json!({"link": self.environments.pair_phrase(&phrase).await?}));
             }
             _ => {}
         }
