@@ -43,15 +43,15 @@ const Ring = memo(function Ring({provider, now, small, onHover, onOpen}: {
     : limit
       ? `${provider.name}: ${percent(used)} of the ${limitTitle(limit).toLowerCase()} used. Open its page`
       : `${provider.name}: usage limit not reported. Open its page`;
-  return <View ref={ringRef} collapsable={false}>
+  return <View ref={ringRef} collapsable={false} style={styles.ringWrap}>
     <Hoverable accessibilityRole="button" accessibilityLabel={label} onPress={onOpen}
       onHoverIn={() => onHover(true, ringRef)} onHoverOut={() => onHover(false, ringRef)} style={({hovered}) => [styles.ring, {width: size, height: size, borderRadius: size / 2}, hovered && {backgroundColor: colors.fill}]}>
       <ProgressRing size={size} stroke={small ? SMALL_STROKE : STROKE} fraction={disconnected ? 0 : used / 100} color={used >= NEARLY ? colors.danger : colour} trackColor={colors.menuSelected} style={StyleSheet.absoluteFill} />
       <View style={disconnected ? styles.markDisconnected : undefined}>
         <ProviderMark provider={provider.id} size={small ? SMALL_MARK : 14} color={disconnected ? colors.muted : colour} />
       </View>
-      {disconnected ? <CircleDot size={11} color={colors.danger} ring={colors.panel} style={styles.disconnectedBadge} /> : null}
     </Hoverable>
+    {disconnected ? <CircleDot size={11} color={colors.danger} ring={colors.panel} style={styles.disconnectedBadge} /> : null}
   </View>;
 });
 
@@ -141,11 +141,12 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
+  row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, overflow: 'visible'},
   rowSmall: {gap: 6},
+  ringWrap: {position: 'relative', overflow: 'visible'},
   ring: {width: SIZE, height: SIZE, borderRadius: SIZE / 2, alignItems: 'center', justifyContent: 'center'},
   markDisconnected: {opacity: 0.8},
-  disconnectedBadge: {position: 'absolute', top: -2, right: -2},
+  disconnectedBadge: {position: 'absolute', top: -2, right: -2, zIndex: 2},
   details: {paddingHorizontal: 14, paddingTop: 4, paddingBottom: 2, gap: 10},
   nameRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   windows: {gap: 10},

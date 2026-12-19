@@ -12,10 +12,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use serde_json::{json, Value};
 use sha2::Sha256;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::path::Path;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -61,37 +58,64 @@ pub async fn system() -> String {
     format!("Umbratic {} · {} · {architecture}", env!("CARGO_PKG_VERSION"), os_name().await)
 }
 
+#[cfg(windows)]
+fn windows_build_number() -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    let wide = |text: &str| std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = wide("CurrentBuildNumber");
+    let mut data = [0u8; 64];
+    let mut bytes = data.len() as u32;
+    // SAFETY: `subkey` and `value` are NUL-terminated UTF-16 strings; `data` holds `bytes` bytes.
+    if unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr(), &mut bytes) } != 0 {
+        return None;
+    }
+    let units: Vec<u16> = data[..bytes as usize].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).take_while(|&unit| unit != 0).collect();
+    String::from_utf16_lossy(&units).trim().parse::<u32>().ok()
+}
+
 async fn os_name() -> String {
-    let said = |program: PathBuf, arguments: &'static [&'static str]| async move {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        use std::process::Stdio;
+        use std::time::Duration;
         use tokio::io::AsyncReadExt;
         let environment: Vec<(String, OsString)> = ["SystemRoot", "windir"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
-        let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
-        let mut process = crate::providers::start_process(&program, &arguments, &environment, None, Stdio::piped(), Stdio::null()).ok()?;
-        let mut out = Vec::new();
-        let mut stdout = process.child.stdout.take()?;
-        tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut out)).await.ok()?.ok()?;
-        let _ = tokio::time::timeout(Duration::from_secs(1), process.child.wait()).await;
-        process.ended();
-        Some(String::from_utf8_lossy(&out).trim().to_owned()).filter(|text| !text.is_empty())
-    };
-    if cfg!(target_os = "macos") {
-        return match said(PathBuf::from("/usr/bin/sw_vers"), &["-productVersion"]).await {
-            Some(version) => format!("macOS {}", version.trim_end_matches(".0")),
-            None => "macOS".to_owned(),
-        };
+        let arguments: Vec<OsString> = vec![OsString::from("-productVersion")];
+        if let Ok(mut process) = crate::providers::start_process(&PathBuf::from("/usr/bin/sw_vers"), &arguments, &environment, None, Stdio::piped(), Stdio::null()) {
+            let mut out = Vec::new();
+            if let Some(mut stdout) = process.child.stdout.take() {
+                if tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut out)).await.is_ok_and(|res| res.is_ok()) {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), process.child.wait()).await;
+                    process.ended();
+                    let version = String::from_utf8_lossy(&out).trim().to_owned();
+                    if !version.is_empty() {
+                        return format!("macOS {}", version.trim_end_matches(".0"));
+                    }
+                }
+            }
+        }
+        return "macOS".to_owned();
     }
-    if cfg!(windows) {
-        // "Microsoft Windows [Version 10.0.26100.2605]": Windows 11 is build 22000 and later.
-        let build = said(PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join("cmd.exe"), &["/C", "ver"]).await.and_then(|text| {
-            let version = text.rsplit("Version ").next()?.trim_end_matches(']').to_owned();
-            version.split('.').nth(2)?.parse::<u32>().ok()
-        });
-        return match build {
+    #[cfg(windows)]
+    {
+        return match windows_build_number() {
             Some(build) => format!("Windows {} ({build})", if build >= 22000 { 11 } else { 10 }),
             None => "Windows".to_owned(),
         };
     }
-    std::env::consts::OS.to_owned()
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        std::env::consts::OS.to_owned()
+    }
 }
 
 fn feedback_key() -> [u8; 32] {

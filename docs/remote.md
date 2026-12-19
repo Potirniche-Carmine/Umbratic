@@ -33,7 +33,7 @@ Every key is 32 bytes. In JSON and links bytes are base64url without padding.
 | --- | --- | --- |
 | Device key, Ed25519 | each device | proving to the relay which device joins; a computer's also signs what it asks of the relay |
 | Session key, X25519 | each device | the static key of the Noise handshake, end to end |
-| Pairing secret | the computer and the QR | once: the `psk` of the first handshake |
+| Pairing secret | the computer and the QR or 16-word phrase | once: the `psk` of the first handshake |
 
 The relay knows only the Ed25519 public keys. A computer keeps its private keys in `remote/identity.json` in the data
 folder, readable by the user alone (0600); a phone keeps its in the Keychain, behind Face ID, on this device only.
@@ -81,7 +81,7 @@ signature holds is told `clock`, so no one else learns the relay's time. A body 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
 | `GET /api/relay` | computer | | `{version, limits: Limits, frames}`: the relay's version, a string, and the frames counted today |
-| `POST /api/pairings` | computer | `{claimHash}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `expiresAt` is in ms, five minutes on |
+| `POST /api/pairings` | computer | `{claimHash, short?}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `short: true` asks for an 8-byte id for a 16-word phrase; `expiresAt` is in ms, five minutes on |
 | `GET /api/pairings` | computer | | `{pairings: [{pairingId, phoneName, pairedAt}]}`, this computer's claimed ones |
 | `DELETE /api/pairings/:id` | computer | | `{}`; both ends are cut off at once. Asked again for one it removed, `{}` again |
 | `POST /api/pairings/:id/claim` | phone, unsigned | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
@@ -93,11 +93,12 @@ A computer sees and removes only the pairings it made. A claim that does not mat
 past `maxPhones` is `too_many_phones` (409), which `POST /api/pairings` answers too. At most eight pairings wait to be
 claimed at once; the oldest makes way.
 
-A pairing id is 16 bytes in base64url: ten at random, then the first six bytes of their HMAC-SHA256 under the relay's
-**mark key**, 32 random bytes the relay makes for itself and keeps in its storage. The Worker asks the object for that
-key once and checks the mark of every id in a claim or a room's address, so an id the relay did not make is answered
-404 without reaching the object. The mark key opens nothing and speaks for no one: with it, a made-up id would reach
-the object and be refused there. Names are cut to 60 characters and shown as plain text.
+A pairing id is 16 bytes in base64url (ten at random, then the first six bytes of their HMAC-SHA256 under the relay's
+**mark key**), or 8 bytes when `short: true` is asked for a 16-word phrase (four at random, then the first four bytes of
+their HMAC-SHA256). The mark key is 32 random bytes the relay makes for itself and keeps in its storage. The Worker asks
+the object for that key once and checks the mark of every id in a claim or a room's address, so an id the relay did not
+make is answered 404 without reaching the object. The mark key opens nothing and speaks for no one: with it, a made-up
+id would reach the object and be refused there. Names are cut to 60 characters and shown as plain text.
 
 Anything else is answered 404 by the Worker, `GET /` among it, and the Worker also checks a computer's signature, so
 that none of it reaches the Durable Object.
@@ -191,44 +192,28 @@ account share its free plan.
 ## Over Tailscale
 
 With Tailscale the engine is its own relay (`remote/direct.rs`): it serves what "What a computer asks of it" and "The
-room" describe, itself, and a phone on the same tailnet joins it there.
+room" describe, itself, and a phone or another computer on the same tailnet joins it there.
 
-- It listens on a port chosen at random among 49152–65535 when Tailscale is first used, and kept: on `127.0.0.1`,
-  where the engine itself reaches it as it would any relay, and on this computer's Tailscale address, where phones do.
-  On no other address.
-- The Tailscale address is what Tailscale's own program says (`tailscale ip -4`), an IPv4 address in `100.64.0.0/10`;
-  where that program is not found, the address in that range the system would reach `100.100.100.100` from. The engine
-  looks every ten seconds, and serves there for as long as there is one. A debug build takes `UMBRATIC_TAILSCALE` in
-  its place, for tests.
+- It listens on a port chosen at random among 20000–36383 when Tailscale is first used (below Windows Hyper-V and WSL2's
+  dynamic excluded ranges), and kept: on `127.0.0.1`, where the engine's WebSocket client reaches its own room, and on
+  this computer's Tailscale address, where other devices do. On no other address. The engine creates, lists and removes
+  direct pairings in process rather than calling its own HTTP API.
+- The Tailscale address is what Tailscale's own program says (`tailscale ip -4` or `tailscale status --json`), an IPv4
+  address in `100.64.0.0/10`; on macOS and Linux, where that program is not found, the address in that range the system
+  would reach `100.100.100.100` from (Windows avoids binding a UDP probe socket so Windows Firewall does not prompt while
+  remote is off). The engine also reads this computer's MagicDNS name (`Self.DNSName`) from `tailscale status --json` so
+  paired devices can follow IP changes. It checks every two seconds while waiting for Tailscale and every ten seconds
+  once bound. A debug build takes `UMBRATIC_TAILSCALE` in its place, for tests.
 - It answers to this computer alone: its `OWNER` is this computer's device key. It has no page, and to a request
   without a computer's signature it answers 404.
-- A pairing id is 16 random bytes. Claimed pairings, with each phone's device key, are kept in `remote/direct.json`,
-  readable by the person alone; a pairing waiting to be claimed is kept in memory only.
+- A pairing id is 16 bytes (derived from the pairing phrase's raw secret). Claimed pairings, with each device's key, are
+  kept in `remote/direct.json`, readable by the person alone; a pairing waiting to be claimed is kept in memory only.
 - It tells no pace and counts no frames: `joined` is `{"type":"joined","peer":<…>,"limits":{maxFrameBytes, maxPhones}}`,
-  with the same two limits. A socket that does not prove its device within ten seconds is closed with 4401.
-- The link's `r` is `http://<the Tailscale address>:<port>`. A phone accepts `http` for an address in `100.64.0.0/10`,
-  and for no other but this computer's own in a debug build.
+  with `maxFrameBytes = 65536` and `maxPhones = 16`. A socket that does not prove its device within ten seconds is closed
+  with 4401.
+- The link's `r` is `http://<the Tailscale address>:<port>`, and the 16-word phrase encodes that same IPv4 and port. A
+  device accepts `http` for an address in `100.64.0.0/10`, and for no other but this computer's own in a debug build.
 - Turning remote off, or no longer using Tailscale, closes every connection it took, with 1001.
-
-### Pairing with no link
-
-The person's own computers pair over Tailscale without a link: which computers are theirs is which ones are signed in
-to their Tailscale account (`remote/tailnet.rs`).
-
-- While remote uses Tailscale, the engine also listens on port 47311 of its Tailscale address, and on no other address,
-  for as long as it serves there. A debug build takes `UMBRATIC_TAILNET_PAIR_PORT` in its place, for tests. When the
-  port is taken it carries on without it, and links still work.
-- It answers a computer only when that computer's address is in `100.64.0.0/10` and `tailscale whois --json` names a
-  node with no tags whose `UserProfile.ID` is this computer's own user (`Self.UserID` of `tailscale status --json`).
-  Everyone else, and every other request, is answered 404.
-
-| Request | Body | Answer |
-| --- | --- | --- |
-| `GET /api/tailnet/hello` | | `{name, version}`: this computer's name, as the handshake gives it, and the engine's version |
-| `POST /api/tailnet/pair` | `{name}`, the asking computer's | `{link}`: a pairing made as `remote.pair` makes one, waiting to be claimed and not shown |
-
-At most three pairings asked for this way wait at once; the oldest makes way. Each counts toward `maxPhones` once
-claimed, and the computer that claims it is listed among the phones by the name its claim gives.
 
 ## A relay of your own
 
@@ -239,34 +224,57 @@ An address is only kept as an `https` origin, except `http://127.0.0.1` and `htt
 
 ## Pairing
 
-1. The computer makes a secret, posts the claim's hash, and joins the new room as its desktop.
-2. It shows a QR of `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`,
-   for at most five minutes, with the same text to copy.
-3. The phone makes its two keys, claims the pairing with its Ed25519 public key, and joins.
-4. They do the pairing handshake. The computer takes the phone's X25519 key only if that handshake succeeds, then
-   forgets the secret. A secret works for one phone. Three failed handshakes end the pairing.
+1. The computer makes a secret (for a phrase, 14 random bytes over Tailscale or 10 over a relay, expanded via HKDF-SHA256
+   to the 32-byte pairing secret), registers the claim's hash (with `short: true` on a relay so the pairing id is 8 bytes),
+   and joins the new room as its desktop.
+2. It shows a QR of `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`
+   for an iPhone camera, together with a **16-word pairing phrase** (`remote/phrase.rs`, `packages/app/src/remote/phrase.ts`)
+   for typing or copying to another computer, for at most five minutes. With a relay, it also shows the relay address (or
+   falls back to the pairing link if an older relay returns a 16-byte id).
+3. The device makes its two keys, claims the pairing with its Ed25519 public key, and joins.
+4. They do the pairing handshake. The computer takes the device's X25519 key only if that handshake succeeds, then forgets
+   the secret. A secret works for one device. Three failed handshakes end the pairing.
 
-The phone accepts `r` only as an `https` origin, except `http` to an address in `100.64.0.0/10` (Over Tailscale), and
+### Pairing phrase
+
+A pairing phrase is 16 common everyday English words (3–6 letters) from a sorted 1,024-word list: 10 bits per word,
+packed big-endian into 20 bytes, with the last byte a check `SHA-256("umbratic-phrase-v1" ‖ bytes[0..19])[0]`.
+
+| Kind | Bits 0..2 | Payload (bytes 0..19) | Derived values |
+| --- | --- | --- | --- |
+| Tailscale | `0` | 2-bit kind + 22-bit IPv4 offset from `100.64.0.0`, 16-bit port, 14-byte raw secret | `secret = HKDF-SHA256(empty, raw, "umbratic phrase secret", 32)`; `pairingId = base64url(HKDF-SHA256(empty, raw, "umbratic phrase id", 16))` |
+| Custom relay | `1` | `0x40`, 8-byte short pairing id, 10-byte raw secret | `secret = HKDF-SHA256(empty, raw, "umbratic phrase secret", 32)`; device also takes the relay address |
+| Debug loopback | `2` | `0x80, 0x00, 0x00`, 16-bit port, 14-byte raw secret (debug builds only) | same as Tailscale, targeting `http://127.0.0.1:<port>` |
+
+The device accepts `r` only as an `https` origin, except `http` to an address in `100.64.0.0/10` (Over Tailscale), and
 `http://127.0.0.1` and `http://localhost` in a debug build.
 
 ## Session
 
-Every time both ends are in the room, the phone begins a new session, and all earlier keys are dropped.
+Every time both ends are in the room, the device begins a new session, and all earlier keys are dropped.
 
-- First time: `Noise_IKpsk2_25519_AESGCM_SHA256`, with the pairing secret as `psk`.
-- After that: `Noise_IK_25519_AESGCM_SHA256`.
+- First time with a QR link (computer's X25519 key already known): `Noise_IKpsk2_25519_AESGCM_SHA256`, with the pairing
+  secret as `psk` (2 messages).
+- First time with a 16-word phrase (computer's X25519 key learned and authenticated by `psk`):
+  `Noise_XXpsk0_25519_AESGCM_SHA256`, with the pairing secret as `psk` (3 messages).
+- After that: `Noise_IK_25519_AESGCM_SHA256`, using the computer's learned X25519 key (2 messages).
 
-The phone is the initiator. The prologue is `umbratic-remote-v1\n<pairing id>`. The payload of message 1 is
-`{"v":1,"name":"<phone's name>","batch":true}`, that of message 2 is
-`{"v":1,"name":"<computer's name>","version":"<engine's version>"}`. `batch` says the phone reads a batch (Pace and
-resync); a phone that leaves it out is sent none.
+The device is the initiator. The prologue is `umbratic-remote-v1\n<pairing id>`.
+- For `IK` / `IKpsk2`: message 1's payload is `{"v":1,"name":"<device's name>","batch":true}` (plus `"kind":"computer"` when pairing from another desktop window); message 2's payload is
+  `{"v":1,"name":"<computer's name>","version":"<engine's version>","role":"phone"|"computer","dns":"<optional MagicDNS name>"}`.
+- For `XXpsk0`: message 1 carries `{"v":1,"name":"<device's name>","batch":true}` (plus `"kind":"computer"` for a desktop window, authenticated under `psk`); message 2 carries the computer's static key and
+  `{"v":1,"name":"<computer's name>","version":"<engine's version>","role":"phone"|"computer","dns":"<optional MagicDNS name>"}`; message 3 carries the device's static key with an empty payload.
 
-Each binary frame starts with one byte: `1` handshake message 1 for pairing, `2` handshake message 1 for a later
-session, `3` handshake message 2, `4` a sealed chunk. The rest is the Noise message.
+`batch` says the device reads a batch (Pace and resync); one that leaves it out is sent none. `dns`, when present on a
+Tailscale computer, lets the device re-resolve the computer's Tailscale IP if it later changes.
+
+Each binary frame starts with one byte: `1` `IKpsk2` message 1, `2` `IK` message 1 for a later session, `3` `IK`/`IKpsk2`
+message 2, `4` a sealed chunk, `5` `XXpsk0` message 1, `6` `XXpsk0` message 2, `7` `XXpsk0` message 3. The rest is the
+Noise message.
 
 The computer refuses a message 1 of kind `2` whose static key is not one it took in pairing for this very pairing id. A
-message 1 at any time begins the session again. Message 1 could be a recording: the computer does nothing for a session,
-and tells it nothing, before the first chunk from the phone opens.
+message 1 at any time begins the session again. An `IK` message 1 could be a recording: the computer does nothing for a
+session, and tells it nothing, before the first chunk from the device opens.
 
 ### Chunks
 
@@ -297,13 +305,13 @@ another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `steps`,
 `steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
-`images.read`, `tasks.diff`.
+`images.read`, `tasks.diff`, `dictation.transcribe`.
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `dms.open` takes only a folder that a channel or
 chat already has. `send` takes images only as `data:` URLs, never paths.
 
 Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
-pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.tailnet` and `environments.pairTailnet`. They are held back by
+pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.resolve`. They are held back by
 not being listed.
 
 What the phone hears is narrowed too: only the events `snapshot`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
@@ -325,8 +333,8 @@ type Remote = {
    * while Tailscale runs, else null. `address`: a relay of the person's own, and its address.
    */
   relay: {kind: 'tailscale' | 'address'; origin: string | null} | null;
-  /** A pairing under way: the QR's modules by row, "1" dark, and the link it holds. */
-  pairing: {rows: string[]; link: string; expiresAt: number} | null;
+  /** A pairing under way: the QR's modules by row, "1" dark, the link it holds, and its 16-word phrase when supported. */
+  pairing: {rows: string[]; link: string; phrase: string | null; expiresAt: number} | null;
   phones: {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null}[];
   status: 'off' | 'connecting' | 'ready' | 'offline';
   error: string | null;
@@ -348,13 +356,17 @@ when the relay cannot be reached; the relay is told again later.
 
 ## Another computer as the device
 
-A desktop reaches another computer running Umbratic over the same Noise-encrypted tunnel (`packages/app/src/remote/client.ts`).
-When pairing from another desktop window, the initiator sends `"kind": "computer"` in message 1; the host records that
-role at pairing time (`Phone.computer`) and runs its sessions as `Role::Computer`, which grants full desktop control
+A desktop reaches another computer running Umbratic over the same Noise-encrypted tunnel (`packages/app/src/remote/client.ts`):
+it pairs with the 16-word pairing phrase (or link) that computer shows under Settings › Remote. When pairing from another
+desktop window, the initiator sends `"kind": "computer"` in message 1 (for both `IKpsk2` and `XXpsk0`); the host records
+that role at pairing time (`Phone.computer`) and runs its sessions as `Role::Computer`, which grants full desktop control
 (managing coding agent CLIs, installing/updating/signing in to runners, creating channels, browsing folders, changing
 team/settings, landing git changes, and managing local models) while keeping `remote.*`, `environments.*`, local mic
 dictation, and feedback strictly local to the host computer. A phone paired without `"kind": "computer"` remains on the
 restricted `Role::Phone` allowlist and can never elevate on reconnect.
+
+Paired Tailscale environments stay connected in the background for instant switching and presence status in the sidebar;
+relay environments connect when first opened and stay warm in that session so idle relays do not consume frames.
 
 With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
 person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
@@ -365,25 +377,14 @@ type Environment = {id: string; name: string; pairing: unknown};
 ```
 
 `environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`, `environments.tailnet`, `environments.discover`, `environments.pairTailnet {address}`,
-`environments.pairCode {address, code, port?}`, `environments.pairPhrase {phrase}`.
+`environments.remove {id}`, `environments.resolve {host}`.
 
-`environments.tailnet` answers the person's other computers on Tailscale, `{address, name, host}[]` by name: of
-`tailscale status --json`, those online, with no tags and signed in as this one, that answer
-`GET http://<their 100.x address>:47311/api/tailnet/hello` within 4 seconds, with the name it gives and their
-Tailscale host name. `environments.discover` combines Tailscale peers (marking those answering `ready: true` and online
-Tailscale peers not answering yet `ready: false` so the UI shows why) with local Wi-Fi peers discovered over link-local
-UDP multicast (`239.255.73.11:47312`, TTL 1).
+`environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
+in `100.64.0.0/10`, checking OS lookup and `tailscale status --json`, plus `127.0.0.1` in debug builds). The client uses
+it when the user enters a custom Tailscale hostname in **Add environment**, and automatically after repeated disconnects
+when a paired computer's MagicDNS name was recorded so Tailscale IP changes recover without re-pairing.
 
-While **Settings › Remote › Pair a device** is open, the host also exposes `POST /api/pair/exchange` on its Tailscale
-and private LAN pairing port (`47311`, rate-limited to 5 failed guesses per pairing):
-- **Short 6-character code** (`environments.pairCode`): works over Tailscale (including across different Tailscale
-  accounts) or local Wi-Fi/LAN by IP address or hostname.
-- **16-word pairing phrase** (`environments.pairPhrase`): packs the host's Tailscale or private LAN IPv4 address, port,
-  an ephemeral secret, and a SHA-256 checksum into 16 English words (zero central server). The joining computer sends a
-  SHA-256 proof of the secret and decrypts the AES-256-GCM sealed pairing link.
-
-`pairing` is kept as the client gives it, once it is an object with a 16-byte `pairingId`, which is the id, and an
-`http` (Tailscale or RFC-1918 private LAN) or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it.
-A name is cut to 60 characters; with none, it is the relay's host. At most 16 are kept. A device never lists, changes or
-hears of them, and they are not in a snapshot.
+`pairing` is kept as the client gives it, once it is an object with an 8-byte or 16-byte `pairingId`, which is the id,
+and an `http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters;
+with none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not
+in a snapshot.

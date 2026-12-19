@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, DiscoveredComputer, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, TailnetComputer, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -422,9 +422,11 @@ type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
-export function useEngine(props: EngineProps | RemoteProps | undefined) {
+export function useEngine(props: EngineProps | RemoteProps | undefined, active = true) {
   const remote = props && 'link' in props ? props.link : null;
   const local = props && 'url' in props ? props : undefined;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const engine = useMemo<EngineLink | null>(
     () => remote ?? (local ? new Engine(local.url, local.key) : null), [remote, local?.url, local?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
@@ -432,8 +434,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
   const [reloads, setReloads] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  /** The Board is on screen: no channel is open, so nothing is read by being looked at. */
-  const [home, setHome] = useState(false);
+  /** The Board is on screen: no channel is open, so nothing is read by being looked at.
+   * Background-warmed remote environments stay on Board until opened so preloading never marks remote chats read. */
+  const [home, setHome] = useState(() => Boolean(remote && !active));
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
   const [hasMoreById, setHasMoreById] = useState<Record<string, boolean>>({});
   const [loadingEarlierById, setLoadingEarlierById] = useState<Record<string, boolean>>({});
@@ -458,7 +461,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
   const settingTicket = useRef(0);
   const teamTicket = useRef(0);
   const openRef = useRef<string | null>(null);
-  const homeRef = useRef(false);
+  const homeRef = useRef(Boolean(remote && !active));
   const snapshotRef = useRef<Snapshot | null>(null);
   const openTicketSeq = useRef(0);
   const openTicketByIdRef = useRef<Map<string, number>>(new Map());
@@ -626,8 +629,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         return pruneOpenMessages({...prev, [id]: merged}, id);
       });
       setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
-      keepNotes(id, result.activity);
-      keepSpeeds(id, result.activity);
+      if (activeRef.current) {
+        keepNotes(id, result.activity);
+        keepSpeeds(id, result.activity);
+      }
       const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
         const currentAct = prev[id] ?? EMPTY_ACTIVITY;
@@ -699,12 +704,14 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       return;
     }
     const liveIds = new Set(next.channels.map(item => item.id));
-    hydrateDrafts(next.drafts, liveIds);
-    // An older engine sends no `draftImages`.
-    hydrateDraftImages(next.draftImages ?? [], liveIds);
+    if (!remote) {
+      hydrateDrafts(next.drafts, liveIds);
+      // An older engine sends no `draftImages`.
+      hydrateDraftImages(next.draftImages ?? [], liveIds);
+    }
     snapshotRef.current = next;
     setSnapshot(next);
-    clearLiveContextsExcept(liveIds);
+    if (activeRef.current) clearLiveContextsExcept(liveIds);
     for (const cachedId of Array.from(messagesCacheRef.current.keys())) {
       if (!liveIds.has(cachedId)) {
         messagesCacheRef.current.delete(cachedId);
@@ -793,8 +800,15 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
   }, [teamError]);
 
   useEffect(() => {
+    if (!engine || !active) return;
+    readKeptPicturesWith(path => engine.call('images.read', {path}));
+    clearLiveContexts();
+    return () => { readKeptPicturesWith(null); };
+  }, [engine, active]);
+
+  useEffect(() => {
     if (!engine) return;
-    // A phone keeps no drafts on the computer and sees no browsers.
+    // A phone or remote environment keeps no drafts on this computer's local store and sees no browsers.
     const phone = engine === remote;
     if (!phone) {
       configureDraftSaver((id, body) => engine.call('channels.setDraft', {id, body}));
@@ -803,12 +817,17 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         load: id => engine.call('channels.draftImages', {id}),
       });
     }
-    readKeptPicturesWith(path => engine.call('images.read', {path}));
-    const offQuit = onWillTerminate(() => flushDrafts());
+    const offQuit = phone ? () => undefined : onWillTerminate(() => flushDrafts());
     // Nothing is told about the channel the person is looking at.
     let focused = true;
-    const notices = createNotifier(notify, id => focused && id === openRef.current);
-    const offBlur = onWindowBlur(() => { focused = false; void flushDrafts(); });
+    const notices = createNotifier(
+      notice => {
+        if (phone && !activeRef.current) return;
+        notify(notice);
+      },
+      id => focused && activeRef.current && id === openRef.current,
+    );
+    const offBlur = onWindowBlur(() => { focused = false; if (!phone) void flushDrafts(); });
     const offReturn = onReturn(() => { focused = true; });
     extensionsRef.current = {};
     setExtensionsByProvider({});
@@ -817,7 +836,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
       const shown = openRef.current;
-      clearLiveContexts();
+      if (activeRef.current) clearLiveContexts();
       stepsCacheRef.current.clear();
       pendingStepsCacheRef.current.clear();
       if (pendingStepsTimerRef.current !== null) {
@@ -866,10 +885,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       engine.on('extensions', keepExtensions),
       engine.on('automations', list => setAutomations(prev => (sameAutomations(prev, list) ? prev : list))),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
-      engine.on('stream', item => tellStream(item.channelId, item.handle, item.text)),
+      engine.on('stream', item => { if (activeRef.current) tellStream(item.channelId, item.handle, item.text); }),
       engine.on('message', message => {
         const id = message.channelId;
-        if (message.main && message.from !== 'user') tellStream(id, message.from, '');
+        if (activeRef.current && message.main && message.from !== 'user') tellStream(id, message.from, '');
         const cached = messagesCacheRef.current.get(id);
         if (id !== openRef.current) {
           // Update background cached channel in place so background traffic does not evict recently visited chats.
@@ -889,7 +908,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
           rememberMessages(id, next);
           return {...prev, [id]: next};
         });
-        if (message.main && message.from !== 'user') engine.call('channels.read', {id}).catch(() => undefined);
+        if (activeRef.current && message.main && message.from !== 'user') engine.call('channels.read', {id}).catch(() => undefined);
       }),
       engine.on('messageremoved', ({channelId: id, messageId}) => {
         const cached = messagesCacheRef.current.get(id);
@@ -915,7 +934,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
         });
       }),
       engine.on('cleared', ({channelId: id}) => {
-        deleteLiveContext(id);
+        if (activeRef.current) deleteLiveContext(id);
         messagesCacheRef.current.delete(id);
         hasMoreCacheRef.current.delete(id);
         inFlightByIdRef.current.delete(id);
@@ -941,9 +960,11 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       }),
       engine.on('activity', item => {
         const id = item.channelId;
-        tellNote(id, item);
-        tellSpeed(id, item);
-        if (!item.working) tellStream(id, item.handle, '');
+        if (activeRef.current) {
+          tellNote(id, item);
+          tellSpeed(id, item);
+          if (!item.working) tellStream(id, item.handle, '');
+        }
         if (id !== openRef.current) return;
         setActivityById(prev => {
           const map = prev[id] ?? EMPTY_ACTIVITY;
@@ -968,17 +989,18 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       engine.on('task', notices.task),
       engine.on('message', notices.message),
       engine.on('context', ({channelId, context}) => {
-        setLiveContext(channelId, context);
+        if (activeRef.current) setLiveContext(channelId, context);
       }),
     ];
     return () => {
       offBlur();
       offReturn();
       offQuit();
-      void flushDrafts();
-      configureDraftSaver(null);
-      configureDraftImageStore(null);
-      readKeptPicturesWith(null);
+      if (!phone) {
+        void flushDrafts();
+        configureDraftSaver(null);
+        configureDraftImageStore(null);
+      }
       if (pendingStepsTimerRef.current !== null) {
         clearTimeout(pendingStepsTimerRef.current);
         pendingStepsTimerRef.current = null;
@@ -1391,19 +1413,8 @@ export function useEnvironments(props: EngineProps | undefined) {
       updateEnvironment: (id: string, change: {name?: string; pairing?: unknown}) => call('environments.update', {id, ...change}),
       /** Forgets an environment and its pairing. */
       removeEnvironment: (id: string) => call('environments.remove', {id}),
-      /** This computer's Tailscale peers with Umbratic answering; none where Tailscale is not here. */
-      tailnetComputers: () => (engine ? engine.call('environments.tailnet', {}) : Promise.resolve<TailnetComputer[]>([])),
-      /** Discovers Tailscale peers (answering or not yet answering) and local Wi-Fi computers. */
-      discoverComputers: () => (engine ? engine.call('environments.discover', {}) : Promise.resolve<DiscoveredComputer[]>([])),
-      /** Asks a computer on the tailnet for a pairing: its link, as Settings › Remote › Pair a device shows it. */
-      pairTailnet: (address: string) => (engine ? engine.call('environments.pairTailnet', {address})
-        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
-      /** Exchanges a 6-character code with a computer by IP or hostname (Tailscale or local Wi-Fi). */
-      pairByCode: (address: string, code: string, port?: number) => (engine ? engine.call('environments.pairCode', {address, code, ...(port ? {port} : {})})
-        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
-      /** Exchanges a 16-word Brave-Sync-style pairing phrase for a pairing link. */
-      pairByPhrase: (phrase: string) => (engine ? engine.call('environments.pairPhrase', {phrase})
-        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
+      /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
+      resolveEnvironmentHost: (host: string) => (engine ? engine.call('environments.resolve', {host}).then(result => result.ip, () => null) : Promise.resolve<string | null>(null)),
     };
   }, [engine]);
   return {environments, ...actions};

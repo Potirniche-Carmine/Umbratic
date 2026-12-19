@@ -631,7 +631,7 @@ export type RemoteRelay = {kind: RemoteRelayKind; origin: string | null};
 
 export type RemoteRelayKind = 'tailscale' | 'address';
 
-export type RemotePairing = {rows: string[]; link: string; code: string; phrase: string | null; expiresAt: number};
+export type RemotePairing = {rows: string[]; link: string; phrase: string | null; expiresAt: number};
 
 export type RemotePhone = {id: string; name: string; pairedAt: number; here: boolean; seenAt: number | null};
 
@@ -639,12 +639,6 @@ export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
 export type Environment = {id: string; name: string; pairing: unknown};
-
-/** Another computer of the person's on their Tailscale network, signed in to the same account, with Umbratic there answering pairing. */
-export type TailnetComputer = {address: string; name: string; host: string};
-
-/** A computer discovered on Tailscale (answering or not yet answering) or on local Wi-Fi (`environments.discover`). */
-export type DiscoveredComputer = {address: string; name: string; host: string; via: string; ready: boolean; port: number};
 
 export type Snapshot = {
   providers: Provider[];
@@ -1098,11 +1092,8 @@ export type Methods = {
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
   'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
-  'environments.tailnet': {params: {}; result: TailnetComputer[]};
-  'environments.discover': {params: {}; result: DiscoveredComputer[]};
-  'environments.pairTailnet': {params: {address: string}; result: {link: string}};
-  'environments.pairCode': {params: {address: string; code: string; port?: number}; result: {link: string}};
-  'environments.pairPhrase': {params: {phrase: string}; result: {link: string}};
+  /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
+  'environments.resolve': {params: {host: string}; result: {ip: string | null}};
 };
 
 export type Events = {

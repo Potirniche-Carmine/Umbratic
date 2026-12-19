@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {RemoteEngine, newPairing, readPairing} from '../../packages/app/src/remote/client.ts';
-import {responder} from '../../packages/app/src/remote/noise.ts';
+import {responder, responderPhrase} from '../../packages/app/src/remote/noise.ts';
 import {Assembler, chunksOf, CHUNK} from '../../packages/app/src/remote/chunks.ts';
 import {claimOf, devicePublic, sessionPublic, verify} from '../../packages/app/src/remote/keys.ts';
 import {fromBase64url, fromUtf8, toBase64url, utf8} from '../../packages/app/src/remote/bytes.ts';
@@ -402,4 +402,79 @@ test('a kept pairing is read back only when whole', () => {
   assert.equal(readPairing({...pairing, deviceKey: 'short'}), null);
   assert.equal(readPairing({...pairing, secret: null}).secret, null);
   assert.equal(readPairing(null), null);
+});
+
+test('16-word phrase pairing uses XXpsk0, learns computerKey + DNS, then reconnects with IK, wake(), and DNS recovery', async () => {
+  const room = new Room();
+  const baseFromPhone = room.fromPhone.bind(room);
+  let phraseHandshake = null;
+  room.fromPhone = (socket, data) => {
+    if (typeof data !== 'string') {
+      const frame = new Uint8Array(data);
+      const kind = frame[0], body = frame.subarray(1);
+      if (kind === 5) {
+        room.kinds.push(kind);
+        phraseHandshake = responderPhrase({prologue: utf8(`umbratic-remote-v1\n${room.pairingId}`), s: room.computerSecret, psk: room.secret});
+        const said = JSON.parse(fromUtf8(phraseHandshake.readMessage(body)));
+        assert.deepEqual(said, {v: 1, name: 'Phone', batch: true});
+        const answer = phraseHandshake.writeMessage(utf8(JSON.stringify({v: 1, name: 'Work PC', version: '0.3.3', dns: 'work-pc.tail.ts.net'})));
+        socket.say(Uint8Array.of(6, ...answer).buffer);
+        return;
+      }
+      if (kind === 7) {
+        room.kinds.push(kind);
+        phraseHandshake.readMessage(body);
+        room.phoneStatic = phraseHandshake.remoteStatic;
+        const {send, receive} = phraseHandshake.split();
+        socket.session = {send, receive, assembler: new Assembler(24 * 1024 * 1024)};
+        return;
+      }
+    }
+    baseFromPhone(socket, data);
+  };
+
+  const phraseLink = {relay: 'http://100.90.1.2:24512', pairingId: room.pairingId, computerKey: null, secret: room.secret};
+  const pairing = newPairing(phraseLink);
+  assert.equal(pairing.computerKey, null);
+  assert.ok(readPairing(pairing));
+  assert.equal(readPairing({...pairing, secret: null}), null, 'computerKey null requires secret');
+
+  const kept = [];
+  const timers = new FakeTimers();
+  let resolvedTo = '100.90.1.99';
+  const engine = new RemoteEngine({
+    pairing, name: 'Phone', socket: room.socket, fetch: room.fetch, timers, jitter: () => 0.5,
+    resolveHost: async host => (host === 'work-pc.tail.ts.net' ? resolvedTo : null),
+    onPairing: updated => kept.push(updated),
+  });
+  for (let i = 0; i < 6; i++) await flush();
+  assert.deepEqual(room.kinds, [5, 7]);
+  assert.equal(engine.status, 'open');
+  assert.equal(engine.state.kind, 'ready');
+  const saved = kept[kept.length - 1];
+  assert.equal(saved.secret, null);
+  assert.equal(saved.computerKey, toBase64url(room.computerKey));
+  assert.equal(saved.computerDns, 'work-pc.tail.ts.net');
+
+  // Reconnect after peer leaves uses standard IK (kind 2) with learned computerKey.
+  room.peer(false);
+  room.peer(true);
+  for (let i = 0; i < 4; i++) await flush();
+  assert.deepEqual(room.kinds, [5, 7, 2]);
+  assert.equal(engine.status, 'open');
+
+  // Two failed connects without joining trigger MagicDNS re-resolution and update relay IP.
+  room.accept = socket => { queueMicrotask(() => socket.shut(1006)); };
+  room.current.shut(1006);
+  timers.advance(2000);
+  await flush(); await flush();
+  timers.advance(5000);
+  await flush(); await flush(); await flush();
+  assert.equal(kept[kept.length - 1].relay, 'http://100.90.1.99:24512');
+
+  // wake() reconnects immediately out of backoff.
+  const countBefore = room.sockets.length;
+  engine.wake();
+  assert.equal(room.sockets.length, countBefore + 1);
+  engine.close();
 });

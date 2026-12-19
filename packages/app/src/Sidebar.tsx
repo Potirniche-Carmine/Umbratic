@@ -6,6 +6,7 @@ import {Pulse} from './Chat';
 import {Hoverable, Tip} from './controls';
 import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
+import type {EnvironmentPresence} from './environments';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {hasRing, LimitRings} from './LimitRings';
@@ -27,7 +28,7 @@ const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', work
 export type SidebarEnvironments = {
   /** This computer's row: This Mac, This PC or This computer. */
   here: string;
-  list: {id: string; name: string}[];
+  list: {id: string; name: string; status?: EnvironmentPresence}[];
   /** The other computer on screen, or null for this one. */
   open: string | null;
   onOpen: (id: string | null) => void;
@@ -54,9 +55,16 @@ export function useDrafts() {
   useSyncExternalStore(subscribeDrafts, draftsVersion);
 }
 
+/** An environment's online/offline dot: green when connected, red when offline, pulsing grey while connecting. */
+function PresenceDot({status, paused = false}: {status: EnvironmentPresence; paused?: boolean}) {
+  const {colors} = useTheme();
+  if (status === 'connecting') return <Pulse size={7} paused={paused} />;
+  return <CircleDot size={7} color={status === 'online' ? colors.pass : colors.danger} />;
+}
+
 /** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot. */
-const Row = memo(function Row({label, icon, provider, state, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
-  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
+const Row = memo(function Row({label, icon, provider, state, presence, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
+  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
   onPress?: () => void;
   channelId?: string; onOpenChannel?: (id: string) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
   seat?: Seat; onOpenDm?: (seat: Seat) => void;
@@ -81,7 +89,7 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
   }, [menuAt, onPress, channelId, onOpenChannel, seat, onOpenDm]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${draft ? ', draft' : ''}`}
+    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${draft ? ', draft' : ''}`}
       accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menuAt)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
@@ -91,7 +99,7 @@ const Row = memo(function Row({label, icon, provider, state, bold, draft, select
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.secondary} size={14} /> : null}
-        {state ? <StatusDot state={state} paused={paused} /> : null}
+        {state ? <StatusDot state={state} paused={paused} /> : presence ? <PresenceDot status={presence} paused={paused} /> : null}
       </View>
     </Pressable>
     {menu ? <View style={[styles.more, !menuShown && styles.hidden]} pointerEvents={menuShown ? 'auto' : 'none'}>
@@ -282,8 +290,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
           <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
         </SectionHeader>
         <Row label={environments.here} icon="monitor" state={null} bold={false} selected={!environments.open} onPress={() => environments.onOpen(null)} />
-        {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} bold={false}
-          selected={environments.open === item.id} open={environmentMenu?.id === item.id}
+        {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} bold={false}
+          selected={environments.open === item.id} open={environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
       </> : null}
     </ScrollView>
@@ -345,7 +353,7 @@ const useStyles = themed(colors => StyleSheet.create({
   update: {alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, borderRadius: 12,
     backgroundColor: colors.fill},
   updateText: {fontSize: 12, fontWeight: '500', color: colors.text},
-  rings: {height: 34, justifyContent: 'center'},
+  rings: {height: 34, justifyContent: 'center', overflow: 'visible'},
   personRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   person: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, height: 44, paddingHorizontal: 6, borderRadius: 9},
   personName: {flexShrink: 1, fontSize: 14, fontWeight: '500', color: colors.text},

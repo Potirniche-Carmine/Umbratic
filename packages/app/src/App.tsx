@@ -17,8 +17,8 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, deviceName, namedAfter, remoteWords, thisComputer, viewSettings} from './environments';
-import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, restartEngine, setKeepAwake, windowReady, windows} from './host';
+import {canCall, defaultName, deviceName, environmentPresence, isTailscaleEnvironment, namedAfter, remoteWords, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
@@ -32,9 +32,9 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, DiscoveredComputer, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
-import {parsePairLink} from './remote/pairing';
+import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
@@ -49,7 +49,7 @@ import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel'
 import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
-import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineProps, type EnvironmentsApi} from './useEngine';
+import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineApi, type EngineProps, type EnvironmentsApi} from './useEngine';
 import type {StepsSource} from './Work';
 
 type DialogState =
@@ -174,108 +174,187 @@ function Frame({children}: {children: React.ReactNode}) {
   </View>;
 }
 
-/** The computers the window can show, as the screens use them: the list, the one open (null: this one), and the ways
- * to switch, add (giving why it could not, or null), rename and remove; and the computers on the tailnet to pair with. */
+/** The computers the window can show, as the screens use them: the list, live presence status per id, the one open
+ * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename, and remove. */
 type Switcher = {
-  list: Environment[]; open: string | null; onOpen: (id: string | null) => void;
-  add: (link: string) => Promise<string | null>; rename: (id: string, name: string) => void; remove: (id: string) => void;
-  discover: () => Promise<DiscoveredComputer[]>; pairTailnet: (address: string) => Promise<string>;
-  pairByCode: (address: string, code: string, port?: number) => Promise<string>;
-  pairByPhrase: (phrase: string) => Promise<string>;
+  list: Environment[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
+  add: (pairing: Pairing) => Promise<string | null>; resolveHost: (host: string) => Promise<string | null>;
+  rename: (id: string, name: string) => void; remove: (id: string) => void;
 };
 
-/** Another computer on screen: how its link stands, its name, this computer's settings as last seen, and Go on. */
+/** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag, and Go on. */
 type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void};
+
+/** State reported upward by each mounted `<WarmEnvironment />` so switching environments is instantaneous. */
+type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
 /**
- * This computer's engine, or another computer's through remote control (Environments in the sidebar): one at a time,
- * the whole window over it. The pairings are kept by this computer's engine, over a connection of their own.
+ * Keeps this computer's engine always mounted and warms paired Tailscale environments in the background (plus any
+ * Relay environment once opened in this session) so switching environments is instant with zero loading flash.
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, addEnvironment, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, addEnvironment, updateEnvironment, removeEnvironment, resolveEnvironmentHost} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
-  // This computer's settings as last seen: the window keeps its look and layout on another computer.
-  const [here, setHere] = useState<Settings | null>(null);
+  // Relay environments connect on first open and stay warm in this session; Tailscale environments auto-warm.
+  const [warmedIds, setWarmedIds] = useState<string[]>([]);
+  const [warmEntries, setWarmEntries] = useState<Record<string, WarmEntry>>({});
+  const randomError = useMemo(() => (environments.length > 0 ? installDesktopRandom() : null), [environments.length > 0]);
+
   const opened = openId ? environments.find(item => item.id === openId) ?? null : null;
-  const pairing = opened ? readPairing(opened.pairing) : null;
-  // The handshake's keys need the system's random numbers: without them, this computer stays on screen.
-  const randomError = useMemo(() => (opened?.id ? installDesktopRandom() : null), [opened?.id]);
-  const shown = opened && pairing && !randomError ? opened : null;
-  const add = useCallback(async (text: string): Promise<string | null> => {
-    const link = parsePairLink(text, __DEV__);
-    if (!link) return 'This is not a pairing link.';
+  const activeTarget = opened && !randomError && readPairing(opened.pairing) ? opened : null;
+
+  // Always keep This Mac / This PC mounted so returning to it is instant.
+  const localApi = useEngine(engine, !activeTarget);
+  const here = localApi.snapshot ? localApi.settings : null;
+  const theme = localApi.snapshot ? localApi.settings.theme : (engine.theme ?? localApi.settings.theme);
+
+  // Drop stale warmed IDs when an environment is removed.
+  useEffect(() => {
+    const valid = new Set(environments.map(item => item.id));
+    setWarmedIds(prev => (prev.every(id => valid.has(id)) ? prev : prev.filter(id => valid.has(id))));
+    setWarmEntries(prev => {
+      const keys = Object.keys(prev);
+      if (keys.every(id => valid.has(id))) return prev;
+      const next: Record<string, WarmEntry> = {};
+      for (const id of keys) if (valid.has(id)) next[id] = prev[id];
+      return next;
+    });
+    if (openId && !valid.has(openId)) setOpenId(null);
+  }, [environments, openId]);
+
+  const openEnvironment = useCallback((id: string | null) => {
+    if (id) setWarmedIds(prev => (prev.includes(id) ? prev : [...prev, id]));
+    setOpenId(id);
+  }, []);
+
+  const warmTargets = useMemo(() => {
+    if (!hasSettings || randomError) return [];
+    const openedSet = new Set(warmedIds);
+    const out: {environment: Environment; pairing: StoredPairing}[] = [];
+    for (const item of environments) {
+      if (!isTailscaleEnvironment(item) && !openedSet.has(item.id) && item.id !== openId) continue;
+      const parsed = readPairing(item.pairing);
+      if (parsed) out.push({environment: item, pairing: parsed});
+    }
+    return out;
+  }, [hasSettings, randomError, environments, warmedIds, openId]);
+
+  const onWarmReport = useCallback((id: string, entry: WarmEntry | null) => {
+    setWarmEntries(prev => {
+      if (!entry) {
+        if (!(id in prev)) return prev;
+        const {[id]: _gone, ...rest} = prev;
+        return rest;
+      }
+      const existing = prev[id];
+      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume) return prev;
+      return {...prev, [id]: entry};
+    });
+  }, []);
+
+  const add = useCallback(async (parsed: Pairing): Promise<string | null> => {
     const noRandom = installDesktopRandom();
     if (noRandom) return noRandom;
     try {
-      const made = newPairing(link);
+      const made = newPairing(parsed);
       await addEnvironment(defaultName(made), made);
+      setWarmedIds(prev => (prev.includes(made.pairingId) ? prev : [...prev, made.pairingId]));
       setOpenId(made.pairingId);
       return null;
     } catch (cause) {
       return failure(cause);
     }
   }, [addEnvironment]);
+
+  const presence = useMemo<Record<string, EnvironmentPresence | undefined>>(() => {
+    const out: Record<string, EnvironmentPresence | undefined> = {};
+    for (const item of environments) {
+      const entry = warmEntries[item.id];
+      if (entry) out[item.id] = environmentPresence(entry.state);
+    }
+    return out;
+  }, [environments, warmEntries]);
+
   const switcher = useMemo<Switcher>(() => ({
-    list: environments, open: shown?.id ?? null, onOpen: setOpenId, add,
+    list: environments, presence, open: activeTarget?.id ?? null, onOpen: openEnvironment, add,
+    resolveHost: resolveEnvironmentHost,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-    discover: discoverComputers, pairTailnet, pairByCode, pairByPhrase,
-  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase]);
-  if (shown && pairing) {
-    return <RemoteMain key={shown.id} environment={shown} pairing={pairing} here={here} theme={here?.theme ?? engine.theme ?? DEFAULT_SETTINGS.theme}
-      environments={switcher} update={updateEnvironment} />;
-  }
-  return <LocalMain engine={engine} hasSettings={hasSettings} environments={hasSettings ? switcher : undefined} onSettings={setHere} />;
-}
+  }), [environments, presence, activeTarget?.id, openEnvironment, add, resolveEnvironmentHost, updateEnvironment, removeEnvironment]);
 
-function LocalMain({engine, hasSettings, environments, onSettings}: {
-  engine: EngineProps; hasSettings: boolean; environments?: Switcher; onSettings: (settings: Settings) => void;
-}) {
-  const api = useEngine(engine);
-  const theme = api.snapshot ? api.settings.theme : (engine.theme ?? api.settings.theme);
-  const known = !!api.snapshot;
-  useEffect(() => { if (known) onSettings(api.settings); }, [known, api.settings, onSettings]);
-  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame>
-    <Screens api={api} hasSettings={hasSettings} environments={environments} />
+  const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
+  const fullControl = activeWarm?.state.computer?.role === 'computer';
+  const elsewhere = useMemo<Elsewhere | undefined>(
+    () => (activeTarget && activeWarm ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume} : undefined),
+    [activeTarget, activeWarm, here, fullControl],
+  );
+  const shownApi = activeTarget && activeWarm ? activeWarm.api : localApi;
+
+  return <ThemeProvider theme={theme} syncNative={!!localApi.snapshot || !!engine.theme}><Frame>
+    {warmTargets.map(({environment, pairing}) => <WarmEnvironment
+      key={environment.id}
+      environment={environment}
+      pairing={pairing}
+      active={activeTarget?.id === environment.id}
+      userName={here?.userName ?? ''}
+      update={updateEnvironment}
+      resolveHost={resolveEnvironmentHost}
+      onReport={onWarmReport}
+    />)}
+    <Screens
+      envKey={activeTarget?.id ?? 'local'}
+      api={shownApi}
+      hasSettings={activeTarget ? fullControl : hasSettings}
+      environments={hasSettings ? switcher : undefined}
+      elsewhere={elsewhere}
+    />
   </Frame></ThemeProvider>;
 }
 
-/** Another computer, reached as a phone reaches it. What its link changes of the pairing is kept by this computer;
- * once its computer says its name, an environment still called by its address takes it. */
-function RemoteMain({environment, pairing, here, theme, environments, update}: {
-  environment: Environment; pairing: StoredPairing; here: Settings | null; theme: Settings['theme']; environments: Switcher;
+/** Headless warm remote connection for one paired environment: maintains the Noise session and snapshot cache so
+ * switching environments is instantaneous and the sidebar shows live online/offline dots. */
+function WarmEnvironment({environment, pairing, active, userName, update, resolveHost, onReport}: {
+  environment: Environment; pairing: StoredPairing; active: boolean; userName: string;
   update: EnvironmentsApi['updateEnvironment'];
+  resolveHost: (host: string) => Promise<string | null>;
+  onReport: (id: string, entry: WarmEntry | null) => void;
 }) {
   const updateRef = useRef(update);
   updateRef.current = update;
+  const resolveRef = useRef(resolveHost);
+  resolveRef.current = resolveHost;
+  const onReportRef = useRef(onReport);
+  onReportRef.current = onReport;
   const id = environment.id;
   // One link for this environment; what it changes of the pairing is kept, but does not make another.
   const link = useMemo(() => new RemoteEngine({
-    pairing, name: deviceName(here?.userName ?? '', {macos, windows}), kind: 'computer',
+    pairing, name: deviceName(userName, {macos, windows}), kind: 'computer',
+    resolveHost: host => resolveRef.current(host),
     onPairing: updated => { if (updated) updateRef.current(id, {pairing: updated}).catch(() => undefined); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [id]);
-  useEffect(() => () => link.close(), [link]);
+  useEffect(() => () => { link.close(); onReportRef.current(id, null); }, [link, id]);
+  useEffect(() => onReturn(() => link.wake()), [link]);
   const [state, setState] = useState<RemoteState>(link.state);
   useEffect(() => link.onState(setState), [link]);
   const environmentRef = useRef(environment);
   environmentRef.current = environment;
   const computer = state.kind === 'ready' ? state.computer?.name : null;
-  const fullControl = state.computer?.role === 'computer';
   useEffect(() => {
     const name = namedAfter(environmentRef.current, computer);
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
-  const api = useEngine(useMemo(() => ({link}), [link]));
-  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, fullControl, resume: () => link.resume()}), [state, environment.name, here, fullControl, link]);
-  return <ThemeProvider theme={theme} syncNative><Frame>
-    <Screens api={api} hasSettings={fullControl} environments={environments} elsewhere={elsewhere} />
-  </Frame></ThemeProvider>;
+  const api = useEngine(useMemo(() => ({link}), [link]), active);
+  const resume = useCallback(() => link.resume(), [link]);
+  useEffect(() => {
+    onReportRef.current(id, {api, state, resume});
+  }, [id, api, state, resume]);
+  return null;
 }
 
 
@@ -304,9 +383,9 @@ function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name, auto: false};
 }
 
-function Screens({api, hasSettings, environments, elsewhere}: {
-  api: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
-  /** Another computer is on screen: only what it lets a phone do is offered (`environments.ts`). */
+function Screens({envKey, api, hasSettings, environments, elsewhere}: {
+  envKey: string; api: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
+  /** Another computer is on screen: full control or phone-only according to `elsewhere.fullControl` (`environments.ts`). */
   elsewhere?: Elsewhere;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -345,7 +424,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const onFeedback = useCallback(() => setFeedbackOpen(true), []);
-  const feedbackLink = useMemo(() => (hasSettings ? <FeedbackLink onPress={onFeedback} /> : null), [hasSettings, onFeedback]);
+  const feedbackLink = useMemo(() => (hasSettings && !away ? <FeedbackLink onPress={onFeedback} /> : null), [hasSettings, away, onFeedback]);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -353,6 +432,19 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
   const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
+  // Reset per-environment ephemeral overlays & history when switching between environments without unmounting the shell.
+  useEffect(() => {
+    setSettingsAt(null);
+    setProviderAt(null);
+    setDialog(null);
+    setEditingAutomation(null);
+    setFileRef(null);
+    setSkillFile(null);
+    setOpenBrowser(null);
+    setPanelView(ROSTER_VIEW);
+    setNav({entries: [], index: -1});
+    setViewed({});
+  }, [envKey]);
   const composer = useRef<ComposerHandle>(null);
   const update = useUpdateNotice();
   const mac = appleKeys();
@@ -959,7 +1051,9 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   );
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
-    here: thisComputer({macos, windows}), list: environments.list, open: environments.open,
+    here: thisComputer({macos, windows}),
+    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id]})),
+    open: environments.open,
     onOpen: id => { if (id !== environments.open) environments.onOpen(id); },
     onAdd: () => setDialog({kind: 'addEnvironment'}),
     onRename: item => setDialog({kind: 'renameEnvironment', environment: item}),
@@ -1114,9 +1208,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} list={environments.list}
-      discover={environments.discover} pairTailnet={environments.pairTailnet}
-      pairByCode={environments.pairByCode} pairByPhrase={environments.pairByPhrase} onClose={close} />}
+    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} resolveHost={environments.resolveHost} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}

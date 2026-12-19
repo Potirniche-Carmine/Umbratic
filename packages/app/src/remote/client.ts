@@ -11,32 +11,41 @@ import type {Events, Methods} from '../protocol';
 import {concat, fromBase64url, fromUtf8, toBase64url, utf8} from './bytes';
 import {Assembler, chunksOf, MAX_FROM_COMPUTER, MAX_FROM_PHONE} from './chunks';
 import {claimOf, devicePublic, sign} from './keys';
-import {CipherState, Handshake, initiator} from './noise';
-import type {Pairing} from './pairing';
+import {CipherState, Handshake, initiator, initiatorPhrase} from './noise';
+import {isTailscaleIp, isTailscaleOrigin, type Pairing} from './pairing';
 import {randomBytes} from './random';
 
-/** What the phone keeps of a pairing, in the Keychain. Bytes are base64url. */
+/** What the device keeps of a pairing, in the Keychain or `environments.json`. Bytes are base64url. */
 export type StoredPairing = {
   v: 1;
   relay: string;
   pairingId: string;
-  /** The computer's X25519 public key. */
-  computerKey: string;
+  /** The computer's X25519 public key; null for an unfinished 16-word phrase pairing until learned in XXpsk0. */
+  computerKey: string | null;
   /** The pairing secret, the `psk` of the first handshake; null once that handshake succeeded. */
   secret: string | null;
-  /** This phone's Ed25519 device key and X25519 session key, the 32-byte secrets. */
+  /** This device's Ed25519 device key and X25519 session key, the 32-byte secrets. */
   deviceKey: string;
   sessionKey: string;
   /** Whether the relay took the claim. */
   claimed: boolean;
   computerName?: string;
+  /** The computer's Tailscale MagicDNS name, used to re-resolve if its Tailscale IP changes. */
+  computerDns?: string;
 };
 
-/** A new pairing from a link: the phone's two keys made now, not yet claimed. */
+/** A new pairing from a link or 16-word phrase: this device's two keys made now, not yet claimed. */
 export function newPairing(link: Pairing, random: (n: number) => Uint8Array = randomBytes): StoredPairing {
   return {
-    v: 1, relay: link.relay, pairingId: link.pairingId, computerKey: toBase64url(link.computerKey),
-    secret: toBase64url(link.secret), deviceKey: toBase64url(random(32)), sessionKey: toBase64url(random(32)), claimed: false,
+    v: 1,
+    relay: link.relay,
+    pairingId: link.pairingId,
+    computerKey: link.computerKey ? toBase64url(link.computerKey) : null,
+    secret: toBase64url(link.secret),
+    deviceKey: toBase64url(random(32)),
+    sessionKey: toBase64url(random(32)),
+    claimed: false,
+    ...(link.computerDns ? {computerDns: link.computerDns} : null),
   };
 }
 
@@ -46,8 +55,13 @@ export function readPairing(value: unknown): StoredPairing | null {
   const p = value as Record<string, unknown>;
   const key = (name: string) => typeof p[name] === 'string' && fromBase64url(p[name] as string)?.length === 32;
   if (p.v !== 1 || typeof p.relay !== 'string' || typeof p.pairingId !== 'string' || typeof p.claimed !== 'boolean') return null;
-  if (!key('computerKey') || !key('deviceKey') || !key('sessionKey') || !(p.secret === null || key('secret'))) return null;
+  const hasSecret = key('secret');
+  const hasComputer = key('computerKey');
+  // A phrase pairing may have `computerKey: null` only while `secret` is still present before the first handshake.
+  if (!(hasComputer || (p.computerKey === null && hasSecret))) return null;
+  if (!key('deviceKey') || !key('sessionKey') || !(p.secret === null || hasSecret)) return null;
   if (p.computerName !== undefined && typeof p.computerName !== 'string') return null;
+  if (p.computerDns !== undefined && typeof p.computerDns !== 'string') return null;
   return p as unknown as StoredPairing;
 }
 
@@ -62,8 +76,10 @@ export type RemoteKind = 'connecting' | 'offline' | 'ready' | 'paused' | 'replac
 export type RemoteState = {
   kind: RemoteKind;
   until?: number | null;
-  computer?: {name: string; version: string; role?: 'computer' | 'phone'} | null;
+  computer?: {name: string; version: string; role?: 'phone' | 'computer'} | null;
   message?: string;
+  /** True after a connect attempt failed without reaching the room (e.g. an offline Tailscale computer). */
+  unreachable?: boolean;
 };
 
 /** The few parts of a WebSocket the link uses. */
@@ -88,13 +104,15 @@ export type RemoteOptions = {
   pairing: StoredPairing;
   /** This device's name, as the computer lists it. */
   name: string;
-  /** `'computer'` when pairing from another desktop Umbratic window (full remote control); defaults to `'phone'`. */
+  /** `'computer'` when pairing from another desktop Umbratic window (full remote control), `'phone'` otherwise. */
   kind?: 'phone' | 'computer';
   socket?: (url: string) => WebSocketLike;
   fetch?: (url: string, init: {method: string; headers: Record<string, string>; body: string}) => Promise<{ok: boolean; status: number; text(): Promise<string>}>;
   timers?: Timers;
   /** A number in [0, 1) for the jitter of reconnecting. */
   jitter?: () => number;
+  /** Optional resolver for a stored Tailscale MagicDNS hostname if the computer's IP changes. */
+  resolveHost?: (host: string) => Promise<string | null>;
   /** Called with the pairing whenever what is kept of it changes, and with null when it is to be forgotten. */
   onPairing(updated: StoredPairing | null): void;
 };
@@ -102,16 +120,17 @@ export type RemoteOptions = {
 const UNREACHABLE = 'The computer is not reachable.';
 const PING_EVERY = 25_000;
 const PONG_WITHIN = 10_000;
+const WAKE_PONG_WITHIN = 5_000;
 const FIRST_DELAY = 1000;
 const LAST_DELAY = 60_000;
 const NO_AD = new Uint8Array(0);
 
 /** Frame kinds, the first byte of every binary frame. */
-const PAIR_HELLO = 1, SESSION_HELLO = 2, HELLO_ANSWER = 3, SEALED = 4;
+const PAIR_HELLO = 1, SESSION_HELLO = 2, HELLO_ANSWER = 3, SEALED = 4, PHRASE_HELLO = 5, PHRASE_ANSWER = 6, PHRASE_FINISH = 7;
 
 type Listener = (data: never) => void;
 type Pending = {resolve: (value: unknown) => void; reject: (error: Error) => void};
-type Session = {handshake: Handshake; pairing: boolean; send?: CipherState; receive?: CipherState; assembler: Assembler};
+type Session = {handshake: Handshake; pairing: boolean; phrase: boolean; send?: CipherState; receive?: CipherState; assembler: Assembler};
 
 const defaultTimers: Timers = {
   set: (run, ms) => setTimeout(run, ms),
@@ -137,6 +156,8 @@ export class RemoteEngine implements EngineLink {
   private pong: unknown = null;
   private attempt = 0;
   private faults = 0;
+  private drops = 0;
+  private resolving = false;
   private active = true;
   /** 4401 or 4403, or `close`: nothing joins again. */
   private stopped = false;
@@ -212,6 +233,34 @@ export class RemoteEngine implements EngineLink {
     this.connect();
   }
 
+  /** Wakes a desktop link after sleep or window focus: reconnects immediately if disconnected, or probes an open socket. */
+  wake() {
+    if (this.stopped || this.held || !this.active) return;
+    const until = this.state.kind === 'limited' ? this.state.until : null;
+    if (until && until > this.timers.now()) return;
+    if (!this.socket && !this.claiming) {
+      this.attempt = 0;
+      this.clearRetry();
+      this.connect();
+      return;
+    }
+    if (this.socket && this.joined && this.pong === null) {
+      const socket = this.socket;
+      try {
+        socket.send('ping');
+      } catch {
+        return;
+      }
+      this.pong = this.timers.set(() => {
+        if (this.socket !== socket) return;
+        this.leave(1000);
+        this.setState({kind: 'connecting', unreachable: true});
+        this.attempt = 0;
+        this.connect();
+      }, WAKE_PONG_WITHIN);
+    }
+  }
+
   /** The person touched to go on after a pause, or after this pairing joined from elsewhere. */
   resume() {
     if (this.stopped || !this.held) return;
@@ -277,8 +326,34 @@ export class RemoteEngine implements EngineLink {
       this.fail(message);
     }, () => {
       this.claiming = false;
-      if (!this.stopped) this.schedule(this.backoff());
+      if (this.stopped) return;
+      this.drops++;
+      this.setState({kind: 'connecting', unreachable: true});
+      this.tryResolveDns();
+      this.schedule(this.backoff());
     });
+  }
+
+  /** If a Tailscale computer's IP changed, re-resolve its stored MagicDNS name and reconnect immediately. */
+  private tryResolveDns() {
+    const dns = this.pairing.computerDns;
+    const resolveHost = this.options.resolveHost;
+    if (!dns || !resolveHost || this.resolving || this.drops < 2 || !isTailscaleOrigin(this.pairing.relay)) return;
+    const match = /^http:\/\/([^:/?#\s]+)(:\d{1,5})?$/i.exec(this.pairing.relay);
+    if (!match) return;
+    const [, currentHost, portPart = ''] = match;
+    this.resolving = true;
+    resolveHost(dns).then(ip => {
+      this.resolving = false;
+      if (this.stopped || !ip || ip === currentHost || !isTailscaleIp(ip)) return;
+      this.keep({...this.pairing, relay: `http://${ip}${portPart}`});
+      this.attempt = 0;
+      this.drops = 0;
+      if (!this.socket && !this.claiming) {
+        this.clearRetry();
+        this.connect();
+      }
+    }, () => { this.resolving = false; });
   }
 
   private fail(message: string) {
@@ -310,12 +385,13 @@ export class RemoteEngine implements EngineLink {
     } else if (said.type === 'joined') {
       this.joined = true;
       this.attempt = 0;
+      this.drops = 0;
       this.startPing(socket);
       if (said.peer === true) this.begin(socket);
-      else this.setState({kind: 'offline'});
+      else this.setState({kind: 'offline', unreachable: false});
     } else if (said.type === 'peer' && this.joined) {
       if (said.here === true) this.begin(socket);
-      else { this.end(); this.setState({kind: 'offline'}); }
+      else { this.end(); this.setState({kind: 'offline', unreachable: false}); }
     }
   }
 
@@ -323,39 +399,65 @@ export class RemoteEngine implements EngineLink {
   private begin(socket: WebSocketLike) {
     this.end();
     const psk = this.pairing.secret ? fromBase64url(this.pairing.secret) : null;
-    const handshake = initiator({
-      prologue: utf8(`umbratic-remote-v1\n${this.pairing.pairingId}`),
-      s: fromBase64url(this.pairing.sessionKey)!,
-      rs: fromBase64url(this.pairing.computerKey)!,
-      psk,
-    });
-    this.session = {handshake, pairing: !!psk, assembler: new Assembler(MAX_FROM_COMPUTER)};
-    this.setState({kind: 'connecting'});
+    const phrase = !!psk && !this.pairing.computerKey;
+    const handshake = phrase
+      ? initiatorPhrase({
+          prologue: utf8(`umbratic-remote-v1\n${this.pairing.pairingId}`),
+          s: fromBase64url(this.pairing.sessionKey)!,
+          psk: psk!,
+        })
+      : initiator({
+          prologue: utf8(`umbratic-remote-v1\n${this.pairing.pairingId}`),
+          s: fromBase64url(this.pairing.sessionKey)!,
+          rs: fromBase64url(this.pairing.computerKey!)!,
+          psk,
+        });
+    this.session = {handshake, pairing: !!psk, phrase, assembler: new Assembler(MAX_FROM_COMPUTER)};
+    this.setState({kind: 'connecting', unreachable: false});
+    const kind = phrase ? PHRASE_HELLO : psk ? PAIR_HELLO : SESSION_HELLO;
     const hello = this.options.kind === 'computer'
       ? {v: 1, name: this.options.name, batch: true, kind: 'computer'}
       : {v: 1, name: this.options.name, batch: true};
-    this.sendFrame(socket, psk ? PAIR_HELLO : SESSION_HELLO, handshake.writeMessage(utf8(JSON.stringify(hello))));
+    this.sendFrame(socket, kind, handshake.writeMessage(utf8(JSON.stringify(hello))));
   }
 
   private binary(kind: number, body: Uint8Array) {
     const session = this.session;
-    if (kind === HELLO_ANSWER) {
-      if (!session || session.receive) throw new Error('An answer to no handshake.');
-      const said = JSON.parse(fromUtf8(session.handshake.readMessage(body))) as {name?: unknown; version?: unknown; role?: unknown};
+    if (kind === HELLO_ANSWER || kind === PHRASE_ANSWER) {
+      if (!session || session.receive || (kind === PHRASE_ANSWER) !== session.phrase) throw new Error('An answer to no handshake.');
+      const said = JSON.parse(fromUtf8(session.handshake.readMessage(body))) as {name?: unknown; version?: unknown; role?: unknown; dns?: unknown};
+      let learnedKey = this.pairing.computerKey;
+      if (session.phrase) {
+        if (!session.handshake.remoteStatic || !this.socket) throw new Error('Missing computer key.');
+        learnedKey = toBase64url(session.handshake.remoteStatic);
+        this.sendFrame(this.socket, PHRASE_FINISH, session.handshake.writeMessage(new Uint8Array(0)));
+      }
       const {send, receive} = session.handshake.split();
       session.send = send;
       session.receive = receive;
       const computer = {
         name: typeof said.name === 'string' ? said.name.slice(0, 60) : '',
         version: typeof said.version === 'string' ? said.version : '',
-        ...(said.role === 'computer' ? {role: 'computer' as const} : {}),
+        ...(said.role === 'computer' ? {role: 'computer' as const} : null),
       };
-      if (session.pairing || this.pairing.computerName !== computer.name) {
-        // The computer took this phone's key: the secret has done its work.
-        this.keep({...this.pairing, secret: session.pairing ? null : this.pairing.secret, computerName: computer.name});
+      const dns = typeof said.dns === 'string' && said.dns.trim() ? said.dns.trim().toLowerCase() : undefined;
+      if (
+        session.pairing
+        || this.pairing.computerName !== computer.name
+        || this.pairing.computerKey !== learnedKey
+        || (dns && this.pairing.computerDns !== dns)
+      ) {
+        // The computer took this device's key: the secret has done its work, and any learned key/DNS is persisted.
+        this.keep({
+          ...this.pairing,
+          computerKey: learnedKey,
+          secret: session.pairing ? null : this.pairing.secret,
+          computerName: computer.name,
+          ...(dns ? {computerDns: dns} : null),
+        });
       }
       this.faults = 0;
-      this.setState({kind: 'ready', computer});
+      this.setState({kind: 'ready', computer, unreachable: false});
       this.setStatus('open');
       return;
     }
@@ -427,6 +529,7 @@ export class RemoteEngine implements EngineLink {
 
   /** The room or the network closed the socket. */
   private closed(code: number, reason: string) {
+    const wasJoined = this.joined;
     this.socket = null;
     this.joined = false;
     this.stopPing();
@@ -434,21 +537,23 @@ export class RemoteEngine implements EngineLink {
     if (code === 4401 || code === 4403) {
       this.stopped = true;
       if (code === 4403) this.options.onPairing(null);
-      this.setState({kind: 'unpaired'});
+      this.setState({kind: 'unpaired', unreachable: false});
     } else if (code === 4408 || code === 4409) {
       this.held = true;
-      this.setState({kind: code === 4408 ? 'paused' : 'replaced'});
+      this.setState({kind: code === 4408 ? 'paused' : 'replaced', unreachable: false});
     } else if (code === 4429) {
       let until: number | null = null;
       try {
         const said = JSON.parse(reason) as {until?: unknown};
         if (typeof said.until === 'number' && Number.isFinite(said.until)) until = said.until;
       } catch { /* No time given. */ }
-      this.setState({kind: 'limited', until});
+      this.setState({kind: 'limited', until, unreachable: false});
       const wait = until !== null ? until - this.timers.now() : -1;
       this.schedule(wait > 0 ? wait + Math.floor(this.jitter() * FIRST_DELAY) : this.backoff());
     } else {
-      if (this.state.kind !== 'connecting') this.setState({kind: 'connecting'});
+      if (!wasJoined) this.drops++;
+      this.setState({kind: 'connecting', unreachable: !wasJoined || this.state.unreachable === true});
+      if (!wasJoined) this.tryResolveDns();
       this.schedule(this.backoff());
     }
   }
@@ -514,6 +619,7 @@ export class RemoteEngine implements EngineLink {
       until: change.kind === 'limited' ? change.until ?? null : null,
       computer: change.computer !== undefined ? change.computer : this.state.computer ?? null,
       ...(change.message ? {message: change.message} : null),
+      ...(change.unreachable ? {unreachable: true} : null),
     };
     this.state = next;
     this.stateListeners.forEach(listener => listener(next));

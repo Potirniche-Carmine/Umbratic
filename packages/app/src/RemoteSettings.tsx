@@ -2,7 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {since} from './attention';
-import {brandColors, lightColors, mono} from './colors';
+import {brandColors, lightColors} from './colors';
 import {Button, CommandBox, Switch} from './controls';
 import {ConfirmDialog, Dialog, DialogSheet, SingleLineInput} from './Dialog';
 import {copyText, openLink} from './host';
@@ -29,7 +29,7 @@ export type RemoteActions = {
 /** Modules of quiet zone round the QR, as the standard asks. */
 const QUIET = 4;
 /** How wide the QR is drawn, quiet zone included. */
-const QR_SIZE = 264;
+const QR_SIZE = 200;
 
 /** The three ways a phone reaches this computer, as Settings › Remote names them. */
 type Way = 'tailscale' | 'cloudflare' | 'server';
@@ -117,7 +117,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     </View> : null}
     {asking && asking !== 'tailscale' ? <Portal><AddressDialog way={asking} computerKey={remote.key} onClose={() => setAsking(null)}
       onUse={origin => { void run(() => actions.relay(origin)); }} /></Portal> : null}
-    {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} onClose={() => { setPairing(false); void run(actions.cancelPair); }} /> : null}
+    {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} relay={relay} onClose={() => { setPairing(false); void run(actions.cancelPair); }} /> : null}
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
       onClose={() => setRemoving(null)} onConfirm={() => { void run(() => actions.revoke(removing.id)); }} /> : null}
     {forgetting ? relay?.kind === 'tailscale' ? <ConfirmDialog title="Stop using Tailscale?" confirm="Remove"
@@ -172,43 +172,35 @@ function seen(at: number, now: number): string {
   return ago === 'now' ? 'just now' : `${ago} ago`;
 }
 
-/** The QR, short 6-character code, 16-word pairing phrase (when directly reachable), and pairing link. */
-function PairDialog({pairing, onClose}: {pairing: RemotePairing; onClose: () => void}) {
+/** The QR for iPhone and the 16-word pairing phrase for another computer (with relay address when using a relay). */
+function PairDialog({pairing, relay, onClose}: {pairing: RemotePairing; relay: RemoteRelay | null; onClose: () => void}) {
   const styles = useStyles();
-  const [copied, setCopied] = useState<'code' | 'phrase' | null>(null);
-  const words = pairing.phrase ? pairing.phrase.split(/\s+/).filter(Boolean) : [];
-  const copy = (kind: 'code' | 'phrase', value: string) => {
-    copyText(value);
-    setCopied(kind);
-    setTimeout(() => setCopied(current => (current === kind ? null : current)), 1600);
+  const [copied, setCopied] = useState(false);
+  const words = pairing.phrase ? pairing.phrase.split(' ') : null;
+  const copyPhrase = () => {
+    if (!pairing.phrase) return;
+    copyText(pairing.phrase);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   };
-  return <Dialog title="Pair a device" onClose={onClose} style={styles.pairing} actions={<Button label="Done" primary onPress={onClose} />}>
+  return <Dialog title="Pair a device" onClose={onClose} style={styles.pairing} actions={<>
+    {pairing.phrase ? <Button label={copied ? 'Copied' : 'Copy phrase'} icon={copied ? 'check' : 'copy'} onPress={copyPhrase} style={styles.lead} /> : null}
+    <Button label="Done" primary onPress={onClose} />
+  </>}>
     <View style={styles.qrBox}><Qr rows={pairing.rows} /></View>
-    {pairing.code ? <View style={styles.field}>
-      <Text style={styles.fieldLabel}>Pairing code (for local Wi-Fi or IP address)</Text>
-      <View style={styles.codeRow}>
-        <Text selectable style={styles.codeValue}>{pairing.code}</Text>
-        <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'}
-          onPress={() => copy('code', pairing.code)} />
-      </View>
-    </View> : null}
-    {words.length === 16 ? <View style={styles.field}>
-      <View style={styles.phraseHead}>
-        <Text style={styles.fieldLabel}>Or type these 16 words on another computer</Text>
-        <Button label={copied === 'phrase' ? 'Copied' : 'Copy'} icon={copied === 'phrase' ? 'check' : 'copy'} quiet
-          onPress={() => copy('phrase', pairing.phrase!)} />
-      </View>
-      <View style={styles.phraseGrid}>
-        {words.map((word, index) => <View key={index} style={styles.phraseWord}>
-          <Text selectable={false} style={styles.phraseNum}>{index + 1}</Text>
-          <Text selectable style={styles.phraseText}>{word}</Text>
-        </View>)}
-      </View>
-    </View> : null}
-    <View style={styles.field}>
-      <Text style={styles.fieldLabel}>Or copy this link</Text>
+    {words ? <View style={styles.phraseGrid} accessibilityLabel={`Pairing phrase: ${pairing.phrase}`}>
+      {words.map((word, index) => <View key={`${index}-${word}`} style={styles.phraseCell}>
+        <Text style={styles.phraseNum}>{index + 1}</Text>
+        <Text style={styles.phraseWord} selectable>{word}</Text>
+      </View>)}
+    </View> : <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Pairing link</Text>
       <CommandBox command={pairing.link} label="the pairing link" lines={1} onCopy={() => copyText(pairing.link)} />
-    </View>
+    </View>}
+    {words && relay?.kind === 'address' && relay.origin ? <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Relay address</Text>
+      <CommandBox command={relay.origin} label="the relay address" lines={1} onCopy={() => copyText(relay.origin!)} />
+    </View> : null}
   </Dialog>;
 }
 
@@ -253,17 +245,13 @@ const useStyles = themed(colors => StyleSheet.create({
   keyed: {width: 480},
   pairing: {width: 440},
   qrBox: {alignItems: 'center', alignSelf: 'center', borderRadius: 12, overflow: 'hidden'},
+  phraseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 6},
+  phraseCell: {width: '23.6%', flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 6,
+    borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.bg},
+  phraseNum: {fontSize: 11, color: colors.faint, fontVariant: ['tabular-nums'], width: 14},
+  phraseWord: {fontSize: 13, fontWeight: '500', color: colors.text},
   field: {gap: 6},
   fieldLabel: {fontSize: 12.5, color: colors.muted},
-  codeRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingHorizontal: 12, paddingVertical: 8,
-    borderRadius: 10, backgroundColor: colors.code, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  codeValue: {fontFamily: mono, fontSize: 18, fontWeight: '600', letterSpacing: 2, color: colors.text},
-  phraseHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  phraseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, padding: 10, borderRadius: 10, backgroundColor: colors.code,
-    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  phraseWord: {width: '23%', flexDirection: 'row', alignItems: 'baseline', gap: 5},
-  phraseNum: {fontSize: 11, color: colors.faint, fontVariant: ['tabular-nums'], minWidth: 14, textAlign: 'right'},
-  phraseText: {fontFamily: mono, fontSize: 13, color: colors.text},
   lead: {marginRight: 'auto'},
   footer: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
 }));

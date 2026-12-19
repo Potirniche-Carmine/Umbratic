@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {looksLikePairPhrase, parsePairLink, relayHost, relayOrigin} from '../../packages/app/src/remote/pairing.ts';
+import {isTailscaleOrigin, normalizeRelayAddress, parsePairInput, parsePairLink, relayHost, relayOrigin} from '../../packages/app/src/remote/pairing.ts';
+import {encodeLoopbackPhrase, encodeRelayPhrase, encodeTailscalePhrase, parsePhrase, WORDS} from '../../packages/app/src/remote/phrase.ts';
 import {toBase64url} from '../../packages/app/src/remote/bytes.ts';
 
 const id = toBase64url(new Uint8Array(16).fill(1));
@@ -25,13 +26,13 @@ test('http only to this computer, and only in a debug build', () => {
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), true).relay, origin);
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), false), null, origin);
   }
-  for (const origin of ['http://relay.example.com', 'http://8.8.8.8:8787', 'http://localhost.evil.com', 'http://127.0.0.1.evil.com']) {
+  for (const origin of ['http://relay.example.com', 'http://192.168.1.2:8787', 'http://localhost.evil.com', 'http://127.0.0.1.evil.com']) {
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), true), null, origin);
   }
 });
 
-test('http to a Tailscale or private LAN address, in any build', () => {
-  for (const origin of ['http://100.64.0.1', 'http://100.101.102.103:51820', 'http://100.127.255.255:8787', 'http://192.168.1.2:51820', 'http://10.0.0.5:51820', 'http://172.16.0.9:51820']) {
+test('http to a Tailscale address, in any build', () => {
+  for (const origin of ['http://100.64.0.1', 'http://100.101.102.103:51820', 'http://100.127.255.255:8787']) {
     assert.equal(relayOrigin(origin, false), origin);
     assert.equal(relayOrigin(`${origin}/`, true), origin);
   }
@@ -39,15 +40,12 @@ test('http to a Tailscale or private LAN address, in any build', () => {
   assert.equal(read.relay, 'http://100.101.102.103:51820');
   assert.equal(read.pairingId, id);
   assert.equal(relayHost(read.relay), '100.101.102.103:51820');
-  for (const origin of ['http://172.32.0.1', 'http://100.63.0.1', 'http://100.128.0.1', 'http://100.64.0.1.evil.com',
+  for (const origin of ['http://192.168.1.2', 'http://100.63.0.1', 'http://100.128.0.1', 'http://100.64.0.1.evil.com',
     'http://100.64.0', 'http://100.064.0.1', 'http://100.64.0.256', 'http://100.64.0.1:0', 'http://100.64.0.1/path',
     'http://user@100.64.0.1', 'http://tailnet.ts.net', 'http://relay.example.com']) {
     assert.equal(relayOrigin(origin, true), null, origin);
     assert.equal(parsePairLink(link(encodeURIComponent(origin)), false), null, origin);
   }
-  assert.equal(looksLikePairPhrase('acorn agate alder amber anchor anise anvil apple apron arbor arrow aspen atlas attic badge baker'), true);
-  assert.equal(looksLikePairPhrase('only three words'), false);
-  assert.equal(looksLikePairPhrase('umbratic://pair?v=1'), false);
 });
 
 test('anything else is refused', () => {
@@ -80,4 +78,66 @@ test('anything else is refused', () => {
   ];
   for (const text of bad) assert.equal(parsePairLink(text, true), null, text);
   assert.equal(relayOrigin('https://a.b/c', false), null);
+});
+
+test('16-word pairing phrases round-trip for Tailscale, Relay, and debug loopback with typo checks', () => {
+  assert.equal(WORDS.length, 1024);
+  const raw14 = new Uint8Array(14).map((_, i) => i + 1);
+  const tsPhrase = encodeTailscalePhrase('100.99.42.7', 24512, raw14);
+  assert.equal(tsPhrase.split(' ').length, 16);
+  const parsedTs = parsePairInput(tsPhrase.toUpperCase().replace(/ /g, ' - '), {debug: false});
+  assert.equal(parsedTs.ok, true);
+  if (parsedTs.ok) {
+    assert.equal(parsedTs.pairing.relay, 'http://100.99.42.7:24512');
+    assert.equal(parsedTs.pairing.computerKey, null);
+    assert.equal(parsedTs.pairing.secret.length, 32);
+    assert.equal(isTailscaleOrigin(parsedTs.pairing.relay), true);
+  }
+
+  // Custom Tailscale IP override preserves the phrase port.
+  const customIp = parsePairInput(tsPhrase, {address: '100.88.1.2', debug: false});
+  assert.equal(customIp.ok, true);
+  if (customIp.ok) assert.equal(customIp.pairing.relay, 'http://100.88.1.2:24512');
+
+  // Custom MagicDNS hostname requests host resolution, then stores computerDns.
+  const needsDns = parsePairInput(tsPhrase, {address: 'work-pc.tailnet.ts.net', debug: false});
+  assert.equal(needsDns.ok, false);
+  if (!needsDns.ok) assert.deepEqual(needsDns.needsResolve, {host: 'work-pc.tailnet.ts.net', port: 24512});
+  const withDns = parsePairInput(tsPhrase, {address: 'work-pc.tailnet.ts.net', resolvedIp: '100.88.1.9', debug: false});
+  assert.equal(withDns.ok, true);
+  if (withDns.ok) {
+    assert.equal(withDns.pairing.relay, 'http://100.88.1.9:24512');
+    assert.equal(withDns.pairing.computerDns, 'work-pc.tailnet.ts.net');
+  }
+
+  // Relay phrase asks for relay address and accepts bare hostname.
+  const shortId = new Uint8Array(8).fill(7);
+  const raw10 = new Uint8Array(10).fill(9);
+  const relayPhrase = encodeRelayPhrase(shortId, raw10);
+  const missingAddr = parsePairInput(relayPhrase, {debug: false});
+  assert.equal(missingAddr.ok, false);
+  if (!missingAddr.ok) assert.equal(missingAddr.needsAddress, true);
+  const parsedRelay = parsePairInput(relayPhrase, {address: 'relay.example.com', debug: false});
+  assert.equal(parsedRelay.ok, true);
+  if (parsedRelay.ok) {
+    assert.equal(parsedRelay.pairing.relay, 'https://relay.example.com');
+    assert.equal(parsedRelay.pairing.pairingId, toBase64url(shortId));
+    assert.equal(isTailscaleOrigin(parsedRelay.pairing.relay), false);
+  }
+  assert.equal(normalizeRelayAddress('relay.example.com', false), 'https://relay.example.com');
+
+  // Debug loopback phrase works only when debug is true.
+  const loop = encodeLoopbackPhrase(25000, raw14);
+  assert.equal(parsePhrase(loop, false).ok, false);
+  assert.equal(parsePhrase(loop, true).ok, true);
+
+  // Unknown word and wrong order give crisp feedback.
+  const badWord = parsePhrase('notaword ' + tsPhrase.split(' ').slice(1).join(' '), false);
+  assert.equal(badWord.ok, false);
+  if (!badWord.ok) assert.match(badWord.error, /notaword/);
+  const swapped = tsPhrase.split(' ');
+  [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
+  const badCheck = parsePhrase(swapped.join(' '), false);
+  assert.equal(badCheck.ok, false);
+  if (!badCheck.ok) assert.match(badCheck.error, /does not check out/);
 });

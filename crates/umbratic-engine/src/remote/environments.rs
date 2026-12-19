@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{computer_name, cut, direct, held, lan, make_folder, tailnet, unb64, write_private, Answer};
-use crate::model::{DiscoveredComputer, Environment, TailnetComputer};
+use super::{cut, direct, held, make_folder, unb64, write_private, Answer};
+use crate::model::Environment;
 
 /// The most computers kept, and the longest a pairing may be, as JSON.
 const MOST: usize = 16;
@@ -19,7 +19,6 @@ const LONGEST_PAIRING: usize = 8 * 1024;
 pub struct Environments {
     path: PathBuf,
     list: Mutex<Vec<Environment>>,
-    tailscale: tailnet::Tailscale,
 }
 
 impl Environments {
@@ -33,51 +32,16 @@ impl Environments {
             }),
             Err(_) => Vec::new(),
         };
-        Environments { path, list: Mutex::new(list), tailscale: tailnet::Tailscale::default() }
+        Environments { path, list: Mutex::new(list) }
     }
 
     pub fn list(&self) -> Vec<Environment> {
         held(&self.list).clone()
     }
 
-    /// Answers `environments.tailnet`: the person's other computers on Tailscale whose Umbratic answers pairing.
-    pub async fn tailnet(&self) -> Vec<TailnetComputer> {
-        tailnet::computers(&self.tailscale, &tailnet::dial).await
-    }
-
-    /// Answers `environments.discover`: Tailscale peers (both answering and not yet answering) plus local Wi-Fi peers.
-    pub async fn discover(&self) -> Vec<DiscoveredComputer> {
-        let (mut ts, lan_peers) = tokio::join!(
-            tailnet::discover_tailnet(&self.tailscale, &tailnet::dial),
-            lan::discover(direct::lan_address())
-        );
-        for lan_peer in lan_peers {
-            let duplicate_ready = ts.iter().any(|existing| {
-                existing.ready && (existing.name.eq_ignore_ascii_case(&lan_peer.name) || (!lan_peer.host.is_empty() && existing.host.eq_ignore_ascii_case(&lan_peer.host)))
-            });
-            if !duplicate_ready {
-                // If an offline Tailscale entry has the same name, replace it with the live LAN entry.
-                ts.retain(|existing| !existing.name.eq_ignore_ascii_case(&lan_peer.name));
-                ts.push(lan_peer);
-            }
-        }
-        ts.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.address.cmp(&b.address)));
-        ts
-    }
-
-    /// Answers `environments.pairTailnet`: the link the computer at `address` gives this one, by its name.
-    pub async fn pair_tailnet(&self, address: &str) -> Answer<String> {
-        tailnet::pair_with(&self.tailscale, &tailnet::dial, address, &computer_name()).await
-    }
-
-    /// Answers `environments.pairCode`: exchanges a 6-character pairing code with a computer at `address`.
-    pub async fn pair_code(&self, address: &str, code: &str, port: Option<u16>) -> Answer<String> {
-        tailnet::pair_by_code(address, code, port, &computer_name()).await
-    }
-
-    /// Answers `environments.pairPhrase`: exchanges a 16-word Brave-Sync-style pairing phrase for its link.
-    pub async fn pair_phrase(&self, phrase: &str) -> Answer<String> {
-        tailnet::pair_by_phrase(phrase, &computer_name()).await
+    /// Answers `environments.resolve`: resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4.
+    pub async fn resolve_host(&self, host: &str) -> Option<String> {
+        direct::resolve_tailnet_host(host).await.map(|ip| ip.to_string())
     }
 
     /// Answers `environments.add`, `.update` and `.remove` with the whole list as it is after.
@@ -132,10 +96,10 @@ impl Environments {
 }
 
 /// A pairing as the interface's remote client keeps it, checked only as far as the engine needs: an object with the
-/// pairing's id, 16 bytes, and the relay's origin, not too long.
+/// pairing's id (16 bytes, or 8 bytes for a short-id relay phrase) and the relay's origin, not too long.
 fn pairing(given: &Value) -> Answer<Value> {
     let fine = given.is_object()
-        && given["pairingId"].as_str().and_then(unb64).is_some_and(|id| id.len() == 16)
+        && given["pairingId"].as_str().and_then(unb64).is_some_and(|id| id.len() == 16 || id.len() == 8)
         && given["relay"].as_str().and_then(host).is_some()
         && given.to_string().len() <= LONGEST_PAIRING;
     if fine {

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.5](docs/releases/0.3.5.md)
+
+- **Settings › Remote › Pair a device** now generates a **16-word pairing phrase** from common, everyday words (with **Copy phrase**, alongside the QR code for iPhone and **Relay address** when using **Cloudflare** or **Your own server**). **Add environment** focuses directly on entering the 16-word phrase—with a **Custom address** option for a Tailscale IP or MagicDNS name—and no longer scans local Wi-Fi or nearby computers. On iPhone, tap **Enter phrase** when you cannot scan the QR code.
+- Paired Tailscale environments stay connected in the background (and relay environments stay connected once opened), so switching between **This Mac** (**This PC** on Windows) and your other computers happens immediately without flashing a loading screen. Each environment in the sidebar shows a green dot while online and a red dot while offline.
+- Over Tailscale, Umbratic picks ports outside Windows' reserved range, supports up to 16 paired devices, and records your computer's MagicDNS hostname so paired environments recover automatically if its Tailscale IP changes.
+- On Windows, launching Umbratic no longer flashes a command-line window, and Windows Firewall no longer prompts for local-network access until you turn on **Remote control** in **Settings › Remote**.
+- **Leave feedback** above the message box and on the **Board** now shows a cleaner bordered button with an icon, and the red disconnected dot on usage limit rings at the bottom left of the sidebar now sits cleanly above each ring's border.
+
 ## [0.3.4](docs/releases/0.3.4.md)
 
 - Dictation no longer shows a separate **X** button beside the microphone: click the microphone button again to stop dictation and keep everything you said in the box.

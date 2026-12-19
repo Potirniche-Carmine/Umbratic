@@ -9,7 +9,7 @@ import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
-import {parsePairLink, relayHost} from '../remote/pairing';
+import {parsePairInput, relayHost} from '../remote/pairing';
 import {ThemeProvider, themed, useTheme} from '../theme';
 import {useEngine} from '../useEngine';
 import type {StepsSource} from '../Work';
@@ -46,10 +46,11 @@ function Root() {
   }, []);
   useEffect(read, [read]);
 
-  /** Pairs with what a link names once the person says so. False for text that is no pairing link. */
-  const offer = useCallback((text: string): boolean => {
-    const link = parsePairLink(text, __DEV__);
-    if (!link) return false;
+  /** Pairs with what a QR link or 16-word phrase names once the person confirms. Returns an error message or null. */
+  const offer = useCallback((text: string, address?: string): string | null => {
+    const parsed = parsePairInput(text, {address, debug: __DEV__});
+    if (!parsed.ok) return parsed.error;
+    const link = parsed.pairing;
     Alert.alert(`Pair with ${relayHost(link.relay)}?`, undefined, [
       {text: 'Cancel', style: 'cancel'},
       {text: 'Pair', onPress: () => {
@@ -60,7 +61,7 @@ function Root() {
           cause => setError(cause instanceof Error ? cause.message : String(cause)));
       }},
     ]);
-    return true;
+    return null;
   }, []);
 
   // umbratic://pair?… from the camera, Safari or another app: asked about, never taken by itself.
