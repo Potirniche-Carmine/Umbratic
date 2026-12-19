@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {answersAtOnce, answersOf, askLine, ready} from '../../packages/app/src/asking.ts';
+
+const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
+const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
+const many = {question: 'Which checks?', header: 'Checks', options: [{label: 'Lint', description: ''}, {label: 'Tests', description: ''}], multiSelect: true};
+const asking = (more = {}) => ({id: 'a1', agent: 'Claude', tool: 'Write', detail: 'src/main.rs', ...more});
+
+test('a tool permission reads as before', () => {
+  assert.equal(askLine(asking()), 'Claude asks to use Write: src/main.rs');
+  assert.equal(askLine(asking({detail: ''})), 'Claude asks to use Write');
+});
+
+test('a question reads as the question, never as a tool to allow', () => {
+  const line = askLine(asking({tool: 'AskUserQuestion', detail: '{"questions":[]}', questions: [one, many]}));
+  assert.equal(line, 'Claude asks: Which database?');
+  assert.doesNotMatch(line, /AskUserQuestion/);
+});
+
+test('one single-choice question is answered by the click; anything else waits for Send', () => {
+  assert.equal(answersAtOnce([one]), true);
+  assert.equal(answersAtOnce([many]), false);
+  assert.equal(answersAtOnce([one, one]), false);
+});
+
+test('answers are keyed by question text', () => {
+  assert.deepEqual(answersOf([one], {0: ['SQLite']}, {}), {'Which database?': 'SQLite'});
+});
+
+test('several chosen labels are joined, and Other comes after them', () => {
+  assert.deepEqual(answersOf([many], {0: ['Lint', 'Tests']}, {}), {'Which checks?': 'Lint, Tests'});
+  assert.deepEqual(answersOf([many], {0: ['Lint']}, {0: ' Fuzzing '}), {'Which checks?': 'Lint, Fuzzing'});
+  assert.deepEqual(answersOf([many], {}, {0: 'Fuzzing'}), {'Which checks?': 'Fuzzing'});
+});
+
+test('Other is the answer of a single-choice question when written', () => {
+  assert.deepEqual(answersOf([one], {0: ['SQLite']}, {0: 'DuckDB'}), {'Which database?': 'DuckDB'});
+  assert.deepEqual(answersOf([one], {0: ['SQLite']}, {0: '   '}), {'Which database?': 'SQLite'});
+});
+
+test('Send is ready once every question has an answer', () => {
+  assert.equal(ready([], {}, {}), false);
+  assert.equal(ready([one, many], {0: ['Postgres']}, {}), false);
+  assert.equal(ready([one, many], {0: ['Postgres'], 1: []}, {1: ' '}), false);
+  assert.equal(ready([one, many], {0: ['Postgres']}, {1: 'Fuzzing'}), true);
+  assert.equal(ready([one, many], {0: ['Postgres'], 1: ['Lint']}, {}), true);
+  assert.deepEqual(answersOf([one, many], {0: ['Postgres'], 1: ['Lint']}, {}), {'Which database?': 'Postgres', 'Which checks?': 'Lint'});
+});

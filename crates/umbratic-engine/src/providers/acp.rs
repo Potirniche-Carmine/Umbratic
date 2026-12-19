@@ -1918,7 +1918,7 @@ mod tests {
             let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |h| match h {
                 Heard::Asks(asked) => {
                     asked_info = Some((asked.tool.clone(), asked.detail.clone()));
-                    assert!(asked.answer(allow));
+                    assert!(asked.answer(allow, None));
                 }
                 Heard::Did(batch) => steps.extend(batch),
                 Heard::Usage(u) => usage = Some(u),

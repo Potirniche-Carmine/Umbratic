@@ -121,7 +121,15 @@ export type Asking = {
   tool: string;
   /** What it would do with it, in a line: the file, the command. Empty when the CLI does not say. */
   detail: string;
+  /** A question to the person rather than a tool to allow: answered with `answers` on `channels.allow`. */
+  questions?: AskQuestion[];
 };
+
+/** One of the questions a CLI asks the person to choose an answer to (Claude Code's AskUserQuestion). */
+export type AskQuestion = {question: string; header: string; options: AskOption[]; multiSelect: boolean};
+
+/** One answer to choose for an `AskQuestion`. */
+export type AskOption = {label: string; description: string};
 
 /** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
 export type LocalModels = {
@@ -1041,7 +1049,16 @@ export type Methods = {
   /** Removes one queued user message before the lead reads it and returns its original body. */
   'send.cancel': {params: {channelId: string; messageId?: string}; result: string | null};
   /** The person's answer to what an agent's CLI asks (`Channel.asking`): it may use the tool, or it goes on without. */
-  'channels.allow': {params: {channelId: string; id: string; allow: boolean}; result: null};
+  'channels.allow': {
+    params: {
+      channelId: string;
+      id: string;
+      allow: boolean;
+      /** For an Asking with questions: each question's text → the chosen label, labels joined with ", ", or the person's own words. */
+      answers?: Record<string, string>;
+    };
+    result: null;
+  };
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};

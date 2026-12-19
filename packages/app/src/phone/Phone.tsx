@@ -181,7 +181,7 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
-      onAllow={(id, allow) => actions.allow(channel.id, id, allow)}
+      onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
       onTranscribe={audio => actions.transcribeDictation(audio)}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;

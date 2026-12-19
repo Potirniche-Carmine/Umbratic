@@ -29,7 +29,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("send.now", &["channelId"]),
     ("send.cancel", &["channelId", "messageId"]),
     ("stop", &["channelId", "taskId"]),
-    ("channels.allow", &["channelId", "id", "allow"]),
+    ("channels.allow", &["channelId", "id", "allow", "answers"]),
     ("images.read", &["path"]),
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
@@ -320,6 +320,15 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
         let long = format!(r#"{{"id":9,"ok":true,"result":"{}"}}"#, "x".repeat(MOST_FROM_COMPUTER));
         assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
+    }
+
+    /// A phone answers what an agent's CLI asks, its questions too, with what the person chose.
+    #[tokio::test]
+    async fn a_phone_answers_questions() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let params = json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}, "other": 1});
+        assert_eq!(narrow(&engine, "channels.allow", &params).await, Ok(json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}})));
     }
 
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.

@@ -13,13 +13,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{Access, Account, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
+use crate::model::{Access, Account, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 mod acp;
 pub mod extensions;
@@ -1178,7 +1178,8 @@ pub enum Heard {
     /// An answer of a turn that goes on after it (`Turn::apart`), or what the agent wrote just before it handed out or
     /// collected work (`hands_out_work`): told as it was given, and no part of the reply.
     Said(String),
-    /// The CLI asks the person whether it may use a tool, and waits for the answer (`Turn::asks`).
+    /// The CLI asks the person whether it may use a tool, or a question of its own, and waits for the answer
+    /// (`Turn::asks`).
     Asks(Asked),
     /// The CLI asks that no longer: the question of this id is over, unanswered.
     Unasked(String),
@@ -1188,16 +1189,78 @@ pub enum Heard {
     Stream(String),
 }
 
-/// A CLI's question to the person whether it may use a tool. Its turn waits until it is answered; one left
-/// unanswered is over when its turn is.
+/// A CLI's question to the person whether it may use a tool, or Claude Code's own questions to choose answers to
+/// (its `AskUserQuestion`). Its turn waits until it is answered; one left unanswered is over when its turn is.
 pub struct Asked {
     /// What the CLI calls the question.
     pub id: String,
     /// The tool as the CLI names it to a person: "Write", "Bash".
     pub tool: String,
-    /// What it would do with it, in a line: the file, the command.
+    /// What it would do with it, in a line: the file, the command. For questions, the first one.
     pub detail: String,
+    /// The questions to choose answers to, when it asks the person rather than for a tool.
+    pub questions: Option<Vec<AskQuestion>>,
     to: Answers,
+}
+
+/// Claude Code's tool that asks the person questions, answered with what they chose.
+const ASK_USER_QUESTION: &str = "AskUserQuestion";
+/// The most questions, and options to a question, that are shown; Claude Code asks at most four of each.
+const MOST_ASKED: usize = 4;
+/// The longest a person's answer to a question is passed on.
+const ANSWER_CHARS: usize = 4000;
+
+/// Text as it is shown, cut at `length` characters: unlike `clip`, it keeps all of its lines.
+fn cut(text: &str, length: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= length {
+        text.to_owned()
+    } else {
+        format!("{}…", text.chars().take(length).collect::<String>())
+    }
+}
+
+/// A question as it is shown to the person: its text cut, which an answer names it by.
+fn shown_question(question: &str) -> String {
+    cut(question, 1000)
+}
+
+/// The questions of an `AskUserQuestion`, as they are shown: no more than are asked of a person at once, each
+/// with its text, a short header, and the options to choose from (without their previews).
+fn ask_questions(input: &Value) -> Vec<AskQuestion> {
+    let Some(questions) = input["questions"].as_array() else { return Vec::new() };
+    questions
+        .iter()
+        .filter_map(|question| {
+            let text = shown_question(question["question"].as_str()?);
+            let options = question["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let options = options
+                .iter()
+                .filter_map(|option| {
+                    let label = cut(option["label"].as_str()?, 200);
+                    let description = cut(option["description"].as_str().unwrap_or_default(), 1000);
+                    (!label.is_empty()).then_some(AskOption { label, description })
+                })
+                .take(MOST_ASKED)
+                .collect();
+            let header = clip(question["header"].as_str().unwrap_or_default(), 30);
+            (!text.is_empty()).then(|| AskQuestion { question: text, header, options, multi_select: question["multiSelect"].as_bool().unwrap_or(false) })
+        })
+        .take(MOST_ASKED)
+        .collect()
+}
+
+/// The person's answers as Claude Code reads them: by the full text of each question it asked, which an answer
+/// names as it was shown; answers to no question it asked are left out.
+fn chosen(input: &Value, answers: &HashMap<String, String>) -> Map<String, Value> {
+    let mut chosen = Map::new();
+    for question in input["questions"].as_array().into_iter().flatten().filter_map(|question| question["question"].as_str()) {
+        let answer = answers.get(question).or_else(|| answers.get(&shown_question(question)));
+        if let Some(answer) = answer.map(|answer| answer.trim()).filter(|answer| !answer.is_empty()) {
+            chosen.insert(question.to_owned(), Value::String(answer.chars().take(ANSWER_CHARS).collect()));
+        }
+    }
+    chosen
 }
 
 /// Where a question's answer goes.
@@ -1217,6 +1280,16 @@ impl Asked {
         }
         let name = request["tool_name"].as_str()?;
         let input = request["input"].clone();
+        let questions = Some(ask_questions(&input)).filter(|questions| name == ASK_USER_QUESTION && !questions.is_empty());
+        if let Some(questions) = questions {
+            return Some(Asked {
+                id: event["request_id"].as_str()?.to_owned(),
+                tool: name.to_owned(),
+                detail: clip(&questions[0].question, 300),
+                questions: Some(questions),
+                to: Answers::Claude { input, to },
+            });
+        }
         let detail = match name {
             "Bash" | "PowerShell" => text_of(&input["command"]),
             _ => claude_given(name, &input),
@@ -1225,6 +1298,7 @@ impl Asked {
             id: event["request_id"].as_str()?.to_owned(),
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
             detail: clip(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), 300),
+            questions: None,
             to: Answers::Claude { input, to },
         })
     }
@@ -1237,19 +1311,29 @@ impl Asked {
         let command = text_of(&input["command"]);
         let detail = command.clone().filter(|_| tool == "Bash").or_else(|| text_of(&input["description"])).or(command);
         // Codex gives its questions no name of their own.
-        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: clip(&detail.unwrap_or_default(), 300), to: Answers::Hook(to) })
+        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: clip(&detail.unwrap_or_default(), 300), questions: None, to: Answers::Hook(to) })
     }
 
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
     pub(super) fn by_acp(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool, detail, to: Answers::Hook(to) }
+        Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
     }
 
-    /// Tells the CLI the person's answer. False when its turn is over.
-    pub fn answer(self, allow: bool) -> bool {
+    /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
+    /// allowed, the questions are dismissed. False when its turn is over.
+    pub fn answer(self, allow: bool, answers: Option<&HashMap<String, String>>) -> bool {
         match self.to {
             Answers::Claude { input, to } => {
-                let said = if allow { json!({"behavior": "allow", "updatedInput": input}) } else { json!({"behavior": "deny", "message": "The person did not allow it."}) };
+                let said = if self.questions.is_some() {
+                    match answers.filter(|_| allow).map(|answers| chosen(&input, answers)).filter(|chosen| !chosen.is_empty()) {
+                        Some(chosen) => json!({"behavior": "allow", "updatedInput": {"questions": input["questions"], "answers": chosen}}),
+                        None => json!({"behavior": "deny", "message": "The person dismissed the question."}),
+                    }
+                } else if allow {
+                    json!({"behavior": "allow", "updatedInput": input})
+                } else {
+                    json!({"behavior": "deny", "message": "The person did not allow it."})
+                };
                 let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": self.id, "response": said}});
                 to.upgrade().is_some_and(|to| to.send(format!("{line}\n")).is_ok())
             }
@@ -1263,6 +1347,23 @@ impl Asked {
 /// done, and Full access asks nothing.
 fn asks_person(turn: &Turn) -> bool {
     turn.asks && turn.access == Access::Auto
+}
+
+/// Whether Claude Code asks its host, Umbratic, on its own stream: on any access where the engine shows what is
+/// asked, for its questions to the person (`AskUserQuestion`) reach the person whatever the access.
+fn claude_asks_host(turn: &Turn) -> bool {
+    turn.asks
+}
+
+/// The answer a turn's access gives by itself to what Claude Code asks, which the person is then not shown: on
+/// Full every tool is allowed, on Read none; on Auto, and for questions to the person, the person answers.
+fn answered_by_access(access: Access, asked: &Asked) -> Option<bool> {
+    match access {
+        _ if asked.questions.is_some() => None,
+        Access::Auto => None,
+        Access::Full => Some(true),
+        Access::Read => Some(false),
+    }
 }
 
 /// One thing an agent did in a turn: something it wrote on the way, a tool it used, what a command printed.
@@ -1895,13 +1996,16 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
         ProviderId::Claude => {
             // A lead reads and runs only what needs no yes, edits nothing, and uses Umbratic's tools to hand out work:
             // plan mode is not documented to let a tool like those through, and `dontAsk` with an allow rule is.
+            // `dontAsk` refuses its questions to the person too, so one that asks its host is in the default mode,
+            // where all that would need a yes is asked, and its access refuses it (`answered_by_access`).
             let lead = turn.bridge.is_some_and(|bridge| bridge.lead);
-            let asks = asks_person(turn);
+            let asks = claude_asks_host(turn);
             add(&["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts"]);
             // Asked over its own stream, on which the answer is written back.
             add(if asks { &["host", "--permission-prompt-tool", "stdio"] } else { &["none"] });
             add(&["--permission-mode"]);
             add(&[match turn.access {
+                Access::Read if lead && asks => "default",
                 Access::Read if lead => "dontAsk",
                 Access::Read => "plan",
                 Access::Auto => "auto",
@@ -3568,7 +3672,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let live = turn.live.filter(|_| Steering::takes(turn.provider));
     let mut written = live.map(Steering::open);
     // Claude Code asks the person on its output, and reads the answers too, until it has answered itself.
-    let asks = asks && turn.provider == ProviderId::Claude;
+    let asks = turn.provider == ProviderId::Claude && claude_asks_host(&turn);
     let (answers_to, mut answers) = mpsc::unbounded_channel::<String>();
     let mut answers_to = asks.then_some(answers_to);
     let stdin_task = match (child.stdin.take(), stdin_payload) {
@@ -3666,7 +3770,12 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
                 Some("control_request") => {
                     let Some(to) = &answers_to else { continue };
                     match Asked::read(&event, to.downgrade()) {
-                        Some(asked) => heard(Heard::Asks(asked)),
+                        Some(asked) => match answered_by_access(turn.access, &asked) {
+                            Some(allow) => {
+                                asked.answer(allow, None);
+                            }
+                            None => heard(Heard::Asks(asked)),
+                        },
                         // A question of another kind is one Umbratic has no answer to, and says so: the CLI does not wait.
                         None => {
                             let refused = json!({"type": "control_response", "response": {"subtype": "error", "request_id": event["request_id"], "error": "Umbratic does not answer this."}});
@@ -4805,18 +4914,119 @@ pub(crate) mod tests {
         assert!(Asked::read(&json!({"type": "control_request", "request_id": "r-4", "request": {"subtype": "hook_callback"}}), to.downgrade()).is_none());
 
         // A yes hands the tool what it was given; a no says who refused.
-        assert!(write.answer(true));
+        assert!(write.answer(true, None));
         let allowed: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
         assert_eq!(
             allowed,
             json!({"type": "control_response", "response": {"subtype": "success", "request_id": "r-1", "response": {"behavior": "allow", "updatedInput": {"file_path": "/work/hello.txt", "content": "hi"}}}})
         );
-        assert!(bash.answer(false));
+        assert!(bash.answer(false, None));
         let refused = written.try_recv().unwrap();
         assert!(refused.ends_with('\n') && refused.contains(r#""behavior":"deny""#) && refused.contains(r#""request_id":"r-2""#), "{refused}");
         // Once its turn reads no more, there is no one to answer.
         drop(to);
-        assert!(!other.answer(true));
+        assert!(!other.answer(true, None));
+    }
+
+    /// Claude Code's questions to the person are read as questions, and answered with what the person chose for each,
+    /// by the question's text, with the questions it asked handed back as they were.
+    #[test]
+    fn questions_are_read_and_answered() {
+        let (to, mut written) = mpsc::unbounded_channel::<String>();
+        let questions = json!([
+            {"question": "Which database should we use?", "header": "Database", "multiSelect": false, "options": [
+                {"label": "Postgres", "description": "Relational", "preview": "CREATE TABLE …"},
+                {"label": "SQLite", "description": "One file"}
+            ]},
+            {"question": "Which features?", "header": "Features with a far too long header", "multiSelect": true, "options": [
+                {"label": "Auth", "description": "Sign-in"}, {"label": "Search", "description": "Find"}, {"label": "Export", "description": "CSV"},
+                {"label": "Sync", "description": "Devices"}, {"label": "Fifth", "description": "Too many"}
+            ]}
+        ]);
+        let ask = |id: &str| {
+            json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}})
+        };
+        let asked = Asked::read(&ask("q-1"), to.downgrade()).unwrap();
+        assert_eq!((asked.tool.as_str(), asked.detail.as_str()), ("AskUserQuestion", "Which database should we use?"));
+        let shown = asked.questions.clone().unwrap();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(
+            shown[0],
+            AskQuestion {
+                question: "Which database should we use?".to_owned(),
+                header: "Database".to_owned(),
+                options: vec![
+                    AskOption { label: "Postgres".to_owned(), description: "Relational".to_owned() },
+                    AskOption { label: "SQLite".to_owned(), description: "One file".to_owned() }
+                ],
+                multi_select: false,
+            }
+        );
+        assert!(shown[1].multi_select && shown[1].options.len() == 4 && shown[1].header.chars().count() <= 31);
+        // As the person is shown it: no preview.
+        let wire = serde_json::to_value(&shown).unwrap();
+        assert!(wire[0]["options"][0].get("preview").is_none() && wire[1]["multiSelect"] == true);
+        // Its access answers nothing for it, whatever the access.
+        for access in [Access::Read, Access::Auto, Access::Full] {
+            assert_eq!(answered_by_access(access, &asked), None);
+        }
+
+        // What was chosen goes back by each question's text; an answer to no question asked is left out.
+        let answers: HashMap<String, String> = [
+            ("Which database should we use?", "SQLite"),
+            ("Which features?", "Auth, Search"),
+            ("A question never asked", "Yes"),
+        ]
+        .into_iter()
+        .map(|(question, answer)| (question.to_owned(), answer.to_owned()))
+        .collect();
+        assert!(asked.answer(true, Some(&answers)));
+        let answered: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            answered,
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": "q-1", "response": {"behavior": "allow", "updatedInput": {
+                "questions": questions,
+                "answers": {"Which database should we use?": "SQLite", "Which features?": "Auth, Search"}
+            }}}})
+        );
+
+        // Dismissed, or allowed with no answer to any question asked: Claude Code is told so.
+        let dismissed = json!({"behavior": "deny", "message": "The person dismissed the question."});
+        let only_unasked: HashMap<String, String> = [("Something else".to_owned(), "Yes".to_owned())].into_iter().collect();
+        for (allow, answers) in [(false, Some(&answers)), (true, None), (true, Some(&only_unasked))] {
+            assert!(Asked::read(&ask("q-2"), to.downgrade()).unwrap().answer(allow, answers));
+            let said: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+            assert_eq!(said["response"]["response"], dismissed);
+            assert_eq!(said["response"]["request_id"], "q-2");
+        }
+
+        // One with no questions it can show is asked as a tool.
+        let empty = json!({"type": "control_request", "request_id": "q-3", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {}}});
+        assert!(Asked::read(&empty, to.downgrade()).unwrap().questions.is_none());
+    }
+
+    /// On Full and Read, what Claude Code asks of a tool is answered as that access answers it, and the person is not
+    /// shown it; on Auto the person answers.
+    #[test]
+    fn access_answers_for_tools() {
+        let (to, mut written) = mpsc::unbounded_channel::<String>();
+        let ask = |tool: &str, input: Value| {
+            json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input}})
+        };
+        let bash = || Asked::read(&ask("Bash", json!({"command": "make install"})), to.downgrade()).unwrap();
+        assert_eq!(answered_by_access(Access::Auto, &bash()), None);
+        assert_eq!(answered_by_access(Access::Full, &bash()), Some(true));
+        assert_eq!(answered_by_access(Access::Read, &bash()), Some(false));
+        let plan = Asked::read(&ask("ExitPlanMode", json!({"plan": "Do it"})), to.downgrade()).unwrap();
+        assert_eq!(answered_by_access(Access::Read, &plan), Some(false));
+
+        // Full hands the tool what it was given, Read refuses it as the person would.
+        assert!(bash().answer(answered_by_access(Access::Full, &bash()).unwrap(), None));
+        let allowed: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+        assert_eq!(allowed["response"]["response"], json!({"behavior": "allow", "updatedInput": {"command": "make install"}}));
+        assert!(plan.answer(false, None));
+        let refused: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
+        assert_eq!(refused["response"]["response"], json!({"behavior": "deny", "message": "The person did not allow it."}));
     }
 
     /// A turn that is not written to as it runs still reads the answer to what it asks, and reads no more once it
@@ -4865,7 +5075,7 @@ cat > /dev/null
             let reply = tokio::time::timeout(Duration::from_secs(20), run(&paths, turn, |heard| {
                 if let Heard::Asks(question) = heard {
                     asked.push((question.tool.clone(), question.detail.clone()));
-                    assert!(question.answer(allow));
+                    assert!(question.answer(allow, None));
                 }
             }))
             .await
@@ -4874,6 +5084,63 @@ cat > /dev/null
             assert_eq!(reply.text, said);
             assert_eq!(asked, [("Bash".to_owned(), "make install".to_owned())]);
         }
+    }
+
+    /// On Full, a tool Claude Code asks for is allowed without the person, and its question to them is shown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn on_full_only_questions_reach_the_person() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let stand_in = r#"#!/bin/sh
+IFS= read -r prompt
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-1"}'
+printf '%s\n' '{"type":"control_request","request_id":"r-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"make install"}}}'
+IFS= read -r answer
+case "$answer" in *'"behavior":"allow"'*) ran=yes ;; *) ran=no ;; esac
+printf '%s\n' '{"type":"control_request","request_id":"r-2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","header":"Pick","multiSelect":false,"options":[{"label":"A","description":"a"},{"label":"B","description":"b"}]}]}}}'
+IFS= read -r answer
+case "$answer" in *'"Which one?":"B"'*) chose=B ;; *) chose=none ;; esac
+printf '{"type":"result","subtype":"success","is_error":false,"result":"ran %s chose %s","session_id":"s-1"}\n' "$ran" "$chose"
+cat > /dev/null
+"#;
+        std::fs::write(dir.path().join("claude"), stand_in).unwrap();
+        std::fs::set_permissions(dir.path().join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::within(vec![dir.path().to_owned()]);
+        let turn = Turn {
+            provider: ProviderId::Claude,
+            model: "m",
+            effort: DEFAULT,
+            fast: false,
+            access: Access::Full,
+            folder: dir.path(),
+            extra_folders: &[],
+            session: None,
+            prompt: "Install it.",
+            system: None,
+            images: &[],
+            browser: None,
+            browser_mcp_config: None,
+            bridge: None,
+            live: None,
+            teammates: false,
+            apart: false,
+            asks: true,
+            sandbox: None,
+        };
+        let mut asked = Vec::new();
+        let answers: HashMap<String, String> = [("Which one?".to_owned(), "B".to_owned())].into_iter().collect();
+        let reply = tokio::time::timeout(Duration::from_secs(20), run(&paths, turn, |heard| {
+            if let Heard::Asks(question) = heard {
+                asked.push(question.tool.clone());
+                assert!(question.answer(true, Some(&answers)));
+            }
+        }))
+        .await
+        .expect("the turn ends once it has answered")
+        .unwrap();
+        assert_eq!(reply.text, "ran yes chose B");
+        assert_eq!(asked, ["AskUserQuestion"]);
     }
 
     #[test]
@@ -5537,7 +5804,8 @@ cat > /dev/null
         assert_eq!(grok_cmd_launch.session_meta.as_ref().and_then(|m| m.get("rules")), Some(&json!("You are lead.")));
         assert!(goal(ProviderId::Claude).is_some() && goal(ProviderId::Grok).is_some());
         assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
-        // A lead follows the channel's Access mode: Read locks down edits, while Auto asks as needed and Full bypasses prompts.
+        // A lead follows the channel's Access mode: Read locks down edits, while Auto asks as needed and Full bypasses
+        // prompts. Each asks its host, for its questions to the person reach them on any access.
         let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Claude, access, None) };
         assert_eq!(
             line(asking(Access::Auto, false)),
@@ -5547,10 +5815,23 @@ cat > /dev/null
             line(asking(Access::Auto, true)),
             "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m --allowedTools mcp__umbratic"
         );
-        assert!(line(asking(Access::Read, false)).contains("--permission-prompts none --permission-mode plan --model"));
-        assert!(line(asking(Access::Read, true)).contains("--permission-prompts none --permission-mode dontAsk --model"));
-        assert!(line(asking(Access::Full, false)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
-        assert!(line(asking(Access::Full, true)).contains("--permission-prompts none --permission-mode bypassPermissions --model"));
+        assert_eq!(
+            line(asking(Access::Read, false)),
+            "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode plan --input-format stream-json --model m"
+        );
+        // `dontAsk` would refuse the questions too: what would need a yes is asked, and Read refuses it.
+        assert_eq!(
+            line(asking(Access::Read, true)),
+            "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode default --input-format stream-json --model m --disallowedTools Edit,Write,NotebookEdit --allowedTools mcp__umbratic"
+        );
+        assert_eq!(
+            line(asking(Access::Full, false)),
+            "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode bypassPermissions --input-format stream-json --model m"
+        );
+        assert!(line(asking(Access::Full, true)).contains("--permission-prompts host --permission-prompt-tool stdio --permission-mode bypassPermissions --input-format stream-json --model"));
+        // A turn not asked anything, such as one that compacts, asks no one and goes without.
+        let quiet_lead = Turn { bridge: Some(BridgeEnv { port: 1, token: "t", lead: true, allow_subagents: true }), ..turn(ProviderId::Claude, Access::Read, None) };
+        assert!(line(quiet_lead).contains("--permission-prompts none --permission-mode dontAsk --model"));
         // Codex asks through a hook it is told with the run, and to trust: on Auto (including channel leads).
         let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Codex, access, None) };
         for asked_turn in [codex(Access::Auto, false), codex(Access::Auto, true)] {

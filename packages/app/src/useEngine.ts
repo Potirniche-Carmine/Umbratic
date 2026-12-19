@@ -916,7 +916,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined) {
       }, fail);
     },
     /** Answers what an agent's CLI asks before it uses a tool. */
-    allow(channelId: string, id: string, allow: boolean) { call('channels.allow', {channelId, id, allow}).catch(fail); },
+    allow(channelId: string, id: string, allow: boolean, answers?: Record<string, string>) { call('channels.allow', {channelId, id, allow, ...(answers ? {answers} : {})}).catch(fail); },
     /** Hands the messages that wait for the lead's next turn to it now. */
     sendNow(channelId?: string) {
       const id = channelId ?? openRef.current;

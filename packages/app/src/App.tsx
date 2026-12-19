@@ -30,6 +30,7 @@ import {FoldersDialog, NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
+import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, TailnetComputer, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
@@ -709,7 +710,13 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   );
   // What an agent asks before it uses a tool takes the git buttons' place: those show only while nothing runs.
   const asking = channel?.asking ?? null;
-  const askRow = useMemo(() => (asking && channelId ? <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} /> : null), [asking, channelId, actions]);
+  // A question to the person in its own words takes that place too, as a card of its options.
+  const askRow = useMemo(() => {
+    if (!asking || !channelId) return null;
+    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions}
+      onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
+    return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
+  }, [asking, channelId, actions]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const cancelQueued = useCallback((messageId: string) => {

@@ -660,6 +660,27 @@ pub struct Asking {
     pub tool: String,
     /// What it would do with it, in a line: the file, the command. Empty when the CLI does not say.
     pub detail: String,
+    /// A question to the person rather than a tool to allow: answered with `answers` on `channels.allow`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<AskQuestion>>,
+}
+
+/// One of the questions a CLI asks the person to choose an answer to (Claude Code's AskUserQuestion).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskQuestion {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<AskOption>,
+    pub multi_select: bool,
+}
+
+/// One answer to choose for an `AskQuestion`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskOption {
+    pub label: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Serialize)]

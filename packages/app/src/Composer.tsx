@@ -1234,7 +1234,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
     {/* The line over the box, as wide as it: the git buttons or an agent's permission question. It keeps its room
         whether or not anything is on it, so neither the box nor the chat moves as they come and go, and it is inside
-        this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. */}
+        this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. A question to the person
+        grows it to the card of its options while it waits. */}
     <View pointerEvents="box-none" style={[styles.over, {width: '100%', maxWidth: preferredWidth}]}>
       {above}
     </View>
@@ -1401,7 +1402,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingTop: 2, paddingBottom: 14, backgroundColor: 'transparent'},
-  over: {alignSelf: 'center', height: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
+  over: {alignSelf: 'center', minHeight: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
   queueBar: {alignSelf: 'center', height: 36, marginBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 14, paddingRight: 8,
     borderRadius: 11, backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   queueCopy: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8},

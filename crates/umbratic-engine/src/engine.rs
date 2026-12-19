@@ -507,6 +507,11 @@ fn task_run(id: &str) -> String {
     format!("task-{id}")
 }
 
+/// What an agent's CLI asks, as the person is shown it.
+fn asking(agent: &str, asked: &providers::Asked) -> Asking {
+    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool: asked.tool.clone(), detail: asked.detail.clone(), questions: asked.questions.clone() }
+}
+
 /// Whether a task is still to be finished: it holds its worker's seat until then.
 fn unfinished(status: TaskStatus) -> bool {
     matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused)
@@ -1125,12 +1130,13 @@ impl Engine {
             .collect();
         for (id, asks) in held(&self.asks).iter() {
             pending.entry(id.clone()).or_default().asking =
-                asks.first().map(|(_, agent, asked)| Asking { id: asked.id.clone(), agent: agent.clone(), tool: asked.tool.clone(), detail: asked.detail.clone() });
+                asks.first().map(|(_, agent, asked)| asking(agent, asked));
         }
         pending
     }
 
-    /// A CLI asks the person whether it may use a tool: shown over the message box until it is answered.
+    /// A CLI asks the person whether it may use a tool, or questions of its own: shown over the message box until it is
+    /// answered.
     fn asks_person(&self, channel_id: &str, agent: &Agent, asked: providers::Asked) {
         held(&self.asks).entry(channel_id.to_owned()).or_default().push((agent.handle.clone(), agent.name.clone(), asked));
         self.changed_channel(channel_id);
@@ -1155,8 +1161,9 @@ impl Engine {
         }
     }
 
-    /// The person's answer to what a CLI asked. One that is asked no longer is answered already, or its turn is over.
-    fn allow(&self, channel_id: &str, id: &str, allow: bool) {
+    /// The person's answer to what a CLI asked, with what they chose for its questions. One that is asked no longer is
+    /// answered already, or its turn is over.
+    fn allow(&self, channel_id: &str, id: &str, allow: bool, answers: Option<&HashMap<String, String>>) {
         let asked = {
             let mut asks = held(&self.asks);
             let Some(of_channel) = asks.get_mut(channel_id) else { return };
@@ -1167,7 +1174,7 @@ impl Engine {
             asked
         };
         if let Some(asked) = asked {
-            asked.answer(allow);
+            asked.answer(allow, answers);
             self.changed_channel(channel_id);
         }
     }
@@ -1185,7 +1192,7 @@ impl Engine {
         if let Some(asks) = held(&self.asks).get(id) {
             pending.asking = asks
                 .first()
-                .map(|(_, agent, asked)| Asking { id: asked.id.clone(), agent: agent.clone(), tool: asked.tool.clone(), detail: asked.detail.clone() });
+                .map(|(_, agent, asked)| asking(agent, asked));
         }
         pending
     }
@@ -1996,7 +2003,10 @@ impl Engine {
                 answer(self.cancel_queued(&channel_id, message_id)?)
             }
             "channels.allow" => {
-                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?);
+                let answers: Option<HashMap<String, String>> = params["answers"].as_object().map(|answers| {
+                    answers.iter().filter_map(|(question, answer)| Some((question.clone(), answer.as_str()?.to_owned()))).collect()
+                });
+                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?, answers.as_ref());
                 Ok(Value::Null)
             }
             "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),

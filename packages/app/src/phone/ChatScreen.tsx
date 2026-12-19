@@ -1,13 +1,13 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {askLine} from '../asking';
+import {answersAtOnce, answersOf, askLine, ready} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
 import {Markdown} from '../Markdown';
-import type {Activity, Agent, Asking, Automation, Channel, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
+import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {statusWord, taskName, taskThread} from '../tasks';
 import {authorModelSummary, roleLabel} from '../team';
@@ -33,7 +33,7 @@ export type ChatProps = {
   connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
-  onAllow: (id: string, allow: boolean) => void; onOpenTask: (taskId: string) => void; onTranscribe?: (audio: string) => Promise<string>; onNewChat?: () => void;
+  onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onTranscribe?: (audio: string) => Promise<string>; onNewChat?: () => void;
 };
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
@@ -65,7 +65,9 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
         queued={channel.queued} sent={channel.sent} read={channel.read} />
     </View>
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}
-    {channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
+    {channel.asking?.questions?.length
+      ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} onAnswer={props.onAllow} />
+      : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
     <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onTranscribe={props.onTranscribe} />
   </View>;
 });
@@ -86,6 +88,64 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
         <Text style={[styles.askLabel, {color: colors.onInk}]}>Allow</Text>
       </Pressable>
     </View>
+  </View>;
+});
+
+/** What an agent asks the person in its own words: each question's options, Other for their own answer, and Send
+ * unless one tap on the one question answers it. The X dismisses it. */
+const Questions = memo(function Questions({asking, questions, onAnswer}: {
+  asking: Asking; questions: AskQuestion[]; onAnswer: (id: string, allow: boolean, answers?: Record<string, string>) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [chosen, setChosen] = useState<Record<number, string[]>>({});
+  // A question's Other field is open while it has an entry here.
+  const [other, setOther] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState(false);
+  const atOnce = answersAtOnce(questions);
+  const send = (picked: Record<number, string[]>, written: Record<number, string>) => {
+    if (busy || !ready(questions, picked, written)) return;
+    setBusy(true);
+    onAnswer(asking.id, true, answersOf(questions, picked, written));
+  };
+  const close = (index: number) => { const next = {...other}; delete next[index]; return next; };
+  const pick = (index: number, label: string) => {
+    const multi = questions[index].multiSelect;
+    const current = chosen[index] ?? [];
+    const next = {...chosen, [index]: multi ? (current.includes(label) ? current.filter(item => item !== label) : [...current, label]) : [label]};
+    const written = multi ? other : close(index);
+    setChosen(next);
+    setOther(written);
+    if (atOnce) send(next, written);
+  };
+  const toggleOther = (index: number) => {
+    if (index in other) { setOther(close(index)); return; }
+    setOther({...other, [index]: ''});
+    if (!questions[index].multiSelect) setChosen({...chosen, [index]: []});
+  };
+  const option = (index: number, label: string, selected: boolean, onPress: () => void) =>
+    <Pressable key={label} accessibilityRole="button" accessibilityLabel={`${label}: ${questions[index].question}`} accessibilityState={{selected, disabled: busy}}
+      disabled={busy} onPress={onPress} style={({pressed}) => [styles.option, {backgroundColor: selected ? colors.ink : colors.fill}, pressed && styles.pressed]}>
+      <Text style={[styles.optionLabel, {color: selected ? colors.onInk : colors.text}]}>{label}</Text>
+    </Pressable>;
+  return <View accessibilityRole="alert" style={styles.ask}>
+    <View style={styles.dismiss}>
+      <GlyphButton name="close" label={`Dismiss: ${questions[0].question}`} size={16} color={colors.muted} disabled={busy}
+        onPress={() => { setBusy(true); onAnswer(asking.id, false); }} />
+    </View>
+    {questions.map((question, index) => <View key={index} style={styles.questionBlock}>
+      {question.header ? <Text style={[styles.questionHeader, index === 0 && styles.clearsX]}>{question.header}</Text> : null}
+      <Text style={[styles.askLine, index === 0 && !question.header && styles.clearsX]}>{question.question}</Text>
+      {question.options.map(item => option(index, item.label, !!chosen[index]?.includes(item.label), () => pick(index, item.label)))}
+      {option(index, 'Other\u2026', index in other, () => toggleOther(index))}
+      {index in other ? <TextInput autoFocus editable={!busy} value={other[index]} placeholder="Your answer" placeholderTextColor={colors.faint}
+        accessibilityLabel={`Your answer: ${question.question}`} returnKeyType="send" onChangeText={text => setOther({...other, [index]: text})}
+        onSubmitEditing={() => send(chosen, other)} style={styles.otherField} /> : null}
+    </View>)}
+    {!atOnce || Object.keys(other).length ? <Pressable accessibilityRole="button" accessibilityLabel={`Send answers: ${questions[0].question}`}
+      accessibilityState={{disabled: busy || !ready(questions, chosen, other)}} disabled={busy || !ready(questions, chosen, other)} onPress={() => send(chosen, other)}
+      style={({pressed}) => [styles.askButton, {backgroundColor: colors.ink}, (busy || !ready(questions, chosen, other)) && styles.micDisabled, pressed && styles.pressed]}>
+      <Text style={[styles.askLabel, {color: colors.onInk}]}>Send</Text>
+    </Pressable> : null}
   </View>;
 });
 
@@ -212,6 +272,14 @@ const useStyles = themed(colors => StyleSheet.create({
   askButtons: {flexDirection: 'row', gap: 8},
   askButton: {flex: 1, minHeight: TARGET, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12},
   askLabel: {fontSize: 16, fontWeight: '600'},
+  dismiss: {position: 'absolute', top: 2, right: 2, zIndex: 1},
+  clearsX: {marginRight: 32},
+  questionBlock: {gap: 8},
+  questionHeader: {fontSize: 13, fontWeight: '500', color: colors.muted},
+  option: {minHeight: TARGET, borderRadius: 10, justifyContent: 'center', paddingHorizontal: 14, paddingVertical: 10},
+  optionLabel: {fontSize: 16, fontWeight: '500'},
+  otherField: {minHeight: TARGET, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.composer,
+    paddingHorizontal: 12, fontSize: 17, color: colors.text},
   composer: {paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline, backgroundColor: colors.bg},
   photos: {gap: 8, paddingHorizontal: 4, paddingBottom: 8},
   photo: {width: 64, height: 64, borderRadius: 10, backgroundColor: colors.fill},
