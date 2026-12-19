@@ -77,6 +77,7 @@ test('the window keeps its own layout over another computer', () => {
 test('the link says how it stands until it is up', () => {
   assert.equal(remoteWords({kind: 'ready'}, 'Mini'), null);
   assert.equal(remoteWords({kind: 'connecting'}, 'Mini'), 'Connecting…');
+  assert.equal(remoteWords({kind: 'connecting', unreachable: true}, 'Mini'), "Can't reach Mini");
   assert.equal(remoteWords({kind: 'offline'}, 'Mini'), 'Mini is offline');
   assert.equal(remoteWords({kind: 'paused'}, 'Mini'), 'Paused · Click to go on');
   assert.equal(remoteWords({kind: 'unpaired'}, 'Mini'), 'No longer paired');

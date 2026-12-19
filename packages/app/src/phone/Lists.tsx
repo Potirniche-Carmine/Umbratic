@@ -147,7 +147,7 @@ export function PhoneSettings({computer, state, onUnpair}: {computer: string; st
 export function stateWords(state: RemoteState, computer: string): string | null {
   switch (state.kind) {
     case 'ready': return null;
-    case 'connecting': return 'Connecting…';
+    case 'connecting': return state.unreachable ? `Can't reach ${computer}` : 'Connecting…';
     case 'offline': return `${computer} is offline`;
     case 'paused': return 'Paused · Touch to go on';
     case 'replaced': return 'Opened elsewhere · Touch to go on';

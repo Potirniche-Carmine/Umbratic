@@ -378,20 +378,48 @@ test('pings every 25 s, and a missing pong counts as a drop', async () => {
   engine.close();
 });
 
-test('a refused claim fails with the relay\'s words, and a computer that is not here is offline', async () => {
+test('a refused claim fails with the relay\'s words, a gone pairing says so, and a computer that is not here is offline', async () => {
   const room = new Room();
-  room.fetch = async () => ({ok: false, status: 410, text: async () => JSON.stringify({error: {code: 'expired', message: 'This pairing has expired.'}})});
+  room.fetch = async () => ({ok: false, status: 409, text: async () => JSON.stringify({error: {code: 'taken', message: 'Another phone already used this pairing code.'}})});
   const {engine} = start(room);
   await flush(); await flush();
   assert.equal(engine.state.kind, 'failed');
-  assert.equal(engine.state.message, 'This pairing has expired.');
+  assert.equal(engine.state.message, 'Another phone already used this pairing code.');
   assert.equal(room.sockets.length, 0);
+  // Expired, made again, or closed on the computer: whatever the relay words it, the person is told to make a new one.
+  for (const status of [404, 410]) {
+    const gone = new Room();
+    gone.fetch = async () => ({ok: false, status, text: async () => JSON.stringify({error: {code: 'not_found', message: 'Not found.'}})});
+    const {engine: refused} = start(gone);
+    await flush(); await flush();
+    assert.equal(refused.state.kind, 'failed');
+    assert.equal(refused.state.message, 'This pairing has expired or was already used. Make a new one on your computer.');
+    assert.equal(gone.sockets.length, 0);
+  }
   const away = new Room({computerHere: false});
   const second = start(away);
   for (let i = 0; i < 4; i++) await flush();
   assert.equal(second.engine.state.kind, 'offline');
   assert.equal(second.engine.status, 'connecting');
   second.engine.close();
+});
+
+test('a claim that cannot reach the computer says so and tries again until it can', async () => {
+  const room = new Room();
+  const claim = room.fetch;
+  let reachable = false;
+  room.fetch = (url, init) => reachable ? claim(url, init) : Promise.reject(new TypeError('Network request failed'));
+  const {engine, timers} = start(room);
+  await flush(); await flush();
+  assert.equal(engine.state.kind, 'connecting');
+  assert.equal(engine.state.unreachable, true);
+  assert.equal(room.sockets.length, 0);
+  reachable = true;
+  timers.advance(1000);
+  for (let i = 0; i < 4; i++) await flush();
+  assert.equal(room.sockets.length, 1);
+  assert.equal(engine.status, 'open');
+  engine.close();
 });
 
 test('a kept pairing is read back only when whole', () => {

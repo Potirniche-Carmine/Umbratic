@@ -118,6 +118,7 @@ export type RemoteOptions = {
 };
 
 const UNREACHABLE = 'The computer is not reachable.';
+const EXPIRED = 'This pairing has expired or was already used. Make a new one on your computer.';
 const PING_EVERY = 25_000;
 const PONG_WITHIN = 10_000;
 const WAKE_PONG_WITHIN = 5_000;
@@ -318,6 +319,8 @@ export class RemoteEngine implements EngineLink {
         return;
       }
       if (response.status >= 500 || response.status === 429) { this.schedule(this.backoff()); return; }
+      // No such pairing, or no longer: the computer made it too long ago, someone else used it, or it was replaced.
+      if (response.status === 404 || response.status === 410) { this.fail(EXPIRED); return; }
       let message = 'The relay refused this pairing.';
       try {
         const said = JSON.parse(await response.text()) as {error?: {message?: unknown}};

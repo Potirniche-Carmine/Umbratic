@@ -230,7 +230,8 @@ An address is only kept as an `https` origin, except `http://127.0.0.1` and `htt
 2. It shows a QR of `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`
    for an iPhone camera, together with a **16-word pairing phrase** (`remote/phrase.rs`, `packages/app/src/remote/phrase.ts`)
    for typing or copying to another computer, for at most five minutes. With a relay, it also shows the relay address (or
-   falls back to the pairing link if an older relay returns a 16-byte id).
+   falls back to the pairing link if an older relay returns a 16-byte id). Closing the dialog leaves the pairing waiting
+   until a device takes it or it expires; asking to pair again meanwhile shows the same one.
 3. The device makes its two keys, claims the pairing with its Ed25519 public key, and joins.
 4. They do the pairing handshake. The computer takes the device's X25519 key only if that handshake succeeds, then forgets
    the secret. A secret works for one device. Three failed handshakes end the pairing.
@@ -342,7 +343,7 @@ type Remote = {
 ```
 
 `remote.get`, `remote.set {on}`, `remote.tailscale`, `remote.relay {origin}`, `remote.forget`, `remote.pair`,
-`remote.cancelPair`, `remote.revoke {id}`.
+`remote.revoke {id}`.
 
 `remote.tailscale` is refused while Tailscale is not running on this computer, and `remote.relay` until the relay at
 that address answers this computer; one is not taken beside the other. `remote.forget` removes every phone and then

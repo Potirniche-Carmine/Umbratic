@@ -58,7 +58,7 @@ export const REMOTE_METHODS: readonly (keyof Methods)[] = [
 
 /** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */
 export const LOCAL_ONLY_METHODS: readonly (keyof Methods)[] = [
-  'remote.get', 'remote.set', 'remote.tailscale', 'remote.relay', 'remote.forget', 'remote.pair', 'remote.cancelPair', 'remote.revoke',
+  'remote.get', 'remote.set', 'remote.tailscale', 'remote.relay', 'remote.forget', 'remote.pair', 'remote.revoke',
   'environments.list', 'environments.add', 'environments.update', 'environments.remove', 'environments.resolve',
   'dictation.start', 'dictation.stop', 'dictation.devices', 'feedback.send',
 ];
@@ -90,7 +90,7 @@ export function viewSettings(remote: Settings, here: Partial<Settings>): Setting
 export function remoteWords(state: RemoteState, computer: string): string | null {
   switch (state.kind) {
     case 'ready': return null;
-    case 'connecting': return 'Connecting…';
+    case 'connecting': return state.unreachable ? `Can't reach ${computer}` : 'Connecting…';
     case 'offline': return `${computer} is offline`;
     case 'paused': return 'Paused · Click to go on';
     case 'replaced': return 'Opened elsewhere · Click to go on';
