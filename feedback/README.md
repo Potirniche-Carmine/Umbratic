@@ -2,7 +2,7 @@
 
 What runs at `feedback.umbratic.ai`: a Cloudflare Worker and a D1 database that keep the reports Umbratic's **Send feedback** sends.
 
-The speech bubble at the right of Umbratic's title bar opens **Send feedback**: **Bug**, **Idea** or **Feedback**, a message, and **Include logs**. Nothing leaves the computer before **Send**. Then the engine (`crates/umbratic-engine/src/feedback.rs`) seals the report:
+**Leave feedback**, at the right of the line above Umbratic's message box and at the bottom right of the **Board**, opens **Send feedback**: **Bug**, **Idea** or **Feedback**, a message, and **Include logs**. Nothing leaves the computer before **Send**. Then the engine (`crates/umbratic-engine/src/feedback.rs`) seals the report:
 
 1. It makes an X25519 key for this report alone and agrees a secret with Umbratic's feedback key, whose public half is in the engine and whose private half only the maintainer holds.
 2. HKDF-SHA256 over that secret, salted with both public keys, gives an AES-256-GCM key used once.
@@ -32,10 +32,12 @@ npx wrangler deploy
 
 ## Read
 
-The private key is the macOS Keychain item **Umbratic feedback** (or `UMBRATIC_FEEDBACK_KEY`, 64 hex characters). Keep a copy of it in a password manager: without it, no report opens.
+The private key is `UMBRATIC_FEEDBACK_KEY` (64 hex characters), the macOS Keychain item **Umbratic feedback**, or the file `~/.umbratic-feedback-key` (`%USERPROFILE%\.umbratic-feedback-key` on Windows). Keep a copy of it in a password manager: without it, no report opens. Reports are fetched with Wrangler, so run `npx wrangler login` once.
 
 ```bash
-node read.mjs
+npm run feedback
 ```
 
-`--since 2026-12-01` prints reports from that day on, `--logs` prints their logs, and `--delete <id>…` removes reports once read.
+From the repository's root, this opens every report, newest first, on a page at `http://127.0.0.1:4180/`, with **Logs** and **Delete** on each. Reports are opened on this computer; the key goes nowhere.
+
+`node read.mjs` prints them instead: `--since 2026-12-01` from that day on, `--logs` with their logs, and `--delete <id>…` removes reports once read.

@@ -16,6 +16,7 @@
     "ios": "bash scripts/run-ios.sh",
     "windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/run.ps1",
     "preview": "node scripts/run-preview.mjs",
+    "feedback": "node feedback/read.mjs --serve",
     "build": "node scripts/desktop.mjs build",
     "app:install": "node scripts/desktop.mjs install",
     "package": "node scripts/desktop.mjs package",
