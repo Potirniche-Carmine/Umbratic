@@ -8,7 +8,8 @@ import {themed, useTheme} from './theme';
 
 /** What the line under a finished task does: everything but View goes to the engine and comes back as the task. */
 export type ChangesActions = {
-  act: (taskId: string, action: Exclude<ChangesAction, 'view'>) => Promise<Task>;
+  /** Absent for another computer's tasks, whose changes are only viewed from here. */
+  act?: (taskId: string, action: Exclude<ChangesAction, 'view'>) => Promise<Task>;
   view: (taskId: string) => void;
 };
 
@@ -29,7 +30,7 @@ export const ChangesLine = memo(function ChangesLine({task, actions, said}: {tas
   const run = (action: ChangesAction) => {
     if (action === 'view') { actions.view(task.id); return; }
     if (action === 'openPr' && landing.prUrl) { openLink(landing.prUrl); return; }
-    if (busy) return;
+    if (busy || !actions.act) return;
     setBusy(true);
     setFailed(null);
     actions.act(task.id, action).then(next => {
@@ -44,7 +45,7 @@ export const ChangesLine = memo(function ChangesLine({task, actions, said}: {tas
   return <View style={styles.wrap}>
     <View style={styles.line}>
       <Text selectable={false} numberOfLines={1} style={styles.summary}>{changesSummary(landing)}</Text>
-      {changesParts(landing).map(part => <View key={part.label} style={styles.group}>
+      {changesParts(landing).filter(part => !part.action || part.action === 'view' || (part.action === 'openPr' && landing.prUrl) || actions.act).map(part => <View key={part.label} style={styles.group}>
         <Text selectable={false} style={styles.dot}>·</Text>
         {part.action ? <Hoverable accessibilityRole={part.action === 'openPr' ? 'link' : 'button'} accessibilityLabel={part.label}
           disabled={busy && part.action !== 'view'} onPress={() => part.action && run(part.action)} hitSlop={4}

@@ -720,14 +720,18 @@ async fn a_phone_drives_the_engine_through_the_relay() {
         ("remote.revoke", json!({"id": phone_id})),
         ("channels.remove", json!({"id": channel["id"]})),
         ("browse", json!({})),
+        ("environments.list", json!({})),
+        ("environments.add", json!({"name": "Mallory", "pairing": {"pairingId": "AAAAAAAAAAAAAAAAAAAAAA", "relay": "https://evil.example.com"}})),
+        ("environments.remove", json!({"id": "AAAAAAAAAAAAAAAAAAAAAA"})),
     ] {
         let refused = phone.ask(method, params).await;
-        assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from a phone.")), "{method}");
+        assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from another device.")), "{method}");
     }
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;
-    assert_eq!(opened["error"], "Not available from a phone.");
+    assert_eq!(opened["error"], "Not available from another device.");
     assert_eq!(call(&engine, "snapshot", json!({})).await["settings"]["userName"], "");
     assert_eq!(call(&engine, "remote.get", json!({})).await["phones"].as_array().unwrap().len(), 1);
+    assert_eq!(call(&engine, "environments.list", json!({})).await, json!([]));
 
     // Reconnecting: a new session with the key taken in pairing, and the secret works no more.
     phone.close().await;

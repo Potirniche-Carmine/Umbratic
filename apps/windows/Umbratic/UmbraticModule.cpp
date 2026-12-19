@@ -3,6 +3,7 @@
 #include "UmbraticVersion.h"
 #include "../../../native/shared/UpdateRelease.h"
 #include <fstream>
+#include <bcrypt.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <wincodec.h>
@@ -762,6 +763,17 @@ static fire_and_forget LaunchUpdateRelease(std::string tag, bool download, React
 
 void UmbraticUpdateModule::OpenUpdateRelease(std::string tag, bool download, ReactPromise<void> promise) noexcept {
   context.UIDispatcher().Post([tag = std::move(tag), download, promise]() { LaunchUpdateRelease(tag, download, promise); });
+}
+
+JSValue UmbraticRandomModule::Bytes(double count) noexcept {
+  if (!(count >= 1 && count <= 4096)) return nullptr;
+  std::vector<uint8_t> bytes(static_cast<size_t>(count));
+  if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return nullptr;
+  std::string text = EncodeBase64(bytes);
+  while (!text.empty() && text.back() == '=') text.pop_back();
+  std::replace(text.begin(), text.end(), '+', '-');
+  std::replace(text.begin(), text.end(), '/', '_');
+  return JSValue{std::move(text)};
 }
 
 void PackageProvider::CreatePackage(IReactPackageBuilder const& builder) noexcept {

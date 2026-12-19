@@ -151,7 +151,7 @@ mod tests {
             let hook = tokio::spawn(async move { asks(Some(&told), &question()).await });
             let Some(Heard::Asks(asked)) = heard.recv().await else { panic!("nothing was asked") };
             assert_eq!((asked.tool.as_str(), asked.detail.as_str()), ("Bash", "git push"));
-            assert!(asked.answer(allow));
+            assert!(asked.answer(allow, None));
             let said: Value = serde_json::from_str(&hook.await.unwrap().unwrap()).unwrap();
             assert_eq!(said["hookSpecificOutput"]["decision"]["behavior"], if allow { "allow" } else { "deny" });
         }
@@ -174,7 +174,7 @@ mod tests {
         hook.abort();
         let Some(Heard::Unasked(id)) = heard.recv().await else { panic!("the question stayed") };
         assert_eq!(id, asked.id);
-        assert!(!asked.answer(true));
+        assert!(!asked.answer(true, None));
     }
 
     #[tokio::test]

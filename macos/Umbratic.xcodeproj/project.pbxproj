@@ -18,6 +18,7 @@
 		A1C3E5F70B2D4F6081A3C5F4 /* UMUpdater.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1C3E5F70B2D4F6081A3C5F3 /* UMUpdater.mm */; };
 		A1C3E5F70B2D4F6081A3C5F6 /* UMUpdateSupport.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1C3E5F70B2D4F6081A3C5F5 /* UMUpdateSupport.mm */; };
 		A1C3E5F70B2D4F6081A3C5F8 /* UMTextSelection.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1C3E5F70B2D4F6081A3C5F7 /* UMTextSelection.mm */; };
+		A1C3E5F70B2D4F6081A3C5FA /* UMRandom.mm in Sources */ = {isa = PBXBuildFile; fileRef = A1C3E5F70B2D4F6081A3C5F9 /* UMRandom.mm */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -36,6 +37,7 @@
 		A1C3E5F70B2D4F6081A3C5F3 /* UMUpdater.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMUpdater.mm; path = ../native/macos/UMUpdater.mm; sourceTree = "<group>"; };
 		A1C3E5F70B2D4F6081A3C5F5 /* UMUpdateSupport.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMUpdateSupport.mm; path = ../native/macos/UMUpdateSupport.mm; sourceTree = "<group>"; };
 		A1C3E5F70B2D4F6081A3C5F7 /* UMTextSelection.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMTextSelection.mm; path = ../native/macos/UMTextSelection.mm; sourceTree = "<group>"; };
+		A1C3E5F70B2D4F6081A3C5F9 /* UMRandom.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMRandom.mm; path = ../native/shared/UMRandom.mm; sourceTree = "<group>"; };
 		C7555FB796B12212B724D830 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; includeInIndex = 1; name = PrivacyInfo.xcprivacy; path = ../PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		E5B5A35C1405FF936DBEB355 /* libPods-Umbratic-macOS.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-Umbratic-macOS.a"; sourceTree = BUILT_PRODUCTS_DIR; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
@@ -115,6 +117,7 @@
 				A1C3E5F70B2D4F6081A3C5F3 /* UMUpdater.mm */,
 				A1C3E5F70B2D4F6081A3C5F5 /* UMUpdateSupport.mm */,
 				A1C3E5F70B2D4F6081A3C5F7 /* UMTextSelection.mm */,
+				A1C3E5F70B2D4F6081A3C5F9 /* UMRandom.mm */,
 			);
 			name = "Umbratic Native";
 			sourceTree = "<group>";
@@ -299,6 +302,7 @@
 				A1C3E5F70B2D4F6081A3C5F4 /* UMUpdater.mm in Sources */,
 				A1C3E5F70B2D4F6081A3C5F6 /* UMUpdateSupport.mm in Sources */,
 				A1C3E5F70B2D4F6081A3C5F8 /* UMTextSelection.mm in Sources */,
+				A1C3E5F70B2D4F6081A3C5FA /* UMRandom.mm in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

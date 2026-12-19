@@ -10,6 +10,7 @@ import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
 import {caretAfter, continueMarkdownList} from './listEdit';
+import {joinSpeech, steadySpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
@@ -33,7 +34,7 @@ export type ComposerHandle = {
   putDraft: (text: string) => void;
 };
 
-/** One queued or unread steered message shown in the bar above the composer. */
+/** One queued message shown in the bar above the composer. */
 export type PendingMessageItem = {id: string; preview: string};
 
 export type ComposerProps = {
@@ -51,8 +52,6 @@ export type ComposerProps = {
   onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => void; onStop: () => void;
   /** The person's messages waiting for the lead's next turn, oldest first. */
   queuedItems?: PendingMessageItem[];
-  /** Steered messages sent to a live CLI that it has not read yet, oldest first. */
-  steeredItems?: PendingMessageItem[];
   /** Hands what is queued to the lead now, or interrupts the running turn so pending messages go next. */
   onSendNow?: () => void;
   /** Pulls one queued message back out of the queue into the composer for editing. */
@@ -93,6 +92,9 @@ export type ComposerProps = {
   speech?: Speech;
   /** Engine and microphone chooser shown alongside the mic button. */
   dictation?: DictationControls;
+  /** Another computer's chat: no files or folder of its to pick, its Access stays as it is, and only pictures held in
+   * the message itself (pasted, as `data:` URLs) go to it. */
+  remote?: boolean;
 };
 
 /** Dictation engine & microphone selection passed from App. */
@@ -162,13 +164,6 @@ const ComposerThumb = memo(function ComposerThumb({uri, onPreview, onRemove}: {
   </View>;
 });
 
-function joinSpeech(base: string, spoken: string): string {
-  if (!spoken) return base;
-  const trimmed = spoken.replace(/^\s+/, '');
-  if (!trimmed) return base;
-  return `${base}${base && !/\s$/.test(base) ? ' ' : ''}${trimmed}`;
-}
-
 function SideGrip({active}: {active: boolean}) {
   const styles = useStyles();
   const reduce = useReducedMotion();
@@ -187,7 +182,7 @@ function SideGrip({active}: {active: boolean}) {
   return <Animated.View style={[styles.sideGrip, {opacity}]} />;
 }
 
-function DictateGlyph({active, loading, hovered, available}: {active: boolean; loading?: boolean; hovered: boolean; available: boolean}) {
+export function DictateGlyph({active, loading, hovered, available}: {active: boolean; loading?: boolean; hovered: boolean; available: boolean}) {
   const {colors} = useTheme();
   const reduce = useReducedMotion();
   const pulse = useRef(new Animated.Value(1)).current;
@@ -461,8 +456,8 @@ function DictationMenu({anchor, controls, devices, onClose}: {
  */
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
-  queuedItems, steeredItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation,
+  queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -787,6 +782,25 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
   };
 
+  /** Puts dictated words in the field with the caret after them, and keeps the newest of them in sight. */
+  const showSpoken = (next: string) => {
+    if (next === draftRef.current) return;
+    draftRef.current = next;
+    pendingCaretScrollRef.current = true;
+    if (web) pendingWebScrollRef.current = true;
+    setDraft(next);
+    if (macos) {
+      // The Mac's field keeps its caret as far from the end as it was when its text is replaced, so a caret at the end
+      // stays there as the words grow. One placed from here would land a moment after the words, at where they ended
+      // before, and pull the caret and the scroll back each time.
+      caretRef.current = next.length;
+      selectionRef.current = {start: next.length, end: next.length};
+      setSelection(undefined);
+    } else {
+      applyCursor(next.length);
+    }
+  };
+
   /** Ends dictation at once, with the words that are in the field. `ask` false: the system has already stopped (the
    * field or the window lost the focus), so only the button goes off. */
   const stopDictation = useCallback((ask = true) => {
@@ -851,10 +865,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setDraft(text);
   };
 
-  const appendImages = useCallback((added: ImageAttachment[]) => {
+  const appendImages = useCallback((pasted: ImageAttachment[]) => {
+    const added = remote ? pasted.filter(image => image.uri.startsWith('data:')) : pasted;
     if (!added.length) return;
     setImages(prev => [...prev, ...added.map(img => ({...img, id: ++nextImageId.current}))]);
-  }, []);
+  }, [remote]);
 
   const removeImage = useCallback((id: number) => {
     setImages(prev => prev.filter(item => item.id !== id));
@@ -1058,17 +1073,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         startingDictationRef.current = false;
         // Ended before it began (sent, another channel): the microphone closes again.
         if (!mine()) { speech.stop(id).catch(() => undefined); return; }
-        // What was typed while the microphone opened stays before the words.
+        // What was typed while the microphone opened stays before the words, and the caret waits after it.
         dictationBaseRef.current = draftRef.current;
+        applyCursor(draftRef.current.length);
+        let shown = '';
         const show = (spoken: string) => {
-          const next = joinSpeech(dictationBaseRef.current, spoken);
-          if (next === draftRef.current) return;
-          draftRef.current = next;
-          // The newest words stay in sight as the field fills.
-          pendingCaretScrollRef.current = true;
-          if (web) pendingWebScrollRef.current = true;
-          setDraft(next);
-          applyCursor(next.length);
+          shown = spoken;
+          showSpoken(joinSpeech(dictationBaseRef.current, spoken));
         };
         const over = () => {
           if (!mine()) return;
@@ -1082,7 +1093,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         const off = speech.listen(dictated => {
           if (dictated.id !== id || !mine()) return;
           setDictationLoading(!!dictated.loading && !dictated.done);
-          show(dictated.text);
+          // While it listens, a shorter say of the words shown leaves them as they are; its last words are all of it.
+          show(dictated.done ? dictated.text : steadySpeech(shown, dictated.text));
           if (dictated.done) over();
         });
         // Ended at once (sent, edited, another channel): the microphone closes, and the words in the field stay.
@@ -1101,10 +1113,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const syncSpeech = () => {
       if (dictationSessionRef.current !== session) return;
       const spoken = joinSpeech(dictationFinalRef.current, dictationInterimRef.current);
-      const next = joinSpeech(dictationBaseRef.current, spoken);
-      draftRef.current = next;
-      caretRef.current = next.length;
-      setDraft(next);
+      showSpoken(joinSpeech(dictationBaseRef.current, spoken));
     };
     // The system's dictation types into the field itself, which reports it like typing; a browser's words come here.
     const stop = startDictation({
@@ -1210,20 +1219,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
   const queuedCount = queuedItems?.length ?? 0;
-  const steeredCount = steeredItems?.length ?? 0;
-  const showQueued = queuedCount > 0;
-  const showSteered = !showQueued && steeredCount > 0;
-  const barItems = showQueued ? queuedItems! : showSteered ? steeredItems! : null;
-  const latestItem = barItems && barItems.length > 0 ? barItems[barItems.length - 1] : null;
-  const previewItem = barItems && barItems.length > 0 ? barItems[0] : null;
-  const barLabel = showQueued
-    ? (queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`)
-    : (steeredCount === 1 ? '1 message steering' : `${steeredCount} messages steering`);
+  const barItems = queuedCount > 0 ? queuedItems! : null;
+  const latestItem = barItems ? barItems[barItems.length - 1] : null;
+  const previewItem = barItems ? barItems[0] : null;
+  const barLabel = queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
     {/* The line over the box, as wide as it: the git buttons or an agent's permission question. It keeps its room
         whether or not anything is on it, so neither the box nor the chat moves as they come and go, and it is inside
-        this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. */}
+        this view's bounds, where a Mac gives a view its clicks, its hover and its tooltip. A question to the person
+        grows it to the card of its options while it waits. */}
     <View pointerEvents="box-none" style={[styles.over, {width: '100%', maxWidth: preferredWidth}]}>
       {above}
     </View>
@@ -1233,19 +1238,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         {previewItem?.preview ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.queuePreview}>{previewItem.preview}</Text> : null}
       </View>
       <View style={styles.queueActions}>
-        {onSendNow ? <Tip text={showQueued ? 'Send now' : 'Interrupt and send now'}>
-          <Hoverable accessibilityRole="button" accessibilityLabel={showQueued ? 'Send now' : 'Interrupt and send now'} hitSlop={4} onPress={onSendNow}
+        {onSendNow ? <Tip text="Send now">
+          <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
           </Hoverable>
         </Tip> : null}
-        {showQueued && onEditQueued ? <Tip text="Edit queued message">
+        {onEditQueued ? <Tip text="Edit queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
           </Hoverable>
         </Tip> : null}
-        {showQueued && onCancelQueued ? <Tip text="Remove queued message">
+        {onCancelQueued ? <Tip text="Remove queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Remove queued message" hitSlop={4} onPress={() => onCancelQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.8} />}
@@ -1298,7 +1303,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       </View>
       <View style={styles.row}>
         <View style={styles.rowLeft}>
-          <View ref={plus} collapsable={false}>
+          {remote ? null : <View ref={plus} collapsable={false}>
             <Tip text="Add files, folder, or skills">
               <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or skills" accessibilityState={{expanded: !!plusAnchor}}
                 hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
@@ -1308,8 +1313,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 </CircleFill>
               </Hoverable>
             </Tip>
-          </View>
-          <View ref={accessRef} collapsable={false}>
+          </View>}
+          {remote ? null : <View ref={accessRef} collapsable={false}>
             <Tip text="Access: what agents may do unattended">
               <Hoverable accessibilityRole="button" accessibilityLabel={`Access: ${accessLabel}`} accessibilityState={{expanded: !!accessAnchor}}
                 hitSlop={4} onPress={openAccess} onHoverIn={() => setAccessHovered(true)} onHoverOut={() => setAccessHovered(false)}
@@ -1319,7 +1324,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
                 <Icon name="chevronDown" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={13} stroke={1.8} />
               </Hoverable>
             </Tip>
-          </View>
+          </View>}
         </View>
         <View style={styles.spacer} />
         {/* Left of the mic, so that the mic and send never move as the team starts and stops or as the draft fills. */}
@@ -1333,7 +1338,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             </Hoverable>
           </Tip>
         ) : null}
-        {/* Not focusable: a click must leave the focus in the field, whose dictation would otherwise end under it. */}
+        {/* Not focusable: a click must leave the focus in the field, whose dictation would otherwise end under it. The
+            X ends dictation as the mic and Esc do, keeping the words, and sits left of the mic so nothing else moves. */}
+        {dictating ? (
+          <Tip text="Stop dictation">
+            <Hoverable accessibilityRole="button" focusable={false} accessibilityLabel="Stop dictation" hitSlop={6} onPress={endDictation}
+              style={({pressed}) => [styles.mic, pressed && {opacity: 0.72}]}>
+              {({hovered}) => <CircleFill size={28} fill={hovered ? colors.fill : 'transparent'}>
+                <Icon name="close" color={hovered ? colors.text : colors.secondary} size={16} stroke={1.8} />
+              </CircleFill>}
+            </Hoverable>
+          </Tip>
+        ) : null}
         <View style={styles.micGroup}>
           <Tip text={micTip}>
             <Hoverable accessibilityRole="button" focusable={false}
@@ -1379,7 +1395,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
 const useStyles = themed(colors => StyleSheet.create({
   wrap: {paddingTop: 2, paddingBottom: 14, backgroundColor: 'transparent'},
-  over: {alignSelf: 'center', height: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
+  over: {alignSelf: 'center', minHeight: 32, marginBottom: 6, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6},
   queueBar: {alignSelf: 'center', height: 36, marginBottom: 6, flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 14, paddingRight: 8,
     borderRadius: 11, backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   queueCopy: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8},

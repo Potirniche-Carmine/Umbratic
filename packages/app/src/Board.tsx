@@ -102,15 +102,15 @@ export type AutomationActions = {
 /** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
  * what can be done with it; a click opens its channel. */
 const AutomationCard = memo(function AutomationCard({automation, channel, now, onOpen, onMenu}: {
-  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void; onMenu: (automation: Automation, anchor: Rect) => void;
+  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
-  const menu = () => { measure(ref).then(anchor => onMenu(automation, anchor)); };
+  const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(automation, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
-  const menuAt = (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); };
+  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
   return <View ref={ref} collapsable={false} {...hover}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
@@ -124,12 +124,12 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
         <Text selectable={false} style={styles.time}>{cardStatus({kind: 'automation', key: '', automation, at: automation.nextRun}, now)}</Text>
       </View>
     </Hoverable>
-    <View style={[styles.more, !hovered && styles.hidden]} pointerEvents={hovered ? 'auto' : 'none'}>
+    {onMenu ? <View style={[styles.more, !hovered && styles.hidden]} pointerEvents={hovered ? 'auto' : 'none'}>
       <Hoverable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${automation.title}`} onPress={menu}
         style={({hovered: over}) => [styles.moreButton, cursorStyle('pointer'), over && {backgroundColor: colors.fill}]}>
         <Icon name="more" color={colors.secondary} size={15} />
       </Hoverable>
-    </View>
+    </View> : null}
   </View>;
 });
 
@@ -146,7 +146,7 @@ function LaneDot({id, busy, paused}: {id: BoardColumnId; busy: boolean; paused?:
 const Lane = memo(function Lane({column, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onMenu}: {
   column: BoardColumn; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   stacked: boolean; onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
-  onMenu: (automation: Automation, anchor: Rect) => void;
+  onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const styles = useStyles();
   const count = column.cards.length;
@@ -179,8 +179,9 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
 export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onNewChannel, automationActions}: {
   channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
   workers: boolean; onWorkers: (shown: boolean) => void; hours: number; onHours: (hours: number) => void;
-  onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onNewChannel: () => void;
-  automationActions: AutomationActions;
+  onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
+  /** Both absent for another computer's Board: its channels and automations are made and changed there. */
+  onNewChannel?: () => void; automationActions?: AutomationActions;
 }) {
   const styles = useStyles();
   const now = useNow();
@@ -206,7 +207,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
     return <View style={[styles.page, styles.empty]}>
       <View style={styles.welcome}>
         <Logo style={styles.logo} />
-        <Button label="New channel" icon="plus" primary onPress={onNewChannel} style={styles.button} />
+        {onNewChannel ? <Button label="New channel" icon="plus" primary onPress={onNewChannel} style={styles.button} /> : null}
       </View>
     </View>;
   }
@@ -222,10 +223,10 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
       </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
         {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
-          paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={onMenu} />)}
+          paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={automationActions ? onMenu : undefined} />)}
       </View>
     </View>
-    {menu ? <Popover anchor={rowMenu(menu.anchor, 190, 30)} width={190} offset={4}
+    {menu && automationActions ? <Popover anchor={rowMenu(menu.anchor, 190, 30)} width={190} offset={4}
       label={`Options for ${menu.automation.title}`} onClose={() => setMenu(null)}>
       <MenuRow label="Run now" icon="play" onPress={run(automation => automationActions.run(automation.id))} />
       {menu.automation.paused
@@ -235,9 +236,9 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
       <MenuRule />
       <MenuRow label="Delete…" icon="trash" danger onPress={run(setRemoving)} />
     </Popover> : null}
-    {editing ? <AutomationDialog automation={editing} onClose={() => setEditing(null)}
+    {editing && automationActions ? <AutomationDialog automation={editing} onClose={() => setEditing(null)}
       onSave={change => automationActions.set(editing.id, change)} /> : null}
-    {removing ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
+    {removing && automationActions ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
       onConfirm={() => automationActions.remove(removing.id)} /> : null}
   </ScrollView>;
 });

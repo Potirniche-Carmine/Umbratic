@@ -6,12 +6,14 @@
 //!
 //! Off until the person turns it on: with it off nothing connects, nothing is looked up and no file is made. What it
 //! keeps is in `remote/` in the data folder, readable by the person alone: the computer's keys (`identity.json`), and
-//! the relay with the paired phones (`state.json`). There is no account and no token. Nothing it holds is logged.
+//! the relay with the paired phones (`state.json`), and the other computers this one reaches (`environments.json`). There is no account and no token. Nothing it holds is logged.
 
 pub mod direct;
+pub mod environments;
 pub mod noise;
 pub mod relay;
 pub mod role;
+pub mod tailnet;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -51,6 +53,8 @@ const SILENT_AT_MOST: Duration = Duration::from_secs(90);
 const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// Failed pairing handshakes after which the pairing ends.
 const MOST_FAILURES: u32 = 3;
+/// How many pairings asked for by the person's other computers over Tailscale wait at once; the oldest makes way.
+const MOST_ASKED: usize = 3;
 
 pub fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
@@ -273,6 +277,8 @@ struct Inner {
     /// This computer's Tailscale address, while its own relay is served there.
     tailnet: Option<Ipv4Addr>,
     pairing: Option<Pairing>,
+    /// Pairings another computer of the person's asked for over Tailscale (`remote/tailnet.rs`): not shown, oldest first.
+    asked: Vec<Pairing>,
     links: HashMap<String, Link>,
     keeper: Option<Task>,
     /// Connecting has begun and not got as far as the rooms.
@@ -292,7 +298,7 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// This computer's name, as phones are shown it.
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     #[cfg(unix)]
     {
         let mut buffer = [0u8; 256];
@@ -510,7 +516,7 @@ impl Remote {
             } else {
                 inner.starting = false;
                 inner.tailnet = None;
-                vec![(inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())]
+                vec![(inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.asked), std::mem::take(&mut inner.links), inner.keeper.take())]
             };
             (gone, on && (inner.kept.relay.is_some() || inner.kept.tailscale.is_some()))
         };
@@ -618,21 +624,33 @@ impl Remote {
     /// Serves the engine's own relay on this computer's Tailscale address, and follows that address as Tailscale
     /// starts, stops or gives another.
     async fn watch_tailnet(self: Arc<Self>, own: Arc<direct::Direct>, port: u16) {
-        let mut serving: Option<(Ipv4Addr, Task)> = None;
+        let answering = Arc::new(tailnet::Answering::new(computer_name(), self.pair_maker()));
+        let mut serving: Option<(Ipv4Addr, Task, Task)> = None;
         loop {
             let found = direct::tailscale_address().await;
-            if serving.as_ref().map(|(ip, _)| *ip) != found {
-                // The earlier address's listener ends before another begins.
+            if serving.as_ref().map(|(ip, _, _)| *ip) != found {
+                // The earlier address's listeners end before others begin.
                 serving = None;
                 if let Some(ip) = found {
-                    if ip.is_loopback() {
+                    let relay = if ip.is_loopback() {
                         // A test's stand-in for the address: this computer's own listener already serves it.
-                        serving = Some((ip, Task(None)));
-                    } else if let Ok(listener) = direct::listen(ip, port).await {
-                        serving = Some((ip, Task::spawn(own.clone().serve(listener))));
+                        Some(Task(None))
+                    } else {
+                        direct::listen(ip, port).await.ok().map(|listener| Task::spawn(own.clone().serve(listener)))
+                    };
+                    if let Some(relay) = relay {
+                        // Pairing with the person's other computers, on its fixed port; without it, links still work.
+                        let pairing = match tailnet::listen(ip).await {
+                            Ok(listener) => Task::spawn(tailnet::serve(answering.clone(), listener)),
+                            Err(error) => {
+                                crate::log_warn!("remote", "port {} on the Tailscale address cannot be used for pairing: {error}", tailnet::pair_port());
+                                Task(None)
+                            }
+                        };
+                        serving = Some((ip, relay, pairing));
                     }
                 }
-                held(&self.inner).tailnet = serving.as_ref().map(|(ip, _)| *ip);
+                held(&self.inner).tailnet = serving.as_ref().map(|(ip, _, _)| *ip);
                 self.changed();
             }
             nap(Duration::from_secs(10)).await;
@@ -782,7 +800,7 @@ impl Remote {
             inner.starting = false;
             inner.error = None;
             self.save(&inner.kept);
-            (inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.links), inner.keeper.take())
+            (inner.serving.take(), inner.pairing.take(), std::mem::take(&mut inner.asked), std::mem::take(&mut inner.links), inner.keeper.take())
         };
         drop(gone);
         // What the engine's own relay kept of the phones goes with it.
@@ -790,24 +808,73 @@ impl Remote {
         self.changed();
     }
 
+    /// The address a phone reaches the relay at, which with Tailscale is this computer's own there.
+    fn reached(&self) -> Answer<String> {
+        let inner = held(&self.inner);
+        if !inner.kept.on {
+            return Err("Turn on remote control first.".to_owned());
+        }
+        match (&inner.kept.relay, inner.kept.tailscale) {
+            (Some(relay), _) => Ok(relay.origin.clone()),
+            (None, Some(port)) => Ok(format!("http://{}:{port}", inner.tailnet.ok_or("Tailscale is not running on this computer.")?)),
+            (None, None) => Err("Choose Tailscale or a relay first.".to_owned()),
+        }
+    }
+
     /// Starts pairing a phone: a secret for one phone, its claim posted, the room joined and the QR shown.
     async fn pair(&self) -> Answer<()> {
+        let reached = self.reached()?;
+        self.cancel_pair();
+        let pairing = self.make_pairing(&reached, true).await?;
+        let mut inner = held(&self.inner);
+        inner.error = None;
+        inner.pairing = Some(pairing);
+        Ok(())
+    }
+
+    /// A pairing another computer of the person's asked for over Tailscale: made as `remote.pair` makes one, but not
+    /// shown, and answered with its link. At most `MOST_ASKED` wait at once; the oldest makes way.
+    async fn pair_asked(&self, by: &str) -> Answer<String> {
         {
             let inner = held(&self.inner);
-            if !inner.kept.on {
-                return Err("Turn on remote control first.".to_owned());
+            if !(inner.kept.on && inner.kept.relay.is_none() && inner.kept.tailscale.is_some() && inner.tailnet.is_some()) {
+                return Err("Remote control with Tailscale is not on there.".to_owned());
             }
         }
-        // The address a phone reaches the relay at, which with Tailscale is this computer's own there.
-        let reached = {
-            let inner = held(&self.inner);
-            match (&inner.kept.relay, inner.kept.tailscale) {
-                (Some(relay), _) => relay.origin.clone(),
-                (None, Some(port)) => format!("http://{}:{port}", inner.tailnet.ok_or("Tailscale is not running on this computer.")?),
-                (None, None) => return Err("Choose Tailscale or a relay first.".to_owned()),
+        let reached = self.reached()?;
+        let pairing = self.make_pairing(&reached, false).await?;
+        let link = pairing.link.clone();
+        let oldest: Vec<String> = {
+            let mut inner = held(&self.inner);
+            if !inner.kept.on {
+                return Err("Remote control with Tailscale is not on there.".to_owned());
             }
+            inner.asked.push(pairing);
+            let over = inner.asked.len().saturating_sub(MOST_ASKED);
+            inner.asked.iter().take(over).map(|pairing| pairing.id.clone()).collect()
         };
-        self.cancel_pair();
+        for gone in oldest {
+            self.end_pairing(&gone, None);
+        }
+        crate::log_info!("remote", "{by} asked over Tailscale to pair with this computer");
+        Ok(link)
+    }
+
+    /// Makes [`tailnet::Answering`]'s pairings with this remote control, for as long as it is there.
+    fn pair_maker(self: &Arc<Self>) -> tailnet::MakePairing {
+        let remote = Arc::downgrade(self);
+        Arc::new(move |name| {
+            let remote = remote.clone();
+            Box::pin(async move {
+                let remote = remote.upgrade().ok_or("Remote control with Tailscale is not on there.")?;
+                remote.pair_asked(&name).await
+            })
+        })
+    }
+
+    /// A pairing: a secret for one device, its claim posted, and the room joined, waiting to be claimed until it
+    /// expires. `shown`: with its QR.
+    async fn make_pairing(&self, reached: &str, shown: bool) -> Answer<Pairing> {
         let identity = identity(&self.folder)?;
         let api = self.api().ok_or("Choose Tailscale or a relay first.")?;
         let secret = random32();
@@ -815,8 +882,8 @@ impl Remote {
         let answer = api.ask("POST", "/api/pairings", Some(&json!({"claimHash": b64(&noise::claim_hash(&claim))}))).await.map_err(|failure| failure.shown())?;
         let id = answer["pairingId"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("The relay's answer could not be read.")?.to_owned();
         let expires_at = answer["expiresAt"].as_i64().unwrap_or(i64::MAX).min(now() + PAIRING_LASTS);
-        let link = pairing_link(&reached, &id, &identity.session_public(), &secret);
-        let rows = qr_rows(&link);
+        let link = pairing_link(reached, &id, &identity.session_public(), &secret);
+        let rows = if shown { qr_rows(&link) } else { Vec::new() };
         let remote = self.me();
         let (pairing_id, secret) = (id.clone(), Some(secret));
         let task = Task::spawn(async move { remote.link(pairing_id, None, secret).await });
@@ -826,10 +893,7 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis((expires_at - now()).max(0) as u64)).await;
             remote.end_pairing(&expiry_id, None);
         });
-        let mut inner = held(&self.inner);
-        inner.error = None;
-        inner.pairing = Some(Pairing { id, rows, link, expires_at, task: Some(task), _expiry: expiry });
-        Ok(())
+        Ok(Pairing { id, rows, link, expires_at, task: Some(task), _expiry: expiry })
     }
 
     fn cancel_pair(&self) {
@@ -839,17 +903,20 @@ impl Remote {
         }
     }
 
-    /// Ends the pairing under way: the relay is told, and the QR goes.
+    /// Ends a pairing under way: the relay is told, and the QR goes. Why is shown only for the pairing on screen.
     fn end_pairing(&self, id: &str, why: Option<&str>) {
         let gone = {
             let mut inner = held(&self.inner);
-            if inner.pairing.as_ref().is_none_or(|pairing| pairing.id != id) {
+            if let Some(pairing) = inner.pairing.take_if(|pairing| pairing.id == id) {
+                if let Some(why) = why {
+                    inner.error = Some(why.to_owned());
+                }
+                pairing
+            } else if let Some(at) = inner.asked.iter().position(|pairing| pairing.id == id) {
+                inner.asked.remove(at)
+            } else {
                 return;
             }
-            if let Some(why) = why {
-                inner.error = Some(why.to_owned());
-            }
-            inner.pairing.take()
         };
         if let Some(api) = self.api() {
             let id = id.to_owned();
@@ -867,7 +934,11 @@ impl Remote {
     fn paired(&self, id: &str, key: &[u8; 32], name: &str) -> bool {
         {
             let mut inner = held(&self.inner);
-            let Some(mut pairing) = inner.pairing.take_if(|pairing| pairing.id == id) else { return false };
+            let found = match inner.pairing.take_if(|pairing| pairing.id == id) {
+                Some(pairing) => Some(pairing),
+                None => inner.asked.iter().position(|pairing| pairing.id == id).map(|at| inner.asked.remove(at)),
+            };
+            let Some(mut pairing) = found else { return false };
             let task = pairing.task.take().expect("a pairing's connection runs until it is paired");
             let at = now();
             inner.kept.phones.push(Phone { id: id.to_owned(), name: cut(name), key: b64(key), paired_at: at, seen_at: Some(at) });

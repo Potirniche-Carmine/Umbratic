@@ -6,6 +6,7 @@ import {BrowserViewer} from './BrowserViewer';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
 import {AskRow} from './AskRow';
+import {AddEnvironmentDialog} from './AddEnvironment';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
@@ -16,7 +17,8 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canRestartEngine, keyProps, onEngineStopped, onNotificationClick, restartEngine, setKeepAwake, windowReady} from './host';
+import {canCall, defaultName, deviceName, namedAfter, remoteWords, thisComputer, viewSettings} from './environments';
+import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
@@ -28,8 +30,11 @@ import {FoldersDialog, NewChannelDialog} from './NewChannel';
 import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
+import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, FileView, ImageAttachment, LandingAction, LocalModels, Message, ProviderId, Seat, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, TailnetComputer, Task, TeamSetup} from './protocol';
+import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
+import {parsePairLink} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {FeedbackDialog} from './FeedbackDialog';
@@ -38,13 +43,13 @@ import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
 import {openTaskOf, pausedLine, taskThread, withWaitingTasks} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
-import {Sidebar, SIDEBAR_WIDTH} from './Sidebar';
+import {Sidebar, SIDEBAR_WIDTH, type SidebarEnvironments} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
 import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './team';
 import {TitleBar} from './TitleBar';
 import {updates, useUpdateNotice} from './updateHost';
-import {DEFAULT_SETTINGS, useEngine, type Actions, type EngineProps} from './useEngine';
+import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineProps, type EnvironmentsApi} from './useEngine';
 import type {StepsSource} from './Work';
 
 type DialogState =
@@ -53,7 +58,9 @@ type DialogState =
   | {kind: 'folders'; channel: Channel}
   | {kind: 'profile'}
   | {kind: 'jump'}
-  | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void};
+  | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void}
+  | {kind: 'addEnvironment'}
+  | {kind: 'renameEnvironment' | 'removeEnvironment'; environment: {id: string; name: string}};
 
 /** What every screen keeps whatever the engine says: open Settings from anywhere, or at its Keyboard section. */
 const ALWAYS = ['settings.open', 'shortcuts.open'];
@@ -69,11 +76,13 @@ const SPINNER_AROUND = 2 * Math.PI * SPINNER_RADIUS;
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
+const EMPTY_CHANNELS: Channel[] = [];
+const EMPTY_PROVIDERS: Provider[] = [];
 
-function Centered({children, detail, action}: {children: string; detail?: string; action?: React.ReactNode}) {
+function Centered({children, detail, action, onPress}: {children: string; detail?: string; action?: React.ReactNode; onPress?: () => void}) {
   const styles = useStyles();
   return <View style={styles.centered}>
-    <Text style={styles.quiet}>{children}</Text>
+    <Text style={styles.quiet} accessibilityRole={onPress ? 'button' : undefined} onPress={onPress}>{children}</Text>
     {detail ? <Text selectable style={styles.detail}>{detail}</Text> : null}
     {action}
   </View>;
@@ -154,10 +163,105 @@ function Frame({children}: {children: React.ReactNode}) {
   </View>;
 }
 
+/** The computers the window can show, as the screens use them: the list, the one open (null: this one), and the ways
+ * to switch, add (giving why it could not, or null), rename and remove; and the computers on the tailnet to pair with. */
+type Switcher = {
+  list: Environment[]; open: string | null; onOpen: (id: string | null) => void;
+  add: (link: string) => Promise<string | null>; rename: (id: string, name: string) => void; remove: (id: string) => void;
+  tailnet: () => Promise<TailnetComputer[]>; pairTailnet: (address: string) => Promise<string>;
+};
+
+/** Another computer on screen: how its link stands, its name, this computer's settings as last seen, and Go on. */
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; resume: () => void};
+
+function failure(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/**
+ * This computer's engine, or another computer's through remote control (Environments in the sidebar): one at a time,
+ * the whole window over it. The pairings are kept by this computer's engine, over a connection of their own.
+ */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
+  // The website's demo, which has no Settings, has no other computers either.
+  const {environments, addEnvironment, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet} = useEnvironments(hasSettings ? engine : undefined);
+  const [openId, setOpenId] = useState<string | null>(null);
+  // This computer's settings as last seen: the window keeps its look and layout on another computer.
+  const [here, setHere] = useState<Settings | null>(null);
+  const opened = openId ? environments.find(item => item.id === openId) ?? null : null;
+  const pairing = opened ? readPairing(opened.pairing) : null;
+  // The handshake's keys need the system's random numbers: without them, this computer stays on screen.
+  const randomError = useMemo(() => (opened?.id ? installDesktopRandom() : null), [opened?.id]);
+  const shown = opened && pairing && !randomError ? opened : null;
+  const add = useCallback(async (text: string): Promise<string | null> => {
+    const link = parsePairLink(text, __DEV__);
+    if (!link) return 'This is not a pairing link.';
+    const noRandom = installDesktopRandom();
+    if (noRandom) return noRandom;
+    try {
+      const made = newPairing(link);
+      await addEnvironment(defaultName(made), made);
+      setOpenId(made.pairingId);
+      return null;
+    } catch (cause) {
+      return failure(cause);
+    }
+  }, [addEnvironment]);
+  const switcher = useMemo<Switcher>(() => ({
+    list: environments, open: shown?.id ?? null, onOpen: setOpenId, add,
+    rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
+    remove: id => { removeEnvironment(id).catch(() => undefined); },
+    tailnet: tailnetComputers, pairTailnet,
+  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet]);
+  if (shown && pairing) {
+    return <RemoteMain key={shown.id} environment={shown} pairing={pairing} here={here} theme={here?.theme ?? engine.theme ?? DEFAULT_SETTINGS.theme}
+      environments={switcher} update={updateEnvironment} />;
+  }
+  return <LocalMain engine={engine} hasSettings={hasSettings} environments={hasSettings ? switcher : undefined} onSettings={setHere} />;
+}
+
+function LocalMain({engine, hasSettings, environments, onSettings}: {
+  engine: EngineProps; hasSettings: boolean; environments?: Switcher; onSettings: (settings: Settings) => void;
+}) {
   const api = useEngine(engine);
   const theme = api.snapshot ? api.settings.theme : (engine.theme ?? api.settings.theme);
-  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame><Screens api={api} hasSettings={hasSettings} /></Frame></ThemeProvider>;
+  const known = !!api.snapshot;
+  useEffect(() => { if (known) onSettings(api.settings); }, [known, api.settings, onSettings]);
+  return <ThemeProvider theme={theme} syncNative={!!api.snapshot || !!engine.theme}><Frame>
+    <Screens api={api} hasSettings={hasSettings} environments={environments} />
+  </Frame></ThemeProvider>;
+}
+
+/** Another computer, reached as a phone reaches it. What its link changes of the pairing is kept by this computer;
+ * once its computer says its name, an environment still called by its address takes it. */
+function RemoteMain({environment, pairing, here, theme, environments, update}: {
+  environment: Environment; pairing: StoredPairing; here: Settings | null; theme: Settings['theme']; environments: Switcher;
+  update: EnvironmentsApi['updateEnvironment'];
+}) {
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  const id = environment.id;
+  // One link for this environment; what it changes of the pairing is kept, but does not make another.
+  const link = useMemo(() => new RemoteEngine({
+    pairing, name: deviceName(here?.userName ?? '', {macos, windows}),
+    onPairing: updated => { if (updated) updateRef.current(id, {pairing: updated}).catch(() => undefined); },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [id]);
+  useEffect(() => () => link.close(), [link]);
+  const [state, setState] = useState<RemoteState>(link.state);
+  useEffect(() => link.onState(setState), [link]);
+  const environmentRef = useRef(environment);
+  environmentRef.current = environment;
+  const computer = state.kind === 'ready' ? state.computer?.name : null;
+  useEffect(() => {
+    const name = namedAfter(environmentRef.current, computer);
+    if (name) updateRef.current(id, {name}).catch(() => undefined);
+  }, [computer, id]);
+  const api = useEngine(useMemo(() => ({link}), [link]));
+  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, resume: () => link.resume()}), [state, environment.name, here, link]);
+  return <ThemeProvider theme={theme} syncNative><Frame>
+    <Screens api={api} hasSettings={false} environments={environments} elsewhere={elsewhere} />
+  </Frame></ThemeProvider>;
 }
 
 
@@ -185,12 +289,26 @@ function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name, auto: false};
 }
 
-function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSettings: boolean}) {
+function Screens({api, hasSettings, environments, elsewhere}: {
+  api: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
+  /** Another computer is on screen: only what it lets a phone do is offered (`environments.ts`). */
+  elsewhere?: Elsewhere;
+}) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot, home: homeChosen, channel,
-    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
+    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
   } = api;
+  const away = !!elsewhere;
+  const can = useCallback((method: keyof Methods) => canCall(away, method), [away]);
+  // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
+  const [viewed, setViewed] = useState<Partial<Settings>>({});
+  const here = elsewhere?.here;
+  const settings = useMemo(() => (away ? {...viewSettings(engineSettings, here ?? {}), ...viewed} : engineSettings), [away, engineSettings, here, viewed]);
+  const setView = useCallback((change: Partial<Settings>) => {
+    if (away) setViewed(before => ({...before, ...change}));
+    else actions.setSettings(change);
+  }, [away, actions]);
   const [connecting, setConnecting] = useState(false);
   /** A channel's menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
@@ -276,8 +394,8 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const unlooked = !!snapshot && !snapshot.looked && !snapshot.providers.length;
   // With no CLI signed in the Connect screen shows at once. Having shown for what the engine found when it looked,
   // it stays until Continue.
-  useEffect(() => { if (snapshot?.looked && !signedIn) setConnecting(true); }, [snapshot?.looked, signedIn]);
-  const connect = connecting || (!!snapshot && !unlooked && !signedIn);
+  useEffect(() => { if (!away && snapshot?.looked && !signedIn) setConnecting(true); }, [away, snapshot?.looked, signedIn]);
+  const connect = !away && (connecting || (!!snapshot && !unlooked && !signedIn));
   const channelId = channel?.id ?? null;
   // A channel opens on its members, or on the task a Board card was opened for.
   const taskToOpen = useRef<string | null>(null);
@@ -288,7 +406,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   }, [channelId]);
   useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
   useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
-  useEffect(() => { setKeepAwake(settings.keepAwake); }, [settings.keepAwake]);
+  useEffect(() => { if (!away) setKeepAwake(settings.keepAwake); }, [away, settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;
@@ -324,13 +442,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const [dictationModel, setDictationModel] = useState(false);
   const connected = !!snapshot;
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || away) return;
     let heard = false;
     const stands = (local: LocalModels) => { setLoaded(before => loadedLocal(local, before)); setDictationModel(local.dictation.state === 'ready'); };
     const off = actions.onLocal(local => { heard = true; stands(local); });
     actions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
-  }, [actions, connected]);
+  }, [actions, connected, away]);
   const dictationControls = useMemo(() => ({
     engine: settings.dictationEngine,
     device: settings.dictationDevice,
@@ -351,7 +469,11 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   // changes: an open log asks for its steps again.
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
-  const notice = status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
+  // Another computer's link while it is not up, said once: over its last snapshot in the title bar, in the window before one.
+  const remoteNotice = elsewhere ? remoteWords(elsewhere.state, elsewhere.name) : null;
+  const resumable = elsewhere?.state.kind === 'paused' || elsewhere?.state.kind === 'replaced';
+  const notice = elsewhere ? (snapshot ? remoteNotice : null)
+    : status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
@@ -367,9 +489,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setPanelOpen(true);
   }, []);
   const changes = useMemo<ChangesActions | undefined>(() => (channelId ? {
-    act: (taskId, action) => actions.changeTask(channelId, taskId, action),
+    act: can('tasks.apply') ? (taskId, action) => actions.changeTask(channelId, taskId, action) : undefined,
     view: taskId => { setPanelView({kind: 'diff', taskId}); setPanelOpen(true); },
-  } : undefined), [channelId, actions]);
+  } : undefined), [channelId, actions, can]);
   // A worker on a task opens that task's thread; anyone else what they did; a sub-agent of a CLI's own, started by the
   // `call` in that agent's log of `runId`, what it did.
   const tasksRef = useRef(tasks);
@@ -388,6 +510,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     setSkillFile(null);
     setFileRef({channelId, path});
   }, [channelId]);
+  const fileOpener = can('files.read') ? openFile : undefined;
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
@@ -458,9 +581,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const effortsRef = useRef(settings.efforts);
   effortsRef.current = settings.efforts;
   const keepEffort = useCallback((seat: Pick<Seat, 'provider' | 'model'>, effort: string) => {
-    if (effortsRef.current[effortKey(seat)] === effort) return;
+    if (!can('settings.set') || effortsRef.current[effortKey(seat)] === effort) return;
     actions.setSettings({efforts: {...effortsRef.current, [effortKey(seat)]: effort}});
-  }, [actions]);
+  }, [actions, can]);
   const onOpenDm = useCallback((seat: Seat) => {
     onCloseSettings();
     const latest = channels ? latestDm(channels, seat) : null;
@@ -489,7 +612,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       }
     }
     if (settingsAt) return;
-    if (action.id === 'channel.new') { setDialog({kind: 'newChannel'}); return; }
+    if (action.id === 'channel.new') { if (can('channels.create')) setDialog({kind: 'newChannel'}); return; }
     if (action.id === 'channel.jump') {
       const target = snapshot.channels.filter(item => item.kind === 'channel')[action.index ?? 0];
       if (target) onOpenChannel(target.id);
@@ -497,7 +620,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     }
     if (!inMain || !channel) return;
     switch (action.id) {
-      case 'channel.remove': setDialog({kind: 'removeChannel', channel}); break;
+      case 'channel.remove': if (can('channels.remove')) setDialog({kind: 'removeChannel', channel}); break;
       case 'threads.toggle': {
         if (panelOpen && panelView.kind !== 'roster') { setPanelView({kind: 'roster'}); break; }
         const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
@@ -564,14 +687,14 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     // A GGUF file is chosen with the folder browser every host has, from the home folder.
     pick: (choose: (path: string) => void) => setDialog({kind: 'browse', files: true, start: homePath, choose}),
   }), [actions, homePath]);
-  const remote = useMemo(() => ({
+  const remoteControl = useMemo(() => ({
     get: () => actions.remote('remote.get', {}), listen: actions.onRemote, set: (on: boolean) => actions.remote('remote.set', {on}),
     tailscale: () => actions.remote('remote.tailscale', {}),
     relay: (origin: string) => actions.remote('remote.relay', {origin}), forget: () => actions.remote('remote.forget', {}),
     pair: () => actions.remote('remote.pair', {}),
     cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),
   }), [actions]);
-  const onSaveWidth = useCallback((composerWidth: number) => actions.setSettings({composerWidth}), [actions]);
+  const onSaveWidth = useCallback((composerWidth: number) => setView({composerWidth}), [setView]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;
   const onAccess = useCallback((access: Access) => {
@@ -587,7 +710,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   );
   // What an agent asks before it uses a tool takes the git buttons' place: those show only while nothing runs.
   const asking = channel?.asking ?? null;
-  const askRow = useMemo(() => (asking && channelId ? <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} /> : null), [asking, channelId, actions]);
+  // A question to the person in its own words takes that place too, as a card of its options.
+  const askRow = useMemo(() => {
+    if (!asking || !channelId) return null;
+    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={away ? undefined : speech}
+      onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
+    return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
+  }, [asking, channelId, actions, away, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const cancelQueued = useCallback((messageId: string) => {
@@ -600,7 +729,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     });
   }, [actions, channelId]);
   const pendingComposer = useMemo(() => {
-    if (!channel || (!channel.queued.length && !channel.sent.length)) return {queued: undefined, steered: undefined};
+    if (!channel?.queued.length) return {queued: undefined};
     const byId = new Map<string, Message>();
     for (const msg of messages) byId.set(msg.id, msg);
     const previewOf = (id: string): PendingMessageItem => {
@@ -612,10 +741,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
     };
     return {
-      queued: channel.queued.length ? channel.queued.map(previewOf) : undefined,
-      steered: channel.sent.length ? channel.sent.map(previewOf) : undefined,
+      queued: channel.queued.map(previewOf),
     };
-  }, [channel?.queued, channel?.sent, messages]);
+  }, [channel?.queued, messages]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = channel?.folder ?? null;
@@ -634,7 +762,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (channel?.folder) setDialog({kind: 'folders', channel});
     else onBrowseFolder();
   }, [channel, onBrowseFolder]);
-  const onResizeEnd = useCallback((nextWidth: number) => actions.setSettings({panelWidth: nextWidth}), [actions]);
+  const onResizeEnd = useCallback((nextWidth: number) => setView({panelWidth: nextWidth}), [setView]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
   const onOpenUpdates = useCallback(() => openSettings('updates'), [openSettings]);
@@ -692,9 +820,9 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onClearChannel = useCallback((item: Channel) => setDialog({kind: 'clearChannel', channel: item}), []);
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
-  const onSidebarWidth = useCallback((sidebarWidth: number) => actions.setSettings({sidebarWidth}), [actions]);
-  const onBoardWorkers = useCallback((boardWorkers: boolean) => actions.setSettings({boardWorkers}), [actions]);
-  const onBoardHours = useCallback((boardHours: number) => actions.setSettings({boardHours}), [actions]);
+  const onSidebarWidth = useCallback((sidebarWidth: number) => setView({sidebarWidth}), [setView]);
+  const onBoardWorkers = useCallback((boardWorkers: boolean) => setView({boardWorkers}), [setView]);
+  const onBoardHours = useCallback((boardHours: number) => setView({boardHours}), [setView]);
   const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
   const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
   const onReplyTask = useCallback((body: string, taskId: string) => { if (channelId) actions.send(body, undefined, channelId, taskId); }, [actions, channelId]);
@@ -702,12 +830,13 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const onPickModel = useCallback((seat: Seat) => {
     if (!dm) return;
     if (seat.provider === dm.model.provider && seat.model === dm.model.model) {
+      if (!can('dms.setEffort')) return;
       actions.setEffort(dm.id, {effort: seat.effort, fast: seat.fast});
       if (seat.effort !== DEFAULT) keepEffort(seat, seat.effort);
       return;
     }
     actions.openDm(seat, dm.folder);
-  }, [dm, actions, keepEffort]);
+  }, [dm, actions, keepEffort, can]);
   const onDmEffort = useCallback((change: {effort?: string; fast?: boolean}) => {
     if (!dm) return;
     actions.setEffort(dm.id, change);
@@ -748,11 +877,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (!snapshot || !channel) return null;
     return dm
       ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
-        onRename={actions.renameChannel} onArchive={actions.archiveChats} onDelete={onDeleteChats} onMenu={setChatsMenuOpen} />
+        onRename={can('channels.rename') ? actions.renameChannel : undefined} onArchive={can('dms.archive') ? actions.archiveChats : undefined}
+        onDelete={can('channels.remove') ? onDeleteChats : undefined} onMenu={setChatsMenuOpen} />
       : <Members channelId={channel.id} team={channelTeam ?? snapshot.team} userName={settings.userName} providers={snapshot.providers}
         latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
-        onSelectAgent={onSelectAgent} onSetTeam={onSetChannelTeam} onClose={onClosePanel} />;
-  }, [snapshot, channel, channelTeam, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam]);
+        onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
+  }, [snapshot, channel, channelTeam, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, can]);
 
   const panelSide = useMemo(() => {
     if (!snapshot || !channel) return null;
@@ -762,21 +892,35 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
     if (openedTask) {
       return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
         activity={activity} steps={stepsSource} userName={settings.userName} paused={settingsPaused} changes={changes}
-        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={openFile} />;
+        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={fileOpener} />;
     }
     if (!dm && panelView.kind === 'notes') {
       return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} onOpenFile={openFile} />;
     }
     return null;
-  }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile]);
+  }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+
+  const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
+    here: thisComputer({macos, windows}), list: environments.list, open: environments.open,
+    onOpen: id => { if (id !== environments.open) environments.onOpen(id); },
+    onAdd: () => setDialog({kind: 'addEnvironment'}),
+    onRename: item => setDialog({kind: 'renameEnvironment', environment: item}),
+    onRemove: item => setDialog({kind: 'removeEnvironment', environment: item}),
+  } : undefined), [environments]);
 
   let body: React.ReactNode;
-  if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
+  if (!snapshot && elsewhere && remoteNotice && elsewhere.state.kind !== 'connecting') {
+    const gone = elsewhere.state.kind === 'unpaired' || elsewhere.state.kind === 'failed';
+    const open = environments?.list.find(item => item.id === environments.open);
+    body = <Centered onPress={resumable ? elsewhere.resume : undefined}
+      action={gone && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}>{remoteNotice}</Centered>;
+  } else if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask} onNewChannel={onNewChannel} automationActions={automationActions} />;
+      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
+      onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const shownError = error ?? teamError;
@@ -785,18 +929,18 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         {dm ? <DmHeader channel={dm} fresh={!loading && messages.length === 0}
           providers={snapshot.providers} working={dm.working} panelOpen={panelOpen} panelTip={panelTip}
           loaded={loadedHere} onUnload={actions.unloadLocalNow}
-          onPickModel={onPickModel} onBrowseFolder={onBrowseFolder} onWorkspace={onWorkspace} onEffort={onDmEffort}
-          onCompact={onCompact} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
+          onPickModel={onPickModel} onBrowseFolder={can('channels.setFolder') ? onBrowseFolder : undefined} onWorkspace={can('dms.setWorkspace') ? onWorkspace : undefined}
+          onEffort={can('dms.setEffort') ? onDmEffort : undefined} onCompact={can('channels.compact') ? onCompact : undefined} onNewSession={onNewChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip} notesOpen={panelOpen && panelView.kind === 'notes'}
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
-            onFolders={onFolders} onNotes={onToggleNotes} onTogglePanel={onTogglePanel} />}
+            onFolders={can('channels.setFolder') ? onFolders : undefined} onNotes={can('channels.setNotes') ? onToggleNotes : undefined} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
-            steps={dm ? stepsSource : undefined} onSend={send} onLand={land} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={openFile}
-            automations={automations} onOpenAutomation={setEditingAutomation}
-            queued={channel.queued} sent={channel.sent} read={channel.read} />
+            steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener}
+            automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
+            queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
             onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
@@ -808,20 +952,20 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
         <Composer ref={composer} channelId={channel.id} working={channel.working || !!channel.pausedUntil} agentName={dmName ?? undefined}
           sendWithEnter={settings.sendWithEnter} queueMessages={settings.queueMessages} autoFocus={!held && !settingsAt}
           savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-          tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={onEnsureLeadActions}
-          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={onFindFiles}
+          tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={can('providers.extensions') ? onEnsureLeadActions : undefined}
+          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={can('files.find') ? onFindFiles : undefined}
           access={snapshot.team.access} onAccess={onAccess}
           onSend={send} onStop={stop} onHeld={setComposerHeld}
-          queuedItems={pendingComposer.queued} steeredItems={pendingComposer.steered}
+          queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={askRow ?? gitRow} speech={speech} dictation={dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} />
+          above={askRow ?? (can('channels.git') ? gitRow : null)} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
+          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
         working={channel.working} steps={stepsSource}
-        onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd} onOpenFile={openFile} />
+        onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd} onOpenFile={fileOpener} />
     </View>;
   }
 
@@ -836,7 +980,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
   const navShown = !!snapshot && !connect && !unlooked;
 
   return <View style={styles.root}>
-    <TitleBar crumbs={crumbs} notice={notice}
+    <TitleBar crumbs={crumbs} notice={notice} onNotice={resumable && elsewhere ? elsewhere.resume : undefined}
       sidebarOpen={sidebarOpen}
       onToggleSidebar={navShown && !settingsAt ? onToggleSidebar : undefined}
       canBack={canBack} canForward={canForward}
@@ -847,13 +991,15 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onFeedback={hasSettings && snapshot ? onFeedback : undefined} />
     {feedbackOpen ? <FeedbackDialog onSend={actions.sendFeedback} onClose={() => setFeedbackOpen(false)} /> : null}
     <View style={styles.body}>
-      {navShown && sidebarOpen && <Sidebar channels={channels ?? snapshot.channels} dms={dms} currentId={channelId} homeOpen={atHome}
-        width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot.providers} userName={settings.userName}
-        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={onOpenUpdates}
-        onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={onNewChannel}
-        onRename={onRenameChannel} onMarkRead={onMarkRead} onClear={onClearChannel} onRemove={onRemoveChannel}
-        onAskLimits={actions.askLimits} onOpenProvider={onOpenProvider} onProfile={onEditProfile}
-        onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen} />}
+      {(navShown || away) && sidebarOpen && <Sidebar channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS} dms={dms} currentId={channelId} homeOpen={atHome}
+        width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot?.providers ?? EMPTY_PROVIDERS} userName={settings.userName}
+        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={hasSettings ? onOpenUpdates : undefined}
+        onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={can('channels.create') ? onNewChannel : undefined}
+        onRename={can('channels.rename') ? onRenameChannel : undefined} onMarkRead={onMarkRead} onClear={can('channels.clear') ? onClearChannel : undefined}
+        onRemove={can('channels.remove') ? onRemoveChannel : undefined}
+        onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
+        onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
+        environments={sidebarEnvironments} />}
       <View style={styles.main}>{body}</View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
@@ -867,7 +1013,7 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
-            remote={remote}
+            remote={remoteControl}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
@@ -907,6 +1053,12 @@ function Screens({api, hasSettings}: {api: ReturnType<typeof useEngine>; hasSett
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
+    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} list={environments.list}
+      tailnet={environments.tailnet} pairTailnet={environments.pairTailnet} onClose={close} />}
+    {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
+      onSubmit={name => environments.rename(dialog.environment.id, name)} />}
+    {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}
+      body="This computer forgets the pairing. To use it again, pair it again." onConfirm={() => environments.remove(dialog.environment.id)} />}
     {editingAutomation ? <AutomationDialog automation={editingAutomation} onClose={() => setEditingAutomation(null)}
       onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}

@@ -27,6 +27,7 @@ import {__iconData as FileIcon} from 'lucide-react-native/icons/file';
 import {__iconData as FolderIcon} from 'lucide-react-native/icons/folder';
 import {__iconData as BranchIcon} from 'lucide-react-native/icons/git-branch';
 import {__iconData as GlobeIcon} from 'lucide-react-native/icons/globe';
+import {__iconData as MonitorIcon} from 'lucide-react-native/icons/monitor';
 import {__iconData as ServerIcon} from 'lucide-react-native/icons/server';
 import {__iconData as SettingsIcon} from 'lucide-react-native/icons/settings';
 import {__iconData as ZapIcon} from 'lucide-react-native/icons/zap';
@@ -158,7 +159,7 @@ const drawings = {
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
-  server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
+  monitor: MonitorIcon, server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 

@@ -87,7 +87,9 @@ function Unload({loaded, onUnload}: {loaded: LoadedLocal; onUnload: (id: string)
 /** Above a channel's chat: its name, its folder, a model of this computer its team has in memory with Unload, its
  * Notes, and the members panel's switch. */
 export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, notesOpen, loaded, onUnload, onFolders, onNotes, onTogglePanel}: {
-  channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onFolders: () => void; onNotes: () => void; onTogglePanel: () => void;
+  channel: Channel; panelOpen: boolean; panelTip: string; notesOpen: boolean; onTogglePanel: () => void;
+  /** Absent for another computer's channel, whose folders and Notes stay as they are. */
+  onFolders?: () => void; onNotes?: () => void;
   /** The local model in memory, when one of the channel's agents is on it. */
   loaded?: LoadedLocal | null; onUnload: (id: string) => void;
 }) {
@@ -100,11 +102,11 @@ export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, pa
     </View>
     <Divider />
     {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} count={more ? `+${more}` : undefined}
-      accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}. Change folders`} onPress={onFolders} />
-      : <Chip icon="folder" label="Add folder" onPress={onFolders} />}
+      accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}${onFolders ? '. Change folders' : ''}`} onPress={onFolders} />
+      : onFolders ? <Chip icon="folder" label="Add folder" onPress={onFolders} /> : null}
     {loaded ? <><Divider /><LoadedMark name={loaded.name} /><Unload loaded={loaded} onUnload={onUnload} /></> : null}
     <View style={styles.space} />
-    <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} />
+    {onNotes ? <Chip icon="notes" label="Notes" selected={notesOpen} onPress={onNotes} /> : null}
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
   </View>;
 });
@@ -126,7 +128,7 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
 }
 
 const DmContextRing = memo(function DmContextRing({channelId, initial, working, onCompact, onNewSession}: {
-  channelId: string; initial: ContextUsage | null; working: boolean; onCompact: () => void; onNewSession: () => void;
+  channelId: string; initial: ContextUsage | null; working: boolean; onCompact?: () => void; onNewSession: () => void;
 }) {
   const context = useLiveContext(channelId, initial);
   return context ? <ContextRing context={context} working={working} onCompact={onCompact} onNewSession={onNewSession} /> : null;
@@ -144,8 +146,9 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
   panelOpen: boolean; panelTip: string;
   /** The local model in memory, when it is this chat's. */
   loaded?: LoadedLocal | null; onUnload: (id: string) => void;
-  onPickModel: (seat: Seat) => void; onBrowseFolder: () => void; onWorkspace: (worktree: boolean) => void;
-  onEffort: (change: {effort?: string; fast?: boolean}) => void; onCompact: () => void; onNewSession: () => void; onTogglePanel: () => void;
+  onPickModel: (seat: Seat) => void; onNewSession: () => void; onTogglePanel: () => void;
+  /** Absent for another computer's chat, which keeps its folder, workspace, effort and context as they are. */
+  onBrowseFolder?: () => void; onWorkspace?: (worktree: boolean) => void; onEffort?: (change: {effort?: string; fast?: boolean}) => void; onCompact?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [picker, setPicker] = useState<Rect | null>(null);
@@ -165,15 +168,16 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
       {loaded ? <LoadedMark /> : null}
     </View>
     <Divider />
-    {fresh ? <Chip icon="folder" label={folder ?? 'Add folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}. Change folder` : 'Add folder'} onPress={onBrowseFolder} />
+    {fresh && onBrowseFolder ? <Chip icon="folder" label={folder ?? 'Add folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}. Change folder` : 'Add folder'} onPress={onBrowseFolder} />
       : <Chip icon="folder" label={folder ?? 'No folder'} accessibilityLabel={channel.folder ? `Folder ${channel.folder}` : 'No folder'} />}
-    {fresh ? <Tip text="Work in a git worktree of its own">
+    {fresh && onWorkspace ? <Tip text="Work in a git worktree of its own">
       <Checkbox label="Worktree" value={!!channel.worktree} onChange={onWorkspace} />
     </Tip>
       : channel.worktree ? <Chip icon="branch" label="Worktree" /> : null}
     {tuning ? <Divider /> : null}
-    {model?.efforts.length ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} /> : null}
-    {model?.fast ? <Chip icon="zap" label="Fast" role="switch" on={seat.fast} onPress={() => onEffort({fast: !seat.fast})} /> : null}
+    {model?.efforts.length ? (onEffort ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} />
+      : <Chip label={effortLabel(seat.effort)} accessibilityLabel={`Effort: ${effortLabel(seat.effort)}`} />) : null}
+    {model?.fast && (onEffort || seat.fast) ? <Chip icon="zap" label="Fast" role="switch" on={seat.fast} onPress={onEffort ? () => onEffort({fast: !seat.fast}) : undefined} /> : null}
     {loaded ? <Unload loaded={loaded} onUnload={onUnload} /> : null}
     <View style={styles.space} />
     <DmContextRing channelId={channel.id} initial={channel.context ?? null} working={working} onCompact={onCompact} onNewSession={onNewSession} />

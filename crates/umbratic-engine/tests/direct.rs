@@ -490,14 +490,16 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
     let call = last_call(state, "codex");
     assert!(call.contains("--sandbox workspace-write") && call.contains("mcp_servers.umbratic.tool_timeout_sec=3600"), "{call}");
 
-    // Switching back to Claude keeps the session fresh, and switching channel access to "read" locks down edits.
+    // Switching back to Claude keeps the session fresh, and switching channel access to "read" locks down edits:
+    // what would need a yes is asked of Umbratic, which refuses it, so that its questions to the person still reach them.
     ask(engine, "team.set", json!({"lead": seat("claude", "opus"), "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "read"})).await;
     let back = turn(engine, state, channel, DOCUMENT).await;
     assert_eq!((back.provider.as_str(), back.resumed), ("claude", false));
     assert_ne!(back.session, first.session);
     assert!(back.prompt.contains(IMPLEMENTED), "{}", back.prompt);
     let call = last_call(state, "claude");
-    assert!(call.contains("--permission-mode dontAsk") && call.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit"), "{call}");
+    assert!(call.contains("--permission-prompts host --permission-prompt-tool stdio --permission-mode default"), "{call}");
+    assert!(call.contains("--disallowedTools Task,Agent,Workflow,Edit,Write,NotebookEdit"), "{call}");
 
     // And another model of the same CLI.
     ask(engine, "team.set", team(seat("claude", "fable"))).await;

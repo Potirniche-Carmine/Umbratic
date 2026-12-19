@@ -348,9 +348,9 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
 type Receipt = 'Queued' | 'Sent' | 'Read';
 
 /** `mark` sits under the message, at its right edge. */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onPreviewImage}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, onSendNow, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
-  mark?: Receipt; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
+  mark?: Receipt; onSendNow?: () => void; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
   onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -396,7 +396,11 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         </>)}
       {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} changes={changes} onOpen={onOpenTask} /> : null}
       {author?.speed ? <Text selectable={false} style={styles.speed}>{speedWords(author.speed)}</Text> : null}
-      {mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null}
+      {mark === 'Sent' && onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" onPress={onSendNow}
+        style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        {({hovered}) => <Text selectable={false} style={[styles.mark, styles.sendNowText, hovered && {color: colors.text}]}>Send now</Text>}
+      </Hoverable>
+        : mark ? <Text selectable={false} accessibilityLiveRegion="polite" style={styles.mark}>{mark}</Text> : null}
     </View>
   </View>;
 });
@@ -668,7 +672,7 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -692,6 +696,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** The person's messages written while the lead works, by id: those that wait for its next turn, those written to
    * it that it has not read yet, and those it has read. */
   queued?: string[]; sent?: string[]; read?: string[];
+  /** Interrupts the lead's turn so what it has not read yet goes in now: offered under a steered message in place of Sent. */
+  onSendNow?: () => void;
 }) {
   const styles = useStyles();
   const scroll = useRef<ScrollView>(null);
@@ -983,7 +989,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
               const sender = automationRun(block.message)?.title
                 ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
               const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
-                userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onChoose={block === newest && !working ? onSend : undefined}
+                userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onSendNow={onSendNow} onChoose={block === newest && !working ? onSend : undefined}
                 tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
                 onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onPreviewImage={setPreview} />;
               return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
@@ -1041,6 +1047,9 @@ const useStyles = themed(colors => StyleSheet.create({
   floatingCopy: {position: 'absolute', right: 0, top: 0, zIndex: 2},
   // Under the message, at its right edge: small and close to it.
   mark: {alignSelf: 'flex-end', fontSize: 11.5, lineHeight: 15, fontWeight: '500', color: colors.muted, marginTop: 2},
+  // Sits where Sent would, the same words' size, with room to be pointed at.
+  sendNow: {alignSelf: 'flex-end', marginTop: 1, marginRight: -6, paddingHorizontal: 6, borderRadius: 5},
+  sendNowText: {marginTop: 0, color: colors.secondary},
   speed: {fontSize: 11.5, lineHeight: 15, color: colors.muted, marginTop: 4},
   // A command the person opened a message with: a mention's colours, on a line of its own over their words.
   // The model that starts here: its name between two hairlines, across the column.

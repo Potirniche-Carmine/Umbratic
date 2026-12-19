@@ -23,6 +23,19 @@ export const MAX_SIDEBAR_WIDTH = 400;
 
 const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', working: 'working'};
 
+/** The computers the window can show: this one, then each other one paired with, the open one selected. */
+export type SidebarEnvironments = {
+  /** This computer's row: This Mac, This PC or This computer. */
+  here: string;
+  list: {id: string; name: string}[];
+  /** The other computer on screen, or null for this one. */
+  open: string | null;
+  onOpen: (id: string | null) => void;
+  onAdd: () => void;
+  onRename: (item: {id: string; name: string}) => void;
+  onRemove: (item: {id: string; name: string}) => void;
+};
+
 /** A channel's dot: yellow, blue, or grey and breathing while its agents work. */
 export function StatusDot({state, size = 8, paused = false}: {state: Dot; size?: number; paused?: boolean}) {
   const {colors} = useTheme();
@@ -114,31 +127,37 @@ function SectionHeader({title, children}: {title: string; children?: React.React
 /**
  * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
  * waits, Rename, Clear history and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
- * update, the usage rings of the CLIs, the person and Settings. Its right edge resizes it between 200 and 400 points, following
+ * update, the usage rings of the CLIs, the person and Settings. Under the models, Environments: this computer and the others
+ * paired with, with + to add one, Rename and Remove in each one's menu. Its right edge resizes it between 200 and 400 points, following
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
   update?: UpdateNotice; onUpdate?: () => void;
   onResizeEnd: (width: number) => void;
-  onHome: () => void; onOpen: (id: string) => void; onOpenDm: (seat: Seat) => void; onCreate: () => void;
-  onRename: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onClear: (channel: Channel) => void; onRemove: (channel: Channel) => void;
-  onAskLimits: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void; onProfile: () => void;
+  /** What another computer does not let this one do is absent: New channel, Rename, Clear history, Remove, the rings, the name. */
+  onHome: () => void; onOpen: (id: string) => void; onOpenDm: (seat: Seat) => void; onCreate?: () => void;
+  onRename?: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onClear?: (channel: Channel) => void; onRemove?: (channel: Channel) => void;
+  onAskLimits?: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void; onProfile?: () => void;
   /** Absent where there is no Settings to open: the website's demo. */
   onSettings?: () => void;
   /** Opens Settings › Direct Messages, where the models listed are chosen. Absent with Settings. */
   onDmSettings?: () => void;
   /** Told when a channel's menu opens and closes. */
   onMenu: (open: boolean) => void;
+  /** Absent in the website's demo. */
+  environments?: SidebarEnvironments;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
   const [menu, setMenu] = useState<{channelId: string; anchor: Rect} | null>(null);
   const openChannelMenu = useCallback((channelId: string, anchor: Rect) => setMenu({channelId, anchor}), []);
-  useEffect(() => { onMenu(!!menu); }, [menu, onMenu]);
+  const [environmentMenu, setEnvironmentMenu] = useState<{id: string; anchor: Rect} | null>(null);
+  const openEnvironmentMenu = useCallback((id: string, anchor: Rect) => setEnvironmentMenu({id, anchor}), []);
+  useEffect(() => { onMenu(!!menu || !!environmentMenu); }, [menu, environmentMenu, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
 
   const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
@@ -233,7 +252,10 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   const shown = menu && listed.find(item => item.id === menu.channelId);
   const run = (action: () => void) => () => { setMenu(null); action(); };
   const person = userName.trim() || 'You';
-  const ringed = useMemo(() => providers.some(hasRing), [providers]);
+  const ringed = useMemo(() => !!onAskLimits && providers.some(hasRing), [onAskLimits, providers]);
+  const editable = !!(onRename || onClear || onRemove);
+  const shownEnvironment = environmentMenu && environments?.list.find(item => item.id === environmentMenu.id);
+  const runEnvironment = (action: () => void) => () => { setEnvironmentMenu(null); action(); };
 
   return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
@@ -241,11 +263,11 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
       </Tip>
       <SectionHeader title="Channels">
-        <Tip text={newTip}><SideButton icon="plus" label="New channel" size={16} box={26} onPress={onCreate} /></Tip>
+        {onCreate ? <Tip text={newTip}><SideButton icon="plus" label="New channel" size={16} box={26} onPress={onCreate} /></Tip> : null}
       </SectionHeader>
       {listed.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
         draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
-        paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={openChannelMenu} />)}
+        paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={editable || readable(item) ? openChannelMenu : undefined} />)}
       <SectionHeader title="Direct Messages">
         {onDmSettings ? <Tip text="Direct Messages settings"><SideButton icon="settings" label="Direct Messages settings" size={15} box={26} onPress={onDmSettings} /></Tip> : null}
       </SectionHeader>
@@ -255,6 +277,15 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         return <Row key={key} seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
           selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       })}
+      {environments ? <>
+        <SectionHeader title="Environments">
+          <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
+        </SectionHeader>
+        <Row label={environments.here} icon="monitor" state={null} bold={false} selected={!environments.open} onPress={() => environments.onOpen(null)} />
+        {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} bold={false}
+          selected={environments.open === item.id} open={environmentMenu?.id === item.id}
+          onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
+      </> : null}
     </ScrollView>
     <View style={styles.foot}>
       {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
@@ -262,10 +293,10 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         <CircleDot size={7} color={colors.unread} />
         <Text selectable={false} numberOfLines={1} style={styles.updateText}>{UPDATE[update]}</Text>
       </Hoverable> : null}
-      {ringed ? <View style={styles.rings}><LimitRings providers={providers} small onAsk={onAskLimits} onOpen={onOpenProvider} /></View> : null}
+      {ringed && onAskLimits ? <View style={styles.rings}><LimitRings providers={providers} small onAsk={onAskLimits} onOpen={onOpenProvider} /></View> : null}
       <View style={styles.personRow}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile}
-          style={({hovered, pressed}) => [styles.person, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={userName.trim() ? `Your name: ${person}` : 'Set your name'} onPress={onProfile} disabled={!onProfile}
+          style={({hovered, pressed}) => [styles.person, hovered && !!onProfile && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
           <Avatar userName={userName} size={32} />
           <Text selectable={false} numberOfLines={1} style={styles.personName}>{person}</Text>
         </Hoverable>
@@ -277,11 +308,17 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     </View>
     {shown && menu ? <Popover anchor={rowMenu(menu.anchor, 190)} width={190} offset={0}
       label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
-      <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} />
+      {onRename ? <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} /> : null}
       {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}
+      {onClear || onRemove ? <MenuRule /> : null}
+      {onClear ? <MenuRow label="Clear history…" icon="eraser" danger onPress={run(() => onClear(shown))} /> : null}
+      {onRemove ? <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} /> : null}
+    </Popover> : null}
+    {environments && shownEnvironment && environmentMenu ? <Popover anchor={rowMenu(environmentMenu.anchor, 190)} width={190} offset={0}
+      label={`Options for ${shownEnvironment.name}`} onClose={() => setEnvironmentMenu(null)} style={styles.menu}>
+      <MenuRow label="Rename…" icon="pencil" onPress={runEnvironment(() => environments.onRename(shownEnvironment))} />
       <MenuRule />
-      <MenuRow label="Clear history…" icon="eraser" danger onPress={run(() => onClear(shown))} />
-      <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} />
+      <MenuRow label="Remove…" icon="trash" danger onPress={runEnvironment(() => environments.onRemove(shownEnvironment))} />
     </Popover> : null}
   </View>;
 });

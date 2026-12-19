@@ -808,14 +808,14 @@ async fn whole_run() {
 
     // Each CLI got its own headless command line. The lead and the reviewer only read; a worker goes on in its task's
     // session when its task is written to, and the reviewer starts afresh on each check. A Codex worker is told the
-    // hook it asks the person through.
+    // hook it asks the person through; Claude Code asks Umbratic on its own stream, whose questions reach the person.
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in [
         "agy acp --sandbox resume agy-",
         "codex exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model gpt-stand-in -c model_reasoning_effort=\"high\" -c hooks.PermissionRequest=[{matcher=\".*\",hooks=[{type=\"command\",command=\"'",
         " --ask\",timeout=86400}]}] -c hooks.state={\"/<session-flags>/config.toml:permission_request:0:0\"={trusted_hash=\"sha256:",
         "\"}} resume codex-",
-        "claude -p --output-format stream-json --verbose --permission-prompts none --permission-mode plan --model haiku --effort max\n",
+        "claude -p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode plan --input-format stream-json --model haiku --effort max\n",
     ] {
         assert!(calls.contains(expected), "no call with `{expected}` in:\n{calls}");
     }

@@ -79,13 +79,15 @@ function BarButton({icon, label, tip, active, disabled, size = 16, onPress}: {
  * span, and a notice. Where there is no sidebar to toggle, as in Settings, its place stays empty so nothing beside it moves.
  */
 export const TitleBar = memo(function TitleBar({
-  crumbs, notice,
+  crumbs, notice, onNotice,
   sidebarOpen, onToggleSidebar, sidebarTip,
   canBack = false, canForward = false, onBack, onForward,
   onSearch, searchTip, onFeedback,
 }: {
   crumbs: string[];
   notice?: string | null;
+  /** Makes the notice a button: another computer's link, paused, goes on. */
+  onNotice?: () => void;
   sidebarOpen?: boolean; onToggleSidebar?: () => void; sidebarTip?: string;
   canBack?: boolean; canForward?: boolean; onBack?: () => void; onForward?: () => void;
   onSearch?: () => void; searchTip?: string;
@@ -111,7 +113,10 @@ export const TitleBar = memo(function TitleBar({
       </React.Fragment>)}
     </View> : null}
     <WindowDragSpace layoutKey={`${crumbs.join('/')}/${notice}/${!!onToggleSidebar}/${!!onSearch}/${!!onFeedback}`} />
-    {notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
+    {notice && onNotice ? <Hoverable accessibilityRole="button" accessibilityLabel={notice} onPress={onNotice} style={({pressed}) => pressed && {opacity: 0.7}}>
+      {({hovered}) => <Text selectable={false} style={[styles.notice, hovered && {color: colors.text}]}>{notice}</Text>}
+    </Hoverable>
+      : notice ? <Text selectable={false} style={styles.notice}>{notice}</Text> : null}
     {onFeedback ? <View style={[styles.rightControls, notice ? styles.afterNotice : null]}>
       <BarButton icon="feedback" label="Send feedback" tip="Send feedback" onPress={onFeedback} />
     </View> : null}

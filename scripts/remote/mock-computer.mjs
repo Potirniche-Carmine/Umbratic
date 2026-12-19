@@ -206,7 +206,7 @@ function handle({id, method, params = {}}) {
   log('→', method);
   const answer = result => sendTo({id, ok: true, result});
   const fail = error => sendTo({id, ok: false, error});
-  if (!ALLOWED.has(method)) { fail('Not available from a phone.'); return; }
+  if (!ALLOWED.has(method)) { fail('Not available from another device.'); return; }
   try {
     const result = answerTo(method, params);
     if (result instanceof Error) fail(result.message); else answer(result);
@@ -274,7 +274,7 @@ function answerTo(method, params) {
       ' const columns = boardColumns(tasks);', '-const shown = cards;', '+const shown = settings.boardWorkers', '+  ? cards : cards.filter(card => card.needsYou);', '',
     ].join('\n');
   }
-  return new Error('Not available from a phone.');
+  return new Error('Not available from another device.');
 }
 
 function newDm(seat) {

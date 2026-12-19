@@ -121,7 +121,15 @@ export type Asking = {
   tool: string;
   /** What it would do with it, in a line: the file, the command. Empty when the CLI does not say. */
   detail: string;
+  /** A question to the person rather than a tool to allow: answered with `answers` on `channels.allow`. */
+  questions?: AskQuestion[];
 };
+
+/** One of the questions a CLI asks the person to choose an answer to (Claude Code's AskUserQuestion). */
+export type AskQuestion = {question: string; header: string; options: AskOption[]; multiSelect: boolean};
+
+/** One answer to choose for an `AskQuestion`. */
+export type AskOption = {label: string; description: string};
 
 /** The local models and whether this computer can run them. The `local` event sends it whenever it changes. */
 export type LocalModels = {
@@ -629,6 +637,12 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
+/** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
+export type Environment = {id: string; name: string; pairing: unknown};
+
+/** Another computer of the person's on their Tailscale network, signed in to the same account, with Umbratic there answering pairing. */
+export type TailnetComputer = {address: string; name: string; host: string};
+
 export type Snapshot = {
   providers: Provider[];
   /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
@@ -1035,7 +1049,16 @@ export type Methods = {
   /** Removes one queued user message before the lead reads it and returns its original body. */
   'send.cancel': {params: {channelId: string; messageId?: string}; result: string | null};
   /** The person's answer to what an agent's CLI asks (`Channel.asking`): it may use the tool, or it goes on without. */
-  'channels.allow': {params: {channelId: string; id: string; allow: boolean}; result: null};
+  'channels.allow': {
+    params: {
+      channelId: string;
+      id: string;
+      allow: boolean;
+      /** For an Asking with questions: each question's text → the chosen label, labels joined with ", ", or the person's own words. */
+      answers?: Record<string, string>;
+    };
+    result: null;
+  };
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
   'images.read': {params: {path: string}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};
@@ -1064,6 +1087,16 @@ export type Methods = {
   'remote.cancelPair': {params: {}; result: Remote};
   /** Forgets a phone on this computer, then tells the relay. */
   'remote.revoke': {params: {id: string}; result: Remote};
+  /** The other computers this one reaches, for the window on this computer alone: each answers with the whole list, in
+   * the order they were added. */
+  'environments.list': {params: {}; result: Environment[]};
+  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. */
+  'environments.add': {params: {name: string; pairing: unknown}; result: Environment[]};
+  /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
+  'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
+  'environments.remove': {params: {id: string}; result: Environment[]};
+  'environments.tailnet': {params: {}; result: TailnetComputer[]};
+  'environments.pairTailnet': {params: {address: string}; result: {link: string}};
 };
 
 export type Events = {
@@ -1101,6 +1134,8 @@ export type Events = {
   stream: {channelId: string; handle: string; text: string};
   /** Remote control's whole state, whenever it changes. To the windows on this computer only. */
   remote: Remote;
+  /** The other computers this one reaches, whenever the list changes. To the windows on this computer only. */
+  environments: Environment[];
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

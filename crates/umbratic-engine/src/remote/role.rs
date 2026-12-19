@@ -9,8 +9,8 @@ use serde_json::{json, Map, Value};
 use crate::engine::Engine;
 use crate::remote::noise::MOST_FROM_COMPUTER;
 
-/// The answer to anything a phone may not do.
-pub const REFUSED: &str = "Not available from a phone.";
+/// The answer to anything a phone, or another computer paired as one, may not do.
+pub const REFUSED: &str = "Not available from another device.";
 
 /// The methods a phone may call, and the params each may carry. A param not named is dropped before the engine sees it.
 const METHODS: &[(&str, &[&str])] = &[
@@ -29,7 +29,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("send.now", &["channelId"]),
     ("send.cancel", &["channelId", "messageId"]),
     ("stop", &["channelId", "taskId"]),
-    ("channels.allow", &["channelId", "id", "allow"]),
+    ("channels.allow", &["channelId", "id", "allow", "answers"]),
     ("images.read", &["path"]),
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
@@ -317,9 +317,32 @@ mod tests {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch"));
-        assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from a phone."}));
+        assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
         let long = format!(r#"{{"id":9,"ok":true,"result":"{}"}}"#, "x".repeat(MOST_FROM_COMPUTER));
         assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
+    }
+
+    /// A phone answers what an agent's CLI asks, its questions too, with what the person chose.
+    #[tokio::test]
+    async fn a_phone_answers_questions() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let params = json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}, "other": 1});
+        assert_eq!(narrow(&engine, "channels.allow", &params).await, Ok(json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}})));
+    }
+
+    /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.
+    #[tokio::test]
+    async fn other_computers_are_kept_from_a_device() {
+        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.tailnet", "environments.pairTailnet"] {
+            assert!(!allowed(method), "{method}");
+        }
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        assert_eq!(narrow(&engine, "environments.list", &json!({})).await, Err(REFUSED.to_owned()));
+        let line = format!(r#"{{"event":"environments","data":{}}}"#, json!([{"id": "a", "name": "Mini PC", "pairing": {"deviceKey": "secret"}}]));
+        assert!(event(&line).is_none());
+        assert!(!SNAPSHOT_KEPT.contains(&"environments") && !SNAPSHOT_EMPTIED.contains(&"environments"));
     }
 
     #[tokio::test]
