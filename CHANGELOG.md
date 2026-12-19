@@ -10,6 +10,7 @@
 - Paired desktop **Environments** now have full remote control over the other computer's coding agents and workspace: open **Settings › Connections** to install, update, or sign in to CLIs remotely, manage local models, create channels, browse remote folders, change the team, and land or push git changes, while pairing and microphone controls stay local.
 - Questions from any coding agent (including multi-question prompts) now render in the same numbered-option card with **Recommended** badges, previous/next arrows (<kbd>←</kbd> / <kbd>→</kbd>) and tabs to step between questions, auto-advance after picking an answer, and a compact answered card without duplicating your clicked choice as a separate chat message.
 - **Send feedback** moved out of the title bar: click **Leave feedback** at the right of the line above the message box, or at the bottom right of the **Board**.
+- The live browser view is sharper and larger: pages are captured at twice their size, so text stays crisp when you open an agent's browser.
 
 ## [0.3.3](docs/releases/0.3.3.md)
 
