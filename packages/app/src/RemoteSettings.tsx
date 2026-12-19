@@ -188,11 +188,9 @@ function PairDialog({pairing, relay, onClose}: {pairing: RemotePairing; relay: R
     <Button label="Done" primary onPress={onClose} />
   </>}>
     <View style={styles.qrBox}><Qr rows={pairing.rows} /></View>
-    {words ? <View style={styles.phraseGrid} accessibilityLabel={`Pairing phrase: ${pairing.phrase}`}>
-      {words.map((word, index) => <View key={`${index}-${word}`} style={styles.phraseCell}>
-        <Text style={styles.phraseNum}>{index + 1}</Text>
-        <Text style={styles.phraseWord} selectable>{word}</Text>
-      </View>)}
+    {words ? <View style={styles.field}>
+      <Text style={styles.fieldLabel}>Pairing phrase · {words.length} words</Text>
+      <View style={styles.phraseBox}><Text style={styles.phrase} selectable>{pairing.phrase}</Text></View>
     </View> : <View style={styles.field}>
       <Text style={styles.fieldLabel}>Pairing link</Text>
       <CommandBox command={pairing.link} label="the pairing link" lines={1} onCopy={() => copyText(pairing.link)} />
@@ -245,11 +243,9 @@ const useStyles = themed(colors => StyleSheet.create({
   keyed: {width: 480},
   pairing: {width: 440},
   qrBox: {alignItems: 'center', alignSelf: 'center', borderRadius: 12, overflow: 'hidden'},
-  phraseGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 6},
-  phraseCell: {width: '23.6%', flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 6,
-    borderRadius: 7, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.bg},
-  phraseNum: {fontSize: 11, color: colors.faint, fontVariant: ['tabular-nums'], width: 14},
-  phraseWord: {fontSize: 13, fontWeight: '500', color: colors.text},
+  phraseBox: {paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.inputBorder, backgroundColor: colors.bg},
+  phrase: {fontSize: 14, lineHeight: 22, fontWeight: '500', color: colors.text},
   field: {gap: 6},
   fieldLabel: {fontSize: 12.5, color: colors.muted},
   lead: {marginRight: 'auto'},

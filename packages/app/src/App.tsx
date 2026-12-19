@@ -178,7 +178,7 @@ function Frame({children}: {children: React.ReactNode}) {
  * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename, and remove. */
 type Switcher = {
   list: Environment[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
-  add: (pairing: Pairing) => Promise<string | null>; resolveHost: (host: string) => Promise<string | null>;
+  add: (pairing: Pairing, name: string) => Promise<string | null>; resolveHost: (host: string) => Promise<string | null>;
   rename: (id: string, name: string) => void; remove: (id: string) => void;
 };
 
@@ -257,12 +257,12 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     });
   }, []);
 
-  const add = useCallback(async (parsed: Pairing): Promise<string | null> => {
+  const add = useCallback(async (parsed: Pairing, name: string): Promise<string | null> => {
     const noRandom = installDesktopRandom();
     if (noRandom) return noRandom;
     try {
       const made = newPairing(parsed);
-      await addEnvironment(defaultName(made), made);
+      await addEnvironment(name.trim() || defaultName(made), made);
       setWarmedIds(prev => (prev.includes(made.pairingId) ? prev : [...prev, made.pairingId]));
       setOpenId(made.pairingId);
       return null;

@@ -121,19 +121,26 @@ function Efforts({provider, model, current, value, onPick, onClose}: {
   </>;
 }
 
+type ModelPickerProps = {
+  anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
+  /** The resolved seat currently active (e.g. when `value` is null on Auto), pinned first so changing effort is instant. */
+  current?: Seat | null;
+  auto?: boolean; unset?: boolean; actions?: PickerAction[];
+  onPick: (seat: Seat | null) => void; onClose: () => void;
+};
+
 /**
  * The models of every signed-in CLI, with Auto first when `auto`, under a search field. A model with efforts or a
  * fast mode opens them in a submenu beside its row, and is taken only when an effort is; one without is taken at
  * once, and Enter takes the first model found. `actions` are rows at the foot, such as Remove or Off. With `unset`
  * nothing is checked: seats that differ, or a reviewer that is off; `value` is then only where a model's effort comes from.
  */
-export const ModelPicker = memo(function ModelPicker({anchor, label, providers, value, current, auto, unset, actions, onPick, onClose}: {
-  anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
-  /** The resolved seat currently active (e.g. when `value` is null on Auto), pinned first so changing effort is instant. */
-  current?: Seat | null;
-  auto?: boolean; unset?: boolean; actions?: PickerAction[];
-  onPick: (seat: Seat | null) => void; onClose: () => void;
-}) {
+export const ModelPicker = memo(function ModelPicker(props: ModelPickerProps) {
+  return <Portal><ModelPickerBody {...props} /></Portal>;
+});
+
+/** Kept inside the Portal subtree so the search field's value updates in the same pass as its typing on Windows. */
+function ModelPickerBody({anchor, label, providers, value, current, auto, unset, actions, onPick, onClose}: ModelPickerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   // While searching, the list keeps the height it had before, so the field does not move as rows go.
@@ -195,7 +202,7 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
   const roomAbove = anchor.y - 6 - 8;
   const above = below < 360 && roomAbove > below;
   const maxHeight = Math.max(80, Math.min(MAX_HEIGHT, above ? roomAbove : below) - SEARCH_HEIGHT - (actions?.length ? actions.length * ACTION_HEIGHT + 9 : 0));
-  return <Portal>
+  return <>
     <PopoverSheet anchor={anchor} width={WIDTH} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
       <View {...fieldOver} style={styles.search}>
         <Icon name="search" color={colors.secondary} size={14} />
@@ -242,8 +249,8 @@ export const ModelPicker = memo(function ModelPicker({anchor, label, providers, 
       <Efforts key={aim.open.id} provider={opened.provider} model={opened.model} current={isOn(opened.provider, opened.model) ? value : null}
         value={value} onPick={onPick} onClose={onClose} />
     </SubmenuPanel> : null}
-  </Portal>;
-});
+  </>;
+}
 
 const useStyles = themed(colors => StyleSheet.create({
   panel: {paddingVertical: 0, overflow: 'hidden'},

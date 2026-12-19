@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.6](docs/releases/0.3.6.md)
+
+- Adding an environment no longer freezes Umbratic. In 0.3.5, once a computer was added under **Environments**, the window stopped responding, and it froze again at every launch after that.
+- **Settings › Remote › Pair a device** shows the pairing phrase as plain words, without a number beside each one, and says how many words it has.
+- **Add environment** counts the words as you type them (for example **7 of 16 words**) and has a **Name** field, so you can call the computer what you like instead of its address. Leave it empty to use the computer's own name.
+- On Windows, typing in the model search (the model picker when you switch a model or add another one) no longer drops letters or flips the text back and forth.
+
 ## [0.3.5](docs/releases/0.3.5.md)
 
 - **Settings › Remote › Pair a device** now generates a **16-word pairing phrase** from common, everyday words (with **Copy phrase**, alongside the QR code for iPhone and **Relay address** when using **Cloudflare** or **Your own server**). **Add environment** focuses directly on entering the 16-word phrase—with a **Custom address** option for a Tailscale IP or MagicDNS name—and no longer scans local Wi-Fi or nearby computers. On iPhone, tap **Enter phrase** when you cannot scan the QR code.
