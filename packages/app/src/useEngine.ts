@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, tellNote, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, TailnetComputer, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -1246,6 +1246,11 @@ export function useEnvironments(props: EngineProps | undefined) {
       updateEnvironment: (id: string, change: {name?: string; pairing?: unknown}) => call('environments.update', {id, ...change}),
       /** Forgets an environment and its pairing. */
       removeEnvironment: (id: string) => call('environments.remove', {id}),
+      /** This computer's Tailscale peers with Umbratic answering; none where Tailscale is not here. */
+      tailnetComputers: () => (engine ? engine.call('environments.tailnet', {}) : Promise.resolve<TailnetComputer[]>([])),
+      /** Asks a computer on the tailnet for a pairing: its link, as Settings › Remote › Pair a device shows it. */
+      pairTailnet: (address: string) => (engine ? engine.call('environments.pairTailnet', {address})
+        : Promise.reject(new Error('The engine is not reachable.'))).then(result => result.link),
     };
   }, [engine]);
   return {environments, ...actions};

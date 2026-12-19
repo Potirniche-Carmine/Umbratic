@@ -632,6 +632,9 @@ export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
 export type Environment = {id: string; name: string; pairing: unknown};
 
+/** Another computer of the person's on their Tailscale network, signed in to the same account, with Umbratic there answering pairing. */
+export type TailnetComputer = {address: string; name: string; host: string};
+
 export type Snapshot = {
   providers: Provider[];
   /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
@@ -1075,6 +1078,8 @@ export type Methods = {
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
   'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
+  'environments.tailnet': {params: {}; result: TailnetComputer[]};
+  'environments.pairTailnet': {params: {address: string}; result: {link: string}};
 };
 
 export type Events = {

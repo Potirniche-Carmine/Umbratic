@@ -31,7 +31,7 @@ import {ChannelNotes} from './ChannelNotes';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, TailnetComputer, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {parsePairLink} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
@@ -163,10 +163,11 @@ function Frame({children}: {children: React.ReactNode}) {
 }
 
 /** The computers the window can show, as the screens use them: the list, the one open (null: this one), and the ways
- * to switch, add (giving why it could not, or null), rename and remove. */
+ * to switch, add (giving why it could not, or null), rename and remove; and the computers on the tailnet to pair with. */
 type Switcher = {
   list: Environment[]; open: string | null; onOpen: (id: string | null) => void;
   add: (link: string) => Promise<string | null>; rename: (id: string, name: string) => void; remove: (id: string) => void;
+  tailnet: () => Promise<TailnetComputer[]>; pairTailnet: (address: string) => Promise<string>;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, and Go on. */
@@ -182,7 +183,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, addEnvironment, updateEnvironment, removeEnvironment} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, addEnvironment, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // This computer's settings as last seen: the window keeps its look and layout on another computer.
   const [here, setHere] = useState<Settings | null>(null);
@@ -209,7 +210,8 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     list: environments, open: shown?.id ?? null, onOpen: setOpenId, add,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment]);
+    tailnet: tailnetComputers, pairTailnet,
+  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet]);
   if (shown && pairing) {
     return <RemoteMain key={shown.id} environment={shown} pairing={pairing} here={here} theme={here?.theme ?? engine.theme ?? DEFAULT_SETTINGS.theme}
       environments={switcher} update={updateEnvironment} />;
@@ -1045,7 +1047,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} onClose={close} />}
+    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} list={environments.list}
+      tailnet={environments.tailnet} pairTailnet={environments.pairTailnet} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}

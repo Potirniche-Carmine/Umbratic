@@ -32,6 +32,22 @@ export function namedAfter(environment: {name: string; pairing: unknown}, comput
   return said;
 }
 
+/** Whether a computer found on the tailnet is already an environment: one whose pairing reaches the same address. */
+export function alreadyAdded(computer: {address: string}, environments: readonly {pairing: unknown}[]): boolean {
+  const host = computer.address.includes(':') ? `[${computer.address}]` : computer.address;
+  const prefix = `http://${host}:`;
+  return environments.some(item => {
+    const relay = (item.pairing as {relay?: unknown} | null)?.relay;
+    return typeof relay === 'string' && relay.startsWith(prefix);
+  });
+}
+
+/** What a tailnet computer's row says under its name: its host, only where that is not its name. */
+export function tailnetDetail(computer: {name: string; host: string}): string | null {
+  const host = computer.host.trim();
+  return host && host.toLowerCase() !== computer.name.trim().toLowerCase() ? host : null;
+}
+
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps', 'steps.watch',

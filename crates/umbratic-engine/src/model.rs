@@ -1359,6 +1359,15 @@ pub struct Environment {
     pub pairing: serde_json::Value,
 }
 
+/// Another computer of the person's on their Tailscale network, signed in to the same account, with Umbratic there
+/// answering pairing (`remote/tailnet.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TailnetComputer {
+    pub address: String,
+    pub name: String,
+    pub host: String,
+}
+
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -46,7 +46,7 @@ pub fn in_tailnet(ip: Ipv4Addr) -> bool {
 }
 
 /// Where Tailscale's own program is, on the systems it is installed in other places than the PATH.
-fn tailscale_programs() -> Vec<PathBuf> {
+pub(super) fn tailscale_programs() -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).map(|folder| folder.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).collect()).unwrap_or_default();
     if cfg!(target_os = "macos") {
         found.extend(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from));
@@ -64,7 +64,7 @@ fn tailscale_programs() -> Vec<PathBuf> {
     unique
 }
 
-/// Environment passed to `tailscale ip -4`: keep the narrow OS allowlist and force macOS's app binary into CLI mode.
+/// Environment passed to Tailscale's program: keep the narrow OS allowlist and force macOS's app binary into CLI mode.
 fn tailscale_cli_env() -> Vec<(String, std::ffi::OsString)> {
     let mut environment: Vec<(String, std::ffi::OsString)> = ["PATH", "HOME", "SystemRoot", "windir", "ProgramData", "LOCALAPPDATA"]
         .into_iter()
@@ -76,8 +76,9 @@ fn tailscale_cli_env() -> Vec<(String, std::ffi::OsString)> {
     environment
 }
 
-async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
-    let arguments = ["ip", "-4"].map(std::ffi::OsString::from);
+/// What Tailscale's own program at `program` says to `arguments`, when it ends well within `within`.
+pub(super) async fn tailscale_said(program: &Path, arguments: &[&str], within: Duration) -> Option<String> {
+    let arguments: Vec<std::ffi::OsString> = arguments.iter().map(std::ffi::OsString::from).collect();
     let environment = tailscale_cli_env();
     let mut asked = match crate::providers::start_process_fed(program, &arguments, &environment, None, Stdio::null(), Stdio::piped(), Stdio::piped()) {
         Ok(asked) => asked,
@@ -106,16 +107,10 @@ async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
         );
         status
     };
-    let ended = tokio::time::timeout(Duration::from_secs(5), read).await;
+    let ended = tokio::time::timeout(within, read).await;
     asked.ended();
     match ended {
-        Ok(Ok(status)) if status.success() => {
-            let ip = said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip));
-            if ip.is_none() {
-                crate::log_warn!("remote", "Tailscale CLI at {} returned no tailnet IPv4 (stdout: {:?})", program.display(), said.trim());
-            }
-            ip
-        }
+        Ok(Ok(status)) if status.success() => Some(said),
         Ok(Ok(status)) => {
             crate::log_warn!("remote", "Tailscale CLI at {} exited with {status}: {}", program.display(), stderr.trim());
             None
@@ -129,6 +124,15 @@ async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
             None
         }
     }
+}
+
+async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
+    let said = tailscale_said(program, &["ip", "-4"], Duration::from_secs(5)).await?;
+    let ip = said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip));
+    if ip.is_none() {
+        crate::log_warn!("remote", "Tailscale CLI at {} returned no tailnet IPv4 (stdout: {:?})", program.display(), said.trim());
+    }
+    ip
 }
 
 async fn tailscale_address_with(programs: &[PathBuf]) -> Option<Ipv4Addr> {

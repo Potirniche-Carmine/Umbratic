@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{cut, held, make_folder, unb64, write_private, Answer};
-use crate::model::Environment;
+use super::{computer_name, cut, held, make_folder, tailnet, unb64, write_private, Answer};
+use crate::model::{Environment, TailnetComputer};
 
 /// The most computers kept, and the longest a pairing may be, as JSON.
 const MOST: usize = 16;
@@ -19,6 +19,7 @@ const LONGEST_PAIRING: usize = 8 * 1024;
 pub struct Environments {
     path: PathBuf,
     list: Mutex<Vec<Environment>>,
+    tailscale: tailnet::Tailscale,
 }
 
 impl Environments {
@@ -32,11 +33,21 @@ impl Environments {
             }),
             Err(_) => Vec::new(),
         };
-        Environments { path, list: Mutex::new(list) }
+        Environments { path, list: Mutex::new(list), tailscale: tailnet::Tailscale::default() }
     }
 
     pub fn list(&self) -> Vec<Environment> {
         held(&self.list).clone()
+    }
+
+    /// Answers `environments.tailnet`: the person's other computers on Tailscale whose Umbratic answers pairing.
+    pub async fn tailnet(&self) -> Vec<TailnetComputer> {
+        tailnet::computers(&self.tailscale, &tailnet::dial).await
+    }
+
+    /// Answers `environments.pairTailnet`: the link the computer at `address` gives this one, by its name.
+    pub async fn pair_tailnet(&self, address: &str) -> Answer<String> {
+        tailnet::pair_with(&self.tailscale, &tailnet::dial, address, &computer_name()).await
     }
 
     /// Answers `environments.add`, `.update` and `.remove` with the whole list as it is after.

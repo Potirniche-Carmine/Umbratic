@@ -1665,6 +1665,11 @@ impl Engine {
             "environments.add" => return self.environments_changed(method, params),
             "environments.update" => return self.environments_changed(method, params),
             "environments.remove" => return self.environments_changed(method, params),
+            "environments.tailnet" => return answer(self.environments.tailnet().await),
+            "environments.pairTailnet" => {
+                let address: String = given(params, "address")?;
+                return answer(json!({"link": self.environments.pair_tailnet(&address).await?}));
+            }
             _ => {}
         }
         let paths = self.ready().await;

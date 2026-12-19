@@ -325,7 +325,7 @@ mod tests {
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.
     #[tokio::test]
     async fn other_computers_are_kept_from_a_device() {
-        for method in ["environments.list", "environments.add", "environments.update", "environments.remove"] {
+        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.tailnet", "environments.pairTailnet"] {
             assert!(!allowed(method), "{method}");
         }
         let data = tempfile::tempdir().unwrap();
