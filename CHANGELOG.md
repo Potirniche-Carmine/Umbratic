@@ -11,6 +11,9 @@
 - Questions from any coding agent (including multi-question prompts) now render in the same numbered-option card with **Recommended** badges, previous/next arrows (<kbd>←</kbd> / <kbd>→</kbd>) and tabs to step between questions, auto-advance after picking an answer, and a compact answered card without duplicating your clicked choice as a separate chat message.
 - **Send feedback** moved out of the title bar: click **Leave feedback** at the right of the line above the message box, or at the bottom right of the **Board**.
 - The live browser view is sharper and larger: pages are captured at twice their size, so text stays crisp when you open an agent's browser.
+- A message one chat's agent sends another now shows as one line, **Message from** and that chat's name: click the name to open that chat, or the line to read the message. It steers the chat's work instead of waiting as a queued message.
+- A subagent shows its reasoning effort beside its model, as **Claude Opus 5.5 · Medium**, and an agent can choose a subagent's effort when it starts one.
+- Subagents' reports always reach the agent that started them, even when you send it a message while they work.
 
 ## [0.3.3](docs/releases/0.3.3.md)
 

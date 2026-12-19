@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, formatQuestionAnswers, groupRuns, leadLog, matchQuestionAnswers, modelStarts, names, outputEnd, question, questionsOf, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, formatQuestionAnswers, groupRuns, leadLog, matchQuestionAnswers, modelStarts, names, outputEnd, peerOf, question, questionsOf, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -444,4 +444,12 @@ test('a DM\'s work keeps the same ends when the chat is built again, so work a n
   assert.equal(after.from, before.from);
   assert.equal(after.to, before.to);
   assert.equal(dmLive(groupRuns([request, answer])[0]).from, after.to);
+});
+
+test('a message from another chat\'s agent names that chat, links to it when it has its id, and keeps its words apart', () => {
+  const sent = message('p', 'peer', ['lead', 'c0ffee'], 'message', true, {body: '[From #backend]: Please expose /health.\nThanks.'});
+  assert.deepEqual(peerOf(sent), {name: '#backend', chatId: 'c0ffee', body: 'Please expose /health.\nThanks.'});
+  const older = message('p', 'peer', ['lead'], 'message', true, {body: '[From Claude Code]: hi'});
+  assert.deepEqual(peerOf(older), {name: 'Claude Code', chatId: null, body: 'hi'});
+  assert.equal(peerOf(message('p', 'lead', ['user'], 'message', true)), null);
 });

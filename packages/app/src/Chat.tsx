@@ -15,7 +15,7 @@ import {landingView} from './landing';
 import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
 import {InlineQuestionCard} from './QuestionCard';
-import {dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
+import {dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, peerOf, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
@@ -426,6 +426,36 @@ const FoldLine = memo(function FoldLine({text, open, onPress}: {text: string; op
   </Hoverable>;
 });
 
+/** A message another chat's agent sent: one quiet line naming that chat, which opens it, with what it said folded
+ * under it. */
+const PeerLine = memo(function PeerLine({message, userName, onOpenChat, onOpenFile}: {
+  message: Message; userName?: string; onOpenChat?: (channelId: string) => void; onOpenFile?: (path: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const peer = useMemo(() => peerOf(message), [message]);
+  const [open, setOpen] = useState(false);
+  const toggle = useCallback(() => setOpen(was => !was), []);
+  const chatId = peer?.chatId ?? null;
+  const openChat = useCallback(() => { if (chatId && onOpenChat) onOpenChat(chatId); }, [chatId, onOpenChat]);
+  if (!peer) return null;
+  return <>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`Message from ${peer.name}. ${open ? 'Hide' : 'Show'} it`} accessibilityState={{expanded: open}}
+      onPress={toggle} style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
+      {({hovered}) => <>
+        <View style={styles.peerNode}><CircleFill size={16} fill={colors.bg}><Icon name="chatDots" color={colors.muted} size={12} /></CircleFill></View>
+        <Text selectable={false} numberOfLines={1} style={[styles.stepText, hovered && {color: colors.text}]}>
+          {'Message from '}
+          {chatId && onOpenChat
+            ? <Text accessibilityRole="link" accessibilityLabel={`Open ${peer.name}`} onPress={openChat} style={styles.peerName}>{peer.name}</Text>
+            : peer.name}
+        </Text>
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} color={hovered ? colors.text : colors.secondary} size={14} />
+      </>}
+    </Hoverable>
+    {open ? <View style={styles.peerBody}><Markdown body={peer.body} userName={userName} onFilePress={onOpenFile} /></View> : null}
+  </>;
+});
+
 /** A subagent of a DM's agent, as the chat names it: who it is, and who wrote as it. */
 type Subagent = {handle: string; author: Author | null};
 const NO_SUBAGENTS: Subagent[] = [];
@@ -438,7 +468,7 @@ const SubagentChip = memo(function SubagentChip({handle, runId, author, provider
   onOpen: (handle: string, runId?: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const model = author ? authorModelName(author, handle, [], providers) : null;
+  const model = author ? authorModelSummary(author, handle, [], providers) : null;
   const label = roleLabel(handle);
   const open = useCallback(() => onOpen(handle, runId), [onOpen, handle, runId]);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${label}${model ? `, ${model}` : ''}${working ? ', working' : ''}. Open what it did`}
@@ -548,6 +578,7 @@ type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
   | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]}
   | {type: 'skill'; key: string; runId: string; name: string}
+  | {type: 'peer'; key: string; runId: string; message: Message}
   | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
@@ -615,7 +646,7 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -633,6 +664,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
+  /** Opens another chat: the one a message from another chat's agent came from. */
+  onOpenChat?: (channelId: string) => void;
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
@@ -698,6 +731,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         const made = scheduledBy(message);
         if (made) {
           blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
+          return;
+        }
+        // So is what another chat's agent sent, with its words folded under it.
+        if (message.from === 'peer') {
+          blocks.push({type: 'peer', key: message.id, runId: run.id, message});
           return;
         }
         // What the person writes next answers a question, with the agent's work since or none between.
@@ -949,6 +987,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
                 <Line text={`Saved skill ${block.name}`} />
               </View>;
             }
+            if (block.type === 'peer') {
+              return <View key={block.key} style={styles.steps}>
+                <PeerLine message={block.message} userName={userName} onOpenChat={onOpenChat} onOpenFile={onOpenFile} />
+              </View>;
+            }
             if (block.type === 'scheduled') {
               return <ScheduledLine key={block.key} title={block.title} automation={automationsById?.get(block.id)} onOpen={onOpenAutomation} />;
             }
@@ -1046,6 +1089,10 @@ const useStyles = themed(colors => StyleSheet.create({
   chipModel: {fontSize: 12.5, lineHeight: 17, color: colors.muted, flexShrink: 1},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
   node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 4, top: 9, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  // A message from another chat's agent: its mark on the line, where a step's node would be.
+  peerNode: {position: 'absolute', left: -(GUTTER - FACE / 2) - 8, top: 5, width: 16, height: 16, alignItems: 'center', justifyContent: 'center'},
+  peerName: {color: colors.secondary, fontWeight: '500'},
+  peerBody: {paddingTop: 2, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},

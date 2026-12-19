@@ -315,6 +315,16 @@ export function caption(message: Message, reader?: string): {text: string; tone:
   }
 }
 
+const PEER_FROM = /^\[From (.+?)\]: ?/;
+
+/** A message another chat's agent sent this one, as the chat shows it: the chat it came from, by name and by its id
+ * after the lead's handle when the message has it, and what it said. Null for any other message. */
+export function peerOf(message: Message): {name: string; chatId: string | null; body: string} | null {
+  if (message.from !== 'peer') return null;
+  const said = PEER_FROM.exec(message.body);
+  return {name: said ? said[1] : 'another chat', chatId: message.to[1] ?? null, body: said ? message.body.slice(said[0].length) : message.body};
+}
+
 const VERDICT_PREFIX = /^VERDICT/i;
 const VERDICT_BARE = /^VERDICT[:*` ]*(PASS|FAIL)[.!]?$/i;
 const TRIM_VERDICT = /^[*`_# ]+|[*`_# ]+$/g;

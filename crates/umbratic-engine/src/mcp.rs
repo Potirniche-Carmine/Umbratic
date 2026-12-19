@@ -39,6 +39,10 @@ pub struct SpawnAgentSpec {
     /// Optional model id on the target provider; defaults to that provider's configured default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Optional reasoning effort its model takes (e.g. `low`, `medium`, `high`, `xhigh`, `max`); defaults to the
+    /// caller's own effort when its model takes that, else the CLI's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Task prompt for the subagent.
     pub prompt: String,
     /// When `true`, forces read-only tool access even if the parent Direct session has write/full access.
@@ -531,6 +535,10 @@ fn dm_tools(allow_subagents: bool) -> Value {
                                 "model": {
                                     "type": "string",
                                     "description": "Optional model id for the target provider. Omit to default to your own current model (when using your own provider) unless the user explicitly asked for a different model."
+                                },
+                                "effort": {
+                                    "type": "string",
+                                    "description": "Optional reasoning effort, one the model lists in umbratic_list_providers (e.g. 'low', 'medium', 'high', 'xhigh', 'max'). Omit to use your own effort unless the user explicitly asked for another."
                                 },
                                 "prompt": {
                                     "type": "string",
@@ -1039,7 +1047,7 @@ mod tests {
                     "name": "umbratic_spawn_agents",
                     "arguments": {
                         "agents": [
-                            { "provider": "grok", "prompt": "Audit Cargo.toml", "read_only": true, "label": "Audit" }
+                            { "provider": "grok", "effort": "high", "prompt": "Audit Cargo.toml", "read_only": true, "label": "Audit" }
                         ]
                     }
                 }
@@ -1071,6 +1079,7 @@ mod tests {
             BridgeRequest::SpawnAgents { token, agents }
                 if token == "secret-123"
                 && agents[0].provider.as_deref() == Some("grok")
+                && agents[0].effort.as_deref() == Some("high")
                 && agents[0].read_only
                 && agents[0].label.as_deref() == Some("Audit")
         ));

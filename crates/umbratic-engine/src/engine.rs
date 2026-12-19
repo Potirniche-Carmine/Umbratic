@@ -5529,14 +5529,33 @@ impl Engine {
                     .map(|(_, grant)| grant.clone())
             };
 
+            // Subagents' reports outlive the call that asked for them: when the agent's turn is interrupted while they
+            // work (the person steering it), its CLI and this connection go, and the reports go to its next turn.
+            let spawned = matches!(request, crate::mcp::BridgeRequest::SpawnAgents { .. }).then(|| grant.as_ref().map(|grant| grant.context.channel_id.clone())).flatten();
             let response = match grant {
                 None => crate::mcp::BridgeResponse {
                     ok: false,
                     text: "Umbratic bridge token is invalid, or the run it was for has already ended.".to_owned(),
                 },
-                Some(grant) => self.bridge_call(grant, request).await,
+                Some(grant) => {
+                    let call = self.bridge_call(grant, request);
+                    tokio::pin!(call);
+                    tokio::select! {
+                        response = &mut call => response,
+                        () = Self::bridge_closed(&mut reader), if spawned.is_some() => {
+                            let response = call.await;
+                            if let Some(channel_id) = &spawned {
+                                self.hand_back_reports(channel_id, &response.text);
+                            }
+                            return;
+                        }
+                    }
+                }
             };
             if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
+                if let Some(channel_id) = &spawned {
+                    self.hand_back_reports(channel_id, &response.text);
+                }
                 return;
             }
         }
@@ -5783,6 +5802,8 @@ impl Engine {
             (None, None)
         };
 
+        // For the lead, and after it the chat it came from, which the chat links to.
+        let peer_to = vec![LEAD.to_owned(), context.channel_id.clone()];
         let posted = {
             let mut runs = held(&self.runs);
             match runs.get_mut(&target.id) {
@@ -5791,7 +5812,7 @@ impl Engine {
                         channel_id: &target.id,
                         run_id: &run.id,
                         from: "peer",
-                        to: vec![LEAD.to_owned()],
+                        to: peer_to.clone(),
                         kind: MessageKind::Message,
                         main: true,
                         body: &posted_body,
@@ -5801,15 +5822,31 @@ impl Engine {
                         thread: None,
                     };
                     let msg = self.store.post(draft)?;
-                    run.waiting.push(Item {
-                        text: target_prompt,
-                        images: Vec::new(),
-                        person: true,
-                        message: Some(msg.id.clone()),
-                        steered: false,
-                        peer_reply: tx,
-                        peer_chain: next_chain,
-                    });
+                    // It steers the turn under way, as the person's steered message does: its CLI reads it as it works
+                    // where it can, unless a reply is awaited, which only a turn of its own gives; otherwise the turn
+                    // ends early and the next starts on it.
+                    let said = if target.kind == ChannelKind::Dm {
+                        team::followup_prompt(std::slice::from_ref(&target_prompt))
+                    } else {
+                        target_prompt.clone()
+                    };
+                    let read = tx.is_none() && run.live.as_ref().is_some_and(|live| live.write(&msg.id, &said, &target_prompt, &[]));
+                    if !read {
+                        run.waiting.push(Item {
+                            text: target_prompt,
+                            images: Vec::new(),
+                            person: true,
+                            message: Some(msg.id.clone()),
+                            steered: true,
+                            peer_reply: tx,
+                            peer_chain: next_chain,
+                        });
+                        if run.resumes {
+                            run.interrupt.notify_waiters();
+                        } else {
+                            run.interrupt_when_ready = true;
+                        }
+                    }
                     msg
                 }
                 None => {
@@ -5818,7 +5855,7 @@ impl Engine {
                         channel_id: &target.id,
                         run_id: &run_id,
                         from: "peer",
-                        to: vec![LEAD.to_owned()],
+                        to: peer_to,
                         kind: MessageKind::Message,
                         main: true,
                         body: &posted_body,
@@ -5882,6 +5919,21 @@ impl Engine {
         Ok("Done.".to_owned())
     }
 
+    /// Ends when the tool's side of a bridge connection has gone: it sends nothing while it waits for an answer, so
+    /// anything it does send stays unread for the next request.
+    async fn bridge_closed<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+        use tokio::io::AsyncBufReadExt;
+        match reader.fill_buf().await {
+            Ok([]) | Err(_) => {}
+            Ok(_) => std::future::pending().await,
+        }
+    }
+
+    /// Subagents' reports whose call was cut off: the agent that asked reads them in its next turn.
+    fn hand_back_reports(self: &Arc<Self>, channel_id: &str, reports: &str) {
+        self.tell_lead(channel_id, Item::plain(format!("{}\n\n{reports}", team::reports_cut_off()), Vec::new(), false, None));
+    }
+
     async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
         writer: &mut W,
         response: &crate::mcp::BridgeResponse,
@@ -5903,9 +5955,15 @@ impl Engine {
                 let models: Vec<Value> = provider
                     .models
                     .iter()
-                    .map(|model| match offline(provider, &model.id) {
-                        true => json!({ "id": model.id, "label": model.label, "internet": false }),
-                        false => json!({ "id": model.id, "label": model.label }),
+                    .map(|model| {
+                        let mut entry = json!({ "id": model.id, "label": model.label });
+                        if !model.efforts.is_empty() {
+                            entry["efforts"] = json!(model.efforts);
+                        }
+                        if offline(provider, &model.id) {
+                            entry["internet"] = json!(false);
+                        }
+                        entry
                     })
                     .collect();
                 let default_model = provider.models.first().map(|model| model.id.as_str()).unwrap_or(DEFAULT);
@@ -6043,7 +6101,10 @@ impl Engine {
                 };
             }
 
-            let (model, effort, fast) = resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref());
+            let (model, effort, fast) = match resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref(), spec.effort.as_deref()) {
+                Ok(seat) => seat,
+                Err(text) => return crate::mcp::BridgeResponse { ok: false, text },
+            };
             if let Some(parent_id) = parent_local.as_deref() {
                 if provider_id == ProviderId::OpenCode {
                     if let Some(target_id) = crate::local::named(&model) {
@@ -6466,30 +6527,47 @@ impl Drop for Working<'_> {
 }
 
 /// Resolves the `(model, effort, fast)` of a DM subagent: inherits the parent DM's seat when no model is explicitly
-/// specified and the provider matches, or resolves an explicit model id/name against `provider_info.models`.
+/// specified and the provider matches, or resolves an explicit model id/name against `provider_info.models`. Its
+/// effort is the one asked for, which its model must take, else the parent's when its model takes that, else the
+/// CLI's own.
 fn resolve_subagent_seat(
     lead_agent: &Agent,
     provider_id: ProviderId,
     models: &[crate::model::Model],
     requested_model: Option<&str>,
-) -> (String, String, bool) {
+    requested_effort: Option<&str>,
+) -> Result<(String, String, bool), String> {
     let explicit = requested_model
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case(DEFAULT));
-    if let Some(raw) = explicit {
-        let matched = crate::model::listed(models, raw)
+    let model = match explicit {
+        Some(raw) => crate::model::listed(models, raw)
             .or_else(|| models.iter().find(|m| m.label.eq_ignore_ascii_case(raw)))
             .map(|m| m.id.clone())
-            .unwrap_or_else(|| raw.to_owned());
-        let same_seat = provider_id == lead_agent.provider && matched == lead_agent.model;
-        let effort = if same_seat { lead_agent.effort.clone() } else { DEFAULT.to_owned() };
-        let fast = same_seat && lead_agent.fast;
-        return (matched, effort, fast);
-    }
-    if provider_id == lead_agent.provider {
-        return (lead_agent.model.clone(), lead_agent.effort.clone(), lead_agent.fast);
-    }
-    (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
+            .unwrap_or_else(|| raw.to_owned()),
+        None if provider_id == lead_agent.provider => lead_agent.model.clone(),
+        None => DEFAULT.to_owned(),
+    };
+    let same_seat = provider_id == lead_agent.provider && model == lead_agent.model;
+    let fast = same_seat && lead_agent.fast;
+    let listed = if model == DEFAULT { models.iter().find(|m| m.default) } else { crate::model::listed(models, &model) };
+    let asked = requested_effort.map(str::trim).filter(|effort| !effort.is_empty() && !effort.eq_ignore_ascii_case(DEFAULT));
+    let effort = match asked {
+        Some(raw) => {
+            let effort = raw.to_ascii_lowercase();
+            match listed {
+                Some(m) if m.efforts.is_empty() => return Err(format!("{} takes no reasoning effort; leave out `effort`.", m.label)),
+                Some(m) if !m.efforts.contains(&effort) => {
+                    return Err(format!("{} takes the efforts {}, not `{raw}`.", m.label, m.efforts.join(", ")));
+                }
+                _ if !effort.chars().all(|letter| letter.is_ascii_alphanumeric()) => return Err(format!("`{raw}` is not an effort.")),
+                _ => effort,
+            }
+        }
+        None if same_seat || listed.is_some_and(|m| m.efforts.contains(&lead_agent.effort)) => lead_agent.effort.clone(),
+        None => DEFAULT.to_owned(),
+    };
+    Ok((model, effort, fast))
 }
 
 /// Closes the data folder to the computer's other accounts.
@@ -8485,6 +8563,32 @@ mod tests {
         assert_eq!((after["looked"].as_bool(), after["providers"].as_array().map(Vec::len)), (Some(true), Some(ProviderId::ALL.len())));
     }
 
+    /// Subagents' reports whose `umbratic_spawn_agents` call was cut off (the asking turn interrupted, its bridge
+    /// connection closed) reach the agent's next turn instead of being lost.
+    #[tokio::test]
+    async fn cut_off_subagent_reports_reach_the_next_turn() {
+        // The tool's side going away is seen; a tool that is still there, or sends its next request, is not.
+        let (client, server) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(server);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), Engine::bridge_closed(&mut reader)).await.expect("a closed connection is seen");
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(server);
+        assert!(tokio::time::timeout(Duration::from_millis(50), Engine::bridge_closed(&mut reader)).await.is_err());
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"{}\n").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), Engine::bridge_closed(&mut reader)).await.is_err());
+
+        let (_scratch, project, engine) = started().await;
+        let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        held(&engine.runs).insert(dm.clone(), run());
+        engine.hand_back_reports(&dm, "Subagent 1: the frames are 2560 x 1440 now.");
+        let waiting = held(&engine.runs).remove(&dm).unwrap().waiting;
+        assert_eq!(waiting.len(), 1);
+        assert!(!waiting[0].person && waiting[0].message.is_none(), "it is no message of the person's");
+        assert!(waiting[0].text.starts_with(crate::team::reports_cut_off()));
+        assert!(waiting[0].text.contains("Subagent 1: the frames are 2560 x 1440 now."));
+    }
+
     /// Channel leads and DM agents in the same project (including subfolders of one git repo) can discover,
     /// read, and message each other, while other projects, scratch channels, archived chats, and cycles are blocked.
     #[tokio::test]
@@ -8554,7 +8658,8 @@ mod tests {
             .await;
         assert!(!deep.ok && deep.text.contains("depth limit"), "{}", deep.text);
 
-        // 4. Async delivery into a busy peer queues the item, posts a visible `[From ...]` message, and carries `peer_chain`.
+        // 4. Async delivery into a busy peer steers its turn (never queued), posts a visible `[From ...]` message naming
+        // the chat it came from, and carries `peer_chain`.
         held(&engine.runs).insert(backend_ch.clone(), run());
         let delivered = engine
             .bridge_call(
@@ -8563,14 +8668,40 @@ mod tests {
             )
             .await;
         assert!(delivered.ok && delivered.text.contains("Delivered to #backend"), "{}", delivered.text);
-        let queued = held(&engine.runs).remove(&backend_ch).unwrap().waiting;
-        assert_eq!(queued.len(), 1);
-        assert!(queued[0].text.contains("Please expose /health."));
-        assert_eq!(queued[0].peer_chain, vec![dm_frontend.clone()]);
         let msgs = engine.store.messages(&backend_ch).unwrap();
         let last = msgs.last().unwrap();
         assert_eq!(last.from, "peer");
+        assert_eq!(last.to, vec![LEAD.to_owned(), dm_frontend.clone()]);
         assert!(last.body.contains("Please expose /health."), "{}", last.body);
+        let channel = engine.single_channel(&backend_ch).unwrap();
+        assert!(channel.queued.is_empty(), "a peer's message steers, it is not queued");
+        assert_eq!(channel.sent, [last.id.clone()]);
+        let busy = held(&engine.runs).remove(&backend_ch).unwrap();
+        assert!(busy.interrupt_when_ready, "it interrupts the turn under way once its session can resume");
+        let steered = busy.waiting;
+        assert_eq!(steered.len(), 1);
+        assert!(steered[0].steered);
+        assert!(steered[0].text.contains("Please expose /health."));
+        assert_eq!(steered[0].peer_chain, vec![dm_frontend.clone()]);
+
+        // A lead whose CLI reads as it works reads it in the turn under way.
+        let steering = std::sync::Arc::new(crate::providers::Steering::default());
+        let mut reading = steering.open();
+        let mut at_work = run();
+        at_work.live = Some(steering.clone());
+        held(&engine.runs).insert(backend_ch.clone(), at_work);
+        let delivered = engine
+            .bridge_call(
+                make_grant(&dm_frontend, vec![]),
+                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: "backend".into(), message: "Also /ready.".into(), wait: Some(false) },
+            )
+            .await;
+        assert!(delivered.ok, "{}", delivered.text);
+        assert!(reading.try_recv().unwrap().contains("Also /ready."));
+        let channel = engine.single_channel(&backend_ch).unwrap();
+        assert!(channel.queued.is_empty());
+        assert_eq!(channel.sent, [engine.store.messages(&backend_ch).unwrap().last().unwrap().id.clone()]);
+        assert!(held(&engine.runs).remove(&backend_ch).unwrap().waiting.is_empty());
     }
 
     #[test]
@@ -8599,18 +8730,18 @@ mod tests {
         };
         // Same provider, no model -> inherits Fable 5.2 + effort + fast.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, None),
-            ("claude-fable-5-2".to_owned(), "high".to_owned(), true)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, None, None),
+            Ok(("claude-fable-5-2".to_owned(), "high".to_owned(), true))
         );
         // Same provider, explicit model override -> uses Opus 5.5.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, Some("Claude Opus 5.5")),
-            ("claude-opus-5-5".to_owned(), DEFAULT.to_owned(), false)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, Some("Claude Opus 5.5"), None),
+            Ok(("claude-opus-5-5".to_owned(), DEFAULT.to_owned(), false))
         );
         // Different provider, no model -> uses target provider's default.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::OpenCode, &opencode_models, None),
-            (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::OpenCode, &opencode_models, None, None),
+            Ok((DEFAULT.to_owned(), DEFAULT.to_owned(), false))
         );
         // Local Qwen DM spawning OpenCode subagent without specifying model -> inherits `umbratic/qwen4-35b-a3b`.
         let qwen_dm = Agent {
@@ -8624,13 +8755,49 @@ mod tests {
             auto: false,
         };
         assert_eq!(
-            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, None),
-            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, None, None),
+            Ok(("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false))
         );
         assert_eq!(
-            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, Some("Qwen4 35B A3B")),
-            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, Some("Qwen4 35B A3B"), None),
+            Ok(("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false))
         );
+    }
+
+    #[test]
+    fn dm_subagents_take_the_effort_asked_else_the_parents() {
+        use crate::model::{Agent, Model, Role};
+        let model = |id: &str, label: &str, efforts: &[&str]| Model {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            fast: false,
+            context_window: None,
+            default: false,
+            local: false,
+        };
+        let claude = ["low", "medium", "high", "xhigh", "max"];
+        let models = vec![model("claude-fable-5-2", "Claude Fable 5.2", &claude), model("claude-opus-5-5", "Claude Opus 5.5", &claude), model("claude-haiku-5-5", "Claude Haiku 5.5", &[])];
+        let dm = Agent {
+            handle: LEAD.to_owned(),
+            role: Role::Lead,
+            name: "Claude Code".to_owned(),
+            provider: ProviderId::Claude,
+            model: "claude-fable-5-2".to_owned(),
+            effort: "high".to_owned(),
+            fast: true,
+            auto: false,
+        };
+        let seat = |model: Option<&str>, effort: Option<&str>| super::resolve_subagent_seat(&dm, ProviderId::Claude, &models, model, effort);
+        // The effort asked for, on the parent's model or another.
+        assert_eq!(seat(None, Some("Medium")), Ok(("claude-fable-5-2".to_owned(), "medium".to_owned(), true)));
+        assert_eq!(seat(Some("claude-opus-5-5"), Some("xhigh")), Ok(("claude-opus-5-5".to_owned(), "xhigh".to_owned(), false)));
+        // None asked: the parent's, where the model takes it.
+        assert_eq!(seat(Some("claude-opus-5-5"), None), Ok(("claude-opus-5-5".to_owned(), "high".to_owned(), false)));
+        assert_eq!(seat(Some("claude-haiku-5-5"), Some("default")), Ok(("claude-haiku-5-5".to_owned(), DEFAULT.to_owned(), false)));
+        // One the model does not take is refused, naming those it does.
+        assert_eq!(seat(None, Some("ultra")), Err("Claude Fable 5.2 takes the efforts low, medium, high, xhigh, max, not `ultra`.".to_owned()));
+        assert!(seat(Some("claude-haiku-5-5"), Some("low")).is_err());
     }
 
 }
