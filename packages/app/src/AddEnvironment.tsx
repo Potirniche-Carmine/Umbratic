@@ -6,12 +6,13 @@ import {pressEscape} from './escape';
 import {desktop, keyProps, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Portal} from './Portal';
 import {parsePairInput, type Pairing} from './remote/pairing';
-import {parsePhrase} from './remote/phrase';
+import {parsePhrase, phraseWords, WORD_COUNT} from './remote/phrase';
 import {themed, useTheme} from './theme';
 
 type Props = {
-  /** Pairs with the computer named by the 16-word phrase or link, keeps it and opens it: why it could not, or null. */
-  onAdd: (pairing: Pairing) => Promise<string | null>;
+  /** Pairs with the computer named by the 16-word phrase or link, keeps it under the name given (or its address when
+   * none is) and opens it: why it could not, or null. */
+  onAdd: (pairing: Pairing, name: string) => Promise<string | null>;
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4. */
   resolveHost: (host: string) => Promise<string | null>;
   onClose: () => void;
@@ -27,6 +28,7 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
   const {colors} = useTheme();
   const [value, setValue] = useState('');
   const [address, setAddress] = useState('');
+  const [name, setName] = useState('');
   const [customAddress, setCustomAddress] = useState(false);
   const [focused, setFocused] = useState(false);
   const [over, setOver] = useState(false);
@@ -44,6 +46,8 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
   }, [value]);
 
   const showAddress = isRelayPhrase || customAddress;
+  const isLink = /^umbratic:\/\//i.test(value.trim());
+  const wordCount = isLink ? 0 : phraseWords(value).length;
   const canAdd = !busy && value.trim().length > 0 && (!isRelayPhrase || address.trim().length > 0);
 
   const add = async () => {
@@ -76,7 +80,7 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
       return;
     }
     setBusy(true);
-    const why = await onAdd(parsed.pairing);
+    const why = await onAdd(parsed.pairing, name.trim());
     if (!live.current) return;
     if (!why) { onClose(); return; }
     setBusy(false);
@@ -112,6 +116,11 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
         }}
         style={styles.phraseInput} />
     </Pressable>
+    {!isLink ? <Text style={[styles.count, wordCount > WORD_COUNT && {color: colors.danger}]}>{wordCount} of {WORD_COUNT} words</Text> : null}
+    <SingleLineInput autoCapitalize="words" autoCorrect={false} value={name} maxLength={60}
+      onChangeText={text => { setName(text); setError(null); }}
+      placeholder="Name (optional)" accessibilityLabel="Name"
+      onSubmitEditing={() => { void add(); }} />
     {showAddress ? <View style={styles.field}>
       <Text style={styles.label}>{isRelayPhrase ? 'Relay address' : 'Tailscale IP or hostname'}</Text>
       <SingleLineInput autoCapitalize="none" autoCorrect={false} keyboardType="url" value={address}
@@ -130,6 +139,7 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: colors.raised},
   phraseInput: {minHeight: 58, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, lineHeight: 20, color: colors.text,
     backgroundColor: 'transparent', borderWidth: 0, textAlignVertical: 'top'},
+  count: {marginTop: -6, alignSelf: 'flex-end', fontSize: 12, color: colors.faint, fontVariant: ['tabular-nums']},
   field: {gap: 6},
   label: {fontSize: 12.5, color: colors.muted},
   lead: {marginRight: 'auto'},

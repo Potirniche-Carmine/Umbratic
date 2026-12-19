@@ -1362,8 +1362,11 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     browser: {...DEFAULT_SETTINGS.browser, ...snapshot?.settings?.browser, ...pending.values.browser},
   }), [snapshot?.settings, pending.values]);
 
-  return {
-    engine: !!engine,
+  // The same object until something in it changes: a warmed environment hands it up to the window, and a new one on
+  // every render would make the window render again without end.
+  const hasEngine = !!engine;
+  return useMemo(() => ({
+    engine: hasEngine,
     status,
     snapshot: effectiveSnapshot,
     home,
@@ -1383,7 +1386,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     reloads,
     extensionsByProvider,
     actions,
-  };
+  }), [hasEngine, status, effectiveSnapshot, home, channel, messagesById, hasMoreById, loadingEarlierById, loadingById, activityById,
+    tasksById, automations, browsers, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions]);
 }
 
 /**
