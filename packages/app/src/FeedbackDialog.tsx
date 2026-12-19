@@ -1,6 +1,6 @@
 import React, {useState} from 'react';
-import {StyleSheet, Text, TextInput} from 'react-native';
-import {Button, Checkbox, Segmented} from './controls';
+import {StyleSheet, Text, TextInput, type StyleProp, type ViewStyle} from 'react-native';
+import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {DialogSheet} from './Dialog';
 import {noFocusRing, windows} from './host';
 import {Portal} from './Portal';
@@ -55,7 +55,18 @@ export function FeedbackDialog(props: {onSend: (kind: FeedbackKind, message: str
   return <Portal><FeedbackDialogBody {...props} /></Portal>;
 }
 
+/** "Leave feedback" in words, at the right of the line over the message box and at the foot of the Board. */
+export function FeedbackLink({onPress, style}: {onPress: () => void; style?: StyleProp<ViewStyle>}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <Hoverable accessibilityRole="button" accessibilityLabel="Leave feedback" onPress={onPress}
+    style={({hovered, pressed}) => [styles.link, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}, style]}>
+    {({hovered}) => <Text selectable={false} style={[styles.linkText, hovered && {color: colors.text}]}>Leave feedback</Text>}
+  </Hoverable>;
+}
+
 const useStyles = themed(colors => StyleSheet.create({
+  link: {flexShrink: 0, height: 26, paddingHorizontal: 8, borderRadius: 7, justifyContent: 'center'},
+  linkText: {fontSize: 12.5, fontWeight: '500', color: colors.secondary},
   card: {width: 440},
   message: {minHeight: 120, maxHeight: 240, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 8,
     fontSize: 14, lineHeight: 20, color: colors.text, backgroundColor: colors.raised},

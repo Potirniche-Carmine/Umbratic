@@ -315,7 +315,7 @@ const CodeLines = memo(function CodeLines({text, highlighted, styles}: {
  * Fenced code block rendered without a nested ScrollView so vertical wheel scrolling over code always scrolls the
  * enclosing chat or sidebar cleanly on macOS, Windows, and web. Long lines wrap and can be copied with one click.
  */
-const CodeBlock = memo(function CodeBlock({text, lang, marginTop}: {text: string; lang?: string; marginTop: number}) {
+const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = false}: {text: string; lang?: string; marginTop: number; streaming?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const [copyHovered, setCopyHovered] = useState(false);
@@ -325,7 +325,7 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop}: {text: string
   useHoverCursor('pointer', copyHovered);
   useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
   const detected = useMemo(() => detectLanguage(lang), [lang]);
-  const highlighted = useMemo(() => (detected === 'plain' ? null : tokenizeCode(text, detected)), [text, detected]);
+  const highlighted = useMemo(() => (streaming || detected === 'plain' ? null : tokenizeCode(text, detected)), [text, detected, streaming]);
   const onCopy = useCallback(() => {
     copyText(text);
     setCopied(true);
@@ -445,7 +445,8 @@ function groupSections(blocks: Block[]): Section[] {
 const SECTIONS_CACHE = new Map<string, Section[]>();
 const MAX_SECTIONS_CACHE = 256;
 
-function sectionsOf(body: string): Section[] {
+function sectionsOf(body: string, cache = true): Section[] {
+  if (!cache) return groupSections(parseBlocks(body));
   const cached = SECTIONS_CACHE.get(body);
   if (cached) {
     SECTIONS_CACHE.delete(body);
@@ -518,14 +519,14 @@ const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, s
 });
 
 /** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */
-export const Markdown = memo(function Markdown({body, style, surface, userName, onMentionPress, onFilePress}: {
-  body: string; style?: StyleProp<TextStyle>; surface?: string; userName?: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
+export const Markdown = memo(function Markdown({body, style, surface, userName, streaming = false, onMentionPress, onFilePress}: {
+  body: string; style?: StyleProp<TextStyle>; surface?: string; userName?: string; streaming?: boolean; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
 }) {
   const {colors} = useTheme();
   const base = useStyles();
-  const ground = opaqueOver(surface ?? colors.bg, colors.bg);
+  const ground = macos ? opaqueOver(surface ?? colors.bg, colors.bg) : colors.bg;
   const styles = onSurface(base, colors, ground);
-  const sections = sectionsOf(body);
+  const sections = sectionsOf(body, !streaming);
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
   const metrics = useMemo<Metrics>(() => {
@@ -549,12 +550,12 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
         return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
       if (section.type === 'code') {
-        return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} />;
+        return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} streaming={streaming && sectionIndex === sections.length - 1} />;
       }
       if (section.type === 'table') {
         // A table's head row has the code's gray ground, which the code in it is laid over.
         return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex}
-          styles={styles} headStyles={onSurface(base, colors, opaqueOver(colors.code, ground))} />;
+          styles={styles} headStyles={macos ? onSurface(base, colors, opaqueOver(colors.code, ground)) : styles} />;
       }
       return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} />;
     })}

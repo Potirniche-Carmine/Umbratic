@@ -32,12 +32,12 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, TailnetComputer, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, DiscoveredComputer, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {parsePairLink} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
-import {FeedbackDialog} from './FeedbackDialog';
+import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
@@ -78,6 +78,8 @@ const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_PROVIDERS: Provider[] = [];
+const EMPTY_BROWSERS: BrowserSession[] = [];
+const ROSTER_VIEW: PanelView = {kind: 'roster'};
 
 function Centered({children, detail, action, onPress}: {children: string; detail?: string; action?: React.ReactNode; onPress?: () => void}) {
   const styles = useStyles();
@@ -155,10 +157,19 @@ export default function App(props: {engine?: EngineProps; engineError?: string; 
   return <Main engine={engine} hasSettings={props.settings !== false} />;
 }
 
-/** The window's background, where Escape lands when nothing else has the focus, and the layer menus draw in. */
+/** The window's background, where Escape/Enter land when nothing else has the focus, and the layer menus draw in. */
 function Frame({children}: {children: React.ReactNode}) {
   const styles = useStyles();
-  return <View style={styles.root} {...keyProps(['Escape', 'Enter'], ({key}) => (key === 'Escape' ? pressEscape() : pressConfirm()))}>
+  const escapeActive = useEscapeActive();
+  const confirmActive = useConfirmActive();
+  const frameKeys = useMemo(() => {
+    const wanted: string[] = [];
+    if (escapeActive) wanted.push('Escape');
+    if (confirmActive) wanted.push('Enter');
+    // Bubble rather than capture on Windows so focused inputs (like the composer) receive Enter before the root view.
+    return keyProps(wanted, ({key}) => (key === 'Escape' ? pressEscape() : pressConfirm()), {capture: false});
+  }, [escapeActive, confirmActive]);
+  return <View style={styles.root} {...frameKeys}>
     <PortalHost>{children}</PortalHost>
   </View>;
 }
@@ -168,11 +179,13 @@ function Frame({children}: {children: React.ReactNode}) {
 type Switcher = {
   list: Environment[]; open: string | null; onOpen: (id: string | null) => void;
   add: (link: string) => Promise<string | null>; rename: (id: string, name: string) => void; remove: (id: string) => void;
-  tailnet: () => Promise<TailnetComputer[]>; pairTailnet: (address: string) => Promise<string>;
+  discover: () => Promise<DiscoveredComputer[]>; pairTailnet: (address: string) => Promise<string>;
+  pairByCode: (address: string, code: string, port?: number) => Promise<string>;
+  pairByPhrase: (phrase: string) => Promise<string>;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, and Go on. */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; resume: () => void};
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -184,7 +197,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, addEnvironment, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, addEnvironment, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // This computer's settings as last seen: the window keeps its look and layout on another computer.
   const [here, setHere] = useState<Settings | null>(null);
@@ -211,8 +224,8 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     list: environments, open: shown?.id ?? null, onOpen: setOpenId, add,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-    tailnet: tailnetComputers, pairTailnet,
-  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, tailnetComputers, pairTailnet]);
+    discover: discoverComputers, pairTailnet, pairByCode, pairByPhrase,
+  }), [environments, shown?.id, add, updateEnvironment, removeEnvironment, discoverComputers, pairTailnet, pairByCode, pairByPhrase]);
   if (shown && pairing) {
     return <RemoteMain key={shown.id} environment={shown} pairing={pairing} here={here} theme={here?.theme ?? engine.theme ?? DEFAULT_SETTINGS.theme}
       environments={switcher} update={updateEnvironment} />;
@@ -243,7 +256,7 @@ function RemoteMain({environment, pairing, here, theme, environments, update}: {
   const id = environment.id;
   // One link for this environment; what it changes of the pairing is kept, but does not make another.
   const link = useMemo(() => new RemoteEngine({
-    pairing, name: deviceName(here?.userName ?? '', {macos, windows}),
+    pairing, name: deviceName(here?.userName ?? '', {macos, windows}), kind: 'computer',
     onPairing: updated => { if (updated) updateRef.current(id, {pairing: updated}).catch(() => undefined); },
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [id]);
@@ -253,14 +266,15 @@ function RemoteMain({environment, pairing, here, theme, environments, update}: {
   const environmentRef = useRef(environment);
   environmentRef.current = environment;
   const computer = state.kind === 'ready' ? state.computer?.name : null;
+  const fullControl = state.computer?.role === 'computer';
   useEffect(() => {
     const name = namedAfter(environmentRef.current, computer);
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
   const api = useEngine(useMemo(() => ({link}), [link]));
-  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, resume: () => link.resume()}), [state, environment.name, here, link]);
+  const elsewhere = useMemo<Elsewhere>(() => ({state, name: environment.name, here, fullControl, resume: () => link.resume()}), [state, environment.name, here, fullControl, link]);
   return <ThemeProvider theme={theme} syncNative><Frame>
-    <Screens api={api} hasSettings={false} environments={environments} elsewhere={elsewhere} />
+    <Screens api={api} hasSettings={fullControl} environments={environments} elsewhere={elsewhere} />
   </Frame></ThemeProvider>;
 }
 
@@ -270,6 +284,7 @@ type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string};
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
   return {
+    channelId,
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channelId),
     listen: actions.onStep,
     cached: (runId, handle) => actions.cachedSteps(runId, handle, channelId),
@@ -300,7 +315,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
   } = api;
   const away = !!elsewhere;
-  const can = useCallback((method: keyof Methods) => canCall(away, method), [away]);
+  const fullControl = !!elsewhere?.fullControl;
+  const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
   // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
   const [viewed, setViewed] = useState<Partial<Settings>>({});
   const here = elsewhere?.here;
@@ -325,10 +341,11 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   useEffect(() => {
     if (settings.panelWidth != null) setPanelWidth(settings.panelWidth);
   }, [settings.panelWidth]);
-  const [panelView, setPanelView] = useState<PanelView>({kind: 'roster'});
+  const [panelView, setPanelView] = useState<PanelView>(ROSTER_VIEW);
   const [settingsAt, setSettingsAt] = useState<SettingsSection | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const onFeedback = useCallback(() => setFeedbackOpen(true), []);
+  const feedbackLink = useMemo(() => (hasSettings ? <FeedbackLink onPress={onFeedback} /> : null), [hasSettings, onFeedback]);
   /** The CLI whose page is open in Settings › Connections. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
@@ -399,24 +416,55 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   const channelId = channel?.id ?? null;
   // A channel opens on its members, or on the task a Board card was opened for.
   const taskToOpen = useRef<string | null>(null);
+  const hasSnapshot = !!snapshot;
   useEffect(() => {
     const taskId = taskToOpen.current;
     taskToOpen.current = null;
-    setPanelView(taskId ? {kind: 'task', taskId} : {kind: 'roster'});
+    setPanelView(taskId ? {kind: 'task', taskId} : prev => (prev.kind === 'roster' ? prev : ROSTER_VIEW));
   }, [channelId]);
   useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
-  useEffect(() => { updates.setAutomatic(!!snapshot && settings.checkUpdates); }, [snapshot, settings.checkUpdates]);
+  useEffect(() => { updates.setAutomatic(hasSnapshot && settings.checkUpdates); }, [hasSnapshot, settings.checkUpdates]);
   useEffect(() => { if (!away) setKeepAwake(settings.keepAwake); }, [away, settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;
+  const snapshotTeam = snapshot?.team;
   // A channel with a task waiting on the person waits on them in the sidebar, on the Board and for the shortcuts.
-  const channels = useMemo(() => (snapshot ? withWaitingTasks(snapshot.channels, tasksById) : undefined), [snapshot?.channels, tasksById]);
+  const prevChannelsRef = useRef<Channel[] | undefined>(undefined);
+  const channels = useMemo(() => {
+    if (!snapshot?.channels) { prevChannelsRef.current = undefined; return undefined; }
+    const next = withWaitingTasks(snapshot.channels, tasksById);
+    const prev = prevChannelsRef.current;
+    if (prev && prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevChannelsRef.current = next;
+    return next;
+  }, [snapshot?.channels, tasksById]);
   const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
   const tasks = channelId ? (tasksById[channelId] ?? EMPTY_TASKS) : EMPTY_TASKS;
-  const channelBrowsers = useMemo(() => (channelId ? browsers.filter(item => item.channelId === channelId) : []), [browsers, channelId]);
+  const prevBrowsersRef = useRef<BrowserSession[]>(EMPTY_BROWSERS);
+  const channelBrowsers = useMemo(() => {
+    if (!channelId || !browsers.length) { prevBrowsersRef.current = EMPTY_BROWSERS; return EMPTY_BROWSERS; }
+    const next = browsers.filter(item => item.channelId === channelId);
+    if (!next.length) { prevBrowsersRef.current = EMPTY_BROWSERS; return EMPTY_BROWSERS; }
+    const prev = prevBrowsersRef.current;
+    if (prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevBrowsersRef.current = next;
+    return next;
+  }, [browsers, channelId]);
   const liveBrowser = useMemo(() => (openBrowser ? channelBrowsers.find(item => item.id === openBrowser.id) ?? null : null), [openBrowser, channelBrowsers]);
   useEffect(() => {
     if (liveBrowser) setOpenBrowser(prev => (prev && prev.id === liveBrowser.id && prev.url === liveBrowser.url && prev.title === liveBrowser.title ? prev : liveBrowser));
@@ -516,7 +564,6 @@ function Screens({api, hasSettings, environments, elsewhere}: {
 
   const atHome = !!snapshot && !connect && (homeChosen || !channel);
   const inMain = !!snapshot && !connect && !atHome && !!channel;
-  const hasSnapshot = !!snapshot;
 
   // Track visited Home/channel destinations for Back / Forward toolbar navigation and prune removed channels.
   useEffect(() => {
@@ -873,24 +920,29 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     if (channelId) actions.setTeam(setup, channelId);
   }, [actions, channelId]);
 
-  const panelHome = useMemo(() => {
-    if (!snapshot || !channel) return null;
-    return dm
-      ? <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
-        onRename={can('channels.rename') ? actions.renameChannel : undefined} onArchive={can('dms.archive') ? actions.archiveChats : undefined}
-        onDelete={can('channels.remove') ? onDeleteChats : undefined} onMenu={setChatsMenuOpen} />
-      : <Members channelId={channel.id} team={channelTeam ?? snapshot.team} userName={settings.userName} providers={snapshot.providers}
-        latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
-        onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
-  }, [snapshot, channel, channelTeam, dm, actions, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, can]);
+  const dmPanelHome = useMemo(() => {
+    if (!dm) return null;
+    return <PastChats chat={dm} load={actions.pastChats} listen={actions.onChannels} paused={settingsPaused} onOpen={onOpenChannel} onNewChat={onNewChat} onClose={onClosePanel}
+      onRename={can('channels.rename') ? actions.renameChannel : undefined} onArchive={can('dms.archive') ? actions.archiveChats : undefined}
+      onDelete={can('channels.remove') ? onDeleteChats : undefined} onMenu={setChatsMenuOpen} />;
+  }, [dm, actions.pastChats, actions.onChannels, actions.renameChannel, actions.archiveChats, settingsPaused, onOpenChannel, onNewChat, onClosePanel, onDeleteChats, can]);
+
+  const channelPanelHome = useMemo(() => {
+    if (!snapshotTeam || !providers || !channel || dm) return null;
+    return <Members channelId={channel.id} team={channelTeam ?? snapshotTeam} userName={settings.userName} providers={providers}
+      latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
+      onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
+  }, [snapshotTeam, providers, channel, channelTeam, dm, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, onClosePanel, can]);
+
+  const panelHome = hasSnapshot ? (dm ? dmPanelHome : channelPanelHome) : null;
 
   const panelSide = useMemo(() => {
-    if (!snapshot || !channel) return null;
+    if (!providers || !channel) return null;
     if (openedTask && panelView.kind === 'diff') {
       return <DiffView channelId={channel.id} task={openedTask} load={actions.taskDiff} onBack={onBackToOpenedTask} onClose={onClosePanel} />;
     }
     if (openedTask) {
-      return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={snapshot.providers}
+      return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={providers}
         activity={activity} steps={stepsSource} userName={settings.userName} paused={settingsPaused} changes={changes}
         onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={fileOpener} />;
     }
@@ -898,7 +950,13 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} onOpenFile={openFile} />;
     }
     return null;
-  }, [snapshot, channel, dm, openedTask, panelView.kind, actions, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+  }, [providers, channel, dm, openedTask, panelView.kind, actions.taskDiff, actions.setNotes, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+
+  const canGit = can('channels.git');
+  const composerAbove = useMemo(
+    () => askRow ?? <>{canGit ? gitRow : null}{feedbackLink ? <><View style={styles.grow} />{feedbackLink}</> : null}</>,
+    [askRow, canGit, gitRow, feedbackLink, styles.grow],
+  );
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
     here: thisComputer({macos, windows}), list: environments.list, open: environments.open,
@@ -918,9 +976,12 @@ function Screens({api, hasSettings, environments, elsewhere}: {
   else if (connect) {
     body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
-    body = <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
-      paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
-      onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />;
+    body = <View style={styles.main}>
+      <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
+        paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
+        onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />
+      {feedbackLink ? <View style={styles.boardFeedback}>{feedbackLink}</View> : null}
+    </View>;
   } else {
     const panelTip = dm ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle') : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
     const shownError = error ?? teamError;
@@ -938,7 +999,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
-            steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener}
+            steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
@@ -959,8 +1020,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={askRow ?? (can('channels.git') ? gitRow : null)} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away} />
+          above={composerAbove} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
+          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
@@ -987,13 +1048,12 @@ function Screens({api, hasSettings, environments, elsewhere}: {
       onBack={navShown ? onBack : undefined}
       onForward={navShown ? onForward : undefined}
       onSearch={navShown ? onSearch : undefined}
-      searchTip={tip('Jump to a channel', 'channel.switch')}
-      onFeedback={hasSettings && snapshot ? onFeedback : undefined} />
+      searchTip={tip('Jump to a channel', 'channel.switch')} />
     {feedbackOpen ? <FeedbackDialog onSend={actions.sendFeedback} onClose={() => setFeedbackOpen(false)} /> : null}
     <View style={styles.body}>
       {(navShown || away) && sidebarOpen && <Sidebar channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS} dms={dms} currentId={channelId} homeOpen={atHome}
         width={settings.sidebarWidth ?? SIDEBAR_WIDTH} providers={snapshot?.providers ?? EMPTY_PROVIDERS} userName={settings.userName}
-        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={hasSettings ? onOpenUpdates : undefined}
+        newTip={tip('New channel', 'channel.new')} homeTip={tip('Board', 'home.open')} settingsTip={tip('Settings', 'settings.open')} settingsOpen={!!settingsAt} update={update} onUpdate={hasSettings && !away ? onOpenUpdates : undefined}
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={can('channels.create') ? onNewChannel : undefined}
         onRename={can('channels.rename') ? onRenameChannel : undefined} onMarkRead={onMarkRead} onClear={can('channels.clear') ? onClearChannel : undefined}
         onRemove={can('channels.remove') ? onRemoveChannel : undefined}
@@ -1013,7 +1073,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
-            remote={remoteControl}
+            remote={away ? undefined : remoteControl}
+            awayName={away ? elsewhere?.name : undefined}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
@@ -1022,7 +1083,7 @@ function Screens({api, hasSettings, environments, elsewhere}: {
             providerList={snapshot.providers}
             version={snapshot.version}
             dataPath={snapshot.data}
-            readLogs={actions.readLogs}
+            readLogs={away ? undefined : actions.readLogs}
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}
@@ -1054,7 +1115,8 @@ function Screens({api, hasSettings, environments, elsewhere}: {
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
     {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} list={environments.list}
-      tailnet={environments.tailnet} pairTailnet={environments.pairTailnet} onClose={close} />}
+      discover={environments.discover} pairTailnet={environments.pairTailnet}
+      pairByCode={environments.pairByCode} pairByPhrase={environments.pairByPhrase} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}
@@ -1072,6 +1134,8 @@ const useStyles = themed(colors => StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   body: {flex: 1, flexDirection: 'row', overflow: 'hidden'},
   main: {flex: 1, minWidth: 0},
+  grow: {flex: 1},
+  boardFeedback: {position: 'absolute', right: 16, bottom: 14},
   settingsOverlay: {...StyleSheet.absoluteFillObject, zIndex: 2},
   workspace: {flex: 1, flexDirection: 'row', minWidth: 0},
   chatColumn: {flex: 1, minWidth: 0, backgroundColor: colors.bg},

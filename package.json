@@ -1,6 +1,6 @@
 {
   "name": "umbratic",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "A workspace like Slack or Discord for your coding agents: channels with a lead, workers and a reviewer, and direct messages, run through the Claude Code, Codex, Antigravity, Grok Build and OpenCode CLIs.",
   "private": true,
   "license": "MIT",
@@ -16,6 +16,7 @@
     "ios": "bash scripts/run-ios.sh",
     "windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/run.ps1",
     "preview": "node scripts/run-preview.mjs",
+    "feedback": "node feedback/read.mjs --serve",
     "build": "node scripts/desktop.mjs build",
     "app:install": "node scripts/desktop.mjs install",
     "package": "node scripts/desktop.mjs package",

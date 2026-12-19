@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, groupRuns, leadLog, modelStarts, names, outputEnd, question, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
+import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, formatQuestionAnswers, groupRuns, leadLog, matchQuestionAnswers, modelStarts, names, outputEnd, peerOf, question, questionsOf, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -85,6 +85,48 @@ test('a choice carries what choosing it means, however the lead set it off', () 
   ]);
   // A colon inside an address or a time is not where the label ends.
   assert.deepEqual(question('QUESTION: Where?\n- http://localhost:3000\n- At 10:30 tomorrow').choices, [{label: 'http://localhost:3000', detail: ''}, {label: 'At 10:30 tomorrow', detail: ''}]);
+});
+
+test('questionsOf parses multiple consecutive questions, strips [1] and leading (Recommended), and matches card replies', () => {
+  const body = [
+    'Before prose.',
+    '',
+    'How much control should a paired desktop Environment have?',
+    '- [1] (Recommended) Full desktop control',
+    '- [2] CLIs & team only',
+    '',
+    'Which pairing upgrades should we add?',
+    '- [1] (Recommended) Tailscale + Wi-Fi + word phrase',
+    '- [2] Tailscale diagnostics only',
+  ].join('\n');
+  const parsed = questionsOf(body);
+  assert.ok(parsed);
+  assert.equal(parsed.before, 'Before prose.');
+  assert.equal(parsed.questions.length, 2);
+  assert.equal(parsed.questions[0].ask, 'How much control should a paired desktop Environment have?');
+  assert.equal(recommended(parsed.questions[0].choices[0].label), true);
+  assert.equal(chosen(parsed.questions[0].choices[0].label), 'Full desktop control');
+  assert.equal(chosen(parsed.questions[0].choices[1].label), 'CLIs & team only');
+  assert.equal(parsed.questions[1].ask, 'Which pairing upgrades should we add?');
+  assert.equal(chosen(parsed.questions[1].choices[0].label), 'Tailscale + Wi-Fi + word phrase');
+
+  const formatted = formatQuestionAnswers(parsed.questions, {
+    0: 'Full desktop control',
+    1: 'Tailscale + Wi-Fi + word phrase',
+  });
+  assert.deepEqual(matchQuestionAnswers(formatted, parsed.questions), {
+    answers: {0: 'Full desktop control', 1: 'Tailscale + Wi-Fi + word phrase'},
+    fromCard: true,
+  });
+
+  // Free-form user message does not suppress the chat bubble
+  assert.equal(matchQuestionAnswers('Actually let us discuss this first.', parsed.questions).fromCard, false);
+
+  // Single question click matches cleanly and hides the duplicate bubble
+  const single = questionsOf('Pick one?\n- [1] (Recommended) Alpha\n- [2] Beta');
+  assert.ok(single);
+  assert.deepEqual(matchQuestionAnswers('Alpha', single.questions), {answers: {0: 'Alpha'}, fromCard: true});
+  assert.deepEqual(matchQuestionAnswers('[1] (Recommended) Alpha', single.questions), {answers: {0: 'Alpha'}, fromCard: true});
 });
 
 test('captions say what a thread message is', () => {
@@ -402,4 +444,12 @@ test('a DM\'s work keeps the same ends when the chat is built again, so work a n
   assert.equal(after.from, before.from);
   assert.equal(after.to, before.to);
   assert.equal(dmLive(groupRuns([request, answer])[0]).from, after.to);
+});
+
+test('a message from another chat\'s agent names that chat, links to it when it has its id, and keeps its words apart', () => {
+  const sent = message('p', 'peer', ['lead', 'c0ffee'], 'message', true, {body: '[From #backend]: Please expose /health.\nThanks.'});
+  assert.deepEqual(peerOf(sent), {name: '#backend', chatId: 'c0ffee', body: 'Please expose /health.\nThanks.'});
+  const older = message('p', 'peer', ['lead'], 'message', true, {body: '[From Claude Code]: hi'});
+  assert.deepEqual(peerOf(older), {name: 'Claude Code', chatId: null, body: 'hi'});
+  assert.equal(peerOf(message('p', 'lead', ['user'], 'message', true)), null);
 });

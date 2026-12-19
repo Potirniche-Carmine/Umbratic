@@ -6,7 +6,7 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {FileLink, Markdown, namesFile} from './Markdown';
-import {listenNote, listenStream, noteOf, streamOf} from './notes';
+import {listenNote, listenSpeed, listenStream, noteOf, speedOf, streamOf} from './notes';
 import type {MessageImage, Step} from './protocol';
 import {outputEnd, stepPictures, stepRows, type StepRow} from './runs';
 import {stretches, summary} from './stretches';
@@ -30,6 +30,7 @@ const EMPTY_STEPS: Step[] = [];
 
 /** Where an agent's steps come from: tail-paginated SQLite reads, LRU cache, and scoped live stream. */
 export type StepsSource = {
+  channelId?: string;
   load: (runId: string, handle: string, options?: {limit?: number; beforeId?: number}) => Promise<Step[]>;
   listen: (heard: (step: Step) => void) => () => void;
   cached?: (runId: string, handle: string) => {steps: Step[]; hasMore: boolean} | null;
@@ -48,6 +49,12 @@ export function useNote(channelId: string | null | undefined, handle: string): s
 export function useStream(channelId: string | null | undefined, handle: string): string {
   const subscribe = useCallback((listener: () => void) => listenStream(channelId, handle, listener), [channelId, handle]);
   return useSyncExternalStore(subscribe, () => streamOf(channelId, handle), () => '');
+}
+
+/** Live local-model generation speed (`tok/s`) for one agent, or undefined when idle. */
+export function useSpeed(channelId: string | null | undefined, handle: string): number | undefined {
+  const subscribe = useCallback((listener: () => void) => listenSpeed(channelId, handle, listener), [channelId, handle]);
+  return useSyncExternalStore(subscribe, () => speedOf(channelId, handle), () => undefined);
 }
 
 function mergeSteps(existing: Step[], incoming: Step[]): Step[] {
@@ -147,7 +154,7 @@ export function useSteps(source: StepsSource, runId: string, handle: string, ena
       if (next !== stepsRef.current) apply(next, hasMoreRef.current);
     };
     const off = source.listen(step => {
-      if (step.runId !== runId || step.handle !== handle) return;
+      if ((source.channelId && step.channelId !== source.channelId) || step.runId !== runId || step.handle !== handle) return;
       queued.push(step);
       if (flushTimer === null) flushTimer = setTimeout(flush, 150);
     });

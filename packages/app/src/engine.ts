@@ -24,6 +24,13 @@ export interface EngineLink {
  * once the engine has answered it. A request made while the socket is down fails at once; the interface asks again
  * for what it needs on reconnect, and again when the engine says it fell behind.
  */
+export type EngineOptions = {
+  /** Restrict server-pushed events on this socket to the listed event names (omitted = all events). */
+  events?: readonly string[];
+};
+
+const EVENT_BATCH_MS = 16;
+
 export class Engine implements EngineLink {
   private socket: WebSocket | null = null;
   private seal: Link | null = null;
@@ -35,12 +42,14 @@ export class Engine implements EngineLink {
   private listeners = new Map<keyof Events, Set<(data: never) => void>>();
   private statusListeners = new Set<(status: EngineStatus) => void>();
   private behindListeners = new Set<() => void>();
+  private queuedEvents: {event: keyof Events; data: unknown}[] = [];
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
   private delay = 100;
   private closed = false;
   status: EngineStatus = 'connecting';
 
-  constructor(private url: string, private key: string) {
+  constructor(private url: string, private key: string, private options?: EngineOptions) {
     this.connect();
   }
 
@@ -52,7 +61,7 @@ export class Engine implements EngineLink {
 
   private connect() {
     let seal: Link;
-    try { seal = link(this.key, {binary: true}); } catch { this.drop(null); return; }
+    try { seal = link(this.key, {binary: true, ...(this.options?.events ? {events: this.options.events} : null)}); } catch { this.drop(null); return; }
     const socket = new WebSocket(this.url);
     socket.binaryType = 'arraybuffer';
     this.socket = socket;
@@ -111,12 +120,26 @@ export class Engine implements EngineLink {
     socket.onclose = () => this.drop(socket);
   }
 
+  private flushEvents() {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (!this.queuedEvents.length) return;
+    const batch = this.queuedEvents.splice(0, this.queuedEvents.length);
+    for (let i = 0; i < batch.length; i++) {
+      const {event, data} = batch[i];
+      this.listeners.get(event)?.forEach(listener => (listener as (value: unknown) => void)(data));
+    }
+  }
+
   /** The socket ended or proved useless: fail what waits on it and try again a little later. */
   private drop(socket: WebSocket | null) {
     if (socket && this.socket !== socket) return;
     this.socket = null;
     this.seal = null;
     this.ready = false;
+    this.flushEvents();
     this.pending.forEach(item => item.reject(new Error('The engine is not reachable.')));
     this.pending.clear();
     if (this.closed) return;
@@ -129,10 +152,23 @@ export class Engine implements EngineLink {
   private receive(frame: Frame) {
     if (!frame || typeof frame !== 'object') return;
     if ('event' in frame) {
-      if (frame.event === 'behind') { this.behindListeners.forEach(listener => listener()); return; }
-      this.listeners.get(frame.event)?.forEach(listener => (listener as (data: unknown) => void)(frame.data));
+      if (frame.event === 'behind') {
+        this.queuedEvents.length = 0;
+        if (this.flushTimer !== null) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+        this.behindListeners.forEach(listener => listener());
+        return;
+      }
+      const set = this.listeners.get(frame.event);
+      if (!set || set.size === 0) return;
+      // Coalesce bursty events delivered as separate WebSocket bridge messages into one tick so React 19 batches them.
+      this.queuedEvents.push({event: frame.event, data: frame.data});
+      if (this.flushTimer === null) {
+        this.flushTimer = setTimeout(() => this.flushEvents(), EVENT_BATCH_MS);
+      }
       return;
     }
+    // Flush queued events first so an RPC answer never observes state older than an event that preceded it on the wire.
+    this.flushEvents();
     const waiting = this.pending.get(frame.id);
     if (!waiting) return;
     this.pending.delete(frame.id);
@@ -183,6 +219,8 @@ export class Engine implements EngineLink {
 
   close() {
     this.closed = true;
+    if (this.flushTimer !== null) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+    this.queuedEvents.length = 0;
     if (this.retry) clearTimeout(this.retry);
     const socket = this.socket;
     this.socket = null;

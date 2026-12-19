@@ -4,7 +4,7 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, hoverProps, isScrolling, noFocusRing, noteScrolling, useHoverCursor} from './host';
+import {copyText, cursorStyle, desktop, hoverProps, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
@@ -14,7 +14,8 @@ import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
-import {chosen, dmLive, dmTurn, groupRuns, modelStarts, question, recommended, stepAfter, stepsBetween, took, type Choice, type Mark, type Run} from './runs';
+import {InlineQuestionCard} from './QuestionCard';
+import {dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, peerOf, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
@@ -37,7 +38,7 @@ const THREAD = 40;
 const INITIAL_THREADS = 10;
 const OLDER_THREADS_STEP = 12;
 
-type AskedQuestion = ReturnType<typeof question>;
+type AskedQuestion = ReturnType<typeof questionsOf>;
 
 const QUESTION_CACHE = new Map<string, AskedQuestion>();
 const MAX_QUESTION_CACHE = 256;
@@ -49,7 +50,7 @@ function cachedQuestion(body: string): AskedQuestion {
     QUESTION_CACHE.set(body, hit);
     return hit;
   }
-  const parsed = question(body);
+  const parsed = questionsOf(body);
   if (QUESTION_CACHE.size >= MAX_QUESTION_CACHE) {
     const oldest = QUESTION_CACHE.keys().next().value;
     if (oldest !== undefined) QUESTION_CACHE.delete(oldest);
@@ -58,29 +59,59 @@ function cachedQuestion(body: string): AskedQuestion {
   return parsed;
 }
 
-/** A dot that breathes while the team works. */
+const PULSE_VALUE = new Animated.Value(0.35);
+const LIVE_PULSE_STYLE = {opacity: PULSE_VALUE};
+const STILL_PULSE_STYLE = {opacity: 0.9};
+let pulseCount = 0;
+let pulseFocused = true;
+let pulseLoop: Animated.CompositeAnimation | null = null;
+let pulseOffBlur: (() => void) | null = null;
+let pulseOffReturn: (() => void) | null = null;
+
+function syncPulseLoop() {
+  if (pulseCount > 0 && pulseFocused) {
+    if (!pulseLoop) {
+      PULSE_VALUE.setValue(0.35);
+      pulseLoop = Animated.loop(Animated.sequence([
+        Animated.timing(PULSE_VALUE, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+        Animated.timing(PULSE_VALUE, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
+      ]));
+      pulseLoop.start();
+    }
+  } else if (pulseLoop) {
+    pulseLoop.stop();
+    pulseLoop = null;
+    PULSE_VALUE.setValue(0.9);
+  }
+}
+
+function retainPulse(): () => void {
+  if (pulseCount++ === 0 && desktop) {
+    pulseOffBlur = onWindowBlur(() => { pulseFocused = false; syncPulseLoop(); });
+    pulseOffReturn = onReturn(() => { pulseFocused = true; syncPulseLoop(); });
+  }
+  syncPulseLoop();
+  return () => {
+    pulseCount = Math.max(0, pulseCount - 1);
+    if (pulseCount === 0) {
+      pulseOffBlur?.();
+      pulseOffReturn?.();
+      pulseOffBlur = null;
+      pulseOffReturn = null;
+      pulseFocused = true;
+    }
+    syncPulseLoop();
+  };
+}
+
+/** A dot that breathes while the team works, sharing one animation clock across all visible dots. */
 export function Pulse({size = 7, color, paused = false}: {size?: number; color?: string; paused?: boolean}) {
   const {colors} = useTheme();
   const reduced = useReducedMotion();
   const still = reduced || paused;
-  const value = useRef(new Animated.Value(still ? 0.9 : 0.35)).current;
-  useEffect(() => {
-    if (still) {
-      value.setValue(0.9);
-      return;
-    }
-    value.setValue(0.35);
-    const loop = Animated.loop(Animated.sequence([
-      Animated.timing(value, {toValue: 1, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-      Animated.timing(value, {toValue: 0.35, duration: 700, easing: Easing.inOut(Easing.ease), useNativeDriver: NATIVE_DRIVER}),
-    ]));
-    loop.start();
-    return () => loop.stop();
-  }, [value, still]);
-  // Keep `value` permanently bound to the Animated.View so toggling `paused` never detaches its native animated node.
-  return <Animated.View style={{opacity: value}}>
-    <CircleDot size={size} color={color ?? colors.working} />
-  </Animated.View>;
+  useEffect(() => (still ? undefined : retainPulse()), [still]);
+  const dot = <CircleDot size={size} color={color ?? colors.working} />;
+  return still ? <View style={STILL_PULSE_STYLE}>{dot}</View> : <Animated.View style={LIVE_PULSE_STYLE}>{dot}</Animated.View>;
 }
 
 /**
@@ -102,63 +133,6 @@ function OtherChoice({onSend}: {onSend: (body: string) => void}) {
     </Hoverable>
     <SingleLineInput value={text} onChangeText={setText} onSubmitEditing={send} placeholder="Other" accessibilityLabel="Other"
       style={styles.otherBox} inputStyle={styles.otherField} />
-  </View>;
-}
-
-/**
- * The choices under a question an agent asked. Pressing one sends it as the person's answer, and so does what they
- * write under Other. Once the person has answered, by a choice or in their own words, the choices stay as they were
- * asked, with the one taken marked.
- */
-function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string | null; onChoose?: (choice: string) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const open = answer === null && !!onChoose;
-  return <View accessibilityRole="radiogroup" style={styles.choices}>
-    {choices.map((choice, index) => {
-      const label = chosen(choice.label);
-      const isRecommended = recommended(choice.label);
-      const taken = answer !== null && label === answer.trim();
-      const dim = !open && !taken;
-      const row = (hovered: boolean) => <>
-        <View style={styles.choiceMark}>
-          <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
-            stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
-            {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
-          </CircleFill>
-        </View>
-        <View style={styles.choiceWords}>
-          <View style={styles.choiceHead}>
-            <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
-              {label}
-            </Text>
-            {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
-              <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
-            </View> : null}
-          </View>
-          {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
-        </View>
-      </>;
-      const accessibilityLabel = [choice.label, choice.detail].filter(Boolean).join('. ');
-      // Choices already answered are plain views: no pointer to follow while the chat scrolls under them.
-      if (!open) {
-        return <View key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel} accessibilityState={{checked: taken, disabled: true}}
-          style={[styles.choice, index > 0 && styles.choiceRule, taken && styles.choiceTaken]}>
-          {row(false)}
-        </View>;
-      }
-      return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel}
-        accessibilityState={{checked: taken, disabled: false}} onPress={() => onChoose?.(label)}
-        style={({hovered, pressed}) => [
-          styles.choice,
-          index > 0 && styles.choiceRule,
-          taken && styles.choiceTaken,
-          hovered && {backgroundColor: colors.fill},
-          pressed && {opacity: 0.72},
-        ]}>
-        {({hovered}) => row(hovered)}
-      </Hoverable>;
-    })}
-    {open && onChoose ? <OtherChoice onSend={onChoose} /> : null}
   </View>;
 }
 
@@ -387,8 +361,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
       ) : null}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
-        <Markdown body={asked.ask} style={asked.before ? styles.askAfter : styles.ask} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
-        <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
+        <InlineQuestionCard questions={asked.questions} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} surface={colors.dangerTint} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
         : <>
@@ -450,7 +423,7 @@ const DmLive = memo(function DmLive({channelId, name, paused, onOpenFile}: {
   const streamed = useStream(channelId, 'lead');
   return <>
     <Line live paused={paused} text={note ? `${name} · ${note}` : `${name} is working…`} />
-    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} onFilePress={onOpenFile} /></View> : null}
+    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} streaming onFilePress={onOpenFile} /></View> : null}
   </>;
 });
 
@@ -483,6 +456,36 @@ const FoldLine = memo(function FoldLine({text, open, onPress}: {text: string; op
   </Hoverable>;
 });
 
+/** A message another chat's agent sent: one quiet line naming that chat, which opens it, with what it said folded
+ * under it. */
+const PeerLine = memo(function PeerLine({message, userName, onOpenChat, onOpenFile}: {
+  message: Message; userName?: string; onOpenChat?: (channelId: string) => void; onOpenFile?: (path: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const peer = useMemo(() => peerOf(message), [message]);
+  const [open, setOpen] = useState(false);
+  const toggle = useCallback(() => setOpen(was => !was), []);
+  const chatId = peer?.chatId ?? null;
+  const openChat = useCallback(() => { if (chatId && onOpenChat) onOpenChat(chatId); }, [chatId, onOpenChat]);
+  if (!peer) return null;
+  return <>
+    <Hoverable accessibilityRole="button" accessibilityLabel={`Message from ${peer.name}. ${open ? 'Hide' : 'Show'} it`} accessibilityState={{expanded: open}}
+      onPress={toggle} style={({pressed}) => [styles.step, pressed && {opacity: 0.6}]}>
+      {({hovered}) => <>
+        <View style={styles.peerNode}><CircleFill size={16} fill={colors.bg}><Icon name="chatDots" color={colors.muted} size={12} /></CircleFill></View>
+        <Text selectable={false} numberOfLines={1} style={[styles.stepText, hovered && {color: colors.text}]}>
+          {'Message from '}
+          {chatId && onOpenChat
+            ? <Text accessibilityRole="link" accessibilityLabel={`Open ${peer.name}`} onPress={openChat} style={styles.peerName}>{peer.name}</Text>
+            : peer.name}
+        </Text>
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} color={hovered ? colors.text : colors.secondary} size={14} />
+      </>}
+    </Hoverable>
+    {open ? <View style={styles.peerBody}><Markdown body={peer.body} userName={userName} onFilePress={onOpenFile} /></View> : null}
+  </>;
+});
+
 /** A subagent of a DM's agent, as the chat names it: who it is, and who wrote as it. */
 type Subagent = {handle: string; author: Author | null};
 const NO_SUBAGENTS: Subagent[] = [];
@@ -495,7 +498,7 @@ const SubagentChip = memo(function SubagentChip({handle, runId, author, provider
   onOpen: (handle: string, runId?: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const model = author ? authorModelName(author, handle, [], providers) : null;
+  const model = author ? authorModelSummary(author, handle, [], providers) : null;
   const label = roleLabel(handle);
   const open = useCallback(() => onOpen(handle, runId), [onOpen, handle, runId]);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${label}${model ? `, ${model}` : ''}${working ? ', working' : ''}. Open what it did`}
@@ -605,6 +608,7 @@ type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
   | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]}
   | {type: 'skill'; key: string; runId: string; name: string}
+  | {type: 'peer'; key: string; runId: string; message: Message}
   | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
@@ -672,7 +676,7 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -690,6 +694,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
+  /** Opens another chat: the one a message from another chat's agent came from. */
+  onOpenChat?: (channelId: string) => void;
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
@@ -712,14 +718,43 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
   const [shownThreads, setShownThreads] = useState(INITIAL_THREADS);
+  const [prevChannelId, setPrevChannelId] = useState(channelId);
+  // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
+  const measuredHeights = useRef<Map<string, number>>(new Map());
+  const lastY = useRef(0);
+  const height = useRef(0);
+  const contentHeightRef = useRef(0);
+  const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
+  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
+  const channelChanged = prevChannelId !== channelId;
+  if (channelChanged) {
+    setPrevChannelId(channelId);
+    if (shownThreads !== INITIAL_THREADS) setShownThreads(INITIAL_THREADS);
+    measuredHeights.current.clear();
+    atBottom.current = true;
+    lastY.current = 0;
+    anchorAdjustRef.current = null;
+  }
+  const activeShownThreads = channelChanged ? INITIAL_THREADS : shownThreads;
   const person = userName?.trim() || 'You';
 
-  useEffect(() => {
-    setShownThreads(INITIAL_THREADS);
-  }, [channelId]);
-
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
-  const main = useMemo(() => (direct ? null : messages.filter(message => message.main)), [direct, messages]);
+  // Keep the previous array identity when only non-main task-thread messages changed.
+  const prevMainRef = useRef<Message[] | null>(null);
+  const main = useMemo(() => {
+    if (direct) { prevMainRef.current = null; return null; }
+    const next = messages.filter(message => message.main);
+    const prev = prevMainRef.current;
+    if (prev && prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevMainRef.current = next;
+    return next;
+  }, [direct, messages]);
   const placed = useMemo(() => (main ? placeTasks(main, tasks) : null), [main, tasks]);
   const automationsById = useMemo(() => {
     if (!automations?.length) return null;
@@ -729,11 +764,14 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [automations]);
 
   const lead = agents[0];
+  const dmProviders = direct ? providers : undefined;
+  const dmMessages = direct ? messages : undefined;
+  const dmRuns = direct ? precomputedRuns : undefined;
   // Build historical threads without depending on `working`, so starting/stopping a run never reparses the chat.
   const {baseThreads, nextModel, lastRunId, liveWork} = useMemo(() => {
-    const runs = main ? groupRuns(main) : (precomputedRuns ?? groupRuns(messages));
+    const runs = main ? groupRuns(main) : (dmRuns ?? groupRuns(dmMessages ?? []));
     // In a DM the model that starts with a run is named over it, in a thread of its own.
-    const starts = direct ? modelStarts(runs, lead, providers) : null;
+    const starts = direct && dmProviders ? modelStarts(runs, lead, dmProviders) : null;
     const out: Thread[] = [];
     // The message drawn last, and whether it asked the person something: what they write next answers it.
     let before: Extract<Block, {type: 'message'}> | null = null;
@@ -757,10 +795,22 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
           blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
           return;
         }
+        // So is what another chat's agent sent, with its words folded under it.
+        if (message.from === 'peer') {
+          blocks.push({type: 'peer', key: message.id, runId: run.id, message});
+          return;
+        }
         // What the person writes next answers a question, with the agent's work since or none between.
         let end = blocks.length - 1;
         if (blocks[end]?.type === 'steps' && blocks[end].runId === run.id) end--;
-        if (before && message.from === 'user' && (blocks[end] === before || (asked && !blocks.length))) before.answer = message.body;
+        if (before?.asked && message.from === 'user' && (blocks[end] === before || (asked && !blocks.length))) {
+          before.answer = message.body;
+          // A clicked/submitted answer from the question card shows on the card itself, not duplicated as a chat bubble.
+          if (!message.images?.length && matchQuestionAnswers(message.body, before.asked.questions).fromCard) {
+            asked = false;
+            return;
+          }
+        }
         const last = blocks[blocks.length - 1];
         const parsedQuestion = message.author && message.kind === 'message' ? cachedQuestion(message.body) : null;
         before = {type: 'message', key: message.id, message, runId: run.id, asked: parsedQuestion, answer: null,
@@ -784,7 +834,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     }
     const lastRun = runs.length ? runs[runs.length - 1] : null;
     return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: lastRun?.id ?? null, liveWork: direct && lastRun ? dmLive(lastRun) : null};
-  }, [main, precomputedRuns, messages, direct, lead?.provider, lead?.model, providers]);
+  }, [main, dmRuns, dmMessages, direct, lead?.provider, lead?.model, dmProviders]);
 
   const threads = useMemo(() => {
     if (!working || !baseThreads.length || !lastRunId) return baseThreads;
@@ -798,20 +848,15 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [baseThreads, working, lastRunId, liveWork]);
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
-  const hiddenCount = Math.max(0, threads.length - shownThreads);
+  const hiddenCount = Math.max(0, threads.length - activeShownThreads);
   const visibleThreads = useMemo(
     () => (hiddenCount > 0 ? threads.slice(hiddenCount) : threads),
     [threads, hiddenCount],
   );
   const virtualize = visibleThreads.length > VIRTUALIZE_THREADS_AT;
 
-  // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
-  const measuredHeights = useRef<Map<string, number>>(new Map());
   const [measureVersion, setMeasureVersion] = useState(0);
   const measureRaf = useRef<number>(0);
-  useEffect(() => {
-    measuredHeights.current.clear();
-  }, [channelId]);
   useEffect(() => () => { if (measureRaf.current) cancelAnimationFrame(measureRaf.current); }, []);
 
   const offsets = useMemo(() => {
@@ -839,11 +884,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     }
   }, []);
 
-  const lastY = useRef(0);
-  const height = useRef(0);
-  const contentHeightRef = useRef(0);
-  const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
-  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
+  if (channelChanged) {
+    const len = visibleThreads.length;
+    const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
+    if (windowRange[0] !== start || windowRange[1] !== len) setWindowRange([start, len]);
+  }
   const offsetsRef = useRef(offsets);
   offsetsRef.current = offsets;
   const visibleLenRef = useRef(visibleThreads.length);
@@ -860,14 +905,6 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     const nextEnd = Math.min(total, threadIndexAt(offs, bottomBound) + 1);
     setWindowRange(prev => (prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]));
   }, []);
-
-  useEffect(() => {
-    atBottom.current = true;
-    lastY.current = 0;
-    anchorAdjustRef.current = null;
-    const len = visibleLenRef.current;
-    setWindowRange([Math.max(0, len - INITIAL_WINDOW_TAIL), len]);
-  }, [channelId]);
 
   useEffect(() => {
     if (!virtualize) return;
@@ -902,11 +939,12 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     return false;
   };
   useEffect(() => {
+    if (loading && !seen.current.keys) return;
     if (!threads.length && !seen.current.keys) return;
     const keys = seen.current.keys ?? (seen.current.keys = new Set());
     for (const thread of threads) for (const block of thread.blocks) keys.add(block.key);
     if (landing) keys.add(`landing-${landing.runId}`);
-  }, [threads, landing]);
+  }, [threads, landing, loading]);
 
   // Only scrolling up lets go of the end, and the first step up does, so new work coming in never pulls the person
   // back down while they start to read up. Moving up while held at the very end is the chat shrinking under it, not
@@ -997,6 +1035,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             if (block.type === 'skill') {
               return <View key={block.key} style={styles.steps}>
                 <Line text={`Saved skill ${block.name}`} />
+              </View>;
+            }
+            if (block.type === 'peer') {
+              return <View key={block.key} style={styles.steps}>
+                <PeerLine message={block.message} userName={userName} onOpenChat={onOpenChat} onOpenFile={onOpenFile} />
               </View>;
             }
             if (block.type === 'scheduled') {
@@ -1096,6 +1139,10 @@ const useStyles = themed(colors => StyleSheet.create({
   chipModel: {fontSize: 12.5, lineHeight: 17, color: colors.muted, flexShrink: 1},
   step: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 26, alignSelf: 'flex-start', maxWidth: '100%'},
   node: {position: 'absolute', left: -(GUTTER - FACE / 2) - 4, top: 9, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
+  // A message from another chat's agent: its mark on the line, where a step's node would be.
+  peerNode: {position: 'absolute', left: -(GUTTER - FACE / 2) - 8, top: 5, width: 16, height: 16, alignItems: 'center', justifyContent: 'center'},
+  peerName: {color: colors.secondary, fontWeight: '500'},
+  peerBody: {paddingTop: 2, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},

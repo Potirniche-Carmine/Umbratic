@@ -276,6 +276,29 @@ struct PendingStep {
     slot: Arc<(Mutex<Option<Result<Step>>>, Condvar)>,
 }
 
+/// One step enqueued for asynchronous batched persistence by `Engine`'s background step writer.
+pub struct QueuedStep {
+    pub channel_id: String,
+    pub run_id: String,
+    pub handle: String,
+    pub after: i64,
+    pub at: i64,
+    pub did: Did,
+}
+
+/// Deferred write portion of `channels.open` (`current` setting + `read_seq` / `unread_count`), executed after
+/// returning the read-only payload so switching chats never waits behind the global SQLite writer mutex.
+pub struct OpenChannelWrite {
+    pub id: String,
+    pub need_current: bool,
+    pub need_read_seq: bool,
+    pub max_seq: i64,
+    pub has_unread: bool,
+}
+
+/// Number of `prepare_cached` slots per SQLite connection (rusqlite defaults to 16, which thrashes on ~94 queries).
+const STATEMENT_CACHE_CAPACITY: usize = 128;
+
 /// Coalesces concurrent `add_step` calls across parallel workers into a single SQLite WAL transaction while preserving
 /// strict synchronous durability and zero extra latency when uncontended.
 #[derive(Default)]
@@ -284,13 +307,27 @@ struct StepBatcher {
     queue: VecDeque<PendingStep>,
 }
 
+/// Ensures `StepBatcher::committing` is always cleared even if a leader panics while committing.
+struct CommittingGuard<'a>(&'a Mutex<StepBatcher>);
+
+impl Drop for CommittingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).committing = false;
+    }
+}
+
+struct ReaderPoolState {
+    conns: Vec<Option<Connection>>,
+    opened: usize,
+    draining: bool,
+}
+
 /// Lazy pool of read-only WAL connections so concurrent UI reads never serialize behind each other, while opening only
 /// one reader eagerly at `Store::open` for fast cold startup.
 struct ReaderPool {
     file: PathBuf,
-    conns: Mutex<Vec<Option<Connection>>>,
+    state: Mutex<ReaderPoolState>,
     available: Condvar,
-    opened: Mutex<usize>,
 }
 
 struct PooledReader<'a> {
@@ -309,8 +346,8 @@ impl std::ops::Deref for PooledReader<'_> {
 impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            let mut slots = self.pool.conns.lock().unwrap_or_else(|p| p.into_inner());
-            slots.push(Some(conn));
+            let mut state = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.conns.push(Some(conn));
             self.pool.available.notify_one();
         }
     }
@@ -325,9 +362,10 @@ struct AllReadersGuard<'a> {
 
 impl Drop for AllReadersGuard<'_> {
     fn drop(&mut self) {
-        let mut slots = self.pool.conns.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.draining = false;
         for conn in self.conns.drain(..) {
-            slots.push(Some(conn));
+            state.conns.push(Some(conn));
         }
         self.pool.available.notify_all();
     }
@@ -335,18 +373,18 @@ impl Drop for AllReadersGuard<'_> {
 
 impl ReaderPool {
     fn new(file: PathBuf, first: Connection) -> Self {
-        let mut slots = Vec::with_capacity(MAX_READERS);
-        slots.push(Some(first));
+        let mut conns = Vec::with_capacity(MAX_READERS);
+        conns.push(Some(first));
         Self {
             file,
-            conns: Mutex::new(slots),
+            state: Mutex::new(ReaderPoolState { conns, opened: 1, draining: false }),
             available: Condvar::new(),
-            opened: Mutex::new(1),
         }
     }
 
     fn open_one(file: &Path) -> Result<Connection> {
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
+        reader.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         reader
             .execute_batch(
                 "pragma query_only = on;
@@ -360,50 +398,47 @@ impl ReaderPool {
     }
 
     fn checkout(&self) -> PooledReader<'_> {
-        let mut slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if let Some(Some(conn)) = slots.pop() {
-                return PooledReader { pool: self, conn: Some(conn) };
-            }
-            // All currently opened readers are checked out; lazily open another up to MAX_READERS.
-            let can_open = {
-                let mut count = self.opened.lock().unwrap_or_else(|p| p.into_inner());
-                if *count < MAX_READERS {
-                    *count += 1;
-                    true
-                } else {
-                    false
+            if !state.draining {
+                if let Some(Some(conn)) = state.conns.pop() {
+                    return PooledReader { pool: self, conn: Some(conn) };
                 }
-            };
-            if can_open {
-                drop(slots);
-                match Self::open_one(&self.file) {
-                    Ok(conn) => return PooledReader { pool: self, conn: Some(conn) },
-                    Err(_) => {
-                        let mut count = self.opened.lock().unwrap_or_else(|p| p.into_inner());
-                        *count = count.saturating_sub(1);
-                        slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+                if state.opened < MAX_READERS {
+                    state.opened += 1;
+                    drop(state);
+                    match Self::open_one(&self.file) {
+                        Ok(conn) => return PooledReader { pool: self, conn: Some(conn) },
+                        Err(_) => {
+                            state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.opened = state.opened.saturating_sub(1);
+                            self.available.notify_all();
+                            let (guard, _) = self.available.wait_timeout(state, Duration::from_millis(10)).unwrap_or_else(|p| p.into_inner());
+                            state = guard;
+                            continue;
+                        }
                     }
                 }
-            } else {
-                slots = self.available.wait(slots).unwrap_or_else(|p| p.into_inner());
             }
+            state = self.available.wait(state).unwrap_or_else(|p| p.into_inner());
         }
     }
 
     fn lock_all(&self) -> AllReadersGuard<'_> {
-        let target = *self.opened.lock().unwrap_or_else(|p| p.into_inner());
-        let mut slots = self.conns.lock().unwrap_or_else(|p| p.into_inner());
-        let mut held = Vec::with_capacity(target);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while state.draining {
+            state = self.available.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        state.draining = true;
+        let mut held = Vec::with_capacity(state.opened);
         loop {
-            while let Some(Some(conn)) = slots.pop() {
+            while let Some(Some(conn)) = state.conns.pop() {
                 held.push(conn);
             }
-            let current_target = *self.opened.lock().unwrap_or_else(|p| p.into_inner());
-            if held.len() >= current_target {
+            if held.len() >= state.opened {
                 return AllReadersGuard { pool: self, conns: held };
             }
-            slots = self.available.wait(slots).unwrap_or_else(|p| p.into_inner());
+            state = self.available.wait(state).unwrap_or_else(|p| p.into_inner());
         }
     }
 }
@@ -996,6 +1031,7 @@ impl Store {
         // The writer connection is already serialized behind `self.inner`, so `NO_MUTEX` skips redundant SQLite mutexes.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let db = Connection::open_with_flags(file, flags)?;
+        db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         // Per-connection pragmas: 8 KiB pages, WAL + synchronous=NORMAL + 32 MiB cache & 256 MiB mmap keeps hot reads,
         // indexes, and cascade deletes in memory without disk thrashing. `page_size` and `auto_vacuum` only take on a
         // fresh file before any tables are created.
@@ -1009,7 +1045,7 @@ impl Store {
              pragma temp_store = memory;
              pragma cache_size = -32000;
              pragma mmap_size = 268435456;
-             pragma wal_autocheckpoint = 4000;
+             pragma wal_autocheckpoint = 1000;
              pragma journal_size_limit = 16777216;",
         )?;
         if existed {
@@ -1421,6 +1457,26 @@ impl Store {
         after_seq: Option<i64>,
         limit: Option<usize>,
     ) -> Result<OpenedChannel> {
+        let (mut opened, pending) = self.read_channel_since(id, current_key, include_last, set_current, after_seq, limit)?;
+        if let Some(write) = pending {
+            let unread_cleared = self.finish_open_channel(current_key, write)?;
+            opened.changed = true;
+            opened.unread_cleared = unread_cleared;
+        }
+        Ok(opened)
+    }
+
+    /// Read-only phase of `open_channel_since`: executes all queries inside a single WAL read transaction and returns
+    /// any deferred `current` / `read_seq` write so the caller can commit it asynchronously without blocking chat switches.
+    pub fn read_channel_since(
+        &self,
+        id: &str,
+        current_key: &str,
+        include_last: bool,
+        set_current: bool,
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<(OpenedChannel, Option<OpenChannelWrite>)> {
         let cached_current: Option<Option<String>> = if set_current {
             self.snapshot_read().as_ref().map(|snap| snap.current.clone())
         } else {
@@ -1428,7 +1484,8 @@ impl Store {
         };
         let (read_seq, unread_count, last_seq, messages, has_more, prev_current, last, tasks) = {
             let db = self.read_lock();
-            let (read_seq, unread_count, last_seq): (i64, u32, i64) = db
+            let tx = db.unchecked_transaction().map_err(failed)?;
+            let (read_seq, unread_count, last_seq): (i64, u32, i64) = tx
                 .prepare_cached("select read_seq, unread_count, last_seq from channels where id = ?1")
                 .map_err(failed)?
                 .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -1437,14 +1494,14 @@ impl Store {
                 .ok_or_else(|| "That channel no longer exists.".to_owned())?;
             let (messages, has_more) = match (after_seq, limit) {
                 (Some(since), _) if last_seq <= since => (Vec::new(), false),
-                (Some(since), _) => (self.messages_after_in(&db, id, since)?, false),
-                (None, Some(n)) => self.messages_tail_in(&db, id, n)?,
-                (None, None) => (self.messages_in(&db, id)?, false),
+                (Some(since), _) => (self.messages_after_in(&tx, id, since)?, false),
+                (None, Some(n)) => self.messages_tail_in(&tx, id, n)?,
+                (None, None) => (self.messages_in(&tx, id)?, false),
             };
             let prev_current: Option<String> = if set_current {
                 match cached_current {
                     Some(prev) => prev,
-                    None => db
+                    None => tx
                         .prepare_cached("select value from settings where key = ?1")
                         .map_err(failed)?
                         .query_row([current_key], |row| row.get(0))
@@ -1454,8 +1511,9 @@ impl Store {
             } else {
                 None
             };
-            let last = if include_last { Self::last_steps_in(&db, id)? } else { Vec::new() };
-            let tasks = self.tasks_in(&db, id)?.into_iter().map(|stored| stored.task).collect();
+            let last = if include_last { Self::last_steps_in(&tx, id)? } else { Vec::new() };
+            let tasks = self.tasks_in(&tx, id)?.into_iter().map(|stored| stored.task).collect();
+            drop(tx);
             (read_seq, unread_count, last_seq, messages, has_more, prev_current, last, tasks)
         };
         let max_seq = messages.last().map_or(last_seq, |message| message.seq.max(last_seq));
@@ -1463,49 +1521,69 @@ impl Store {
             || messages.iter().any(|message| message.main && message.from != "user" && message.from != "automation" && message.seq > read_seq);
         let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq || unread_count > 0;
+        let pending = (need_current || need_read_seq).then(|| OpenChannelWrite {
+            id: id.to_owned(),
+            need_current,
+            need_read_seq,
+            max_seq,
+            has_unread,
+        });
+        Ok((OpenedChannel { messages, has_more, last, tasks, changed: false, unread_cleared: false }, pending))
+    }
+
+    /// Commits the `current` / `read_seq` update produced by `read_channel_since`. Returns `true` when unread messages
+    /// were cleared.
+    pub fn finish_open_channel(&self, current_key: &str, write: OpenChannelWrite) -> Result<bool> {
+        if !write.need_current && !write.need_read_seq {
+            return Ok(false);
+        }
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
         let mut changed = false;
-        if need_current || need_read_seq {
-            let db = self.lock();
-            let tx = db.unchecked_transaction().map_err(failed)?;
-            if need_current {
-                tx.prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
-                    .map_err(failed)?
-                    .execute(params![current_key, id])
-                    .map_err(failed)?;
-                changed = true;
-            }
-            if need_read_seq {
-                tx.prepare_cached(
+        let mut remaining_unread: Option<u32> = None;
+        if write.need_current {
+            tx.prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
+                .map_err(failed)?
+                .execute(params![current_key, write.id])
+                .map_err(failed)?;
+            changed = true;
+        }
+        if write.need_read_seq {
+            remaining_unread = tx
+                .prepare_cached(
                     "update channels
                      set read_seq = max(read_seq, ?2),
                          unread_count = case when max(read_seq, ?2) >= last_seq then 0
                            else (select count(*) from messages m where m.channel_id = ?1 and m.main = 1 and m.sender not in ('user', 'automation') and m.seq > max(channels.read_seq, ?2))
                          end
-                     where id = ?1",
+                     where id = ?1
+                     returning unread_count",
                 )
                 .map_err(failed)?
-                .execute(params![id, max_seq])
+                .query_row(params![write.id, write.max_seq], |row| row.get(0))
+                .optional()
                 .map_err(failed)?;
+            if remaining_unread.is_some() {
                 changed = true;
             }
-            tx.commit().map_err(failed)?;
-            if changed {
-                self.mutate_snapshot(|slot| {
-                    if let Some(cached) = slot.as_mut() {
-                        let snap = Arc::make_mut(cached);
-                        if need_current {
-                            snap.current = Some(id.to_owned());
-                        }
-                        if need_read_seq {
-                            if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == id) {
-                                Arc::make_mut(ws).unread = 0;
-                            }
+        }
+        tx.commit().map_err(failed)?;
+        if changed {
+            self.mutate_snapshot(|slot| {
+                if let Some(cached) = slot.as_mut() {
+                    let snap = Arc::make_mut(cached);
+                    if write.need_current {
+                        snap.current = Some(write.id.clone());
+                    }
+                    if let Some(unread) = remaining_unread {
+                        if let Some(ws) = snap.channels.iter_mut().find(|ws| ws.id == write.id) {
+                            Arc::make_mut(ws).unread = unread;
                         }
                     }
-                });
-            }
+                }
+            });
         }
-        Ok(OpenedChannel { messages, has_more, last, tasks, changed, unread_cleared: has_unread && need_read_seq })
+        Ok(write.has_unread && remaining_unread.is_some())
     }
 
     /// Keeps a new channel or DM. One with no folder gets its scratch folder.
@@ -2726,6 +2804,7 @@ impl Store {
         };
 
         // Leader path: commit our own step directly, then drain any followers that arrived while committing.
+        let _committing_guard = CommittingGuard(lock);
         let own_result = {
             let db = self.lock();
             let res = match db.unchecked_transaction().map_err(failed) {
@@ -2788,6 +2867,7 @@ impl Store {
             res
         };
 
+        let mut rounds = 0usize;
         loop {
             let batch: Vec<PendingStep> = {
                 let mut batcher = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -2795,12 +2875,137 @@ impl Store {
                     batcher.committing = false;
                     break;
                 }
-                batcher.queue.drain(..).collect()
+                let take = if rounds >= 2 { batcher.queue.len() } else { batcher.queue.len().min(256) };
+                batcher.queue.drain(..take).collect()
             };
             self.commit_pending_steps(batch);
+            rounds += 1;
         }
 
         own_result
+    }
+
+    /// Inserts a heterogeneous batch of steps (across channels and agents) in a single SQLite WAL transaction.
+    /// Copies any referenced picture files to disk before acquiring the writer mutex. If the combined transaction
+    /// fails (for example, because one channel was deleted mid-turn), falls back per-channel so live channels' steps
+    /// are still persisted.
+    pub fn add_steps_multi(&self, items: Vec<QueuedStep>) -> Vec<Step> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let prepared: Vec<(QueuedStep, Vec<MessageImage>)> = items
+            .into_iter()
+            .map(|mut item| {
+                let images = self.keep_pictures(&item.channel_id, std::mem::take(&mut item.did.seen));
+                (item, images)
+            })
+            .collect();
+        let db = self.lock();
+        if let Ok(steps) = Self::insert_steps_tx(&db, &prepared) {
+            return steps;
+        }
+        // Retry channel-by-channel so a single deleted channel cannot discard steps for concurrent live channels.
+        let mut by_channel: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, (item, _)) in prepared.iter().enumerate() {
+            by_channel.entry(item.channel_id.as_str()).or_default().push(idx);
+        }
+        let mut ordered: Vec<(usize, Step)> = Vec::with_capacity(prepared.len());
+        for indices in by_channel.into_values() {
+            if let Ok(steps) = Self::insert_steps_slice_tx(&db, &prepared, &indices) {
+                for (idx, step) in indices.into_iter().zip(steps.into_iter()) {
+                    ordered.push((idx, step));
+                }
+            }
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        ordered.into_iter().map(|(_, step)| step).collect()
+    }
+
+    fn insert_steps_tx(db: &Connection, prepared: &[(QueuedStep, Vec<MessageImage>)]) -> Result<Vec<Step>> {
+        let all: Vec<usize> = (0..prepared.len()).collect();
+        Self::insert_steps_slice_tx(db, prepared, &all)
+    }
+
+    fn insert_steps_slice_tx(db: &Connection, prepared: &[(QueuedStep, Vec<MessageImage>)], indices: &[usize]) -> Result<Vec<Step>> {
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        let mut produced: Vec<Step> = Vec::with_capacity(indices.len());
+        let mut last_tool_idx: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut counts: HashMap<&str, i64> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(INSERT_STEP).map_err(failed)?;
+            for &pos in indices {
+                let (item, images) = &prepared[pos];
+                stmt.execute(params![
+                    item.channel_id,
+                    item.run_id,
+                    item.handle,
+                    item.after,
+                    step_kind_code(item.did.kind),
+                    item.did.body,
+                    item.did.detail,
+                    item.at,
+                    item.did.call,
+                    item.did.within,
+                    item.did.act.map(step_act_code),
+                    images_json(images)
+                ])
+                .map_err(failed)?;
+                let step_id = tx.last_insert_rowid();
+                let out_idx = produced.len();
+                if item.did.kind == StepKind::Tool {
+                    last_tool_idx.insert((item.channel_id.as_str(), item.handle.as_str()), out_idx);
+                }
+                *counts.entry(item.channel_id.as_str()).or_default() += 1;
+                produced.push(step_of(
+                    step_id,
+                    &item.channel_id,
+                    &item.run_id,
+                    &item.handle,
+                    item.after,
+                    item.at,
+                    Did {
+                        kind: item.did.kind,
+                        body: item.did.body.clone(),
+                        detail: item.did.detail.clone(),
+                        call: item.did.call.clone(),
+                        within: item.did.within.clone(),
+                        act: item.did.act,
+                        seen: Vec::new(),
+                    },
+                    images.clone(),
+                ));
+            }
+        }
+        if !last_tool_idx.is_empty() {
+            let mut upsert = tx.prepare_cached(UPSERT_LAST_TOOL_STEP).map_err(failed)?;
+            for idx in last_tool_idx.into_values() {
+                let step = &produced[idx];
+                upsert
+                    .execute(params![
+                        step.channel_id,
+                        step.handle,
+                        step.id,
+                        step.run_id,
+                        step.after,
+                        step.body,
+                        step.detail,
+                        step.at,
+                        step.call,
+                        step.within,
+                        step.act.map(step_act_code),
+                        images_json(&step.images)
+                    ])
+                    .map_err(failed)?;
+            }
+        }
+        if !counts.is_empty() {
+            let mut bump = tx.prepare_cached("update channels set step_count = step_count + ?2 where id = ?1").map_err(failed)?;
+            for (ch, delta) in counts {
+                bump.execute(params![ch, delta]).map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)?;
+        Ok(produced)
     }
 
     /// Keeps a batch of steps from one agent turn in a single SQLite transaction and lock acquisition.
@@ -2881,55 +3086,73 @@ impl Store {
     /// oldest steps beyond `max_steps` (never deleting steps from `keep_run_id`) and reclaims freed pages.
     pub fn prune_steps(&self, channel_id: &str, keep_run_id: Option<&str>, max_steps: usize) -> Result<usize> {
         let max_steps = max_steps as i64;
-        let count: i64 = self
-            .read_lock()
-            .prepare_cached("select step_count from channels where id = ?1")
-            .map_err(failed)?
-            .query_row([channel_id], |row| row.get(0))
-            .optional()
-            .map_err(failed)?
-            .unwrap_or(0);
-        if count <= max_steps + 500 {
-            return Ok(0);
+        {
+            let reader = self.read_lock();
+            let count: i64 = reader
+                .prepare_cached("select step_count from channels where id = ?1")
+                .map_err(failed)?
+                .query_row([channel_id], |row| row.get(0))
+                .optional()
+                .map_err(failed)?
+                .unwrap_or(0);
+            if count <= max_steps + 500 {
+                return Ok(0);
+            }
+            if let Some(keep) = keep_run_id {
+                let has_other: bool = reader
+                    .prepare_cached("select exists(select 1 from steps where channel_id = ?1 and run_id <> ?2 limit 1)")
+                    .map_err(failed)?
+                    .query_row(params![channel_id, keep], |row| row.get(0))
+                    .map_err(failed)?;
+                if !has_other {
+                    return Ok(0);
+                }
+            }
         }
-        let db = self.lock();
-        let cutoff: Option<i64> = db
-            .prepare_cached("select id from steps where channel_id = ?1 order by id desc limit 1 offset ?2")
-            .map_err(failed)?
-            .query_row(params![channel_id, max_steps], |row| row.get(0))
-            .optional()
-            .map_err(failed)?;
-        let Some(cutoff_id) = cutoff else { return Ok(0) };
-        // Each deleted step's pictures, so their copies go with it.
-        let pictures: Vec<Option<String>> = match keep_run_id {
-            Some(keep) => db
-                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 and run_id <> ?3 returning images")
+        let pictures: Vec<Option<String>> = {
+            let db = self.lock();
+            let cutoff: Option<i64> = db
+                .prepare_cached("select id from steps where channel_id = ?1 order by id desc limit 1 offset ?2")
                 .map_err(failed)?
-                .query_map(params![channel_id, cutoff_id, keep], |row| row.get(0))
-                .map_err(failed)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(failed)?,
-            None => db
-                .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 returning images")
-                .map_err(failed)?
-                .query_map(params![channel_id, cutoff_id], |row| row.get(0))
-                .map_err(failed)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(failed)?,
+                .query_row(params![channel_id, max_steps], |row| row.get(0))
+                .optional()
+                .map_err(failed)?;
+            let Some(cutoff_id) = cutoff else { return Ok(0) };
+            // Each deleted step's pictures, so their copies go with it.
+            let pictures: Vec<Option<String>> = match keep_run_id {
+                Some(keep) => db
+                    .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 and run_id <> ?3 returning images")
+                    .map_err(failed)?
+                    .query_map(params![channel_id, cutoff_id, keep], |row| row.get(0))
+                    .map_err(failed)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(failed)?,
+                None => db
+                    .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 returning images")
+                    .map_err(failed)?
+                    .query_map(params![channel_id, cutoff_id], |row| row.get(0))
+                    .map_err(failed)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(failed)?,
+            };
+            if !pictures.is_empty() {
+                let _ = db
+                    .prepare_cached("update channels set step_count = (select count(*) from steps where channel_id = ?1) where id = ?1")
+                    .map_err(failed)?
+                    .execute([channel_id])
+                    .map_err(failed)?;
+                Self::reclaim_freelist(&db, Some(256));
+            }
+            pictures
         };
         let deleted = pictures.len();
+        // Remove orphaned image files after releasing the SQLite writer mutex.
         for raw in pictures.into_iter().flatten() {
             for image in serde_json::from_str::<Vec<MessageImage>>(&raw).unwrap_or_default() {
                 let _ = std::fs::remove_file(&image.path);
             }
         }
         if deleted > 0 {
-            let _ = db
-                .prepare_cached("update channels set step_count = (select count(*) from steps where channel_id = ?1) where id = ?1")
-                .map_err(failed)?
-                .execute([channel_id])
-                .map_err(failed)?;
-            Self::reclaim_freelist(&db, Some(256));
             crate::log_debug!("store", "pruned {deleted} old step(s) from channel {channel_id}");
         }
         Ok(deleted)
@@ -3273,25 +3496,32 @@ impl Store {
         }
         .map_err(failed)?;
         if handle == LEAD {
-            self.mutate_snapshot(|slot| {
-                if let Some(cached) = slot.as_mut() {
-                    let snap = Arc::make_mut(cached);
-                    let sessions = Arc::make_mut(&mut snap.lead_sessions);
-                    match session {
-                        Some(_) => {
-                            sessions.entry(channel_id.to_owned()).or_default().insert(provider.as_str().to_owned());
-                        }
-                        None => {
-                            if let Some(set) = sessions.get_mut(channel_id) {
-                                set.remove(provider.as_str());
-                                if set.is_empty() {
-                                    sessions.remove(channel_id);
+            let provider_key = provider.as_str();
+            let needs_update = self.snapshot_read().as_ref().is_some_and(|cached| {
+                let present = cached.lead_sessions.get(channel_id).is_some_and(|set| set.contains(provider_key));
+                present != session.is_some()
+            });
+            if needs_update {
+                self.mutate_snapshot(|slot| {
+                    if let Some(cached) = slot.as_mut() {
+                        let snap = Arc::make_mut(cached);
+                        let sessions = Arc::make_mut(&mut snap.lead_sessions);
+                        match session {
+                            Some(_) => {
+                                sessions.entry(channel_id.to_owned()).or_default().insert(provider_key.to_owned());
+                            }
+                            None => {
+                                if let Some(set) = sessions.get_mut(channel_id) {
+                                    set.remove(provider_key);
+                                    if set.is_empty() {
+                                        sessions.remove(channel_id);
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
         }
         Ok(())
     }
@@ -4709,5 +4939,44 @@ mod tests {
         let all = store.open_channel_since(&ch, "current", false, false, None, None).unwrap();
         assert!(!all.has_more);
         assert_eq!(all.messages.len(), 25);
+    }
+
+    #[test]
+    fn add_steps_multi_and_deferred_open_stay_consistent() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let c1 = store.add_channel(ChannelKind::Channel, "one", Some("/tmp/one"), None, false).unwrap().id;
+        let c2 = store.add_channel(ChannelKind::Channel, "two", Some("/tmp/two"), None, false).unwrap().id;
+        let did = |body: &str| Did { kind: StepKind::Tool, body: body.into(), detail: None, call: None, within: None, act: None, seen: Vec::new() };
+        let steps = store.add_steps_multi(vec![
+            QueuedStep { channel_id: c1.clone(), run_id: "r1".into(), handle: LEAD.into(), after: 1, at: 10, did: did("s1") },
+            QueuedStep { channel_id: c2.clone(), run_id: "r2".into(), handle: "worker-1".into(), after: 2, at: 11, did: did("s2") },
+            QueuedStep { channel_id: "deleted-channel".into(), run_id: "r3".into(), handle: LEAD.into(), after: 1, at: 12, did: did("gone") },
+        ]);
+        // Deleted channel falls back cleanly without dropping valid channels' steps.
+        assert_eq!(steps.len(), 2);
+        assert_eq!(store.steps(&c1, "r1", LEAD).unwrap().len(), 1);
+        assert_eq!(store.steps(&c2, "r2", "worker-1").unwrap().len(), 1);
+
+        // Split open: read on reader pool, then apply deferred write. If a new unread reply arrives in between,
+        // `finish_open_channel` keeps the new unread count in SQLite and the snapshot cache.
+        store.post(Draft {
+            channel_id: &c1, run_id: "r1", from: LEAD, to: vec![USER.into()], kind: MessageKind::Message,
+            main: true, body: "first", images: Vec::new(), verdict: None, author: None, thread: None,
+        }).unwrap();
+        assert_eq!(store.channel(&c1).unwrap().unread, 1);
+        let (opened, write) = store.read_channel_since(&c1, "current", false, true, None, Some(50)).unwrap();
+        assert_eq!(opened.messages.len(), 1);
+        let write = write.expect("expected deferred write");
+        assert!(write.has_unread);
+        // Another unread message arrives before deferred finish runs.
+        store.post(Draft {
+            channel_id: &c1, run_id: "r1", from: LEAD, to: vec![USER.into()], kind: MessageKind::Message,
+            main: true, body: "second", images: Vec::new(), verdict: None, author: None, thread: None,
+        }).unwrap();
+        store.finish_open_channel("current", write).unwrap();
+        assert_eq!(store.channel(&c1).unwrap().unread, 1);
+        let snap = store.snapshot_data("settings", "current").unwrap();
+        assert_eq!(snap.channels.iter().find(|c| c.id == c1).unwrap().unread, 1);
     }
 }

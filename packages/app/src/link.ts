@@ -129,6 +129,8 @@ function fresh(key: Uint8Array): Uint8Array {
 export type LinkOptions = {
   /** Request raw binary WebSocket frames (no hex encoding) during handshake when supported by the engine. */
   binary?: boolean;
+  /** Restrict server-pushed events on this connection to the named event types (e.g. `['environments']`). */
+  events?: readonly string[];
 };
 
 export type Link = {
@@ -174,9 +176,12 @@ export function link(key: string, options?: LinkOptions): Link {
   const sendNonceView = new DataView(sendNonceBuf.buffer);
   const openNonceBuf = new Uint8Array(12);
   const openNonceView = new DataView(openNonceBuf.buffer);
-  const openingPayload = wantBinary
-    ? JSON.stringify({umbratic: VERSION, salt: hex(salt), binary: true})
-    : JSON.stringify({umbratic: VERSION, salt: hex(salt)});
+  const openingPayload = JSON.stringify({
+    umbratic: VERSION,
+    salt: hex(salt),
+    ...(wantBinary ? {binary: true} : null),
+    ...(options?.events ? {events: options.events} : null),
+  });
 
   return {
     opening: openingPayload,

@@ -174,13 +174,25 @@ async fn terminated() {
 
 fn main() -> ExitCode {
     // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
-    if std::env::args().nth(1).as_deref() == Some("--ask") {
+    let first_arg = std::env::args().nth(1);
+    if first_arg.as_deref() == Some("--ask") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
         return ExitCode::from(runtime.block_on(ask::run_hook()));
     }
+    // Each CLI's MCP stdio bridge is a tiny single-client relay: avoid spawning 2-8 worker threads per CLI.
+    if first_arg.as_deref() == Some("--mcp-bridge") {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
+        return match runtime.block_on(mcp::run_bridge()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Read before any other thread starts, as changing the environment is only safe then.
     let key = chosen_key();
-    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()

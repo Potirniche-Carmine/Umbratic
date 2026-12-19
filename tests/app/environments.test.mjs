@@ -31,7 +31,7 @@ test('an environment is called by where it is reached until its computer says it
   assert.equal(namedAfter({name: 'x', pairing: null}, 'Mini PC'), null);
 });
 
-test('another computer is asked only what it lets a phone ask', () => {
+test('another computer is asked only what it lets a phone ask, unless full computer control is granted', () => {
   assert.equal(canCall(false, 'settings.set'), true);
   assert.equal(canCall(true, 'settings.set'), false);
   assert.equal(canCall(true, 'channels.rename'), false);
@@ -40,6 +40,17 @@ test('another computer is asked only what it lets a phone ask', () => {
   assert.equal(canCall(true, 'channels.read'), true);
   assert.equal(canCall(true, 'tasks.diff'), true);
   assert.equal(canCall(true, 'tasks.apply'), false);
+  // Full desktop computer control allows CLIs, channels, team, settings, files and git, but keeps pairing/mic local.
+  assert.equal(canCall(true, 'providers.install', true), true);
+  assert.equal(canCall(true, 'providers.signIn', true), true);
+  assert.equal(canCall(true, 'channels.create', true), true);
+  assert.equal(canCall(true, 'browse', true), true);
+  assert.equal(canCall(true, 'tasks.apply', true), true);
+  assert.equal(canCall(true, 'settings.set', true), true);
+  assert.equal(canCall(true, 'local.download', true), true);
+  assert.equal(canCall(true, 'remote.pair', true), false);
+  assert.equal(canCall(true, 'environments.add', true), false);
+  assert.equal(canCall(true, 'dictation.start', true), false);
 });
 
 test('the list is the engine’s own', () => {

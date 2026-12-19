@@ -478,7 +478,9 @@ where
     let mut last_stream_len: usize = 0;
     let mut last_speed: Option<f64> = None;
     let mut prompt_done = false;
-    const STREAM_INTERVAL: Duration = Duration::from_millis(60);
+    const STREAM_INTERVAL: Duration = Duration::from_millis(100);
+    // Only lead/DM turns (which carry the MCP bridge) display live streamed text; skip cloning cumulative text for workers/subagents.
+    let emit_streams = launch.bridge.is_some();
     let mut speed_tick = tokio::time::interval(Duration::from_secs(1));
     speed_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     speed_tick.tick().await;
@@ -520,6 +522,16 @@ where
 
         let trimmed = super::trim_ascii_bytes(&line_buf);
         if trimmed.first() != Some(&b'{') {
+            continue;
+        }
+        // Skip parsing high-rate thinking chunks (whose content is discarded) once we already reported "Thinking".
+        if last_doing.as_deref() == Some("Thinking")
+            && (super::contains_bytes(trimmed, br#""method":"session/update""#)
+                || super::contains_bytes(trimmed, br#""method": "session/update""#))
+            && super::contains_bytes(trimmed, br#""agent_thought_chunk""#)
+            && !super::contains_bytes(trimmed, br#""stopReason""#)
+        {
+            progress.idle = false;
             continue;
         }
         let Ok(msg) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -584,7 +596,7 @@ where
                     heard(Heard::Doing(doing));
                 }
             }
-            if update_kind == Some("agent_message_chunk") {
+            if emit_streams && update_kind == Some("agent_message_chunk") {
                 if let Some(text) = progress.text.as_deref() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() && text.len() != last_stream_len {
@@ -596,7 +608,7 @@ where
                         }
                     }
                 }
-            } else if update_kind == Some("tool_call") && last_stream_len > 0 {
+            } else if emit_streams && update_kind == Some("tool_call") && last_stream_len > 0 {
                 last_stream_len = 0;
                 last_stream_at = None;
                 heard(Heard::Stream(String::new()));
@@ -722,6 +734,14 @@ async fn wait_response<R: AsyncRead + Unpin>(
             }
             let trimmed = super::trim_ascii_bytes(line_buf);
             if trimmed.first() != Some(&b'{') {
+                continue;
+            }
+            // During `session/load`, CLIs replay historical `session/update` notifications; skip full DOM parsing.
+            if (super::contains_bytes(trimmed, br#""method":"session/update""#)
+                || super::contains_bytes(trimmed, br#""method": "session/update""#))
+                && !super::contains_bytes(trimmed, br#""result""#)
+                && !super::contains_bytes(trimmed, br#""error""#)
+            {
                 continue;
             }
             let Ok(msg) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -1673,6 +1693,7 @@ fn apply_session_update(
             if let Some((_, pending)) = &mut progress.grok_pending {
                 pending.extend(progress.did.drain(before..));
             }
+            tool_calls.remove(&call_id);
             None
         }
         _ => None,

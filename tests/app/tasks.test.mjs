@@ -51,6 +51,9 @@ test('a channel needs the person when its lead asked or one of its tasks waits, 
   const shown = withWaitingTasks(list, {b: [task('1', {status: 'waiting'})], c: [task('1', {status: 'waiting'})]});
   assert.deepEqual(shown.map(item => item.waiting), [null, 'question', 'stopped']);
   assert.equal(shown[0], list[0]);
+  // Re-running with an unchanged waiting channel keeps the same derived object reference.
+  const shownAgain = withWaitingTasks(list, {a: [task('2')], b: [task('1', {status: 'waiting'})], c: [task('1', {status: 'waiting'})]});
+  assert.equal(shownAgain[1], shown[1]);
   // Nothing waits: the same list, so nothing draws again.
   assert.equal(withWaitingTasks(list, {a: [task('1')]}), list);
 });

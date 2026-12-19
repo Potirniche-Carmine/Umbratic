@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {caretAfter, continueMarkdownList} from '../../packages/app/src/listEdit.ts';
+import {
+  caretAfter,
+  continueMarkdownList,
+  indentMarkdownList,
+  isMarkdownListLine,
+  normalizeMarkdownLists,
+  startMarkdownList,
+} from '../../packages/app/src/listEdit.ts';
 
 test('continueMarkdownList continues ordered lists with dot or parenthesis markers', () => {
   const dotPrev = '1. First item';
@@ -130,4 +137,72 @@ test('caretAfter puts the caret after what the field typed, from the caret befor
   assert.equal(caretAfter('one two', 'one big two', {start: 4, end: 4}), 8);
   assert.equal(caretAfter('abcd', 'acd', {start: 2, end: 2}), 1);
   assert.equal(caretAfter('abcd', 'abd', {start: 2, end: 2}), 2);
+});
+
+test('startMarkdownList indents bulleted and numbered lists when started at column 0', () => {
+  for (const marker of ['-', '*', '+', '•']) {
+    assert.deepEqual(startMarkdownList(marker, `${marker} `, marker.length), {
+      text: `  ${marker} `,
+      cursor: `  ${marker} `.length,
+    });
+  }
+  assert.deepEqual(startMarkdownList('1.', '1. ', 2), {text: '  1. ', cursor: 5});
+  assert.deepEqual(startMarkdownList('1)', '1) ', 2), {text: '  1) ', cursor: 5});
+  // Second line after paragraph
+  assert.deepEqual(startMarkdownList('Intro\n-', 'Intro\n- ', 7), {
+    text: 'Intro\n  - ',
+    cursor: 'Intro\n  - '.length,
+  });
+  // Prefixing existing text on the line
+  assert.deepEqual(startMarkdownList('-hello', '- hello', 1), {
+    text: '  - hello',
+    cursor: '  - '.length,
+  });
+  // Already indented or non-marker text is untouched
+  assert.equal(startMarkdownList('  -', '  - ', 3), null);
+  assert.equal(startMarkdownList('word', 'word ', 4), null);
+  assert.equal(startMarkdownList('--', '-- ', 2), null);
+});
+
+test('indentMarkdownList indents and outdents list lines and resets nested empty ordered markers', () => {
+  assert.equal(isMarkdownListLine('  - item', 4), true);
+  assert.equal(isMarkdownListLine('  1. item', 4), true);
+  assert.equal(isMarkdownListLine('plain text', 4), false);
+
+  assert.deepEqual(indentMarkdownList('  - item', 5, false), {text: '    - item', cursor: 7});
+  assert.deepEqual(indentMarkdownList('    - item', 7, true), {text: '  - item', cursor: 5});
+  assert.deepEqual(indentMarkdownList('  - item', 4, true), {text: '- item', cursor: 2});
+  assert.equal(indentMarkdownList('- item', 2, true), null);
+
+  // Empty ordered item past 1 resets to 1 when nested
+  assert.deepEqual(indentMarkdownList('  1. First\n  2. ', '  1. First\n  2. '.length, false), {
+    text: '  1. First\n    1. ',
+    cursor: '  1. First\n    1. '.length,
+  });
+  // Nested empty item outdents one level on Enter instead of exiting the whole list
+  assert.deepEqual(continueMarkdownList('  - a\n    - ', '  - a\n    - \n', '  - a\n    - '.length), {
+    text: '  - a\n  - ',
+    cursor: '  - a\n  - '.length,
+  });
+});
+
+test('normalizeMarkdownLists strips uniform base indent from list blocks without touching code blocks', () => {
+  assert.equal(
+    normalizeMarkdownLists('  1. First\n  2. Second\n    - Nested'),
+    '1. First\n2. Second\n  - Nested',
+  );
+  assert.equal(
+    normalizeMarkdownLists('Intro:\n  - A\n  - B\n    - C'),
+    'Intro:\n- A\n- B\n  - C',
+  );
+  // Already flush lists keep their nested indentation
+  assert.equal(
+    normalizeMarkdownLists('1. First\n  - Nested'),
+    '1. First\n  - Nested',
+  );
+  // Fenced code blocks are preserved verbatim
+  assert.equal(
+    normalizeMarkdownLists('```md\n  - keep me\n```'),
+    '```md\n  - keep me\n```',
+  );
 });

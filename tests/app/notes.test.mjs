@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {keepNotes, listenNotes, noteOf, tellNote} from '../../packages/app/src/notes.ts';
+import {keepNotes, keepSpeeds, listenNotes, listenSpeed, noteOf, speedOf, tellNote, tellSpeed} from '../../packages/app/src/notes.ts';
 
 test('what an agent says it is doing is kept in its own words, and gone when it stops', () => {
   let heard = 0;
@@ -26,4 +26,28 @@ test('what an agent says it is doing is kept in its own words, and gone when it 
   const before = heard;
   tellNote('w2', {handle: 'lead', working: false, note: ''});
   assert.equal(heard, before);
+});
+
+test('live local-model speed is kept per agent, skips unchanged ticks, and clears when idle', () => {
+  let leadHeard = 0;
+  let workerHeard = 0;
+  const offLead = listenSpeed('s1', 'lead', () => { leadHeard++; });
+  const offWorker = listenSpeed('s1', 'worker-1', () => { workerHeard++; });
+  tellSpeed('s1', {handle: 'lead', working: true, speed: 42});
+  assert.equal(speedOf('s1', 'lead'), 42);
+  assert.deepEqual([leadHeard, workerHeard], [1, 0]);
+  tellSpeed('s1', {handle: 'lead', working: true, speed: 42});
+  assert.equal(leadHeard, 1);
+  tellSpeed('s1', {handle: 'lead', working: false, speed: 42});
+  assert.equal(speedOf('s1', 'lead'), undefined);
+  assert.equal(leadHeard, 2);
+  keepSpeeds('s1', [{handle: 'worker-1', working: true, speed: 30}, {handle: 'lead', working: true, speed: 0}]);
+  assert.equal(speedOf('s1', 'worker-1'), 30);
+  assert.equal(speedOf('s1', 'lead'), undefined);
+  assert.equal(workerHeard, 1);
+  keepSpeeds('s1', []);
+  assert.equal(speedOf('s1', 'worker-1'), undefined);
+  assert.equal(workerHeard, 2);
+  offLead();
+  offWorker();
 });

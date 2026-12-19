@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.4](docs/releases/0.3.4.md)
+
+- Dictation no longer shows a separate **X** button beside the microphone: click the microphone button again to stop dictation and keep everything you said in the box.
+- Local model dictation now stays on until you stop it, even while you switch to another app, open **Settings**, or click elsewhere in Umbratic.
+- Starting a bulleted (`- `, `* `, `+ `) or numbered (`1. `, `1) `) list in the message box now indents it cleanly, and <kbd>Tab</kbd> / <kbd>Shift</kbd><kbd>Tab</kbd> indents and outdents list items while keeping clean Markdown when sent.
+- Messages sent to steer an agent while it works no longer flash the queued message bar or shift the layout while the running turn interrupts.
+- **Add environment** now discovers computers on both Tailscale and local Wi-Fi, shows online Tailscale peers that still need **Remote control** turned on, and lets you pair with a 16-word pairing phrase, a manual IP address or hostname with a 6-character code, or a pairing link (**Settings › Remote › Pair a device** shows the code and 16-word phrase alongside the QR and link).
+- Paired desktop **Environments** now have full remote control over the other computer's coding agents and workspace: open **Settings › Connections** to install, update, or sign in to CLIs remotely, manage local models, create channels, browse remote folders, change the team, and land or push git changes, while pairing and microphone controls stay local.
+- Questions from any coding agent (including multi-question prompts) now render in the same numbered-option card with **Recommended** badges, previous/next arrows (<kbd>←</kbd> / <kbd>→</kbd>) and tabs to step between questions, auto-advance after picking an answer, and a compact answered card without duplicating your clicked choice as a separate chat message.
+- **Send feedback** moved out of the title bar: click **Leave feedback** at the right of the line above the message box, or at the bottom right of the **Board**.
+- The live browser view is sharper and larger: pages are captured at twice their size, so text stays crisp when you open an agent's browser.
+- A message one chat's agent sends another now shows as one line, **Message from** and that chat's name: click the name to open that chat, or the line to read the message. It steers the chat's work instead of waiting as a queued message.
+- A subagent shows its reasoning effort beside its model, as **Claude Opus 5.5 · Medium**, and an agent can choose a subagent's effort when it starts one.
+- Subagents' reports always reach the agent that started them, even when you send it a message while they work.
+- Switching between chats and running several models with subagents at once is much faster and smoother: tool steps batch onto a background database writer, opening a chat no longer waits behind writes, the background **Environments** link no longer streams every agent's steps, inactive chats stop sending live streams and extra re-renders, and working-dot animations share one clock that pauses while the window is unfocused.
+- On Windows, right-clicking a chat or folder in **Chats** (and channels, **Environments**, or automations on the **Board**) now opens its menu with **Rename…**, **Archive**, and **Delete…** instead of doing nothing.
+- On Windows, pressing <kbd>Enter</kbd> in the message box now sends the message when **Send with Enter** is turned on in **Settings › General**, instead of being swallowed by the window.
+
 ## [0.3.3](docs/releases/0.3.3.md)
 
 - **Environments**, below **Direct Messages** in the sidebar, lets you use Umbratic on another computer, such as a mini PC, from this window, with the agents working there. On that computer, turn on **Remote control** in **Settings › Remote** and click **Pair a device**. Here, click **+** beside **Environments** (**Add environment**), paste the link it shows, and click **Add**. Its channels, direct messages and Board then open in this window: read the chats, send messages, stop the agents and answer what they ask, as from the iPhone app. Click **This Mac** (**This PC** on Windows) to come back. What goes between the two is encrypted from end to end, as with a phone.

@@ -23,6 +23,9 @@ const AROUND = 2 * 5 + HEAD_HEIGHT + 2 * 10;
 /** Steps read of each turn under way when the card opens on it: enough to find a to-do started long before. */
 const LOG_PAGE = 500;
 const NO_LOGS: Step[][] = [];
+const EMPTY_LOGS: Record<string, Step[]> = {};
+const EMPTY_STEP_LIST: Step[] = [];
+const MAX_SEEN_CHATS = 64;
 
 /** When each agent was first seen at work, by chat: kept while the person looks at another chat. */
 const seenByChat = new Map<string, Map<string, number>>();
@@ -59,9 +62,9 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
   const wanted = useMemo(() => targets.map(keyOfTarget).join('\0'), [targets]);
   const targetsRef = useRef(targets);
   targetsRef.current = targets;
-  const [logs, setLogs] = useState<Record<string, Step[]>>({});
+  const [logs, setLogs] = useState<Record<string, Step[]>>(EMPTY_LOGS);
 
-  type Entry = {steps: Step[]; ids: Set<number>; unwatch?: () => void; alive: boolean};
+  type Entry = {steps: Step[]; ids: Set<number>; pending: Step[]; unwatch?: () => void; alive: boolean};
   const entriesRef = useRef<Map<string, Entry>>(new Map());
   const dirtyRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -74,7 +77,12 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
       if (!dirtyRef.current) return;
       dirtyRef.current = false;
       const next: Record<string, Step[]> = {};
-      for (const [key, entry] of entriesRef.current) next[key] = entry.steps;
+      for (const [key, entry] of entriesRef.current) {
+        if (entry.pending.length) {
+          entry.steps = mergeSortedSteps(entry.steps, entry.ids, entry.pending.splice(0, entry.pending.length));
+        }
+        next[key] = entry.steps;
+      }
       setLogs(next);
     }, 150);
   }, []);
@@ -85,12 +93,9 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
     const off = source.listen(step => {
       if (step.channelId !== channelId) return;
       const entry = entries.get(keyOfTarget(step));
-      if (!entry) return;
-      const next = mergeSortedSteps(entry.steps, entry.ids, [step]);
-      if (next !== entry.steps) {
-        entry.steps = next;
-        scheduleFlush();
-      }
+      if (!entry || entry.ids.has(step.id)) return;
+      entry.pending.push(step);
+      scheduleFlush();
     });
     return () => {
       off();
@@ -101,10 +106,11 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
       dirtyRef.current = false;
       for (const entry of entries.values()) {
         entry.alive = false;
+        entry.pending.length = 0;
         entry.unwatch?.();
       }
       entries.clear();
-      setLogs({});
+      setLogs(prev => (prev === EMPTY_LOGS ? prev : EMPTY_LOGS));
     };
   }, [source, channelId, scheduleFlush]);
 
@@ -126,7 +132,11 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
       const target = list[i];
       const key = keyOfTarget(target);
       if (entries.has(key)) continue;
-      const entry: Entry = {steps: [], ids: new Set(), unwatch: source.watch?.(target), alive: true};
+      const cached = source.cached?.(target.runId, target.handle);
+      const initialSteps = cached ? cached.steps : EMPTY_STEP_LIST;
+      const ids = new Set<number>();
+      for (let j = 0; j < initialSteps.length; j++) ids.add(initialSteps[j].id);
+      const entry: Entry = {steps: initialSteps, ids, pending: [], unwatch: source.watch?.(target), alive: true};
       entries.set(key, entry);
       changed = true;
       source.load(target.runId, target.handle, {limit: LOG_PAGE}).then(steps => {
@@ -139,14 +149,14 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
       }, () => undefined);
     }
     if (changed) {
-      if (!entries.size) setLogs({});
+      if (!entries.size) setLogs(prev => (prev === EMPTY_LOGS ? prev : EMPTY_LOGS));
       else scheduleFlush();
     }
   }, [source, channelId, wanted, scheduleFlush]);
 
   return useMemo(() => {
     const list = targetsRef.current;
-    return list.length ? list.map(target => logs[keyOfTarget(target)] ?? []) : NO_LOGS;
+    return list.length ? list.map(target => logs[keyOfTarget(target)] ?? EMPTY_STEP_LIST) : NO_LOGS;
   }, [logs, wanted]);
 }
 
@@ -179,7 +189,13 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   }, []);
   const seen = useMemo(() => {
     let map = seenByChat.get(channelId);
-    if (!map) seenByChat.set(channelId, map = new Map());
+    if (!map) {
+      if (seenByChat.size >= MAX_SEEN_CHATS) {
+        const oldest = seenByChat.keys().next().value;
+        if (oldest !== undefined) seenByChat.delete(oldest);
+      }
+      seenByChat.set(channelId, map = new Map());
+    }
     return noteSeen(map, activity, Date.now());
   }, [channelId, activity]);
   // The lead's turn under way, and each worker's on a task being worked on: where the CLIs' own sub-agents and to-dos are.

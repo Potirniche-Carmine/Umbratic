@@ -1157,14 +1157,22 @@ pub async fn direct_changes_since(paths: &Paths, folder: &Path, baseline: &Folde
 /// or returns `None` to fall back to `folder_path`.
 pub async fn existing_team_cwd(paths: &Paths, data_dir: &Path, folder_path: &Path, ws_id: &str) -> Option<PathBuf> {
     let t_dir = team_dir(data_dir, ws_id);
-    if !t_dir.is_dir() || !is_git_worktree(paths, &t_dir).await {
+    if !t_dir.is_dir() || !t_dir.join(".git").exists() || !is_git_worktree(paths, &t_dir).await {
         return None;
     }
-    let rel_prefix = if let Some(info) = inspect_repo(paths, folder_path).await.ok().flatten() {
-        info.rel_prefix
-    } else {
-        PathBuf::new()
-    };
+    // Avoid `inspect_repo`'s 4-6 sequential `git` calls when only `rel_prefix` is needed.
+    if folder_path.join(".git").exists() {
+        return Some(t_dir);
+    }
+    let rel_prefix = paths
+        .git(folder_path, &["rev-parse", "--show-prefix"])
+        .await
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| out.stdout.trim().to_owned())
+        .filter(|prefix| !prefix.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_default();
     if rel_prefix.as_os_str().is_empty() {
         Some(t_dir)
     } else {

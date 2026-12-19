@@ -13,19 +13,20 @@ import {themed, useTheme} from './theme';
 
 const HEADER_HEIGHT = 42;
 const OUTER_PAD = 24;
-const MAX_WIDTH = 1120;
+/** How far past its own CSS size a page may grow to fill a large window (frames arrive at 2x, so it stays sharp). */
+const MAX_SCALE = 1.25;
 const DEFAULT_SIZE = {width: 1280, height: 720};
 
 type Size = {width: number; height: number};
 type Slot = 0 | 1;
 
-/** Fits a browser viewport inside the app window beside the dialog's outer padding and header without upscaling. */
+/** Fits a browser viewport inside the app window beside the dialog's outer padding and header, growing it up to `MAX_SCALE`. */
 export function fitBrowserStage(viewport: Size, width: number, height: number): Size {
   const safeW = width > 0 ? width : DEFAULT_SIZE.width;
   const safeH = height > 0 ? height : DEFAULT_SIZE.height;
-  const maxW = Math.max(240, Math.min(MAX_WIDTH, viewport.width - OUTER_PAD * 2));
+  const maxW = Math.max(240, viewport.width - OUTER_PAD * 2);
   const maxH = Math.max(160, viewport.height - OUTER_PAD * 2 - HEADER_HEIGHT);
-  const scale = Math.min(1, maxW / safeW, maxH / safeH);
+  const scale = Math.min(MAX_SCALE, maxW / safeW, maxH / safeH);
   return {
     width: Math.max(1, Math.round(safeW * scale)),
     height: Math.max(1, Math.round(safeH * scale)),

@@ -45,6 +45,23 @@ pub fn in_tailnet(ip: Ipv4Addr) -> bool {
     ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
 }
 
+/// Whether an address is a private local-network IPv4 address (RFC 1918: 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12).
+pub fn in_private_lan(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+/// This computer's primary private LAN IPv4 address, if it is on a local Wi-Fi or Ethernet network.
+/// Sends no packet: connecting a UDP socket asks the OS which local interface would route outward.
+pub fn lan_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if in_private_lan(ip) => Some(ip),
+        _ => None,
+    }
+}
+
 /// Where Tailscale's own program is, on the systems it is installed in other places than the PATH.
 pub(super) fn tailscale_programs() -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).map(|folder| folder.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).collect()).unwrap_or_default();
@@ -162,11 +179,11 @@ pub async fn tailscale_address() -> Option<Ipv4Addr> {
     tailscale_address_with(&tailscale_programs()).await
 }
 
-/// Listens on this computer's Tailscale address: the one address besides this computer's own that the engine ever
-/// listens on, only while the person uses Tailscale for remote control, and never one that is not Tailscale's.
+/// Listens on this computer's Tailscale or private LAN address: the only non-loopback addresses the engine ever
+/// listens on, only while the person uses direct remote control, and never a public address.
 pub async fn listen(tailnet: Ipv4Addr, port: u16) -> std::io::Result<TcpListener> {
-    if !in_tailnet(tailnet) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a Tailscale address"));
+    if !in_tailnet(tailnet) && !in_private_lan(tailnet) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a Tailscale or private LAN address"));
     }
     TcpListener::bind((tailnet, port)).await
 }

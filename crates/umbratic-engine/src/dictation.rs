@@ -39,11 +39,10 @@ const TENTH: usize = RATE / 10;
 /// model is not asked about one: of pure silence it writes words nobody said. The hiss of a quiet room is louder.
 const NOTHING: f32 = 1e-4;
 /// How long the microphone may give nothing from the start before dictation says so and ends. Long enough for someone
-/// who thinks before the first word into a microphone that gives no sound at all between words, as one that takes
-/// the noise out does.
-const DEAF_AFTER: Duration = Duration::from_secs(8);
+/// who switches windows or thinks before the first word into a noise-gated microphone that gives silence between words.
+const DEAF_AFTER: Duration = Duration::from_secs(60);
 /// The longest one dictation goes on.
-const LIMIT: Duration = Duration::from_secs(10 * 60);
+const LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// Why dictation ended when the microphone gave nothing, for the person.
 fn deaf() -> String {

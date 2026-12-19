@@ -31,6 +31,10 @@ test('pipes in ordinary prose are not a table', () => {
   assert.deepEqual(parseBlocks('Run `a | b` and pick yes | no.\nThen carry on.'), [{type: 'paragraph', text: 'Run `a | b` and pick yes | no.\nThen carry on.'}]);
   // A delimiter row with a different number of cells does not make a table.
   assert.deepEqual(parseBlocks('a | b | c\n---|---').map(b => b.type), ['paragraph']);
+  // Long pipe-less text before a table parses cleanly and stays fast.
+  const filler = Array.from({length: 400}, (_, i) => `line ${i} without separators`).join('\n');
+  const blocks = parseBlocks(`${filler}\n\n| K | V |\n|---|---|\n| 1 | 2 |\n\n${filler}`);
+  assert.deepEqual(blocks.map(b => b.type), ['paragraph', 'table', 'paragraph']);
 });
 
 test('column weights follow the longest text, clamped, and ignore a link address', () => {

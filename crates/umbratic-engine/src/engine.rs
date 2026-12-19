@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -115,11 +115,27 @@ struct KeptContext {
 /// One serialized event broadcast to connected windows, with cheap metadata for per-socket filtering.
 #[derive(Clone, Debug)]
 pub struct BroadcastEvent {
+    pub name: &'static str,
     pub line: Arc<String>,
+    /// Present for events scoped to a single channel (such as `"stream"`), enabling zero-parse per-socket filtering.
+    pub channel_id: Option<String>,
     /// Present only for `"step"` events: `(channel_id, run_id, handle)`.
     pub step: Option<(String, String, String)>,
     /// Present only for `"browserframe"` events: the watched browser session id.
     pub browser: Option<String>,
+}
+
+/// Queue entry processed sequentially on `Engine`'s dedicated step-writer thread.
+enum StepJob {
+    Batch(Vec<crate::store::QueuedStep>),
+    FlushAsync(tokio::sync::oneshot::Sender<()>),
+    FlushSync(Arc<(Mutex<bool>, Condvar)>),
+}
+
+#[derive(Default)]
+struct StepQueue {
+    items: VecDeque<StepJob>,
+    closed: bool,
 }
 
 impl Deref for BroadcastEvent {
@@ -293,6 +309,23 @@ pub struct Engine {
     remote: Arc<crate::remote::Remote>,
     /// The other computers this one reaches through remote control (`remote/environments.rs`).
     environments: crate::remote::environments::Environments,
+    /// FIFO coalescing queue for persisting agent steps off the Tokio runtime.
+    step_queue: Arc<(Mutex<StepQueue>, Condvar)>,
+    /// Number of enqueued steps not yet committed and emitted (lets `flush_steps` short-circuit when idle).
+    pending_steps: AtomicUsize,
+    /// Latest live streaming text per `(channel_id, handle)` so switching to a streaming chat can replay it.
+    streams: Mutex<HashMap<(String, String), String>>,
+    /// Monotonic sequence for deferred `current` channel updates so rapid switches never overwrite the newest channel.
+    open_write_seq: AtomicU64,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.step_queue;
+        let mut queue = lock.lock().unwrap_or_else(|p| p.into_inner());
+        queue.closed = true;
+        cvar.notify_all();
+    }
 }
 
 /// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
@@ -386,6 +419,8 @@ struct Item {
     person: bool,
     /// The id of the person's message it is, while it waits for the lead's next turn.
     message: Option<String>,
+    /// True when the person sent this message to steer (not queue) a turn that is being interrupted or drained.
+    steered: bool,
     /// Optional oneshot channel waiting for this turn's final reply (from `umbratic_message_peer`).
     peer_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     /// Chain of peer channel IDs that led to this turn, used to prevent cycles and bound hop depth.
@@ -394,7 +429,11 @@ struct Item {
 
 impl Item {
     fn plain(text: String, images: Vec<MessageImage>, person: bool, message: Option<String>) -> Self {
-        Self { text, images, person, message, peer_reply: None, peer_chain: Vec::new() }
+        Self { text, images, person, message, steered: false, peer_reply: None, peer_chain: Vec::new() }
+    }
+
+    fn steered(text: String, images: Vec<MessageImage>, message: String) -> Self {
+        Self { text, images, person: true, message: Some(message), steered: true, peer_reply: None, peer_chain: Vec::new() }
     }
 }
 
@@ -674,7 +713,7 @@ impl Engine {
             providers: Mutex::new(cached_providers),
             connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
-            events: broadcast::channel(1024).0,
+            events: broadcast::channel(4096).0,
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
@@ -707,7 +746,12 @@ impl Engine {
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
+            step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
+            pending_steps: AtomicUsize::new(0),
+            streams: Mutex::default(),
+            open_write_seq: AtomicU64::new(0),
         });
+        Self::spawn_step_writer(&engine);
         let told_browsers = Arc::downgrade(&engine);
         engine.browsers.when_changed(move |list| {
             if let Some(engine) = told_browsers.upgrade() {
@@ -770,10 +814,174 @@ impl Engine {
         Ok(())
     }
 
-    /// Gracefully flushes SQLite WAL and runs `PRAGMA optimize` before process exit or update restart.
+    /// Gracefully flushes queued agent steps, SQLite WAL, and runs `PRAGMA optimize` before process exit or update restart.
     pub fn shutdown(&self) {
+        self.flush_steps_sync(Duration::from_secs(2));
+        {
+            let (lock, cvar) = &*self.step_queue;
+            let mut queue = lock.lock().unwrap_or_else(|p| p.into_inner());
+            queue.closed = true;
+            cvar.notify_all();
+        }
         self.browsers.shutdown();
         self.store.close_cleanly();
+    }
+
+    fn spawn_step_writer(engine: &Arc<Self>) {
+        let weak = Arc::downgrade(engine);
+        let queue = Arc::clone(&engine.step_queue);
+        let _ = std::thread::Builder::new().name("umbratic-steps".to_owned()).spawn(move || {
+            let (lock, cvar) = &*queue;
+            loop {
+                let first = {
+                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        if let Some(job) = guard.items.pop_front() {
+                            break Some(job);
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+                    }
+                };
+                let Some(first) = first else { break };
+                let mut batch: Vec<crate::store::QueuedStep> = Vec::new();
+                let mut async_flushers: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
+                let mut sync_flushers: Vec<Arc<(Mutex<bool>, Condvar)>> = Vec::new();
+                fn absorb(
+                    job: StepJob,
+                    batch: &mut Vec<crate::store::QueuedStep>,
+                    async_flushers: &mut Vec<tokio::sync::oneshot::Sender<()>>,
+                    sync_flushers: &mut Vec<Arc<(Mutex<bool>, Condvar)>>,
+                ) {
+                    match job {
+                        StepJob::Batch(mut items) => batch.append(&mut items),
+                        StepJob::FlushAsync(tx) => async_flushers.push(tx),
+                        StepJob::FlushSync(done) => sync_flushers.push(done),
+                    }
+                }
+                absorb(first, &mut batch, &mut async_flushers, &mut sync_flushers);
+                // Coalesce concurrent agent/subagent bursts over a brief window into one SQLite WAL transaction,
+                // unless a caller explicitly requested an immediate flush or the batch is already large.
+                if async_flushers.is_empty() && sync_flushers.is_empty() && batch.len() < 256 {
+                    let deadline = Instant::now() + Duration::from_millis(25);
+                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    loop {
+                        while batch.len() < 512 && async_flushers.is_empty() && sync_flushers.is_empty() {
+                            match guard.items.pop_front() {
+                                Some(job) => absorb(job, &mut batch, &mut async_flushers, &mut sync_flushers),
+                                None => break,
+                            }
+                        }
+                        if !async_flushers.is_empty() || !sync_flushers.is_empty() || batch.len() >= 256 || guard.closed {
+                            break;
+                        }
+                        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+                        let (next, _) = cvar.wait_timeout(guard, remaining).unwrap_or_else(|p| p.into_inner());
+                        guard = next;
+                    }
+                } else {
+                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    while batch.len() < 512 {
+                        match guard.items.pop_front() {
+                            Some(job) => absorb(job, &mut batch, &mut async_flushers, &mut sync_flushers),
+                            None => break,
+                        }
+                    }
+                }
+                let queued_count = batch.len();
+                if queued_count > 0 {
+                    if let Some(engine) = weak.upgrade() {
+                        let steps = engine.store.add_steps_multi(batch);
+                        for step in &steps {
+                            engine.emit_step(step);
+                        }
+                        engine.pending_steps.fetch_sub(queued_count, Ordering::AcqRel);
+                    } else {
+                        break;
+                    }
+                }
+                for tx in async_flushers {
+                    let _ = tx.send(());
+                }
+                for done in sync_flushers {
+                    let (m, cv) = &*done;
+                    *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                    cv.notify_all();
+                }
+            }
+        });
+    }
+
+    fn enqueue_steps(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, items: Vec<providers::Did>) {
+        if items.is_empty() {
+            return;
+        }
+        let at = crate::store::now();
+        let queued: Vec<crate::store::QueuedStep> = items
+            .into_iter()
+            .map(|did| crate::store::QueuedStep {
+                channel_id: channel_id.to_owned(),
+                run_id: run_id.to_owned(),
+                handle: handle.to_owned(),
+                after,
+                at,
+                did,
+            })
+            .collect();
+        let count = queued.len();
+        self.pending_steps.fetch_add(count, Ordering::AcqRel);
+        let (lock, cvar) = &*self.step_queue;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.closed {
+            drop(guard);
+            self.pending_steps.fetch_sub(count, Ordering::AcqRel);
+            return;
+        }
+        guard.items.push_back(StepJob::Batch(queued));
+        cvar.notify_one();
+    }
+
+    async fn flush_steps(&self) {
+        if self.pending_steps.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let (lock, cvar) = &*self.step_queue;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.closed {
+                return;
+            }
+            guard.items.push_back(StepJob::FlushAsync(tx));
+            cvar.notify_one();
+        }
+        let _ = rx.await;
+    }
+
+    fn flush_steps_sync(&self, timeout: Duration) {
+        if self.pending_steps.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let (lock, cvar) = &*self.step_queue;
+            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.closed {
+                return;
+            }
+            guard.items.push_back(StepJob::FlushSync(Arc::clone(&done)));
+            cvar.notify_one();
+        }
+        let (m, cv) = &*done;
+        let mut finished = m.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = Instant::now() + timeout;
+        while !*finished {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+            let (next, _) = cv.wait_timeout(finished, remaining).unwrap_or_else(|p| p.into_inner());
+            finished = next;
+        }
     }
 
     /// Gently preloads each CLI's extensions and looks for newer versions in the background without competing with
@@ -880,7 +1088,14 @@ impl Engine {
         self.browsers.register_watcher()
     }
 
-    fn emit_tagged<T: Serialize>(&self, event: &str, data: &T, step: Option<(String, String, String)>, browser: Option<String>) {
+    fn emit_tagged<T: Serialize>(
+        &self,
+        event: &'static str,
+        data: &T,
+        step: Option<(String, String, String)>,
+        browser: Option<String>,
+        channel_id: Option<String>,
+    ) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
             return;
@@ -891,12 +1106,54 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(BroadcastEvent { line: Arc::new(line), step, browser });
+            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, step, browser });
         }
     }
 
-    fn emit<T: Serialize>(&self, event: &str, data: &T) {
-        self.emit_tagged(event, data, None, None);
+    fn emit<T: Serialize>(&self, event: &'static str, data: &T) {
+        self.emit_tagged(event, data, None, None, None);
+    }
+
+    fn emit_stream(&self, channel_id: &str, handle: &str, text: &str) {
+        {
+            let mut streams = held(&self.streams);
+            if text.is_empty() {
+                if streams.remove(&(channel_id.to_owned(), handle.to_owned())).is_none() {
+                    return;
+                }
+            } else {
+                streams.insert((channel_id.to_owned(), handle.to_owned()), text.to_owned());
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StreamEvent<'a> {
+            channel_id: &'a str,
+            handle: &'a str,
+            text: &'a str,
+        }
+        self.emit_tagged("stream", &StreamEvent { channel_id, handle, text }, None, None, Some(channel_id.to_owned()));
+    }
+
+    /// Serialized `"stream"` events for agents currently streaming in `channel_id`, replayed when a window switches to it.
+    pub fn active_streams(&self, channel_id: &str) -> Vec<String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct StreamEvent<'a> {
+            channel_id: &'a str,
+            handle: &'a str,
+            text: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            event: &'static str,
+            data: StreamEvent<'a>,
+        }
+        held(&self.streams)
+            .iter()
+            .filter(|((ch, _), text)| ch == channel_id && !text.is_empty())
+            .filter_map(|((ch, handle), text)| serde_json::to_string(&Envelope { event: "stream", data: StreamEvent { channel_id: ch, handle, text } }).ok())
+            .collect()
     }
 
     /// Remote control's state, to the windows on this computer.
@@ -916,7 +1173,7 @@ impl Engine {
     }
 
     fn emit_browser_frame(&self, frame: &crate::model::BrowserFrame) {
-        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()));
+        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None);
     }
 
     fn emit_step(&self, step: &crate::model::Step) {
@@ -936,7 +1193,7 @@ impl Engine {
                 return;
             }
         }
-        self.emit_tagged("step", step, Some(target), None);
+        self.emit_tagged("step", step, Some(target), None, None);
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -971,6 +1228,7 @@ impl Engine {
         let fallback_window = self.context_window(lead.provider, &lead.model);
         let updated = {
             let mut map = held(&self.contexts);
+            let inserted = !map.contains_key(channel_id);
             let entry = map.entry(channel_id.to_owned()).or_insert_with(|| KeptContext {
                 provider: lead.provider,
                 model: lead.model.clone(),
@@ -984,6 +1242,7 @@ impl Engine {
                 entry.model = lead.model.clone();
                 entry.usage.window = fallback_window;
             }
+            let prev = entry.usage.clone();
             if let Some(window) = reported.context_window.filter(|w| *w > 0) {
                 entry.usage.window = window;
             } else if entry.usage.window == 0 {
@@ -994,9 +1253,16 @@ impl Engine {
                 entry.usage.cached = reported.cached_tokens;
             }
             entry.usage.has_session = true;
-            entry.usage.clone()
+            let same = prev.used == entry.usage.used
+                && prev.window == entry.usage.window
+                && prev.cached == entry.usage.cached
+                && prev.compacting == entry.usage.compacting
+                && prev.has_session == entry.usage.has_session;
+            (inserted || !same).then(|| entry.usage.clone())
         };
-        self.emit_context(channel_id, &updated);
+        if let Some(updated) = updated {
+            self.emit_context(channel_id, &updated);
+        }
     }
 
     /// The global team as the person set it on the members panel (served from the warm snapshot cache when available).
@@ -1117,16 +1383,21 @@ impl Engine {
         working || held(&self.runs).contains_key(id)
     }
 
+    fn pending_of(run: &Run) -> Pending {
+        let queued: Vec<String> = run.waiting.iter().filter(|item| !item.steered).filter_map(|item| item.message.clone()).collect();
+        let (mut sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
+        let live_unread = !sent.is_empty();
+        let interrupting = run.waiting.iter().any(|item| item.steered && item.message.is_some());
+        sent.extend(run.waiting.iter().filter(|item| item.steered).filter_map(|item| item.message.clone()));
+        let send_now = !queued.is_empty() || (live_unread && run.resumes && !interrupting);
+        Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
+    }
+
     /// What became of the person's messages written while each channel's lead worked, in the run under way.
     fn pending(&self) -> HashMap<String, Pending> {
         let mut pending: HashMap<String, Pending> = held(&self.runs)
             .iter()
-            .map(|(id, run)| {
-                let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
-                let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
-                (id.clone(), Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None })
-            })
+            .map(|(id, run)| (id.clone(), Self::pending_of(run)))
             .collect();
         for (id, asks) in held(&self.asks).iter() {
             pending.entry(id.clone()).or_default().asking =
@@ -1181,12 +1452,7 @@ impl Engine {
 
     fn pending_for(&self, id: &str) -> Pending {
         let mut pending = match held(&self.runs).get(id) {
-            Some(run) => {
-                let queued: Vec<String> = run.waiting.iter().filter_map(|item| item.message.clone()).collect();
-                let (sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-                let send_now = !queued.is_empty() || (!sent.is_empty() && run.resumes);
-                Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
-            }
+            Some(run) => Self::pending_of(run),
             None => Pending::default(),
         };
         if let Some(asks) = held(&self.asks).get(id) {
@@ -1337,11 +1603,10 @@ impl Engine {
     /// Cached disk probe for installed browsers and downloaded Chromium so `snapshot()` skips repeated filesystem scans.
     fn cached_browsers(&self) -> (Vec<crate::model::Browser>, bool) {
         let mut slot = held(&self.browser_cache);
-        if let Some((installed, downloaded)) = slot.as_mut() {
-            if !*downloaded && self.playwright_browsers.is_dir() {
-                *downloaded = providers::chromium_in(&self.playwright_browsers).is_some();
+        if let Some((installed, downloaded)) = slot.as_ref() {
+            if *downloaded || !self.playwright_browsers.is_dir() {
+                return (installed.clone(), *downloaded);
             }
-            return (installed.clone(), *downloaded);
         }
         let installed = providers::installed_browsers();
         let downloaded = providers::chromium_in(&self.playwright_browsers).is_some();
@@ -1459,6 +1724,9 @@ impl Engine {
 
     /// Tells every window what there is now.
     fn changed(&self) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(snapshot) = self.snapshot() {
             self.emit("snapshot", &snapshot);
         }
@@ -1466,29 +1734,43 @@ impl Engine {
 
     /// Pushes a lightweight single-channel update instead of broadcasting the entire snapshot.
     fn changed_channel(&self, id: &str) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(channel) = self.single_channel(id) {
             self.emit("channel", &channel);
         }
     }
 
-    fn open_channel_result(&self, params: &Value) -> Answer<OpenChannelResult> {
+    fn open_channel_deferred(&self, params: &Value) -> Answer<(OpenChannelResult, Option<crate::store::OpenChannelWrite>)> {
         let id: String = given(params, "id")?;
         let include_last = params["includeLast"].as_bool() != Some(false);
         let set_current = params["setCurrent"].as_bool() != Some(false);
         let after_seq = params["afterSeq"].as_i64();
         let limit = params["limit"].as_u64().map(|n| (n as usize).clamp(1, 2000));
-        let opened = self.store.open_channel_since(&id, CURRENT, include_last, set_current, after_seq, limit)?;
-        if opened.unread_cleared && self.paths.initialized() {
-            self.changed_channel(&id);
-        }
+        let (opened, pending) = self.store.read_channel_since(&id, CURRENT, include_last, set_current, after_seq, limit)?;
         let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
-        Ok(OpenChannelResult {
-            messages: opened.messages,
-            has_more: opened.has_more,
-            activity,
-            last: opened.last,
-            tasks: opened.tasks,
-        })
+        Ok((
+            OpenChannelResult {
+                messages: opened.messages,
+                has_more: opened.has_more,
+                activity,
+                last: opened.last,
+                tasks: opened.tasks,
+            },
+            pending,
+        ))
+    }
+
+    fn open_channel_result(&self, params: &Value) -> Answer<OpenChannelResult> {
+        let (result, pending) = self.open_channel_deferred(params)?;
+        if let Some(write) = pending {
+            let channel_id = write.id.clone();
+            if self.store.finish_open_channel(CURRENT, write)? && self.paths.initialized() {
+                self.changed_channel(&channel_id);
+            }
+        }
+        Ok(result)
     }
 
     fn earlier_messages_result(&self, params: &Value) -> Answer<EarlierMessagesResult> {
@@ -1528,40 +1810,113 @@ impl Engine {
             }
         }
         match method {
-            "channels.open" => return encode(id, self.open_channel_result(params)),
-            "channels.earlier" => return encode(id, self.earlier_messages_result(params)),
-            "board" => return encode(id, self.board_result()),
+            "channels.open" => {
+                if params["includeLast"].as_bool() != Some(false) {
+                    self.flush_steps().await;
+                }
+                let engine = self.clone();
+                let params = params.clone();
+                let res = tokio::task::spawn_blocking(move || engine.open_channel_deferred(&params))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return match res {
+                    Ok((result, pending)) => {
+                        let wire = encode(id, Ok(result));
+                        if let Some(write) = pending {
+                            let seq = write.need_current.then(|| self.open_write_seq.fetch_add(1, Ordering::AcqRel) + 1);
+                            let engine = self.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let mut write = write;
+                                if let Some(mine) = seq {
+                                    if engine.open_write_seq.load(Ordering::Acquire) != mine {
+                                        write.need_current = false;
+                                    }
+                                }
+                                let channel_id = write.id.clone();
+                                if let Ok(true) = engine.store.finish_open_channel(CURRENT, write) {
+                                    if engine.paths.initialized() {
+                                        engine.changed_channel(&channel_id);
+                                    }
+                                }
+                            });
+                        }
+                        wire
+                    }
+                    Err(err) => encode::<OpenChannelResult>(id, Err(err)),
+                };
+            }
+            "channels.earlier" => {
+                let engine = self.clone();
+                let params = params.clone();
+                let res = tokio::task::spawn_blocking(move || engine.earlier_messages_result(&params))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
+            "board" => {
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || engine.board_result())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
             "steps" => {
-                let res = (|| -> Answer<Vec<crate::model::Step>> {
+                self.flush_steps().await;
+                let engine = self.clone();
+                let params = params.clone();
+                let res = tokio::task::spawn_blocking(move || -> Answer<Vec<crate::model::Step>> {
                     let limit = params["limit"].as_u64().map(|n| n as usize);
                     let before_id = params["beforeId"].as_i64();
-                    self.store.steps_page(
-                        &given::<String>(params, "channelId")?,
-                        &given::<String>(params, "runId")?,
-                        &given::<String>(params, "handle")?,
+                    engine.store.steps_page(
+                        &given::<String>(&params, "channelId")?,
+                        &given::<String>(&params, "runId")?,
+                        &given::<String>(&params, "handle")?,
                         limit,
                         before_id,
                     )
-                })();
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
                 return encode(id, res);
             }
             "snapshot" => {
                 if params["fast"].as_bool() != Some(true) {
                     let _ = self.ready().await;
                 }
-                return encode(id, self.snapshot());
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || engine.snapshot())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
             }
             "dms.past" => {
                 let _ = self.ready().await;
-                let res = (|| -> Answer<Vec<Channel>> {
-                    let provider: ProviderId = given(params, "provider")?;
-                    let model: String = given(params, "model")?;
-                    self.dms_past_channels(provider, &model)
-                })();
+                let engine = self.clone();
+                let params = params.clone();
+                let res = tokio::task::spawn_blocking(move || -> Answer<Vec<Channel>> {
+                    let provider: ProviderId = given(&params, "provider")?;
+                    let model: String = given(&params, "model")?;
+                    engine.dms_past_channels(provider, &model)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
                 return encode(id, res);
             }
-            "automations.list" => return encode(id, self.store.automations()),
-            "browse" => return encode(id, browse(params["path"].as_str(), params["files"].as_bool() == Some(true))),
+            "automations.list" => {
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || engine.store.automations())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
+            "browse" => {
+                let path = params["path"].as_str().map(str::to_owned);
+                let files = params["files"].as_bool() == Some(true);
+                let res = tokio::task::spawn_blocking(move || browse(path.as_deref(), files))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
             _ => {}
         }
         encode(id, self.call(method, params).await)
@@ -1610,6 +1965,7 @@ impl Engine {
                 return answer(body);
             }
             "steps" => {
+                self.flush_steps().await;
                 let limit = params["limit"].as_u64().map(|n| n as usize);
                 let before_id = params["beforeId"].as_i64();
                 return answer(self.store.steps_page(
@@ -1673,9 +2029,20 @@ impl Engine {
             "environments.update" => return self.environments_changed(method, params),
             "environments.remove" => return self.environments_changed(method, params),
             "environments.tailnet" => return answer(self.environments.tailnet().await),
+            "environments.discover" => return answer(self.environments.discover().await),
             "environments.pairTailnet" => {
                 let address: String = given(params, "address")?;
                 return answer(json!({"link": self.environments.pair_tailnet(&address).await?}));
+            }
+            "environments.pairCode" => {
+                let address: String = given(params, "address")?;
+                let code: String = given(params, "code")?;
+                let port: Option<u16> = params["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+                return answer(json!({"link": self.environments.pair_code(&address, &code, port).await?}));
+            }
+            "environments.pairPhrase" => {
+                let phrase: String = given(params, "phrase")?;
+                return answer(json!({"link": self.environments.pair_phrase(&phrase).await?}));
             }
             _ => {}
         }
@@ -1872,7 +2239,12 @@ impl Engine {
                 if let Ok(stored) = self.store.channel(&id) {
                     self.let_go(&stored, paths).await;
                 }
-                let deleted = self.store.remove_channel_fast(&id)?;
+                held(&self.streams).retain(|(ch, _), _| ch != &id);
+                let engine = self.clone();
+                let remove_id = id.clone();
+                let deleted = tokio::task::spawn_blocking(move || engine.store.remove_channel_fast(&remove_id))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
                 self.changed();
                 // Its automations went with it.
                 self.automations_changed();
@@ -1889,9 +2261,15 @@ impl Engine {
                     return Err("Only a channel's history is cleared. Delete the chat instead.".to_owned());
                 }
                 self.let_go(&stored, paths).await;
+                self.flush_steps().await;
+                held(&self.streams).retain(|(ch, _), _| ch != &id);
                 held(&self.later).remove(&id);
                 held(&self.asked_since).remove(&id);
-                self.store.clear_channel(&id)?;
+                let engine = self.clone();
+                let clear_id = id.clone();
+                tokio::task::spawn_blocking(move || engine.store.clear_channel(&clear_id))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
                 self.emit("cleared", &json!({"channelId": id}));
                 self.changed();
                 let engine = self.clone();
@@ -3011,7 +3389,12 @@ impl Engine {
                         let read =
                             !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
                         if !read {
-                            run.waiting.push(Item::plain(text, images, true, Some(message.id.clone())));
+                            let item = if want_queue {
+                                Item::plain(text, images, true, Some(message.id.clone()))
+                            } else {
+                                Item::steered(text, images, message.id.clone())
+                            };
+                            run.waiting.push(item);
                             // Steering on a CLI without live stdin intake interrupts the running turn as soon as its session can resume.
                             if !want_queue {
                                 if run.resumes {
@@ -3302,7 +3685,7 @@ impl Engine {
                 self.emit("message", &message);
             }
         }
-        self.changed();
+        self.changed_channel(channel_id);
     }
 
     /// Ends a run, unless something reached the lead meanwhile: then that is what it reads next.
@@ -3328,9 +3711,11 @@ impl Engine {
             let keep_run = finished.map(|run| run.id);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(move || {
+                    engine.flush_steps_sync(Duration::from_secs(2));
                     let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
                 });
             } else {
+                engine.flush_steps_sync(Duration::from_secs(2));
                 let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
             }
         }
@@ -3636,10 +4021,8 @@ impl Engine {
     fn requested(&self, channel_id: &str) -> Vec<String> {
         let asked_at = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
         let newest = self.store.newest(channel_id).unwrap_or(0);
-        let since = held(&self.asked_since)
-            .get(channel_id)
-            .copied()
-            .unwrap_or_else(|| self.store.latest_main_seq_before(channel_id, LEAD, asked_at).unwrap_or(0));
+        let cached_since = held(&self.asked_since).get(channel_id).copied();
+        let since = cached_since.unwrap_or_else(|| self.store.latest_main_seq_before(channel_id, LEAD, asked_at).unwrap_or(0));
         let asked = |since: i64, upto: i64| -> Vec<String> {
             self.store
                 .main_messages_between(channel_id, since, upto, 24)
@@ -3678,7 +4061,7 @@ impl Engine {
                     }
                 };
                 if removed.is_some() {
-                    self.engine.changed();
+                    self.engine.changed_channel(&self.channel_id);
                 }
             }
         }
@@ -3692,7 +4075,7 @@ impl Engine {
                 Err(error) => {
                     self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
                     let _ = self.finish(&context.channel_id);
-                    self.changed();
+                    self.changed_channel(&context.channel_id);
                     return;
                 }
             }
@@ -3869,9 +4252,9 @@ impl Engine {
             }
             items = self.finish(&context.channel_id);
             if items.is_empty() {
-                return self.changed();
+                return self.changed_channel(&context.channel_id);
             }
-            self.changed();
+            self.changed_channel(&context.channel_id);
         }
     }
 
@@ -3992,7 +4375,7 @@ impl Engine {
         }
         drop(runs);
         self.emit("message", &message);
-        self.changed();
+        self.changed_channel(&automation.channel_id);
 
         let next = if scheduled { automations::next_run(&automation.schedule, now) } else { Some(automation.next_run) };
         match next.filter(|_| !matches!(automation.schedule, Schedule::Once { .. })) {
@@ -4095,6 +4478,9 @@ impl Engine {
 
     /// Shows a task as it is now.
     fn task_changed(&self, channel_id: &str, id: &str) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(Some(kept)) = self.store.task(channel_id, id) {
             self.emit("task", &kept.task);
         }
@@ -5072,45 +5458,51 @@ impl Engine {
         } else {
             None
         };
-        // A DM's agent hears which CLIs it can spawn subagents on; a channel's lead what its channel holds.
-        let brief = if context.direct {
-            let providers = held(&self.providers);
-            let connected: Vec<&'static str> =
-                providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
-            let brief = team::direct_brief(
-                &cwd.display().to_string(),
-                &context.person,
-                &connected,
-                agent.provider.as_str(),
-                &agent.model,
-                allow_subagents,
-            );
-            // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
-            let writes = writable(cwd, &context.extra_folders, access);
-            let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
-            let reach = roster_of(agent, &context.team, true, access, context.internet);
-            if reach.is_empty() { brief } else { format!("{brief}\n\n{reach}") }
-        } else {
-            self.lead_brief(context, cwd)
+        // Build the system/channel brief lazily: normal resumed turns skip all 4 SQLite brief queries + skill scan.
+        let build_brief = || {
+            let brief = if context.direct {
+                let providers = held(&self.providers);
+                let connected: Vec<&'static str> =
+                    providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
+                let brief = team::direct_brief(
+                    &cwd.display().to_string(),
+                    &context.person,
+                    &connected,
+                    agent.provider.as_str(),
+                    &agent.model,
+                    allow_subagents,
+                );
+                // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
+                let writes = writable(cwd, &context.extra_folders, access);
+                let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
+                let reach = roster_of(agent, &context.team, true, access, context.internet);
+                if reach.is_empty() { brief } else { format!("{brief}\n\n{reach}") }
+            } else {
+                self.lead_brief(context, cwd)
+            };
+            let brief = match handoff.as_deref().filter(|_| command) {
+                Some(handoff) => format!("{brief}\n\n{handoff}"),
+                None => brief,
+            };
+            team::with_browser(brief, browser.is_some())
         };
-        let brief = match handoff.as_deref().filter(|_| command) {
-            Some(handoff) => format!("{brief}\n\n{handoff}"),
-            None => brief,
-        };
-        let brief = team::with_browser(brief, browser.is_some());
-        let brief = brief.as_str();
         let browser_mcp_ref = browser_mcp_config.as_deref();
         let heard_roster_ref = heard_roster.as_str();
+        let saved_session: Mutex<Option<(String, String)>> = Mutex::new(None);
+        let saved_session_ref = &saved_session;
         let attempt = |session: Option<String>| async move {
+            let built_brief;
             let briefed;
             let attempt_fresh = session.is_none();
             let early_roster = if command && (attempt_fresh || unbriefed) { team::UNBRIEFED } else { heard_roster_ref };
             // A session that has yet to read its brief gets it: beside a command, and before anything else.
             let owed = attempt_fresh || unbriefed;
             let (prompt, system) = if owed && command {
-                (prompt, Some(brief))
+                built_brief = build_brief();
+                (prompt, Some(built_brief.as_str()))
             } else if owed {
-                briefed = format!("{brief}\n\n{prompt}");
+                built_brief = build_brief();
+                briefed = format!("{built_brief}\n\n{prompt}");
                 (briefed.as_str(), None)
             } else {
                 (retold.unwrap_or(prompt), None)
@@ -5140,12 +5532,8 @@ impl Engine {
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    // A channel removed while its team worked has nowhere to keep this.
-                    if let Ok(steps) = self.store.add_steps_batch(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch) {
-                        for step in &steps {
-                            self.emit_step(step);
-                        }
-                    }
+                    // Persisted off the Tokio runtime on the coalescing step-writer thread.
+                    self.enqueue_steps(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch);
                 }
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
@@ -5167,6 +5555,7 @@ impl Engine {
                 Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
                 Heard::Session(sid) => {
                     if self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok() {
+                        *held(saved_session_ref) = Some((sid, early_roster.to_owned()));
                         self.mark_has_session(&context.channel_id, agent);
                         self.resumes(context, true);
                     }
@@ -5174,7 +5563,7 @@ impl Engine {
                 // A reply on its way to `NOTHING` is not shown as it is written, as it is not shown once written.
                 Heard::Stream(text) => {
                     if text.trim().is_empty() || !team::NOTHING.starts_with(text.trim()) {
-                        self.emit("stream", &json!({"channelId": &context.channel_id, "handle": &agent.handle, "text": text}));
+                        self.emit_stream(&context.channel_id, &agent.handle, &text);
                     }
                 }
             };
@@ -5192,6 +5581,7 @@ impl Engine {
             }
             reply => reply,
         };
+        self.flush_steps().await;
         // A command's turn in a session that has not read its brief leaves the brief owed.
         let roster = if command && (fresh || unbriefed) { team::UNBRIEFED.to_owned() } else { heard_roster };
         // A CLI that did not say its limits as the turn went is asked for them.
@@ -5208,7 +5598,13 @@ impl Engine {
                 return Err(error);
             }
         };
-        self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
+        let already_saved = match reply.session.as_deref() {
+            Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
+            None => false,
+        };
+        if !already_saved {
+            self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
+        }
         if reply.session.is_some() {
             self.mark_has_session(&context.channel_id, agent);
         }
@@ -5363,7 +5759,7 @@ impl Engine {
         let message = self.store.post(draft).ok()?;
         self.emit("message", &message);
         if main && broadcast_snapshot {
-            self.changed();
+            self.changed_channel(&context.channel_id);
         }
         Some(message)
     }
@@ -5507,14 +5903,33 @@ impl Engine {
                     .map(|(_, grant)| grant.clone())
             };
 
+            // Subagents' reports outlive the call that asked for them: when the agent's turn is interrupted while they
+            // work (the person steering it), its CLI and this connection go, and the reports go to its next turn.
+            let spawned = matches!(request, crate::mcp::BridgeRequest::SpawnAgents { .. }).then(|| grant.as_ref().map(|grant| grant.context.channel_id.clone())).flatten();
             let response = match grant {
                 None => crate::mcp::BridgeResponse {
                     ok: false,
                     text: "Umbratic bridge token is invalid, or the run it was for has already ended.".to_owned(),
                 },
-                Some(grant) => self.bridge_call(grant, request).await,
+                Some(grant) => {
+                    let call = self.bridge_call(grant, request);
+                    tokio::pin!(call);
+                    tokio::select! {
+                        response = &mut call => response,
+                        () = Self::bridge_closed(&mut reader), if spawned.is_some() => {
+                            let response = call.await;
+                            if let Some(channel_id) = &spawned {
+                                self.hand_back_reports(channel_id, &response.text);
+                            }
+                            return;
+                        }
+                    }
+                }
             };
             if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
+                if let Some(channel_id) = &spawned {
+                    self.hand_back_reports(channel_id, &response.text);
+                }
                 return;
             }
         }
@@ -5761,6 +6176,8 @@ impl Engine {
             (None, None)
         };
 
+        // For the lead, and after it the chat it came from, which the chat links to.
+        let peer_to = vec![LEAD.to_owned(), context.channel_id.clone()];
         let posted = {
             let mut runs = held(&self.runs);
             match runs.get_mut(&target.id) {
@@ -5769,7 +6186,7 @@ impl Engine {
                         channel_id: &target.id,
                         run_id: &run.id,
                         from: "peer",
-                        to: vec![LEAD.to_owned()],
+                        to: peer_to.clone(),
                         kind: MessageKind::Message,
                         main: true,
                         body: &posted_body,
@@ -5779,14 +6196,31 @@ impl Engine {
                         thread: None,
                     };
                     let msg = self.store.post(draft)?;
-                    run.waiting.push(Item {
-                        text: target_prompt,
-                        images: Vec::new(),
-                        person: true,
-                        message: Some(msg.id.clone()),
-                        peer_reply: tx,
-                        peer_chain: next_chain,
-                    });
+                    // It steers the turn under way, as the person's steered message does: its CLI reads it as it works
+                    // where it can, unless a reply is awaited, which only a turn of its own gives; otherwise the turn
+                    // ends early and the next starts on it.
+                    let said = if target.kind == ChannelKind::Dm {
+                        team::followup_prompt(std::slice::from_ref(&target_prompt))
+                    } else {
+                        target_prompt.clone()
+                    };
+                    let read = tx.is_none() && run.live.as_ref().is_some_and(|live| live.write(&msg.id, &said, &target_prompt, &[]));
+                    if !read {
+                        run.waiting.push(Item {
+                            text: target_prompt,
+                            images: Vec::new(),
+                            person: true,
+                            message: Some(msg.id.clone()),
+                            steered: true,
+                            peer_reply: tx,
+                            peer_chain: next_chain,
+                        });
+                        if run.resumes {
+                            run.interrupt.notify_waiters();
+                        } else {
+                            run.interrupt_when_ready = true;
+                        }
+                    }
                     msg
                 }
                 None => {
@@ -5795,7 +6229,7 @@ impl Engine {
                         channel_id: &target.id,
                         run_id: &run_id,
                         from: "peer",
-                        to: vec![LEAD.to_owned()],
+                        to: peer_to,
                         kind: MessageKind::Message,
                         main: true,
                         body: &posted_body,
@@ -5818,6 +6252,7 @@ impl Engine {
                         images: Vec::new(),
                         person: true,
                         message: Some(msg.id.clone()),
+                        steered: false,
                         peer_reply: tx,
                         peer_chain: next_chain,
                     });
@@ -5858,6 +6293,21 @@ impl Engine {
         Ok("Done.".to_owned())
     }
 
+    /// Ends when the tool's side of a bridge connection has gone: it sends nothing while it waits for an answer, so
+    /// anything it does send stays unread for the next request.
+    async fn bridge_closed<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+        use tokio::io::AsyncBufReadExt;
+        match reader.fill_buf().await {
+            Ok([]) | Err(_) => {}
+            Ok(_) => std::future::pending().await,
+        }
+    }
+
+    /// Subagents' reports whose call was cut off: the agent that asked reads them in its next turn.
+    fn hand_back_reports(self: &Arc<Self>, channel_id: &str, reports: &str) {
+        self.tell_lead(channel_id, Item::plain(format!("{}\n\n{reports}", team::reports_cut_off()), Vec::new(), false, None));
+    }
+
     async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
         writer: &mut W,
         response: &crate::mcp::BridgeResponse,
@@ -5879,9 +6329,15 @@ impl Engine {
                 let models: Vec<Value> = provider
                     .models
                     .iter()
-                    .map(|model| match offline(provider, &model.id) {
-                        true => json!({ "id": model.id, "label": model.label, "internet": false }),
-                        false => json!({ "id": model.id, "label": model.label }),
+                    .map(|model| {
+                        let mut entry = json!({ "id": model.id, "label": model.label });
+                        if !model.efforts.is_empty() {
+                            entry["efforts"] = json!(model.efforts);
+                        }
+                        if offline(provider, &model.id) {
+                            entry["internet"] = json!(false);
+                        }
+                        entry
                     })
                     .collect();
                 let default_model = provider.models.first().map(|model| model.id.as_str()).unwrap_or(DEFAULT);
@@ -6019,7 +6475,10 @@ impl Engine {
                 };
             }
 
-            let (model, effort, fast) = resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref());
+            let (model, effort, fast) = match resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref(), spec.effort.as_deref()) {
+                Ok(seat) => seat,
+                Err(text) => return crate::mcp::BridgeResponse { ok: false, text },
+            };
             if let Some(parent_id) = parent_local.as_deref() {
                 if provider_id == ProviderId::OpenCode {
                     if let Some(target_id) = crate::local::named(&model) {
@@ -6072,11 +6531,7 @@ impl Engine {
             outcome = providers::run(self.paths(), turn, |heard| match heard {
                 Heard::Doing(note) => self.doing(channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    if let Ok(steps) = self.store.add_steps_batch(channel_id, run_id, &agent.handle, after, batch) {
-                        for step in &steps {
-                            self.emit_step(step);
-                        }
-                    }
+                    self.enqueue_steps(channel_id, run_id, &agent.handle, after, batch);
                 }
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
@@ -6088,6 +6543,7 @@ impl Engine {
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
         };
+        self.flush_steps().await;
         // A CLI that did not say its limits as the turn went is asked for them.
         if !told.load(Ordering::Relaxed) {
             self.ask_limits(agent.provider);
@@ -6403,7 +6859,7 @@ impl Drop for Live<'_> {
         let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
         run.live = None;
         run.read.extend(read);
-        let unread = unread.into_iter().map(|written| Item::plain(written.body, written.images, true, Some(written.id)));
+        let unread = unread.into_iter().map(|written| Item::steered(written.body, written.images, written.id));
         run.waiting.splice(0..0, unread);
     }
 }
@@ -6436,36 +6892,53 @@ impl<'a> Working<'a> {
 
 impl Drop for Working<'_> {
     fn drop(&mut self) {
-        self.engine.emit("stream", &json!({"channelId": self.channel_id, "handle": self.handle, "text": ""}));
+        self.engine.emit_stream(self.channel_id, self.handle, "");
         self.engine.doing(self.channel_id, self.handle, None);
     }
 }
 
 /// Resolves the `(model, effort, fast)` of a DM subagent: inherits the parent DM's seat when no model is explicitly
-/// specified and the provider matches, or resolves an explicit model id/name against `provider_info.models`.
+/// specified and the provider matches, or resolves an explicit model id/name against `provider_info.models`. Its
+/// effort is the one asked for, which its model must take, else the parent's when its model takes that, else the
+/// CLI's own.
 fn resolve_subagent_seat(
     lead_agent: &Agent,
     provider_id: ProviderId,
     models: &[crate::model::Model],
     requested_model: Option<&str>,
-) -> (String, String, bool) {
+    requested_effort: Option<&str>,
+) -> Result<(String, String, bool), String> {
     let explicit = requested_model
         .map(str::trim)
         .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case(DEFAULT));
-    if let Some(raw) = explicit {
-        let matched = crate::model::listed(models, raw)
+    let model = match explicit {
+        Some(raw) => crate::model::listed(models, raw)
             .or_else(|| models.iter().find(|m| m.label.eq_ignore_ascii_case(raw)))
             .map(|m| m.id.clone())
-            .unwrap_or_else(|| raw.to_owned());
-        let same_seat = provider_id == lead_agent.provider && matched == lead_agent.model;
-        let effort = if same_seat { lead_agent.effort.clone() } else { DEFAULT.to_owned() };
-        let fast = same_seat && lead_agent.fast;
-        return (matched, effort, fast);
-    }
-    if provider_id == lead_agent.provider {
-        return (lead_agent.model.clone(), lead_agent.effort.clone(), lead_agent.fast);
-    }
-    (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
+            .unwrap_or_else(|| raw.to_owned()),
+        None if provider_id == lead_agent.provider => lead_agent.model.clone(),
+        None => DEFAULT.to_owned(),
+    };
+    let same_seat = provider_id == lead_agent.provider && model == lead_agent.model;
+    let fast = same_seat && lead_agent.fast;
+    let listed = if model == DEFAULT { models.iter().find(|m| m.default) } else { crate::model::listed(models, &model) };
+    let asked = requested_effort.map(str::trim).filter(|effort| !effort.is_empty() && !effort.eq_ignore_ascii_case(DEFAULT));
+    let effort = match asked {
+        Some(raw) => {
+            let effort = raw.to_ascii_lowercase();
+            match listed {
+                Some(m) if m.efforts.is_empty() => return Err(format!("{} takes no reasoning effort; leave out `effort`.", m.label)),
+                Some(m) if !m.efforts.contains(&effort) => {
+                    return Err(format!("{} takes the efforts {}, not `{raw}`.", m.label, m.efforts.join(", ")));
+                }
+                _ if !effort.chars().all(|letter| letter.is_ascii_alphanumeric()) => return Err(format!("`{raw}` is not an effort.")),
+                _ => effort,
+            }
+        }
+        None if same_seat || listed.is_some_and(|m| m.efforts.contains(&lead_agent.effort)) => lead_agent.effort.clone(),
+        None => DEFAULT.to_owned(),
+    };
+    Ok((model, effort, fast))
 }
 
 /// Closes the data folder to the computer's other accounts.
@@ -7804,18 +8277,23 @@ mod tests {
         // What waits stays for the turn that starts next.
         assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
 
-        // Steering on a non-live CLI interrupts immediately once a session is resumable.
+        // Steering on a non-live CLI interrupts immediately once a session is resumable, and stays in `sent` (never
+        // flashing in `queued` or showing the queued bar).
         let notified2 = interrupt.notified();
         tokio::pin!(notified2);
         notified2.as_mut().enable();
         engine.call("send", &json!({"channelId": id, "body": "steer now", "queue": false})).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), notified2).await.unwrap();
-
-        // Cancelling a queued message removes it from the queue and deletes its chat row, returning its body.
         let ids = message_ids(&engine, &id);
+        let after_steer = engine.single_channel(&id).unwrap();
+        assert_eq!(after_steer.queued, [ids[0].clone()]);
+        assert_eq!(after_steer.sent, [ids[1].clone()]);
+
+        // Cancelling a pending message removes it and deletes its chat row, returning its body.
         let removed = engine.call("send.cancel", &json!({"channelId": id, "messageId": ids[1]})).await.unwrap();
         assert_eq!(removed, json!("steer now"));
         assert_eq!(engine.single_channel(&id).unwrap().queued, [ids[0].clone()]);
+        assert!(engine.single_channel(&id).unwrap().sent.is_empty());
         assert_eq!(message_ids(&engine, &id), [ids[0].clone()]);
     }
 
@@ -8456,6 +8934,32 @@ mod tests {
         assert_eq!((after["looked"].as_bool(), after["providers"].as_array().map(Vec::len)), (Some(true), Some(ProviderId::ALL.len())));
     }
 
+    /// Subagents' reports whose `umbratic_spawn_agents` call was cut off (the asking turn interrupted, its bridge
+    /// connection closed) reach the agent's next turn instead of being lost.
+    #[tokio::test]
+    async fn cut_off_subagent_reports_reach_the_next_turn() {
+        // The tool's side going away is seen; a tool that is still there, or sends its next request, is not.
+        let (client, server) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(server);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(1), Engine::bridge_closed(&mut reader)).await.expect("a closed connection is seen");
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut reader = tokio::io::BufReader::new(server);
+        assert!(tokio::time::timeout(Duration::from_millis(50), Engine::bridge_closed(&mut reader)).await.is_err());
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"{}\n").await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), Engine::bridge_closed(&mut reader)).await.is_err());
+
+        let (_scratch, project, engine) = started().await;
+        let dm = engine.call("dms.open", &json!({"provider": "claude", "model": "opus", "folder": project})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        held(&engine.runs).insert(dm.clone(), run());
+        engine.hand_back_reports(&dm, "Subagent 1: the frames are 2560 x 1440 now.");
+        let waiting = held(&engine.runs).remove(&dm).unwrap().waiting;
+        assert_eq!(waiting.len(), 1);
+        assert!(!waiting[0].person && waiting[0].message.is_none(), "it is no message of the person's");
+        assert!(waiting[0].text.starts_with(crate::team::reports_cut_off()));
+        assert!(waiting[0].text.contains("Subagent 1: the frames are 2560 x 1440 now."));
+    }
+
     /// Channel leads and DM agents in the same project (including subfolders of one git repo) can discover,
     /// read, and message each other, while other projects, scratch channels, archived chats, and cycles are blocked.
     #[tokio::test]
@@ -8525,7 +9029,8 @@ mod tests {
             .await;
         assert!(!deep.ok && deep.text.contains("depth limit"), "{}", deep.text);
 
-        // 4. Async delivery into a busy peer queues the item, posts a visible `[From ...]` message, and carries `peer_chain`.
+        // 4. Async delivery into a busy peer steers its turn (never queued), posts a visible `[From ...]` message naming
+        // the chat it came from, and carries `peer_chain`.
         held(&engine.runs).insert(backend_ch.clone(), run());
         let delivered = engine
             .bridge_call(
@@ -8534,14 +9039,40 @@ mod tests {
             )
             .await;
         assert!(delivered.ok && delivered.text.contains("Delivered to #backend"), "{}", delivered.text);
-        let queued = held(&engine.runs).remove(&backend_ch).unwrap().waiting;
-        assert_eq!(queued.len(), 1);
-        assert!(queued[0].text.contains("Please expose /health."));
-        assert_eq!(queued[0].peer_chain, vec![dm_frontend.clone()]);
         let msgs = engine.store.messages(&backend_ch).unwrap();
         let last = msgs.last().unwrap();
         assert_eq!(last.from, "peer");
+        assert_eq!(last.to, vec![LEAD.to_owned(), dm_frontend.clone()]);
         assert!(last.body.contains("Please expose /health."), "{}", last.body);
+        let channel = engine.single_channel(&backend_ch).unwrap();
+        assert!(channel.queued.is_empty(), "a peer's message steers, it is not queued");
+        assert_eq!(channel.sent, [last.id.clone()]);
+        let busy = held(&engine.runs).remove(&backend_ch).unwrap();
+        assert!(busy.interrupt_when_ready, "it interrupts the turn under way once its session can resume");
+        let steered = busy.waiting;
+        assert_eq!(steered.len(), 1);
+        assert!(steered[0].steered);
+        assert!(steered[0].text.contains("Please expose /health."));
+        assert_eq!(steered[0].peer_chain, vec![dm_frontend.clone()]);
+
+        // A lead whose CLI reads as it works reads it in the turn under way.
+        let steering = std::sync::Arc::new(crate::providers::Steering::default());
+        let mut reading = steering.open();
+        let mut at_work = run();
+        at_work.live = Some(steering.clone());
+        held(&engine.runs).insert(backend_ch.clone(), at_work);
+        let delivered = engine
+            .bridge_call(
+                make_grant(&dm_frontend, vec![]),
+                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: "backend".into(), message: "Also /ready.".into(), wait: Some(false) },
+            )
+            .await;
+        assert!(delivered.ok, "{}", delivered.text);
+        assert!(reading.try_recv().unwrap().contains("Also /ready."));
+        let channel = engine.single_channel(&backend_ch).unwrap();
+        assert!(channel.queued.is_empty());
+        assert_eq!(channel.sent, [engine.store.messages(&backend_ch).unwrap().last().unwrap().id.clone()]);
+        assert!(held(&engine.runs).remove(&backend_ch).unwrap().waiting.is_empty());
     }
 
     #[test]
@@ -8570,18 +9101,18 @@ mod tests {
         };
         // Same provider, no model -> inherits Fable 5.2 + effort + fast.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, None),
-            ("claude-fable-5-2".to_owned(), "high".to_owned(), true)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, None, None),
+            Ok(("claude-fable-5-2".to_owned(), "high".to_owned(), true))
         );
         // Same provider, explicit model override -> uses Opus 5.5.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, Some("Claude Opus 5.5")),
-            ("claude-opus-5-5".to_owned(), DEFAULT.to_owned(), false)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::Claude, &claude_models, Some("Claude Opus 5.5"), None),
+            Ok(("claude-opus-5-5".to_owned(), DEFAULT.to_owned(), false))
         );
         // Different provider, no model -> uses target provider's default.
         assert_eq!(
-            super::resolve_subagent_seat(&fable_dm, ProviderId::OpenCode, &opencode_models, None),
-            (DEFAULT.to_owned(), DEFAULT.to_owned(), false)
+            super::resolve_subagent_seat(&fable_dm, ProviderId::OpenCode, &opencode_models, None, None),
+            Ok((DEFAULT.to_owned(), DEFAULT.to_owned(), false))
         );
         // Local Qwen DM spawning OpenCode subagent without specifying model -> inherits `umbratic/qwen4-35b-a3b`.
         let qwen_dm = Agent {
@@ -8595,13 +9126,49 @@ mod tests {
             auto: false,
         };
         assert_eq!(
-            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, None),
-            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, None, None),
+            Ok(("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false))
         );
         assert_eq!(
-            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, Some("Qwen4 35B A3B")),
-            ("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false)
+            super::resolve_subagent_seat(&qwen_dm, ProviderId::OpenCode, &opencode_models, Some("Qwen4 35B A3B"), None),
+            Ok(("umbratic/qwen4-35b-a3b".to_owned(), "medium".to_owned(), false))
         );
+    }
+
+    #[test]
+    fn dm_subagents_take_the_effort_asked_else_the_parents() {
+        use crate::model::{Agent, Model, Role};
+        let model = |id: &str, label: &str, efforts: &[&str]| Model {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
+            fast: false,
+            context_window: None,
+            default: false,
+            local: false,
+        };
+        let claude = ["low", "medium", "high", "xhigh", "max"];
+        let models = vec![model("claude-fable-5-2", "Claude Fable 5.2", &claude), model("claude-opus-5-5", "Claude Opus 5.5", &claude), model("claude-haiku-5-5", "Claude Haiku 5.5", &[])];
+        let dm = Agent {
+            handle: LEAD.to_owned(),
+            role: Role::Lead,
+            name: "Claude Code".to_owned(),
+            provider: ProviderId::Claude,
+            model: "claude-fable-5-2".to_owned(),
+            effort: "high".to_owned(),
+            fast: true,
+            auto: false,
+        };
+        let seat = |model: Option<&str>, effort: Option<&str>| super::resolve_subagent_seat(&dm, ProviderId::Claude, &models, model, effort);
+        // The effort asked for, on the parent's model or another.
+        assert_eq!(seat(None, Some("Medium")), Ok(("claude-fable-5-2".to_owned(), "medium".to_owned(), true)));
+        assert_eq!(seat(Some("claude-opus-5-5"), Some("xhigh")), Ok(("claude-opus-5-5".to_owned(), "xhigh".to_owned(), false)));
+        // None asked: the parent's, where the model takes it.
+        assert_eq!(seat(Some("claude-opus-5-5"), None), Ok(("claude-opus-5-5".to_owned(), "high".to_owned(), false)));
+        assert_eq!(seat(Some("claude-haiku-5-5"), Some("default")), Ok(("claude-haiku-5-5".to_owned(), DEFAULT.to_owned(), false)));
+        // One the model does not take is refused, naming those it does.
+        assert_eq!(seat(None, Some("ultra")), Err("Claude Fable 5.2 takes the efforts low, medium, high, xhigh, max, not `ultra`.".to_owned()));
+        assert!(seat(Some("claude-haiku-5-5"), Some("low")).is_err());
     }
 
 }

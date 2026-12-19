@@ -348,8 +348,13 @@ when the relay cannot be reached; the relay is told again later.
 
 ## Another computer as the device
 
-A desktop reaches another computer running Umbratic as a phone does: it pairs with the link that computer shows under
-Settings › Remote, runs the same client (`packages/app/src/remote/client.ts`), and may do what a phone may do, no more.
+A desktop reaches another computer running Umbratic over the same Noise-encrypted tunnel (`packages/app/src/remote/client.ts`).
+When pairing from another desktop window, the initiator sends `"kind": "computer"` in message 1; the host records that
+role at pairing time (`Phone.computer`) and runs its sessions as `Role::Computer`, which grants full desktop control
+(managing coding agent CLIs, installing/updating/signing in to runners, creating channels, browsing folders, changing
+team/settings, landing git changes, and managing local models) while keeping `remote.*`, `environments.*`, local mic
+dictation, and feedback strictly local to the host computer. A phone paired without `"kind": "computer"` remains on the
+restricted `Role::Phone` allowlist and can never elevate on reconnect.
 
 With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
 person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
@@ -360,17 +365,25 @@ type Environment = {id: string; name: string; pairing: unknown};
 ```
 
 `environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`.
+`environments.remove {id}`, `environments.tailnet`, `environments.discover`, `environments.pairTailnet {address}`,
+`environments.pairCode {address, code, port?}`, `environments.pairPhrase {phrase}`.
 
 `environments.tailnet` answers the person's other computers on Tailscale, `{address, name, host}[]` by name: of
 `tailscale status --json`, those online, with no tags and signed in as this one, that answer
-`GET http://<their 100.x address>:47311/api/tailnet/hello` within 1.5 seconds, with the name it gives and their
-Tailscale host name. Without Tailscale the list is empty. `environments.pairTailnet {address}` asks one of them, again
-found in `tailscale status`, for a pairing, as this computer's name, and answers `{link}`, the link to pair with. A
-debug build reaches them at `UMBRATIC_TAILNET_DIAL` in place of their address, and takes a request from this computer
-itself as from `UMBRATIC_TAILNET_PEER`, for tests.
+`GET http://<their 100.x address>:47311/api/tailnet/hello` within 4 seconds, with the name it gives and their
+Tailscale host name. `environments.discover` combines Tailscale peers (marking those answering `ready: true` and online
+Tailscale peers not answering yet `ready: false` so the UI shows why) with local Wi-Fi peers discovered over link-local
+UDP multicast (`239.255.73.11:47312`, TTL 1).
+
+While **Settings › Remote › Pair a device** is open, the host also exposes `POST /api/pair/exchange` on its Tailscale
+and private LAN pairing port (`47311`, rate-limited to 5 failed guesses per pairing):
+- **Short 6-character code** (`environments.pairCode`): works over Tailscale (including across different Tailscale
+  accounts) or local Wi-Fi/LAN by IP address or hostname.
+- **16-word pairing phrase** (`environments.pairPhrase`): packs the host's Tailscale or private LAN IPv4 address, port,
+  an ephemeral secret, and a SHA-256 checksum into 16 English words (zero central server). The joining computer sends a
+  SHA-256 proof of the secret and decrypts the AES-256-GCM sealed pairing link.
 
 `pairing` is kept as the client gives it, once it is an object with a 16-byte `pairingId`, which is the id, and an
-`http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters; with
-none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not in
-a snapshot.
+`http` (Tailscale or RFC-1918 private LAN) or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it.
+A name is cut to 60 characters; with none, it is the relay's host. At most 16 are kept. A device never lists, changes or
+hears of them, and they are not in a snapshot.

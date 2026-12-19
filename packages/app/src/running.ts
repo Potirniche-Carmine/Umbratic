@@ -172,7 +172,7 @@ export function running({activity, tasks, logs, seen, agents, providers, now, br
   for (const item of Object.values(activity)) {
     if (!item.working || item.handle === 'lead' || taskedHandles.has(item.handle)) continue;
     const seat = agents.find(agent => agent.handle === item.handle);
-    const model = item.author ? authorModelName(item.author, item.handle, agents, providers)
+    const model = item.author ? (seat ? authorModelName : authorModelSummary)(item.author, item.handle, agents, providers)
       : seat ? agentModelName(seat, providers) : undefined;
     subagents.push({key: `agent:${item.handle}`, kind: 'subagent', name: roleLabel(item.handle), model,
       at: seen.get(item.handle) ?? now, open: {handle: item.handle}});

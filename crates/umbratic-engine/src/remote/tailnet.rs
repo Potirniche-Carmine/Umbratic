@@ -18,15 +18,15 @@ use axum::Router;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
-use super::direct::{in_tailnet, listen as listen_on, tailscale_programs, tailscale_said};
-use super::{cut, held, relay};
-use crate::model::TailnetComputer;
+use super::direct::{in_private_lan, in_tailnet, listen as listen_on, tailscale_programs, tailscale_said};
+use super::{b64, cut, held, phrase, relay};
+use crate::model::{DiscoveredComputer, TailnetComputer};
 
 /// The port a computer answers pairing on, on its Tailscale address.
 pub const TAILNET_PAIR_PORT: u16 = 47311;
 /// How long Tailscale's program, a computer's hello, and a pairing asked of it may take.
 const CLI_WITHIN: Duration = Duration::from_secs(3);
-const HELLO_WITHIN: Duration = Duration::from_millis(1500);
+const HELLO_WITHIN: Duration = Duration::from_secs(4);
 const PAIR_WITHIN: Duration = Duration::from_secs(10);
 /// How long this computer's own Tailscale user is taken as known.
 const OWN_USER_LASTS: Duration = Duration::from_secs(30);
@@ -165,34 +165,40 @@ impl Tailscale {
 /// Makes a pairing for the computer that asks, by its name, and answers its link.
 pub type MakePairing = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
+/// Exchanges an active pairing's 6-character code or 16-word phrase proof for its link (or sealed link).
+/// Arguments: `(peer_ip, code, proof, asking_name)`. Returns `Ok(json!({"link": ...}))` or `Ok(json!({"sealed": ...}))`.
+pub type ExchangePairing = Arc<dyn Fn(Ipv4Addr, Option<String>, Option<String>, String) -> Result<Value, String> + Send + Sync>;
+
 /// The answering side: what is served on the pairing port.
 pub struct Answering {
     tailscale: Tailscale,
     /// This computer's name, as a phone is shown it.
     name: String,
     make: MakePairing,
+    exchange: Option<ExchangePairing>,
     /// In a debug build, a request from this computer itself is taken as from this address, for tests.
     peer_as: Option<Ipv4Addr>,
 }
 
 impl Answering {
-    pub fn new(name: String, make: MakePairing) -> Answering {
-        Answering { tailscale: Tailscale::default(), name, make, peer_as: stand_in("UMBRATIC_TAILNET_PEER") }
+    pub fn new(name: String, make: MakePairing, exchange: Option<ExchangePairing>) -> Answering {
+        Answering { tailscale: Tailscale::default(), name, make, exchange, peer_as: stand_in("UMBRATIC_TAILNET_PEER") }
+    }
+
+    fn peer_v4(&self, peer: IpAddr) -> Option<Ipv4Addr> {
+        let peer = match peer {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(ip) => ip.to_ipv4_mapped()?,
+        };
+        Some(match self.peer_as {
+            Some(stand_in) if peer.is_loopback() => stand_in,
+            _ => peer,
+        })
     }
 
     /// Whether the computer that connected from `peer` is one of the person's own.
     async fn knows(&self, peer: IpAddr) -> bool {
-        let peer = match peer {
-            IpAddr::V4(ip) => ip,
-            IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
-                Some(ip) => ip,
-                None => return false,
-            },
-        };
-        let peer = match self.peer_as {
-            Some(stand_in) if peer.is_loopback() => stand_in,
-            _ => peer,
-        };
+        let Some(peer) = self.peer_v4(peer) else { return false };
         self.tailscale.same_person(peer).await
     }
 }
@@ -211,9 +217,33 @@ pub async fn serve(answering: Arc<Answering>, listener: TcpListener) {
     let router = Router::new()
         .route("/api/tailnet/hello", get(hello).fallback(|| async { not_found() }))
         .route("/api/tailnet/pair", post(pair).fallback(|| async { not_found() }))
+        .route("/api/pair/exchange", post(exchange).fallback(|| async { not_found() }))
         .fallback(|| async { not_found() })
         .with_state(answering);
     let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+}
+
+async fn exchange(State(answering): State<Arc<Answering>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: axum::body::Bytes) -> Response {
+    if body.len() > MAX_BODY {
+        return not_found();
+    }
+    let Some(peer_ip) = answering.peer_v4(peer.ip()) else { return not_found() };
+    let allowed_net = in_tailnet(peer_ip) || in_private_lan(peer_ip) || (cfg!(debug_assertions) && peer_ip.is_loopback());
+    if !allowed_net {
+        return not_found();
+    }
+    let Some(handler) = &answering.exchange else { return not_found() };
+    let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let name = cut(asked["name"].as_str().unwrap_or_default());
+    let code = asked["code"].as_str().map(str::to_owned);
+    let proof = asked["proof"].as_str().map(str::to_owned);
+    if code.is_none() && proof.is_none() {
+        return reply(StatusCode::BAD_REQUEST, json!({"error": {"code": "invalid", "message": "Enter the pairing code or phrase."}}));
+    }
+    match handler(peer_ip, code, proof, name) {
+        Ok(payload) => reply(StatusCode::OK, payload),
+        Err(message) => reply(StatusCode::FORBIDDEN, json!({"error": {"code": "refused", "message": message}})),
+    }
 }
 
 async fn hello(State(answering): State<Arc<Answering>>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
@@ -258,6 +288,110 @@ pub async fn computers(tailscale: &Tailscale, dial: &(dyn Fn(Ipv4Addr) -> Socket
     found
 }
 
+/// The person's other computers on the tailnet, both those answering Umbratic's pairing port (`ready: true`) and those
+/// online on Tailscale whose Remote control is not answering yet (`ready: false`).
+pub async fn discover_tailnet(tailscale: &Tailscale, dial: &(dyn Fn(Ipv4Addr) -> SocketAddr + Sync)) -> Vec<DiscoveredComputer> {
+    let asked = tailscale.peers().await.into_iter().map(|peer| async move {
+        let target = dial(peer.address);
+        let url = format!("http://{target}/api/tailnet/hello");
+        let answered = match tokio::time::timeout(HELLO_WITHIN, relay::fetch("GET", &url, &[], None)).await {
+            Ok(Ok((200, said))) => serde_json::from_str::<Value>(&said).ok().and_then(|v| {
+                let name = cut(v["name"].as_str()?);
+                (!name.is_empty()).then_some(name)
+            }),
+            _ => None,
+        };
+        let (name, ready) = match answered {
+            Some(name) => (name, true),
+            None => (if peer.host.is_empty() { peer.address.to_string() } else { peer.host.clone() }, false),
+        };
+        DiscoveredComputer {
+            address: peer.address.to_string(),
+            name,
+            host: peer.host,
+            via: "tailscale".to_owned(),
+            ready,
+            port: target.port(),
+        }
+    });
+    let mut found: Vec<DiscoveredComputer> = futures_util::future::join_all(asked).await;
+    found.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.address.cmp(&b.address)));
+    found
+}
+
+/// Resolves an IPv4 address or hostname (including `host:port`) to a private LAN or Tailscale SocketAddr.
+async fn resolve_direct(address: &str, default_port: u16) -> Result<SocketAddr, String> {
+    let trimmed = address.trim().trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter an IP address or computer name.".to_owned());
+    }
+    let (host, port) = match trimmed.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
+        _ => (trimmed, default_port),
+    };
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if !in_tailnet(ip) && !in_private_lan(ip) && !(cfg!(debug_assertions) && ip.is_loopback()) {
+            return Err("Enter a Tailscale (100.x.x.x) or local network (192.168.x.x / 10.x.x.x) address.".to_owned());
+        }
+        return Ok(SocketAddr::from((ip, port)));
+    }
+    let resolved = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| "Could not look up that computer name.".to_owned())?
+        .map_err(|_| "Could not find a computer at that name.".to_owned())?;
+    for addr in resolved {
+        if let IpAddr::V4(ip) = addr.ip() {
+            if in_tailnet(ip) || in_private_lan(ip) || (cfg!(debug_assertions) && ip.is_loopback()) {
+                return Ok(SocketAddr::from((ip, port)));
+            }
+        }
+    }
+    Err("That address does not point to a Tailscale or local network computer.".to_owned())
+}
+
+/// Pairs with a computer at `address` (Tailscale IP, LAN IP, or hostname) using the 6-character code shown in its
+/// Settings › Remote › Pair a device dialog.
+pub async fn pair_by_code(address: &str, code: &str, port: Option<u16>, name: &str) -> Result<String, String> {
+    let clean = phrase::normalize_code(code);
+    if clean.len() != 6 {
+        return Err("Enter the 6-character pairing code shown on the other computer.".to_owned());
+    }
+    let target = resolve_direct(address, port.unwrap_or_else(pair_port)).await?;
+    let url = format!("http://{target}/api/pair/exchange");
+    let body = json!({"code": clean, "name": cut(name)}).to_string();
+    let (status, said) = match tokio::time::timeout(PAIR_WITHIN, relay::fetch("POST", &url, &[], Some(("application/json", &body)))).await {
+        Ok(Ok(answered)) => answered,
+        _ => return Err("That computer did not answer. Make sure Pair a device is open there.".to_owned()),
+    };
+    let said: Value = serde_json::from_str(&said).unwrap_or_default();
+    if status == 200 {
+        return said["link"].as_str().filter(|link| link.starts_with("umbratic://pair?")).map(str::to_owned).ok_or_else(|| "That computer's answer could not be read.".to_owned());
+    }
+    Err(said["error"]["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("That pairing code was not accepted.").to_owned())
+}
+
+/// Pairs with a computer using its 16-word Brave-Sync-style pairing phrase (no IP or link needed).
+pub async fn pair_by_phrase(phrase_text: &str, name: &str) -> Result<String, String> {
+    let decoded = phrase::decode_phrase(phrase_text)?;
+    let target = SocketAddr::from((stand_in("UMBRATIC_TAILNET_DIAL").unwrap_or(decoded.address), decoded.port));
+    let url = format!("http://{target}/api/pair/exchange");
+    let proof_b64 = b64(&phrase::proof(&decoded.secret));
+    let body = json!({"proof": proof_b64, "name": cut(name)}).to_string();
+    let (status, said) = match tokio::time::timeout(PAIR_WITHIN, relay::fetch("POST", &url, &[], Some(("application/json", &body)))).await {
+        Ok(Ok(answered)) => answered,
+        _ => return Err(format!("Could not reach {} — make sure Pair a device is open there and both computers are on the same network or Tailscale.", decoded.address)),
+    };
+    let said: Value = serde_json::from_str(&said).unwrap_or_default();
+    if status == 200 {
+        let sealed = said["sealed"].as_str().ok_or("That computer's answer could not be read.")?;
+        let link = phrase::open_link(&decoded.secret, sealed).ok_or("That pairing phrase could not open the computer's answer.")?;
+        if link.starts_with("umbratic://pair?") {
+            return Ok(link);
+        }
+        return Err("That computer's answer could not be read.".to_owned());
+    }
+    Err(said["error"]["message"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("That pairing phrase was not accepted.").to_owned())
+}
 /// Asks the computer at `address` for a pairing, as `name`: its link.
 pub async fn pair_with(tailscale: &Tailscale, dial: &(dyn Fn(Ipv4Addr) -> SocketAddr + Sync), address: &str, name: &str) -> Result<String, String> {
     let address: Ipv4Addr = address.trim().parse().ok().filter(|ip| in_tailnet(*ip)).ok_or("That is not an address on a Tailscale network.")?;
@@ -371,7 +505,7 @@ mod tests {
                 Ok("umbratic://pair?v=1&r=http%3A%2F%2F100.64.0.1%3A50000&p=id&k=key&s=secret".to_owned())
             })
         });
-        let answering = Arc::new(Answering { tailscale, name: "Mini PC".into(), make, peer_as });
+        let answering = Arc::new(Answering { tailscale, name: "Mini PC".into(), make, exchange: None, peer_as });
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(serve(answering, listener));

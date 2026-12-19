@@ -88,14 +88,19 @@ async fn talk(door: Door, socket: WebSocket) {
     if out.send(Message::Text(reply.into())).await.is_err() {
         return;
     }
-    converse(door.engine, Role::Window, WindowIn { incoming, opener }, WindowOut { out, sealer, binary }).await;
+    let event_filter: Option<Vec<String>> = serde_json::from_str::<Value>(opening.as_str())
+        .ok()
+        .and_then(|value| value.get("events")?.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()));
+    converse_filtered(door.engine, Role::Window, WindowIn { incoming, opener }, WindowOut { out, sealer, binary }, event_filter).await;
 }
 
-/// Who is at the other end of a session: a window on this computer, or a phone through the relay (`remote.rs`),
-/// which may do and hear only what `remote/role.rs` lists.
+/// Who is at the other end of a session: a window on this computer, another paired desktop computer
+/// (`Role::Computer`), or a phone through the relay (`Role::Phone`), which may do and hear only what
+/// `remote/role.rs` lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Window,
+    Computer,
     Phone,
 }
 
@@ -158,7 +163,18 @@ enum Next {
 }
 
 /// One session, a window's or a phone's: its requests are answered as they finish, and it hears every event it may.
-pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, mut inbound: I, mut outbound: O) {
+pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, inbound: I, outbound: O) {
+    converse_filtered(engine, role, inbound, outbound, None).await;
+}
+
+async fn converse_filtered<I: Inbound, O: Outbound>(
+    engine: Arc<Engine>,
+    role: Role,
+    mut inbound: I,
+    mut outbound: O,
+    event_filter: Option<Vec<String>>,
+) {
+    let wants_event = |name: &str| event_filter.as_ref().is_none_or(|allowed| allowed.iter().any(|item| item == name));
     // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
     let mut events: Option<tokio::sync::broadcast::Receiver<BroadcastEvent>> = None;
     // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
@@ -168,6 +184,8 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
     // Per-connection browser frame filter set by `browser.watch`: `None` forwards no frames until a window watches one.
     let mut browser_filter: Option<String> = None;
     let mut browser_watch: Option<crate::browser::BrowserWatchGuard> = None;
+    // Last channel opened by this local window so background `stream` frames are skipped until switched to.
+    let mut open_channel: Option<String> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
     loop {
         let heard = async {
@@ -176,13 +194,25 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                 None => std::future::pending().await,
             }
         };
+        // Prioritize RPC replies and incoming requests (such as `channels.open`) over buffered broadcast events.
         let next = tokio::select! {
-            event = heard => Next::Event(event),
+            biased;
             Some(answer) = answers.recv() => Next::Answer(answer),
             request = inbound.receive() => Next::Request(request),
+            event = heard => Next::Event(event),
         };
         let sent = match next {
             Next::Event(Ok(event)) => {
+                if !wants_event(event.name) {
+                    continue;
+                }
+                if role == Role::Window && event.name == "stream" {
+                    if let (Some(open), Some(channel_id)) = (open_channel.as_deref(), event.channel_id.as_deref()) {
+                        if channel_id != open {
+                            continue;
+                        }
+                    }
+                }
                 if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
                     if !wanted.contains(target) {
                         continue;
@@ -195,6 +225,10 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                 }
                 match role {
                     Role::Window => outbound.send(Outgoing::Event { line: &event.line, subject: None }).await,
+                    Role::Computer => match crate::remote::role::computer_event(&event.line) {
+                        Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
+                        None => continue,
+                    },
                     Role::Phone => match crate::remote::role::event(&event.line) {
                         Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
                         None => continue,
@@ -214,11 +248,22 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                 let request: Value = serde_json::from_slice(&request).unwrap_or_default();
                 if events.is_none() {
                     events = Some(engine.events());
-                    step_watch = Some(engine.register_step_watcher());
-                    browser_watch = Some(engine.register_browser_watcher());
+                    if wants_event("step") {
+                        step_watch = Some(engine.register_step_watcher());
+                    } else {
+                        step_filter = Some(Vec::new());
+                    }
+                    if wants_event("browserframe") {
+                        browser_watch = Some(engine.register_browser_watcher());
+                    }
                 }
                 let method = request["method"].as_str().unwrap_or_default();
-                if role == Role::Phone && !crate::remote::role::allowed(method) {
+                let denied = match role {
+                    Role::Window => false,
+                    Role::Computer => !crate::remote::role::computer_allowed(method),
+                    Role::Phone => !crate::remote::role::allowed(method),
+                };
+                if denied {
                     let refused = crate::remote::role::refusal(&request["id"]);
                     if !outbound.send(Outgoing::Answer(&refused)).await {
                         break;
@@ -253,11 +298,29 @@ pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, 
                     }
                     continue;
                 }
+                if role == Role::Window && method == "channels.open" {
+                    if let Some(id) = request["params"]["id"].as_str().filter(|value| !value.is_empty()) {
+                        if open_channel.as_deref() != Some(id) {
+                            open_channel = Some(id.to_owned());
+                            if wants_event("stream") {
+                                for line in engine.active_streams(id) {
+                                    if !outbound.send(Outgoing::Event { line: &line, subject: None }).await {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (engine, answered) = (engine.clone(), answered.clone());
                 tokio::spawn(async move {
                     let method = request["method"].as_str().unwrap_or_default();
                     let wire = match role {
                         Role::Window => engine.call_wire(&request["id"], method, &request["params"]).await,
+                        Role::Computer => {
+                            let params = crate::remote::role::computer_narrow(method, &request["params"]);
+                            crate::remote::role::computer_answer(engine.call_wire(&request["id"], method, &params).await)
+                        }
                         Role::Phone => match crate::remote::role::narrow(&engine, method, &request["params"]).await {
                             Ok(params) => crate::remote::role::answer(method, engine.call_wire(&request["id"], method, &params).await),
                             Err(error) => json!({"id": request["id"], "ok": false, "error": error}).to_string(),

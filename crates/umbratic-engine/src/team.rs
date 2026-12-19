@@ -326,9 +326,9 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str], se
         };
         format!(
             "When asked to delegate, run parallel subtasks, or use another CLI or model, call the built-in MCP tool \
-             `umbratic_spawn_agents` (`prompt`, optional `provider`, optional `model`, optional `read_only`, optional `label`). \
-             By default, omit `provider` and `model` so subagents run on your own CLI and model ({own}); only pass a different \
-             `provider` or `model` when {person} explicitly asks for one. Never use a CLI's own built-in subagent/task tool \
+             `umbratic_spawn_agents` (`prompt`, optional `provider`, optional `model`, optional `effort`, optional `read_only`, optional \
+             `label`). By default, omit `provider`, `model` and `effort` so subagents run on your own CLI, model and effort ({own}); only pass a different \
+             `provider`, `model` or `effort` when {person} explicitly asks for one. Never use a CLI's own built-in subagent/task tool \
              instead of `umbratic_spawn_agents`. {providers_note} Spawned subagents work at the same time in this same folder, \
              so give them parts that do not touch the same files. Their reports come back to you, not to {person}: \
              end with your own answer to what {person} asked, from everything they found."
@@ -344,6 +344,11 @@ pub fn direct_brief(folder: &str, person: &str, connected_providers: &[&str], se
          {PEER_COMMS}\n\n\
          {NAME_CHAT}"
     )
+}
+
+/// Before reports that reach the agent in a later turn: its `umbratic_spawn_agents` call was cut off while they worked.
+pub fn reports_cut_off() -> &'static str {
+    "Your `umbratic_spawn_agents` call was interrupted before its subagents finished, so their reports did not reach you then. Here they are; do not start them again."
 }
 
 /// What heads the reports `umbratic_spawn_agents` gives back to a DM's agent.
@@ -1042,7 +1047,7 @@ mod tests {
         let direct = direct_brief("/work/project", "Carmine", &["claude", "grok"], "claude", "claude-fable-5-2", true);
         assert!(direct.contains("umbratic_spawn_agents"));
         assert!(direct.contains("claude-fable-5-2"));
-        assert!(direct.contains("omit `provider` and `model`"));
+        assert!(direct.contains("omit `provider`, `model` and `effort`"));
         let disabled = direct_brief("/work/project", "Carmine", &["opencode"], "opencode", "local/qwen4-35b-a3b", false);
         assert!(!disabled.contains("umbratic_spawn_agents"));
         assert!(disabled.contains("disabled"));

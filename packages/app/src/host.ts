@@ -349,13 +349,26 @@ export type WantedKey = string | {key: string; mod?: true; shift?: true};
 
 type NativeKey = {nativeEvent: {key?: string; code?: string; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean}};
 
+const EMPTY_KEY_PROPS: object = {keyDownEvents: []};
+
+export type KeyPropsOptions = {
+  /** On Windows, handle keys during capture (`PreviewKeyDown`) so focused text inputs do not swallow them.
+   * Set `false` on ancestor fallback containers so child inputs receive the key first. Defaults to `true`. */
+  capture?: boolean;
+};
+
+function windowsKeyCode(key: string): string {
+  return key.length === 1 && ((key >= 'a' && key <= 'z') || (key >= 'A' && key <= 'Z')) ? `Key${key.toUpperCase()}` : key;
+}
+
 /**
  * Props that hand a view the keys pressed while the focus is inside it. A browser passes every key down; macOS and
  * Windows take only those named in `keyDownEvents`, and only with exactly the modifiers named, so Shift-Enter still
  * reaches a text field. The handler returns true for a key it used, so a browser does nothing more with it.
  */
-export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean): object {
+export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean, options?: KeyPropsOptions): object {
   if (macos) {
+    if (!keys.length) return EMPTY_KEY_PROPS;
     return {
       keyDownEvents: keys.map(key => (typeof key === 'string'
         ? {key}
@@ -364,20 +377,25 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean):
     };
   }
   if (windows) {
+    if (!keys.length) return EMPTY_KEY_PROPS;
+    const capture = options?.capture !== false;
+    const phase = capture ? 1 : 3;
+    const onKey = (event: NativeKey) => {
+      const info = pressedKey(event);
+      const wanted = keys.some(key => (typeof key === 'string'
+        ? key === info.key && !info.mod && !info.shift
+        : key.key === info.key && !!key.mod === info.mod && !!key.shift === info.shift));
+      if (wanted) handler(info);
+    };
     return {
       keyDownEvents: keys.map(key => (typeof key === 'string'
-        ? {code: key, handledEventPhase: 1}
-        : {code: key.key, ...(key.mod ? {ctrlKey: true} : {}), ...(key.shift ? {shiftKey: true} : {}), handledEventPhase: 1})),
-      onKeyDownCapture: (event: NativeKey) => {
-        const info = pressedKey(event);
-        const wanted = keys.some(key => (typeof key === 'string'
-          ? key === info.key && !info.mod && !info.shift
-          : key.key === info.key && !!key.mod === info.mod && !!key.shift === info.shift));
-        if (wanted) handler(info);
-      },
+        ? {code: windowsKeyCode(key), handledEventPhase: phase}
+        : {code: windowsKeyCode(key.key), ...(key.mod ? {ctrlKey: true} : {}), ...(key.shift ? {shiftKey: true} : {}), handledEventPhase: phase})),
+      ...(capture ? {onKeyDownCapture: onKey} : {onKeyDown: onKey}),
     };
   }
   if (web) {
+    if (!keys.length) return {};
     return {
       onKeyDown: (event: {key: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; preventDefault(): void; stopPropagation(): void}) => {
         const mod = event.metaKey || event.ctrlKey;
@@ -411,11 +429,21 @@ export function pressedAt(event: unknown): {x: number; y: number} | null {
 }
 
 /** Props that call `handler` on a secondary click, with where it was (`pressedAt`): the right button, or Control-click
- * on a Mac. A browser reports it as a context menu; macOS gives it no press, only the button of the touch that ends it. */
+ * on a Mac. A browser reports it as a context menu; macOS and Windows give it no press, only the button of the touch
+ * that ends it. */
 export function secondaryProps(handler: ((at: {x: number; y: number} | null) => void) | undefined): object {
   if (!handler) return {};
   if (web) return {onContextMenu: (event: {preventDefault(): void}) => { event.preventDefault(); handler(pressedAt(event)); }};
-  if (macos) return {onTouchEnd: (event: {nativeEvent: {button?: number}}) => { if (event.nativeEvent.button === 2) handler(pressedAt(event)); }};
+  if (desktop) {
+    return {
+      onTouchEnd: (event: {nativeEvent: {button?: number}; stopPropagation?: () => void}) => {
+        if (event.nativeEvent.button === 2) {
+          event.stopPropagation?.();
+          handler(pressedAt(event));
+        }
+      },
+    };
+  }
   return {};
 }
 

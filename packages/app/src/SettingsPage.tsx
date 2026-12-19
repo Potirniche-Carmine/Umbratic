@@ -41,7 +41,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -60,6 +60,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   local?: LocalActions;
   /** Remote control of this computer from a phone. */
   remote?: RemoteActions;
+  /** Name of the remote computer when viewing its Settings from another desktop window. */
+  awayName?: string;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
@@ -273,6 +275,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   }
 
+  const visibleSections = awayName
+    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local))
+    : SECTION_LABELS;
   return <View style={styles.page}>
     <View style={styles.nav}>
       <Hoverable accessibilityRole="button" accessibilityLabel="Close Settings" onPress={onClose}
@@ -280,8 +285,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Icon name="chevronLeft" color={colors.secondary} size={15} stroke={2} />
         <Text selectable={false} style={styles.backText}>Back</Text>
       </Hoverable>
-      <Text selectable={false} accessibilityRole="header" style={styles.navTitle}>Settings</Text>
-      {SECTION_LABELS.map(item => <Hoverable key={item.id} accessibilityRole="tab" accessibilityLabel={item.label} accessibilityState={{selected: item.id === section}}
+      <Text selectable={false} numberOfLines={1} accessibilityRole="header" style={styles.navTitle}>{awayName ? `${awayName}` : 'Settings'}</Text>
+      {visibleSections.map(item => <Hoverable key={item.id} accessibilityRole="tab" accessibilityLabel={item.label} accessibilityState={{selected: item.id === section}}
         onPress={() => choose(item.id)}
         style={({hovered}) => [styles.navRow, (item.id === section || hovered) && {backgroundColor: item.id === section ? colors.menuSelected : colors.fill}]}>
         <Text selectable={false} style={styles.navText}>{item.label}</Text>

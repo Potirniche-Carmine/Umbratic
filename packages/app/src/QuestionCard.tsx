@@ -7,6 +7,7 @@ import {pressEscape} from './escape';
 import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Icon} from './Icon';
 import type {AskQuestion, Asking} from './protocol';
+import {chosen as cleanLabel, formatQuestionAnswers, matchQuestionAnswers, recommended as isRecommendedLabel, type ParsedQuestion} from './runs';
 import {themed, useTheme} from './theme';
 import {useFieldDictation} from './useFieldDictation';
 
@@ -75,17 +76,20 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
   };
 
   return <View accessibilityRole="alert" style={styles.card}>
-    {several ? <View style={[styles.tabs, styles.clearsX]}>
-      {questions.map((item, index) => {
-        const on = index === current;
-        const label = item.header || `Question ${index + 1}`;
-        return <Hoverable key={index} accessibilityRole="tab" accessibilityLabel={`${label}: ${item.question}`} accessibilityState={{selected: on}}
-          onPress={() => show(index)}
-          style={({hovered, pressed}) => [styles.pill, on ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
-          {item.question in answers ? <Icon name="check" color={on ? colors.text : colors.secondary} size={11} stroke={2.2} /> : null}
-          <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: on ? colors.text : colors.muted}]}>{label}</Text>
-        </Hoverable>;
-      })}
+    {several ? <View style={[styles.navBar, styles.clearsX]}>
+      <View style={styles.tabs}>
+        {questions.map((item, index) => {
+          const on = index === current;
+          const label = item.header || `Question ${index + 1}`;
+          return <Hoverable key={index} accessibilityRole="tab" accessibilityLabel={`${label}: ${item.question}`} accessibilityState={{selected: on}}
+            onPress={() => show(index)}
+            style={({hovered, pressed}) => [styles.pill, on ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
+            {item.question in answers ? <Icon name="check" color={on ? colors.text : colors.secondary} size={11} stroke={2.2} /> : null}
+            <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: on ? colors.text : colors.muted}]}>{label}</Text>
+          </Hoverable>;
+        })}
+      </View>
+      <StepArrows current={current} total={questions.length} onStep={show} />
     </View> : question.header ? <View style={[styles.tabs, styles.clearsX]}>
       <View style={[styles.pill, {backgroundColor: colors.tag}]}>
         <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: colors.tagText}]}>{question.header}</Text>
@@ -122,23 +126,183 @@ function Marker({number, multi, selected}: {number: number; multi: boolean; sele
   </View>;
 }
 
-/** An option: its number, its label, and what it means under it; chosen, it is filled. */
+/** Previous/next arrow buttons with a `1 / N` counter for stepping back and forth through multiple questions. */
+function StepArrows({current, total, onStep}: {current: number; total: number; onStep: (index: number) => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const prevDisabled = current <= 0;
+  const nextDisabled = current >= total - 1;
+  return <View style={styles.stepper}>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Previous question" accessibilityState={{disabled: prevDisabled}}
+      disabled={prevDisabled} hitSlop={4} onPress={() => onStep(current - 1)}
+      style={({hovered, pressed}) => [styles.arrowBtn, hovered && !prevDisabled && {backgroundColor: colors.fill}, prevDisabled && styles.arrowDisabled, pressed && !prevDisabled && {opacity: 0.72}]}>
+      <Icon name="chevronLeft" color={colors.secondary} size={14} stroke={2} />
+    </Hoverable>
+    <Text selectable={false} style={styles.stepCount}>{`${current + 1} / ${total}`}</Text>
+    <Hoverable accessibilityRole="button" accessibilityLabel="Next question" accessibilityState={{disabled: nextDisabled}}
+      disabled={nextDisabled} hitSlop={4} onPress={() => onStep(current + 1)}
+      style={({hovered, pressed}) => [styles.arrowBtn, hovered && !nextDisabled && {backgroundColor: colors.fill}, nextDisabled && styles.arrowDisabled, pressed && !nextDisabled && {opacity: 0.72}]}>
+      <Icon name="chevronRight" color={colors.secondary} size={14} stroke={2} />
+    </Hoverable>
+  </View>;
+}
+
+/** An option: its number, its label, optional Recommended badge, and what it means under it; chosen, it is filled. */
 function Choice({number, label, description, question, multi, selected, disabled, onPress}: {
   number: number; label: string; description: string; question: string; multi: boolean; selected: boolean; disabled: boolean; onPress: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <Hoverable accessibilityRole={multi ? 'checkbox' : 'button'} accessibilityLabel={`${label}: ${question}`}
+  const shown = cleanLabel(label);
+  const rec = isRecommendedLabel(label);
+  return <Hoverable accessibilityRole={multi ? 'checkbox' : 'button'} accessibilityLabel={`${shown}: ${question}`}
     accessibilityState={multi ? {checked: selected, disabled} : {selected, disabled}} disabled={disabled} onPress={onPress}
     style={({hovered, pressed}) => [styles.row, selected ? {backgroundColor: colors.menuSelected} : hovered && !disabled && {backgroundColor: colors.fill},
       pressed && !disabled && {opacity: 0.8}]}>
     <Marker number={number} multi={multi} selected={selected} />
     <View style={styles.words}>
-      <Text selectable={false} style={styles.label}>{label}</Text>
+      <View style={styles.labelRow}>
+        <Text selectable={false} style={styles.label}>{shown}</Text>
+        {rec ? <View style={[styles.recBadge, {backgroundColor: colors.mention}]}>
+          <Text selectable={false} style={[styles.recText, {color: colors.link}]}>Recommended</Text>
+        </View> : null}
+      </View>
       {description ? <Text selectable={false} numberOfLines={2} style={styles.description}>{description}</Text> : null}
     </View>
     {selected && !multi ? <View style={styles.marker}><Icon name="check" color={colors.text} size={15} stroke={2} /></View> : null}
   </Hoverable>;
 }
+
+/**
+ * Inline multi-question card rendered inside chat messages when any CLI (Antigravity, Codex, Grok, OpenCode, or Claude
+ * in Markdown) asks one or more questions with options. Uses the exact same numbered-badge, Recommended-pill, and
+ * arrow-stepped card UI as live tool questions, and collapses to a quiet answered summary once submitted.
+ */
+export const InlineQuestionCard = memo(function InlineQuestionCard({questions, answer, onChoose}: {
+  questions: ParsedQuestion[]; answer: string | null; onChoose?: (reply: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [picked, setPicked] = useState<Record<number, string>>({});
+  const [other, setOther] = useState<Record<number, string>>({});
+  const [current, setCurrent] = useState(0);
+  const field = useRef<TextInput>(null);
+  const several = questions.length > 1;
+  const open = answer === null && !!onChoose;
+
+  if (!open) {
+    const matched = answer ? matchQuestionAnswers(answer, questions).answers : {};
+    return <View style={[styles.card, styles.inlineCard]}>
+      {questions.map((item, index) => {
+        const chosenAnswer = matched[index];
+        return <View key={index} style={[styles.answeredRow, index > 0 && styles.answeredRule]}>
+          <Text style={styles.answeredAsk}>{item.ask}</Text>
+          {chosenAnswer ? <View style={styles.answeredChoice}>
+            <Icon name="check" color={colors.text} size={13} stroke={2.4} />
+            <Text style={styles.answeredText}>{chosenAnswer}</Text>
+          </View> : <Text style={styles.answeredSkipped}>Skipped</Text>}
+        </View>;
+      })}
+    </View>;
+  }
+
+  const q = questions[current] ?? questions[0];
+  const written = other[current] ?? '';
+  const merged: Record<number, string> = {};
+  questions.forEach((_, i) => {
+    const value = (other[i]?.trim() || picked[i]?.trim() || '');
+    if (value) merged[i] = value;
+  });
+  const allReady = questions.every((_, i) => !!merged[i]);
+
+  const nextUnansweredIndex = (nextMerged: Record<number, string>, from: number): number | null => {
+    for (let step = 1; step < questions.length; step++) {
+      const idx = (from + step) % questions.length;
+      if (!nextMerged[idx]) return idx;
+    }
+    return null;
+  };
+
+  const submitAll = (nextMerged: Record<number, string>) => {
+    if (!onChoose) return;
+    const reply = formatQuestionAnswers(questions, nextMerged);
+    if (reply) onChoose(reply);
+  };
+
+  const pickOption = (rawLabel: string) => {
+    const clean = cleanLabel(rawLabel);
+    if (!several) {
+      onChoose?.(clean);
+      return;
+    }
+    const nextPicked = {...picked, [current]: clean};
+    const nextOther = without(other, current);
+    const nextMerged = {...merged, [current]: clean};
+    setPicked(nextPicked);
+    setOther(nextOther);
+    const next = nextUnansweredIndex(nextMerged, current);
+    if (next !== null) setCurrent(next);
+  };
+
+  const writeOther = (text: string) => {
+    setOther(prev => ({...prev, [current]: text}));
+    if (text.trim()) {
+      setPicked(prev => {
+        if (!(current in prev)) return prev;
+        const next = {...prev};
+        delete next[current];
+        return next;
+      });
+    }
+  };
+
+  const submitOwn = () => {
+    const val = written.trim();
+    if (!val) return;
+    const nextMerged = {...merged, [current]: val};
+    if (!several) {
+      onChoose?.(val);
+      return;
+    }
+    const next = nextUnansweredIndex(nextMerged, current);
+    if (next !== null) setCurrent(next);
+    else if (questions.every((_, i) => !!nextMerged[i])) submitAll(nextMerged);
+  };
+
+  return <View style={[styles.card, styles.inlineCard]}>
+    {several ? <View style={styles.navBar}>
+      <View style={styles.tabs}>
+        {questions.map((item, index) => {
+          const on = index === current;
+          return <Hoverable key={index} accessibilityRole="tab" accessibilityLabel={`Question ${index + 1}: ${item.ask}`} accessibilityState={{selected: on}}
+            onPress={() => setCurrent(index)}
+            style={({hovered, pressed}) => [styles.pill, on ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
+            {merged[index] ? <Icon name="check" color={on ? colors.text : colors.secondary} size={11} stroke={2.2} /> : null}
+            <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: on ? colors.text : colors.muted}]}>{`Question ${index + 1}`}</Text>
+          </Hoverable>;
+        })}
+      </View>
+      <StepArrows current={current} total={questions.length} onStep={setCurrent} />
+    </View> : null}
+    <Text style={styles.asks}>{q.ask}</Text>
+    <View style={styles.list}>
+      {q.choices.map((option, index) => {
+        const clean = cleanLabel(option.label);
+        return <Choice key={`${current}-${index}`} number={index + 1} label={option.label} description={option.detail}
+          question={q.ask} multi={false} selected={merged[current] === clean && !written.trim()} disabled={false}
+          onPress={() => pickOption(option.label)} />;
+      })}
+      <Pressable focusable={false} tabIndex={-1} onPress={() => field.current?.focus()}
+        style={[styles.row, styles.ownRow, written.trim() ? {backgroundColor: colors.menuSelected} : null]}>
+        <Marker number={q.choices.length + 1} multi={false} selected={!!written.trim()} />
+        <TextInput ref={field} {...noFocusRing} value={written} placeholder={'Type something\u2026'} placeholderTextColor={colors.faint}
+          selectionColor={windows ? undefined : colors.selection} accessibilityLabel={`Your answer: ${q.ask}`}
+          onChangeText={writeOther} onSubmitEditing={submitOwn} style={styles.input} />
+      </Pressable>
+    </View>
+    {several || written.trim() ? <View style={styles.foot}>
+      <Button label="Send" primary disabled={!allReady} onPress={() => submitAll(merged)}
+        accessibilityLabel="Send answers" />
+    </View> : null}
+  </View>;
+});
 
 /** The last row: the person's own answer, written or dictated. Enter goes on as Send does. */
 function OwnAnswer({number, multi, value, question, disabled, field, dictation, onChange, onSubmit}: {
@@ -180,7 +344,13 @@ const useStyles = themed(colors => StyleSheet.create({
   // As wide as the message box under it.
   card: {flex: 1, marginHorizontal: -6, gap: 10, paddingTop: 12, paddingBottom: 10, paddingHorizontal: 12, borderRadius: 14,
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  tabs: {flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2},
+  inlineCard: {flex: 0, marginHorizontal: 0, marginTop: 8, width: '100%', maxWidth: 640},
+  navBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
+  tabs: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2},
+  stepper: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
+  arrowBtn: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
+  arrowDisabled: {opacity: 0.32},
+  stepCount: {fontSize: 12, fontWeight: '500', color: colors.muted, fontVariant: ['tabular-nums'], minWidth: 28, textAlign: 'center'},
   pill: {flexDirection: 'row', alignItems: 'center', gap: 4, height: 22, paddingHorizontal: 8, borderRadius: 6},
   pillText: {fontSize: 11.5, fontWeight: '500'},
   clearsX: {marginRight: 28},
@@ -194,8 +364,17 @@ const useStyles = themed(colors => StyleSheet.create({
   badgeText: {fontSize: 11.5, fontWeight: '600'},
   box: {width: 16, height: 16, marginHorizontal: 2, borderRadius: 4, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center'},
   words: {flex: 1, minWidth: 0, gap: 1},
-  label: {fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.text},
+  labelRow: {flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8},
+  label: {fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.text, flexShrink: 1},
+  recBadge: {borderRadius: 5, paddingHorizontal: 6, paddingVertical: 1.5},
+  recText: {fontSize: 11, lineHeight: 15, fontWeight: '600'},
   description: {fontSize: 12.5, lineHeight: 17, color: colors.secondary},
+  answeredRow: {gap: 4, paddingHorizontal: 2, paddingVertical: 2},
+  answeredRule: {borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, paddingTop: 10},
+  answeredAsk: {fontSize: 13.5, lineHeight: 19, fontWeight: '500', color: colors.secondary},
+  answeredChoice: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  answeredText: {fontSize: 14, lineHeight: 20, fontWeight: '500', color: colors.text, flexShrink: 1},
+  answeredSkipped: {fontSize: 13, lineHeight: 18, color: colors.muted},
   input: {flex: 1, minWidth: 0, height: macos ? 17 : 22, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, color: colors.text,
     backgroundColor: 'transparent', borderWidth: 0},
   disabled: {opacity: 0.5},

@@ -13,10 +13,10 @@ import {useViewport} from './Portal';
 import type {Activity, Agent, Message, Provider, Step} from './protocol';
 import {subAgentName, subAgentSteps} from './running';
 import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, type Run} from './runs';
-import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, leadWaitNote, roleLabel} from './team';
+import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, authorModelSummary, leadWaitNote, roleLabel} from './team';
 import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
-import {Steps, useNote, useSteps, type StepsSource} from './Work';
+import {Steps, useNote, useSpeed, useSteps, type StepsSource} from './Work';
 
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
@@ -47,13 +47,14 @@ export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, s
   </Hoverable>;
 });
 
-/** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat. */
+/** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat.
+ * One with no seat, a subagent, is named with its effort too ("Claude Opus 5.5 · Medium"). */
 export function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
   const author = run?.messages.find(message => message.from === handle)?.author ?? seen[handle]?.author;
   const agent = agents.find(item => item.handle === handle);
   return {
     provider: author?.provider ?? agent?.provider ?? null,
-    name: author ? authorModelName(author, handle, agents, providers) : (agent ? agentModelName(agent, providers) : roleLabel(handle)),
+    name: author ? (agent ? authorModelName : authorModelSummary)(author, handle, agents, providers) : (agent ? agentModelName(agent, providers) : roleLabel(handle)),
   };
 }
 
@@ -361,8 +362,15 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
   const agent = agents.find(item => item.handle === handle);
   const {provider, name: displayName} = whoIs(handle, run, agents, providers, seen);
   const effort = agent ? agentEffortLabel(agent, providers) : null;
-  const activeSpeed = seen[handle]?.working ? seen[handle]?.speed : undefined;
-  const lastSpeed = run?.messages ? [...run.messages].reverse().find(m => m.from === handle && m.author?.speed)?.author?.speed : undefined;
+  const liveRate = useSpeed(channelId, seen[handle]?.working ? handle : '');
+  const activeSpeed = seen[handle]?.working ? (liveRate ?? seen[handle]?.speed) : undefined;
+  let lastSpeed: number | undefined;
+  if (run?.messages) {
+    for (let i = run.messages.length - 1; i >= 0; i--) {
+      const m = run.messages[i];
+      if (m.from === handle && m.author?.speed) { lastSpeed = m.author.speed; break; }
+    }
+  }
   const speed = activeSpeed ?? lastSpeed;
   const headerSub = [effort, speed ? speedWords(speed) : null].filter(Boolean).join(' \u00b7 ');
 

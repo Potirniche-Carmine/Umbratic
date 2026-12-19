@@ -1389,6 +1389,19 @@ pub struct TailnetComputer {
     pub host: String,
 }
 
+/// A computer discovered on Tailscale (answering or not yet answering) or on local Wi-Fi (`environments.discover`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiscoveredComputer {
+    pub address: String,
+    pub name: String,
+    pub host: String,
+    /// `"tailscale"` or `"lan"`.
+    pub via: String,
+    /// True when Umbratic's pairing port answered; false for an online Tailscale peer without Remote control on yet.
+    pub ready: bool,
+    pub port: u16,
+}
+
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1425,6 +1438,10 @@ pub enum RemoteRelayKind {
 pub struct RemotePairing {
     pub rows: Vec<String>,
     pub link: String,
+    /// Short 6-character code (`XXX-XXX`) for pairing by IP/hostname or local Wi-Fi.
+    pub code: String,
+    /// 16-word Brave-Sync-style phrase encoding a direct Tailscale or local Wi-Fi address, port, and secret.
+    pub phrase: Option<String>,
     /// In milliseconds since 1970.
     pub expires_at: i64,
 }

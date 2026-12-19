@@ -46,9 +46,14 @@ const RECONNECT_DELAY: Duration = Duration::from_millis(250);
 /// Default headless Playwright MCP viewport when CDP omits dimensions.
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 720;
+/// Chromium draws pages at twice their CSS size (`--force-device-scale-factor`), so live frames stay sharp on HiDPI
+/// screens. Pages still see a `devicePixelRatio` of 1 and agents' screenshots stay in CSS pixels.
+const DEVICE_SCALE: u32 = 2;
+/// JPEG quality of live frames: high enough that text stays crisp.
+const FRAME_QUALITY: u32 = 85;
 const MAX_JSON_LIST_BYTES: usize = 256 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FRAME_BASE64_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FRAME_BASE64_BYTES: usize = 4 * 1024 * 1024;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -321,6 +326,7 @@ impl Browsers {
                     "args": [
                         "--remote-debugging-address=127.0.0.1",
                         format!("--remote-debugging-port={port}"),
+                        format!("--force-device-scale-factor={DEVICE_SCALE}"),
                     ]
                 }
             }
@@ -732,9 +738,9 @@ async fn stream_target(inner: Arc<Inner>, id: String, port: u16, ws_path: String
         "method": "Page.startScreencast",
         "params": {
             "format": "jpeg",
-            "quality": 65,
-            "maxWidth": DEFAULT_WIDTH,
-            "maxHeight": DEFAULT_HEIGHT,
+            "quality": FRAME_QUALITY,
+            "maxWidth": DEFAULT_WIDTH * DEVICE_SCALE,
+            "maxHeight": DEFAULT_HEIGHT * DEVICE_SCALE,
             "everyNthFrame": 1,
         }
     })
@@ -762,7 +768,7 @@ async fn stream_target(inner: Arc<Inner>, id: String, port: u16, ws_path: String
                 let snap = json!({
                     "id": 2,
                     "method": "Page.captureScreenshot",
-                    "params": {"format": "jpeg", "quality": 65},
+                    "params": {"format": "jpeg", "quality": FRAME_QUALITY},
                 })
                 .to_string();
                 if ws.send(Message::Text(snap.into())).await.is_err() {
@@ -1007,6 +1013,7 @@ mod tests {
         let args = cfg["browser"]["launchOptions"]["args"].as_array().unwrap();
         assert_eq!(args[0], "--remote-debugging-address=127.0.0.1");
         assert!(args[1].as_str().unwrap().starts_with("--remote-debugging-port="));
+        assert_eq!(args[2], "--force-device-scale-factor=2");
         let prep_dir = prepared.dir().to_path_buf();
         drop(prepared);
         assert!(!prep_dir.exists());
