@@ -7,6 +7,7 @@
 - Starting a bulleted (`- `, `* `, `+ `) or numbered (`1. `, `1) `) list in the message box now indents it cleanly, and <kbd>Tab</kbd> / <kbd>Shift</kbd><kbd>Tab</kbd> indents and outdents list items while keeping clean Markdown when sent.
 - Messages sent to steer an agent while it works no longer flash the queued message bar or shift the layout while the running turn interrupts.
 - **Add environment** waits longer for computers on your Tailscale account to answer when they first wake up.
+- Questions from any coding agent (including multi-question prompts) now render in the same numbered-option card with **Recommended** badges, previous/next arrows (<kbd>←</kbd> / <kbd>→</kbd>) and tabs to step between questions, auto-advance after picking an answer, and a compact answered card without duplicating your clicked choice as a separate chat message.
 
 ## [0.3.3](docs/releases/0.3.3.md)
 

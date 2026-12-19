@@ -14,7 +14,8 @@ import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
-import {chosen, dmLive, dmTurn, groupRuns, modelStarts, question, recommended, stepAfter, stepsBetween, took, type Choice, type Mark, type Run} from './runs';
+import {InlineQuestionCard} from './QuestionCard';
+import {dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
@@ -37,7 +38,7 @@ const THREAD = 40;
 const INITIAL_THREADS = 10;
 const OLDER_THREADS_STEP = 12;
 
-type AskedQuestion = ReturnType<typeof question>;
+type AskedQuestion = ReturnType<typeof questionsOf>;
 
 const QUESTION_CACHE = new Map<string, AskedQuestion>();
 const MAX_QUESTION_CACHE = 256;
@@ -49,7 +50,7 @@ function cachedQuestion(body: string): AskedQuestion {
     QUESTION_CACHE.set(body, hit);
     return hit;
   }
-  const parsed = question(body);
+  const parsed = questionsOf(body);
   if (QUESTION_CACHE.size >= MAX_QUESTION_CACHE) {
     const oldest = QUESTION_CACHE.keys().next().value;
     if (oldest !== undefined) QUESTION_CACHE.delete(oldest);
@@ -102,63 +103,6 @@ function OtherChoice({onSend}: {onSend: (body: string) => void}) {
     </Hoverable>
     <SingleLineInput value={text} onChangeText={setText} onSubmitEditing={send} placeholder="Other" accessibilityLabel="Other"
       style={styles.otherBox} inputStyle={styles.otherField} />
-  </View>;
-}
-
-/**
- * The choices under a question an agent asked. Pressing one sends it as the person's answer, and so does what they
- * write under Other. Once the person has answered, by a choice or in their own words, the choices stay as they were
- * asked, with the one taken marked.
- */
-function Choices({choices, answer, onChoose}: {choices: Choice[]; answer: string | null; onChoose?: (choice: string) => void}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const open = answer === null && !!onChoose;
-  return <View accessibilityRole="radiogroup" style={styles.choices}>
-    {choices.map((choice, index) => {
-      const label = chosen(choice.label);
-      const isRecommended = recommended(choice.label);
-      const taken = answer !== null && label === answer.trim();
-      const dim = !open && !taken;
-      const row = (hovered: boolean) => <>
-        <View style={styles.choiceMark}>
-          <CircleFill size={16} fill={taken ? colors.ink : 'transparent'}
-            stroke={taken ? colors.ink : open && hovered ? colors.text : dim ? colors.hairline : colors.faint} strokeWidth={1.5}>
-            {taken ? <Icon name="check" color={colors.onInk} size={10} stroke={2.6} /> : null}
-          </CircleFill>
-        </View>
-        <View style={styles.choiceWords}>
-          <View style={styles.choiceHead}>
-            <Text selectable={false} style={[styles.choiceText, taken && styles.choiceTextTaken, dim && {color: colors.muted}]}>
-              {label}
-            </Text>
-            {isRecommended ? <View style={[styles.choiceBadge, dim && styles.choiceBadgeDim]}>
-              <Text selectable={false} style={[styles.choiceBadgeText, dim && {color: colors.muted}]}>Recommended</Text>
-            </View> : null}
-          </View>
-          {choice.detail ? <Text selectable={false} style={[styles.choiceDetail, dim && {color: colors.faint}]}>{choice.detail}</Text> : null}
-        </View>
-      </>;
-      const accessibilityLabel = [choice.label, choice.detail].filter(Boolean).join('. ');
-      // Choices already answered are plain views: no pointer to follow while the chat scrolls under them.
-      if (!open) {
-        return <View key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel} accessibilityState={{checked: taken, disabled: true}}
-          style={[styles.choice, index > 0 && styles.choiceRule, taken && styles.choiceTaken]}>
-          {row(false)}
-        </View>;
-      }
-      return <Hoverable key={index} accessibilityRole="radio" accessibilityLabel={accessibilityLabel}
-        accessibilityState={{checked: taken, disabled: false}} onPress={() => onChoose?.(label)}
-        style={({hovered, pressed}) => [
-          styles.choice,
-          index > 0 && styles.choiceRule,
-          taken && styles.choiceTaken,
-          hovered && {backgroundColor: colors.fill},
-          pressed && {opacity: 0.72},
-        ]}>
-        {({hovered}) => row(hovered)}
-      </Hoverable>;
-    })}
-    {open && onChoose ? <OtherChoice onSend={onChoose} /> : null}
   </View>;
 }
 
@@ -387,8 +331,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
       ) : null}
       {asked ? <>
         {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
-        <Markdown body={asked.ask} style={asked.before ? styles.askAfter : styles.ask} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} />
-        <Choices choices={asked.choices} answer={answer} onChoose={onChoose} />
+        <InlineQuestionCard questions={asked.questions} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} surface={colors.dangerTint} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
         : <>
@@ -760,7 +703,14 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         // What the person writes next answers a question, with the agent's work since or none between.
         let end = blocks.length - 1;
         if (blocks[end]?.type === 'steps' && blocks[end].runId === run.id) end--;
-        if (before && message.from === 'user' && (blocks[end] === before || (asked && !blocks.length))) before.answer = message.body;
+        if (before?.asked && message.from === 'user' && (blocks[end] === before || (asked && !blocks.length))) {
+          before.answer = message.body;
+          // A clicked/submitted answer from the question card shows on the card itself, not duplicated as a chat bubble.
+          if (!message.images?.length && matchQuestionAnswers(message.body, before.asked.questions).fromCard) {
+            asked = false;
+            return;
+          }
+        }
         const last = blocks[blocks.length - 1];
         const parsedQuestion = message.author && message.kind === 'message' ? cachedQuestion(message.body) : null;
         before = {type: 'message', key: message.id, message, runId: run.id, asked: parsedQuestion, answer: null,

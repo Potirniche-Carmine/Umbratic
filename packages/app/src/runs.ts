@@ -124,11 +124,23 @@ const SET_IN = /^(?: {2}|\t)/;
 /** One choice under a question: what the person picks, and what picking it means, when the lead said. */
 export type Choice = {label: string; detail: string};
 
+/** One question and its choices, as parsed from the end of an agent's answer. */
+export type ParsedQuestion = {ask: string; choices: Choice[]};
+
+/** One or more consecutive questions at the end of an agent's answer, with any prose before the first one. */
+export type ParsedQuestions = {before: string; questions: ParsedQuestion[]};
+
+const LEADING_INDEX = /^\[\d+\]\s*/;
+const RECOMMENDED_START = /^\((?:recommended|default)\)\s+/i;
+const RECOMMENDED_END = /\s*\((?:recommended|default)\)\s*$/i;
+
 /**
  * `SQLite (recommended): one file, nothing to install`, with the label in bold or not and a dash for the colon.
+ * Strips leading `[1] ` index tags emitted by some CLIs.
  * `more` is what the agent set in under the item: the rest of what choosing it means.
  */
-function choiceOf(text: string, more: string): Choice {
+function choiceOf(raw: string, more: string): Choice {
+  const text = raw.replace(LEADING_INDEX, '').trim();
   // What follows a colon is written small; under its label it stands alone, so it starts as a sentence does.
   const detail = (...words: string[]) => words.map(word => word.trim()).filter(Boolean).join(' ').replace(/^\p{Ll}/u, letter => letter.toUpperCase());
   const bold = /^\*\*(.+?)\*\*\s*(?:[:\u2014\u2013-]\s*)?(.*)$/.exec(text);
@@ -137,19 +149,11 @@ function choiceOf(text: string, more: string): Choice {
   return split ? {label: split[1].trim(), detail: detail(split[2], more)} : {label: text, detail: detail(more)};
 }
 
-/**
- * A question an agent ends its answer with, read as it wrote it: a line that ends in a question mark, or that starts
- * with `QUESTION:`, and two choices or more under it as a list, with nothing after them. `before` is what the answer
- * says above the question: why it is asked. Null for an answer that ends any other way, which is drawn as it was
- * written. The engine reads the same, for the channel's yellow dot.
- */
-export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
-  const len = body.length;
-  if (len < 10) return null;
-  // Walk backwards line by line without splitting the whole body into an array.
+/** Parses one trailing `(askLine, choices[])` block ending at `limit`, returning the block and where to scan before it. */
+function trailingQuestion(body: string, limit: number): {item: ParsedQuestion; nextEnd: number} | null {
   const choices: Choice[] = [];
   let more: string[] = [];
-  let end = len;
+  let end = limit;
   let askLine: string | null = null;
   let askStart = -1;
   while (end > 0) {
@@ -181,24 +185,110 @@ export function question(body: string): {before: string; ask: string; choices: C
   if (askLine === null || choices.length < 2 || more.length) return null;
   const ask = (QUESTION.exec(askLine) ?? ASKS.exec(askLine))?.[1];
   if (!ask) return null;
-  let beforeEnd = askStart;
-  if (beforeEnd > 0 && body.charCodeAt(beforeEnd - 1) === 10) beforeEnd--;
-  if (beforeEnd > 0 && body.charCodeAt(beforeEnd - 1) === 13) beforeEnd--;
-  const rawBefore = beforeEnd > 0 ? body.slice(0, beforeEnd) : '';
-  const before = (rawBefore.indexOf('\r') >= 0 ? rawBefore.replace(/\r\n?/g, '\n') : rawBefore).trim();
-  return {before, ask, choices};
+  let nextEnd = askStart;
+  if (nextEnd > 0 && body.charCodeAt(nextEnd - 1) === 10) nextEnd--;
+  if (nextEnd > 0 && body.charCodeAt(nextEnd - 1) === 13) nextEnd--;
+  return {item: {ask, choices}, nextEnd};
 }
 
-const RECOMMENDED = /\s*\((?:recommended|default)\)\s*$/i;
+/**
+ * One or more consecutive questions an agent ends its answer with, each a line ending in `?` (or starting with
+ * `QUESTION:`) followed by two or more list choices, with nothing after the last list. `before` is any prose above the
+ * first question.
+ */
+export function questionsOf(body: string): ParsedQuestions | null {
+  const len = body.length;
+  if (len < 10) return null;
+  const questions: ParsedQuestion[] = [];
+  let cursor = len;
+  while (cursor > 0) {
+    const found = trailingQuestion(body, cursor);
+    if (!found) break;
+    questions.unshift(found.item);
+    cursor = found.nextEnd;
+  }
+  if (!questions.length) return null;
+  const rawBefore = cursor > 0 ? body.slice(0, cursor) : '';
+  const before = (rawBefore.indexOf('\r') >= 0 ? rawBefore.replace(/\r\n?/g, '\n') : rawBefore).trim();
+  return {before, questions};
+}
 
-/** A choice as the person sends it: without the note that it is the recommended one. */
+/**
+ * A question an agent ends its answer with, read as it wrote it: a line that ends in a question mark, or that starts
+ * with `QUESTION:`, and two choices or more under it as a list, with nothing after them. `before` is what the answer
+ * says above the question: why it is asked. Null for an answer that ends any other way, which is drawn as it was
+ * written. The engine reads the same, for the channel's yellow dot.
+ */
+export function question(body: string): {before: string; ask: string; choices: Choice[]} | null {
+  const found = trailingQuestion(body, body.length);
+  if (!found) return null;
+  const rawBefore = found.nextEnd > 0 ? body.slice(0, found.nextEnd) : '';
+  const before = (rawBefore.indexOf('\r') >= 0 ? rawBefore.replace(/\r\n?/g, '\n') : rawBefore).trim();
+  return {before, ask: found.item.ask, choices: found.item.choices};
+}
+
+/** A choice as the person sends it: without any leading `[1]` index or `(Recommended)` / `(Default)` tag. */
 export function chosen(label: string): string {
-  return label.replace(RECOMMENDED, '').trim();
+  return label
+    .replace(LEADING_INDEX, '')
+    .replace(RECOMMENDED_START, '')
+    .replace(RECOMMENDED_END, '')
+    .trim();
 }
 
 /** Whether the lead marked a choice as the one it recommends. */
 export function recommended(label: string): boolean {
-  return RECOMMENDED.test(label);
+  const stripped = label.replace(LEADING_INDEX, '').trim();
+  return RECOMMENDED_START.test(stripped) || RECOMMENDED_END.test(stripped);
+}
+
+/** Formats answers submitted from an inline question card into a clean reply for the agent. */
+export function formatQuestionAnswers(questions: ParsedQuestion[], answers: Record<number, string>): string {
+  if (questions.length === 1) return (answers[0] ?? '').trim();
+  return questions
+    .map((q, index) => `${index + 1}. ${q.ask}\n${(answers[index] ?? '').trim()}`)
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Matches a user reply back to the questions in an inline card. `fromCard` is true when the reply matches a clicked
+ * option or our structured multi-question card submission, so the UI can show the answered card cleanly without
+ * duplicating the clicked text as a separate chat bubble.
+ */
+export function matchQuestionAnswers(reply: string, questions: ParsedQuestion[]): {answers: Record<number, string>; fromCard: boolean} {
+  const trimmed = reply.trim();
+  if (!trimmed) return {answers: {}, fromCard: false};
+  if (questions.length === 1) {
+    const cleanReply = chosen(trimmed);
+    const matched = questions[0].choices.find(c => chosen(c.label) === cleanReply || c.label.trim() === trimmed);
+    if (matched) return {answers: {0: chosen(matched.label)}, fromCard: true};
+    return {answers: {0: trimmed}, fromCard: false};
+  }
+  const answers: Record<number, string> = {};
+  const blocks = trimmed.split(/\n{2,}/);
+  let structured = 0;
+  for (const block of blocks) {
+    const firstNl = block.indexOf('\n');
+    if (firstNl < 0) continue;
+    const head = block.slice(0, firstNl).trim();
+    const val = block.slice(firstNl + 1).trim();
+    const numbered = /^(\d+)\.\s*(.+)$/.exec(head);
+    if (!numbered || !val) continue;
+    const idx = Number(numbered[1]) - 1;
+    if (idx >= 0 && idx < questions.length) {
+      answers[idx] = val;
+      structured++;
+    }
+  }
+  if (structured > 0 && structured === blocks.length) return {answers, fromCard: true};
+  // Legacy single-line reply (e.g. clicking only the last question before multi-question support): match against any question.
+  const cleanReply = chosen(trimmed);
+  for (let i = questions.length - 1; i >= 0; i--) {
+    const matched = questions[i].choices.find(c => chosen(c.label) === cleanReply || c.label.trim() === trimmed);
+    if (matched) return {answers: {[i]: chosen(matched.label)}, fromCard: true};
+  }
+  return {answers: {[questions.length - 1]: trimmed}, fromCard: false};
 }
 
 const who = (handle: string) => (handle === 'user' ? 'You' : roleLabel(handle));
