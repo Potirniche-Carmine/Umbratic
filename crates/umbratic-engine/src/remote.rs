@@ -10,6 +10,8 @@
 
 pub mod direct;
 pub mod environments;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod firewall;
 pub mod noise;
 pub mod phrase;
 pub mod relay;
@@ -637,6 +639,9 @@ impl Remote {
     /// starts, stops or gives another.
     async fn watch_tailnet(self: Arc<Self>, own: Arc<direct::Direct>, port: u16) {
         let mut serving: Option<(Ipv4Addr, Task)> = None;
+        // Windows lets no device in until its firewall is told to: asked once, the first time the address is served.
+        #[cfg(windows)]
+        let mut firewall: Option<Task> = None;
         loop {
             let found = direct::tailscale_address().await;
             if serving.as_ref().map(|(ip, _)| *ip) != found {
@@ -649,7 +654,14 @@ impl Remote {
                         Some(Task(None))
                     } else {
                         match direct::listen(ip, port).await {
-                            Ok(listener) => Some(Task::spawn(own.clone().serve(listener))),
+                            Ok(listener) => {
+                                #[cfg(windows)]
+                                if firewall.is_none() {
+                                    let remote = self.clone();
+                                    firewall = Some(Task::spawn(async move { remote.open_firewall().await }));
+                                }
+                                Some(Task::spawn(own.clone().serve(listener)))
+                            }
                             Err(error) => {
                                 crate::log_warn!("remote", "port {port} on Tailscale address {ip} could not be bound: {error}");
                                 None
@@ -669,6 +681,16 @@ impl Remote {
                 self.changed();
             }
             nap(if serving.is_some() { Duration::from_secs(10) } else { Duration::from_secs(2) }).await;
+        }
+    }
+
+    /// Has Windows Defender Firewall let the person's other devices reach the engine over Tailscale (`firewall.rs`);
+    /// when they decline, Settings says why their devices cannot get through.
+    #[cfg(windows)]
+    async fn open_firewall(self: Arc<Self>) {
+        if let Err(true) = firewall::allow().await {
+            held(&self.inner).error = Some("Windows Firewall keeps your other devices from reaching this PC. To let them in, turn Remote control off and on again and click Yes.".to_owned());
+            self.changed();
         }
     }
 

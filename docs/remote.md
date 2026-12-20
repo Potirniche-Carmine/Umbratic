@@ -204,6 +204,13 @@ room" describe, itself, and a phone or another computer on the same tailnet join
   remote is off). The engine also reads this computer's MagicDNS name (`Self.DNSName`) from `tailscale status --json` so
   paired devices can follow IP changes. It checks every two seconds while waiting for Tailscale and every ten seconds
   once bound. A debug build takes `UMBRATIC_TAILSCALE` in its place, for tests.
+- On Windows, Windows Defender Firewall blocks inbound connections to a program it has no rule for, and the alert it
+  shows the first time the engine listens needs an administrator to allow, while dismissing it leaves rules that block
+  the engine. Setup installs without an administrator, so the engine itself (`remote/firewall.rs`), the first time it
+  serves on the Tailscale address, checks for its rule (`Umbratic.RemoteControl.<8 hex of the engine's path>`, shown as
+  "Umbratic remote control") and, when it is not there, asks Windows to run as administrator what removes the inbound
+  rules that block the engine and allows TCP in to it on `100.64.0.0/10` alone, in any network profile. Declined, the
+  **Remote control** row says so; turning remote off and on asks again.
 - It answers to this computer alone: its `OWNER` is this computer's device key. It has no page, and to a request
   without a computer's signature it answers 404.
 - A pairing id is 16 bytes (derived from the pairing phrase's raw secret). Claimed pairings, with each device's key, are
