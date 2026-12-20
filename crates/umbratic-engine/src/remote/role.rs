@@ -20,6 +20,8 @@ const METHODS: &[(&str, &[&str])] = &[
     ("channels.open", &["id", "includeLast", "afterSeq", "limit"]),
     ("channels.earlier", &["id", "beforeSeq", "limit"]),
     ("channels.read", &["id"]),
+    // Where a chat's branch stands, for Commit and push, Create PR and Merge and push, which send a message.
+    ("channels.git", &["id"]),
     ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
     ("steps.watch", &["targets"]),
     ("dms.open", &["provider", "model", "effort", "fast", "folder"]),
@@ -378,7 +380,7 @@ mod tests {
         for method in ["settings.set", "team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
-        assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch"));
+        assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));

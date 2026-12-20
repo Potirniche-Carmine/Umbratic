@@ -4,10 +4,11 @@ import {Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'r
 import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
+import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
 import {Markdown} from '../Markdown';
-import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
+import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
 import {statusWord, taskName, taskThread} from '../tasks';
@@ -36,6 +37,8 @@ export type ChatProps = {
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
+  /** Where the chat's branch stands, for the buttons over the message box. */
+  loadGit: (channelId: string) => Promise<GitState | null>;
 };
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
@@ -70,9 +73,26 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     {channel.asking?.questions?.length
       ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} connected={props.connected}
         onAnswer={props.onAllow} onFeed={props.onFeed} />
-      : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
+      : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} />
+        : props.connected ? <GitRow channel={channel} load={props.loadGit} onSend={sendText} /> : null}
     <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onFeed={props.onFeed} />
   </View>;
+});
+
+/** Commit and push, Create PR and Merge and push, as the desktop has them over its message box: a tap sends the model
+ * their words as the person's message, and they come back once it has stopped. */
+const GitRow = memo(function GitRow({channel, load, onSend}: {
+  channel: Channel; load: (channelId: string) => Promise<GitState | null>; onSend: (body: string) => void;
+}) {
+  const styles = useStyles();
+  const {actions, take} = useGitActions(channel, load, onSend);
+  if (!actions.length) return null;
+  return <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={styles.git} contentContainerStyle={styles.gitInside}>
+    {actions.map(action => <Pressable key={action.label} accessibilityRole="button" accessibilityLabel={action.label} accessibilityHint={action.tip}
+      hitSlop={{top: 5, bottom: 5}} onPress={() => take(action)} style={({pressed}) => [styles.gitChip, pressed && styles.pressed]}>
+      <Text numberOfLines={1} style={styles.gitLabel}>{action.label}</Text>
+    </Pressable>)}
+  </ScrollView>;
 });
 
 /** What an agent's CLI asks before it uses a tool: the question, then Don't allow and Allow. */
@@ -325,6 +345,11 @@ const useStyles = themed(colors => StyleSheet.create({
   ownField: {flex: 1, minHeight: TARGET, paddingVertical: 10, fontSize: 16, color: colors.text},
   sendAll: {minHeight: TARGET, marginTop: 6, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12},
   off: {opacity: 0.45},
+  git: {flexGrow: 0},
+  gitInside: {gap: 8, paddingHorizontal: 12, paddingBottom: 8},
+  gitChip: {height: 34, justifyContent: 'center', paddingHorizontal: 14, borderRadius: 17, backgroundColor: colors.raised,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  gitLabel: {fontSize: 14, fontWeight: '500', color: colors.secondary},
   composer: {paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline, backgroundColor: colors.bg},
   photos: {gap: 8, paddingHorizontal: 4, paddingBottom: 8},
   photo: {width: 64, height: 64, borderRadius: 10, backgroundColor: colors.fill},
