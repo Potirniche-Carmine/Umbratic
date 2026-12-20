@@ -73,6 +73,23 @@ export function automationRun(message: Pick<Message, 'kind' | 'body'>): Automati
   }
 }
 
+/** How one queued message appears in the composer's queue bar: automations show their title read-only, while a
+ * person's message shows its first line (or image count) and can be pulled back into the composer to edit. */
+export function queuedMessagePreview(
+  id: string,
+  message: Pick<Message, 'kind' | 'body' | 'images'> | undefined,
+): {id: string; preview: string; readOnly?: boolean} {
+  if (!message) return {id, preview: ''};
+  if (message.kind === 'automation') {
+    const run = automationRun(message);
+    return {id, preview: run?.title || 'Automation', readOnly: true};
+  }
+  const line = message.body.replace(/\s+/g, ' ').trim();
+  if (line) return {id, preview: line};
+  const count = message.images?.length ?? 0;
+  return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
+}
+
 /** The automation a `scheduled` line says the lead made, by id and title, or null for any other message. */
 export function scheduledBy(message: Pick<Message, 'kind' | 'body'>): {id: string; title: string} | null {
   if (message.kind !== 'scheduled') return null;

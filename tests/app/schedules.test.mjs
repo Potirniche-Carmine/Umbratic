@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationRun, byNextRun, formSchedule, nextRunWords, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
+import {automationRun, byNextRun, formSchedule, nextRunWords, queuedMessagePreview, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
 import {automationRunnerLabel} from '../../packages/app/src/team.ts';
 
 // Local times, so the words are the same in any time zone the tests run in. Tuesday 15 December 2026, 10:00.
@@ -82,4 +82,21 @@ test('the line saying the lead made an automation names it and when it runs, and
     nextRun: NOW, lastRun: null, paused: false, createdAt: NOW};
   assert.equal(scheduledLine(made.title, automation), 'Scheduled Weekly update · Fridays at 7:00 PM');
   assert.equal(scheduledLine(made.title, undefined), 'Scheduled Weekly update');
+});
+
+test('queuedMessagePreview shows automation titles read-only and user messages editable', () => {
+  const autoBody = JSON.stringify({id: 'a1', title: 'Daily feedback brief', prompt: 'Summarize feedback.', skills: []});
+  assert.deepEqual(queuedMessagePreview('m1', {kind: 'automation', body: autoBody, images: []}), {
+    id: 'm1', preview: 'Daily feedback brief', readOnly: true,
+  });
+  assert.deepEqual(queuedMessagePreview('m2', {kind: 'message', body: '  Fix the\n  header  ', images: []}), {
+    id: 'm2', preview: 'Fix the header',
+  });
+  assert.deepEqual(queuedMessagePreview('m3', {kind: 'message', body: '', images: ['a.png']}), {
+    id: 'm3', preview: 'Image',
+  });
+  assert.deepEqual(queuedMessagePreview('m4', {kind: 'message', body: ' ', images: ['a.png', 'b.png']}), {
+    id: 'm4', preview: '2 images',
+  });
+  assert.deepEqual(queuedMessagePreview('m5', undefined), {id: 'm5', preview: ''});
 });
