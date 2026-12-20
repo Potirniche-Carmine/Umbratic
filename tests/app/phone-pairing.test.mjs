@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {isFirstPairing, pairingWaitLabel} from '../../packages/app/src/phone/pairingStatus.ts';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel} from '../../packages/app/src/phone/pairingStatus.ts';
 
 test('isFirstPairing is true until claimed and secret is cleared', () => {
   assert.equal(isFirstPairing({claimed: false, secret: 'abc'}), true);
@@ -10,10 +10,20 @@ test('isFirstPairing is true until claimed and secret is cleared', () => {
 });
 
 test('pairingWaitLabel shows Pairing… or Connecting… until the first snapshot arrives', () => {
+  assert.equal(PAIRING_WAIT_MAX_MS, 10_000);
   assert.equal(pairingWaitLabel(true, {kind: 'connecting'}, false), 'Pairing…');
   assert.equal(pairingWaitLabel(true, {kind: 'ready'}, false), 'Pairing…');
   assert.equal(pairingWaitLabel(false, {kind: 'connecting'}, false), 'Connecting…');
   assert.equal(pairingWaitLabel(false, {kind: 'ready'}, false), 'Connecting…');
+});
+
+test('pairingWaitLabel clears on snapshot error, claim retry, or wait cap', () => {
+  assert.equal(pairingWaitLabel(true, {kind: 'ready'}, false, {hasError: true}), null);
+  assert.equal(pairingWaitLabel(false, {kind: 'ready'}, false, {hasError: true}), null);
+  assert.equal(pairingWaitLabel(true, {kind: 'connecting', retrying: true}, false), null);
+  assert.equal(pairingWaitLabel(true, {kind: 'connecting'}, false, {retried: true}), null);
+  assert.equal(pairingWaitLabel(true, {kind: 'connecting'}, false, {elapsed: true}), null);
+  assert.equal(pairingWaitLabel(true, {kind: 'ready'}, false, {elapsed: true}), null);
 });
 
 test('pairingWaitLabel clears once a snapshot arrives or the link needs its own screen/banner', () => {

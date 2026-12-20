@@ -24,7 +24,7 @@ import {addComputer, type Computer, computerName, type Computers, openComputer, 
 import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
-import {isFirstPairing, pairingWaitLabel} from './pairingStatus';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
 import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
@@ -223,6 +223,17 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 
   const api = useEngine(useMemo(() => ({link}), [link]));
   const {snapshot, actions, settings} = api;
+  const [waitElapsed, setWaitElapsed] = useState(false);
+  const [waitHadError, setWaitHadError] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaitElapsed(true), PAIRING_WAIT_MAX_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (api.error || state.retrying || state.unreachable || state.kind === 'failed' || state.kind === 'unpaired') {
+      setWaitHadError(true);
+    }
+  }, [api.error, state.retrying, state.unreachable, state.kind]);
   const [screens, setScreens] = useState<Screen[]>([]);
   // The list is the first screen: nothing is open, so nothing is read by being looked at.
   useEffect(() => { actions.goHome(); }, [actions]);
@@ -300,7 +311,11 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     </View>;
   }
 
-  const waitLabel = pairingWaitLabel(firstPairingRef.current, state, !!snapshot);
+  const waitLabel = pairingWaitLabel(firstPairingRef.current, state, !!snapshot, {
+    hasError: waitHadError || !!api.error,
+    retried: !!state.retrying,
+    elapsed: waitElapsed,
+  });
   if (waitLabel) {
     return <View style={styles.center}>
       <ActivityIndicator size="large" />
@@ -346,11 +361,12 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
   const waiting = state.kind === 'paused' || state.kind === 'replaced';
+  const bannerText = words ?? (!snapshot ? api.error : null);
   return <View style={styles.fill}>
-    {words ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
+    {bannerText ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
       style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
-      {state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
-      <Text accessibilityRole="alert" style={styles.bannerText}>{words}</Text>
+      {words && state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
+      <Text accessibilityRole="alert" style={styles.bannerText}>{bannerText}</Text>
     </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
   </View>;

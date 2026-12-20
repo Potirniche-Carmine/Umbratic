@@ -80,6 +80,8 @@ export type RemoteState = {
   message?: string;
   /** True after a connect attempt failed without reaching the room (e.g. an offline Tailscale computer). */
   unreachable?: boolean;
+  /** True while retrying after a failed claim response (HTTP 429 or 5xx). */
+  retrying?: boolean;
 };
 
 /** The few parts of a WebSocket the link uses. */
@@ -318,7 +320,11 @@ export class RemoteEngine implements EngineLink {
         this.connect();
         return;
       }
-      if (response.status >= 500 || response.status === 429) { this.schedule(this.backoff()); return; }
+      if (response.status >= 500 || response.status === 429) {
+        this.setState({kind: 'connecting', retrying: true});
+        this.schedule(this.backoff());
+        return;
+      }
       // No such pairing, or no longer: the computer made it too long ago, someone else used it, or it was replaced.
       if (response.status === 404 || response.status === 410) { this.fail(EXPIRED); return; }
       let message = 'The relay refused this pairing.';
@@ -623,6 +629,7 @@ export class RemoteEngine implements EngineLink {
       computer: change.computer !== undefined ? change.computer : this.state.computer ?? null,
       ...(change.message ? {message: change.message} : null),
       ...(change.unreachable ? {unreachable: true} : null),
+      ...(change.retrying ? {retrying: true} : null),
     };
     this.state = next;
     this.stateListeners.forEach(listener => listener(next));
