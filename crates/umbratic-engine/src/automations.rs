@@ -384,6 +384,7 @@ mod tests {
             schedule: Schedule::Daily { time: "07:00".into() },
             skills: Vec::new(),
             model: Some(seat),
+            last_channel_id: None,
             next_run: 0,
             last_run: None,
             paused: false,

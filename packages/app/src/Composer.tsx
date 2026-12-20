@@ -44,7 +44,7 @@ export type ComposerHandle = {
 };
 
 /** One queued message shown in the bar above the composer. */
-export type PendingMessageItem = {id: string; preview: string};
+export type PendingMessageItem = {id: string; preview: string; readOnly?: boolean};
 
 export type ComposerProps = {
   channelId: string; working: boolean; sendWithEnter: boolean;
@@ -1253,7 +1253,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
           </Hoverable>
         </Tip> : null}
-        {onEditQueued ? <Tip text="Edit queued message">
+        {onEditQueued && !latestItem.readOnly ? <Tip text="Edit queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}

@@ -1447,7 +1447,7 @@ async fn whole_run() {
 
     // Everything Umbratic keeps is in its data folder; the sandboxed turns' temporary folders are gone with them.
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp" || name == "umbratic-mcp.json"), "{kept:?}");
+    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp" || name == "umbratic-mcp.json" || name == "engine.version"), "{kept:?}");
     assert!(!data.join("tmp").exists() || std::fs::read_dir(data.join("tmp")).unwrap().next().is_none());
     let mut leftover = Vec::new();
     let mut stack = vec![home.clone()];

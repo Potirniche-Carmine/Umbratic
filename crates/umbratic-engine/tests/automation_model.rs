@@ -234,6 +234,10 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     assert_eq!(reply["author"]["provider"], "claude");
     assert_eq!(reply["author"]["model"], "haiku");
 
+    let autos_after_dm = ask(&engine, "automations.list", json!({})).await;
+    let weekly_after_dm = autos_after_dm.as_array().unwrap().iter().find(|a| a["id"] == weekly_id).unwrap();
+    assert_eq!(weekly_after_dm["lastChannelId"], dm_id, "DM run must record lastChannelId");
+
     // 2. Second firing reuses the same DM and queues while the DM is busy, just like a person's message.
     std::fs::write(state.join("hold_dm"), "1").unwrap();
     let _ = std::fs::remove_file(state.join("calls"));
@@ -307,6 +311,9 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     for forbidden in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "missing", "anthropic", "openai"] {
         assert!(!fallback_prompt.contains(forbidden), "`{forbidden}` leaked into fallback prompt:\n{fallback_prompt}");
     }
+    let autos_after_fallback = ask(&engine, "automations.list", json!({})).await;
+    let fallback_after = autos_after_fallback.as_array().unwrap().iter().find(|a| a["id"] == fallback_id).unwrap();
+    assert!(fallback_after["lastChannelId"].is_null(), "team fallback must clear lastChannelId: {fallback_after:?}");
 
     // 5. Missing skill posts an error in the DM and does not run the CLI.
     ask(&engine, "send", json!({"channelId": channel, "body": "Add bad skill automation"})).await;

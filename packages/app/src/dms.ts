@@ -25,19 +25,14 @@ export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'mod
   return latest;
 }
 
-/** The channel an automation opens when clicked on the Board: its matching DM (same seat and folder, not archived)
- * when it runs with one model and that DM exists, or otherwise the automation's own channel. */
-export function automationTargetChannel(automation: Pick<Automation, 'channelId' | 'model'>, channels: Channel[]): string {
-  if (!automation.model) return automation.channelId;
-  const home = channels.find(channel => channel.id === automation.channelId);
-  const folder = home?.folder ?? null;
-  let best: Channel | null = null;
-  for (const channel of channels) {
-    if (chatsWith(channel, automation.model) && channel.folder === folder && !channel.archived) {
-      if (!best || lastAt(channel) > lastAt(best)) best = channel;
-    }
+/** The channel an automation opens when clicked on the Board: the DM it last ran in when that chat still exists
+ * and is not archived, or otherwise the automation's own team channel. */
+export function automationTargetChannel(automation: Pick<Automation, 'channelId' | 'lastChannelId'>, channels: Channel[]): string {
+  if (automation.lastChannelId) {
+    const last = channels.find(channel => channel.id === automation.lastChannelId);
+    if (last && !last.archived) return last.id;
   }
-  return best ? best.id : automation.channelId;
+  return automation.channelId;
 }
 
 /** The dot of a model's row: that of its most recent chat with one that is not archived, by when each was last at. */
