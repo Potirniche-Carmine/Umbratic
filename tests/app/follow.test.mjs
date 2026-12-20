@@ -72,7 +72,7 @@ test('resetFollow restores following for a new channel while preserving viewHeig
   resetFollow(follow);
   assert.equal(follow.following, true);
   assert.equal(follow.lastY, 1400);
-  assert.equal(follow.contentHeight, 0);
+  assert.equal(follow.contentHeight, 2000);
   assert.equal(follow.viewHeight, 600);
 });
 
@@ -105,4 +105,17 @@ test('pauseFollow stops following for show earlier or unfolding work', () => {
   followOnScroll(follow, 1400, 600, 2000);
   pauseFollow(follow);
   assert.equal(followOnContentSize(follow, 2400), false);
+});
+
+test('switching A to B to A between equal-height chats with no scroll events still pauses on the first scroll up', () => {
+  const follow = createFollow();
+  followOnLayout(follow, 600);
+  followOnContentSize(follow, 2000);
+  followOnScroll(follow, 1400, 600, 2000);
+  // B is as tall as A, then back to A: no scroll or content-size events either time.
+  resetFollow(follow);
+  resetFollow(follow);
+  assert.equal(follow.lastY, 1400);
+  assert.equal(followOnScroll(follow, 1390, 600, 2000).following, false);
+  assert.equal(followOnContentSize(follow, 2200), false);
 });
