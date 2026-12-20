@@ -1864,7 +1864,7 @@ impl Engine {
     }
 
     /// Keeps the team for one channel (when `channel_id` is given) or the global default team (when omitted).
-    /// A run at work goes on with the team it started with; the next one sits on this.
+    /// A run already under way takes the new seats for its next turn, task or review.
     fn set_team(&self, channel_id: Option<&str>, setup: &TeamSetup) -> Answer<Team> {
         setup.check()?;
         if let Some(id) = channel_id {
@@ -1883,6 +1883,15 @@ impl Engine {
         self.store.set_setting(TEAM, &raw)?;
         self.changed();
         Ok(Self::global_team(setup, &connected(&held(&self.providers))))
+    }
+
+    /// Returns the channel's current team from the store, falling back to `context.team`.
+    fn fresh_team(&self, context: &Context) -> Vec<Agent> {
+        self.store
+            .channel(&context.channel_id)
+            .ok()
+            .map(|stored| self.team_now(&stored).agents)
+            .unwrap_or_else(|| context.team.clone())
     }
 
     /// Tells every window what there is now.
@@ -4442,6 +4451,17 @@ impl Engine {
             first = false;
             let newest_before = self.store.newest(&context.channel_id).unwrap_or(0);
             let turned = loop {
+                if !context.direct {
+                    let team = self.fresh_team(&context);
+                    if team != context.team {
+                        context = Arc::new(Context { team, ..(*context).clone() });
+                        if let Some(guard) = bridge_guard.as_ref() {
+                            if let Some(grant) = held(&self.bridge_grants).get_mut(&guard.token) {
+                                grant.context = context.clone();
+                            }
+                        }
+                    }
+                }
                 let lead = context.team[0].clone();
                 // A channel's lead pinned to a CLI at its limit waits for it without trying.
                 let waits = if context.direct { None } else { self.limited_until(lead.provider) };
@@ -5022,7 +5042,8 @@ impl Engine {
                 "That prompt is {length} characters, and a task's prompt can be at most {MAX_TASK_PROMPT}: keep the context pack focused on the files and lines needed."
             ));
         }
-        let workers: Vec<&Agent> = context.team.iter().filter(|agent| agent.role == Role::Worker).collect();
+        let team = self.fresh_team(context);
+        let workers: Vec<&Agent> = team.iter().filter(|agent| agent.role == Role::Worker).collect();
         if workers.is_empty() {
             return Err("This team has no workers, so it cannot start tasks.".to_owned());
         }
@@ -5156,7 +5177,7 @@ impl Engine {
                 held(&self.baselines).insert((context.channel_id.clone(), kept.task.id.clone()), baseline);
             }
         }
-        let lead_author = context.team.first().map(Author::from);
+        let lead_author = self.fresh_team(context).first().map(Author::from);
         self.task_changed(&context.channel_id, &kept.task.id);
         self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, &kept.task.request, None, lead_author);
 
@@ -5169,7 +5190,8 @@ impl Engine {
 
     /// Dispatches any queued tasks in `context.channel_id` onto newly freed worker seats, FIFO.
     async fn dispatch_queued(self: &Arc<Self>, context: &Arc<Context>) {
-        let workers: Vec<Agent> = context.team.iter().filter(|agent| agent.role == Role::Worker).cloned().collect();
+        let team = self.fresh_team(context);
+        let workers: Vec<Agent> = team.iter().filter(|agent| agent.role == Role::Worker).cloned().collect();
         if workers.is_empty() {
             return;
         }
@@ -5492,7 +5514,8 @@ impl Engine {
             diff = None;
         }
 
-        if let (Some(reviewer), Some(diff)) = (context.team.iter().find(|agent| agent.role == Role::Reviewer).cloned(), diff) {
+        let team = self.fresh_team(context);
+        if let (Some(reviewer), Some(diff)) = (team.iter().find(|agent| agent.role == Role::Reviewer).cloned(), diff) {
             let round = kept.reviews + 1;
             let _ = self.store.set_task_reviews(channel_id, &kept.task.id, round);
             let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Reviewing);
