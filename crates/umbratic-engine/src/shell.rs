@@ -1,0 +1,348 @@
+//! Runs a shell command from a fenced code block in a channel's folder, streaming its output and accepting input on
+//! stdin until it exits or is stopped. Not a terminal emulator: ANSI codes are stripped before output is emitted.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::providers::strip_ansi;
+
+/// Maximum bytes read per stdout/stderr chunk before stripping ANSI codes and emitting.
+const CHUNK_BYTES: usize = 8 * 1024;
+/// Maximum output bytes kept per running shell in the engine's book-keeping.
+pub const MAX_OUTPUT_BYTES: usize = 200 * 1024;
+
+struct Running {
+    pid: Option<u32>,
+    stdin: mpsc::UnboundedSender<String>,
+    kill: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    running: HashMap<String, Running>,
+}
+
+#[derive(Clone, Default)]
+pub struct Shells {
+    state: Arc<Mutex<State>>,
+}
+
+impl Shells {
+    /// Starts `command` in `cwd` using the user's shell (`$SHELL -lc`, fallback `/bin/sh` on Unix; PowerShell or
+    /// `cmd /C` on Windows). Calls `emit` with `{"id", "output"}` chunks and a final `{"id", "exit"}` value.
+    pub fn run<F>(&self, cwd: &Path, command: &str, lang: Option<&str>, emit: F) -> Result<String, String>
+    where
+        F: Fn(Value) + Send + Sync + 'static,
+    {
+        if !cwd.is_dir() {
+            return Err(format!("Folder does not exist: {}", cwd.display()));
+        }
+        let mut cmd = build_command(cwd, command, lang);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().map_err(|err| format!("Could not start command: {err}"))?;
+        let pid = child.id();
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+
+        let id = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.next_id += 1;
+            let id = format!("sh-{}", state.next_id);
+            state.running.insert(id.clone(), Running { pid, stdin: stdin_tx, kill: Some(kill_tx) });
+            id
+        };
+
+        let emit = Arc::new(emit);
+        let state_ref = Arc::clone(&self.state);
+        let run_id = id.clone();
+
+        tokio::spawn(async move {
+            if let Some(mut pipe) = stdin_pipe {
+                tokio::spawn(async move {
+                    while let Some(chunk) = stdin_rx.recv().await {
+                        if pipe.write_all(chunk.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if pipe.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            let out_task = stdout_pipe.map(|pipe| {
+                let emit = Arc::clone(&emit);
+                let id = run_id.clone();
+                tokio::spawn(async move { pump(pipe, id, emit).await })
+            });
+            let err_task = stderr_pipe.map(|pipe| {
+                let emit = Arc::clone(&emit);
+                let id = run_id.clone();
+                tokio::spawn(async move { pump(pipe, id, emit).await })
+            });
+
+            let exit_code = tokio::select! {
+                status = child.wait() => status.ok().and_then(|s| s.code()),
+                _ = &mut kill_rx => {
+                    terminate_process_group(pid, false);
+                    match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+                        Ok(status) => status.ok().and_then(|s| s.code()),
+                        Err(_) => {
+                            terminate_process_group(pid, true);
+                            let _ = child.start_kill();
+                            tokio::time::timeout(Duration::from_millis(500), child.wait())
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .and_then(|s| s.code())
+                        }
+                    }
+                }
+            };
+
+            // Give output readers a moment to flush trailing bytes after exit.
+            if let Some(task) = out_task {
+                let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+            }
+            if let Some(task) = err_task {
+                let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+            }
+
+            state_ref.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&run_id);
+            emit(json!({"id": run_id, "exit": exit_code}));
+        });
+
+        Ok(id)
+    }
+
+    /// Writes `text` to the stdin of a running shell command.
+    pub fn write(&self, id: &str, text: &str) -> Result<(), String> {
+        let sender = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.running.get(id).map(|entry| entry.stdin.clone())
+        };
+        let Some(sender) = sender else {
+            return Err("That command is no longer running.".to_owned());
+        };
+        sender.send(text.to_owned()).map_err(|_| "That command is no longer running.".to_owned())
+    }
+
+    /// Stops a running shell command and its child process group. No-op if it already exited.
+    pub fn stop(&self, id: &str) {
+        let (pid, kill) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = state.running.get_mut(id) else {
+                return;
+            };
+            (entry.pid, entry.kill.take())
+        };
+        if let Some(tx) = kill {
+            let _ = tx.send(());
+        } else {
+            terminate_process_group(pid, true);
+        }
+    }
+
+    /// Kills all running shell commands immediately on engine shutdown.
+    pub fn shutdown(&self) {
+        let entries: Vec<Running> = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.running.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in entries {
+            terminate_process_group(entry.pid, true);
+            if let Some(tx) = entry.kill {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+fn build_command(cwd: &Path, command: &str, lang: Option<&str>) -> Command {
+    #[cfg(unix)]
+    {
+        let _ = lang;
+        let shell = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/bin/sh".to_owned());
+        let mut cmd = Command::new(shell);
+        cmd.arg("-lc").arg(command).current_dir(cwd);
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        let is_cmd = matches!(lang.map(|l| l.to_ascii_lowercase()).as_deref(), Some("cmd" | "bat"));
+        if is_cmd {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(command).current_dir(cwd);
+            cmd
+        } else {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", command]).current_dir(cwd);
+            cmd
+        }
+    }
+}
+
+fn terminate_process_group(pid: Option<u32>, force: bool) {
+    let Some(pid) = pid else { return };
+    #[cfg(unix)]
+    {
+        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: kill(-pgid, sig) targets the process group created via process_group(0).
+        unsafe {
+            libc::kill(-(pid as i32), signal);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = force;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(mut reader: R, id: String, emit: Arc<dyn Fn(Value) + Send + Sync + 'static>) {
+    let mut buf = [0u8; CHUNK_BYTES];
+    let mut pending = Vec::<u8>::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                let valid_len = match std::str::from_utf8(&pending) {
+                    Ok(_) => pending.len(),
+                    Err(err) => err.valid_up_to(),
+                };
+                if valid_len == 0 {
+                    // Wait for more bytes to complete a multi-byte UTF-8 sequence unless buffer is too large.
+                    if pending.len() > 64 {
+                        let lossy = String::from_utf8_lossy(&pending).into_owned();
+                        pending.clear();
+                        let clean = normalize_output(&lossy);
+                        if !clean.is_empty() {
+                            emit(json!({"id": id, "output": clean}));
+                        }
+                    }
+                    continue;
+                }
+                let text = std::str::from_utf8(&pending[..valid_len]).unwrap_or_default().to_owned();
+                pending.drain(..valid_len);
+                let clean = normalize_output(&text);
+                if !clean.is_empty() {
+                    emit(json!({"id": id, "output": clean}));
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let lossy = String::from_utf8_lossy(&pending).into_owned();
+        let clean = normalize_output(&lossy);
+        if !clean.is_empty() {
+            emit(json!({"id": id, "output": clean}));
+        }
+    }
+}
+
+fn normalize_output(text: &str) -> String {
+    let stripped = strip_ansi(text);
+    if stripped.contains('\r') {
+        stripped.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        stripped
+    }
+}
+
+/// Keeps the trailing `max_bytes` of `text`, aligned on a UTF-8 char boundary.
+pub fn cap_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc as std_mpsc;
+
+    #[tokio::test]
+    async fn run_write_and_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Shells::default();
+        let (tx, rx) = std_mpsc::channel::<Value>();
+        let id = shells
+            .run(dir.path(), "read x; echo got:$x", Some("sh"), move |val| {
+                let _ = tx.send(val);
+            })
+            .unwrap();
+
+        shells.write(&id, "hello\n").unwrap();
+
+        let mut output = String::new();
+        let mut exit = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(val) = rx.recv_timeout(Duration::from_millis(50)) {
+                assert_eq!(val["id"].as_str(), Some(id.as_str()));
+                if let Some(chunk) = val["output"].as_str() {
+                    output.push_str(chunk);
+                }
+                if val.get("exit").is_some() {
+                    exit = val["exit"].as_i64();
+                    break;
+                }
+            }
+        }
+        assert!(output.contains("got:hello"), "unexpected output: {output:?}");
+        assert_eq!(exit, Some(0));
+    }
+
+    #[tokio::test]
+    async fn stop_terminates_running_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Shells::default();
+        let (tx, rx) = std_mpsc::channel::<Value>();
+        let id = shells
+            .run(dir.path(), "sleep 30", Some("sh"), move |val| {
+                let _ = tx.send(val);
+            })
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shells.stop(&id);
+
+        let mut got_exit = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(val) = rx.recv_timeout(Duration::from_millis(50)) {
+                if val.get("exit").is_some() {
+                    got_exit = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_exit, "expected exit event after stop");
+    }
+}
