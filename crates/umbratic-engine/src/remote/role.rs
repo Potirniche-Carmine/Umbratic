@@ -56,7 +56,8 @@ const PROVIDER_KEPT: &[&str] = &[
 ];
 const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 
-/// Methods reserved for a window on this computer itself: never allowed from another paired computer.
+/// Methods reserved for a window on this computer itself (and a desktop reaching a server over SSH, which connects to
+/// the engine's WebSocket door as `Role::Window` in `server.rs`): never allowed from another paired computer or phone.
 const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
 const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report"];
 /// Events that stay on the host computer alone.
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "automations.run"] {
+        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
@@ -433,7 +434,7 @@ mod tests {
         for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop"] {
             assert!(computer_allowed(ok), "{ok}");
         }
-        for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
+        for denied in ["remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
             assert!(!computer_allowed(denied), "{denied}");
         }
         assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));

@@ -14,6 +14,7 @@
 - Choose who runs an automation: **Runs with** in **Edit automation** picks **Team** or one model from your signed-in coding agents. When you ask the lead for an automation, it asks you which. If that agent isn't signed in or installed, the team runs it instead and a note appears in the channel.
 - The chat follows new replies to the bottom again, and stops following once you scroll up to read.
 - A server you reach over SSH under **Environments** now shows its version in **Settings › Updates**, with **Update** if it differs from this computer's (asking first if a team is working), and updates to your version when it connects or reconnects, unless its agents are working; then **Update** shows until you choose it.
+- To use a server you reach over SSH from your iPhone, open it under **Environments**, then **Settings › Remote**, and pair your iPhone with it as with any computer.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 
