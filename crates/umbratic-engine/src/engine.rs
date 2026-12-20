@@ -31,7 +31,7 @@ use crate::model::{
     agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
+    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
     REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, McpCommand, Paths, Steering, Turn, TurnUsage};
@@ -673,6 +673,19 @@ fn chat_title(title: &str) -> Option<String> {
         };
     }
     Some(title).filter(|title| !title.is_empty())
+}
+
+/// The quiet line that keeps the person's answers to an agent's questions in the chat (`ANSWERS`): each question
+/// with what they chose or wrote for it, in the order asked. None when no question has an answer.
+fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<String, String>) -> Option<String> {
+    let answered: Vec<Value> = questions
+        .iter()
+        .filter_map(|question| {
+            let answer = answers.get(&question.question).map(|answer| answer.trim()).filter(|answer| !answer.is_empty())?;
+            Some(json!({"question": question.question, "answer": answer}))
+        })
+        .collect();
+    (!answered.is_empty()).then(|| json!({"questions": answered}).to_string())
 }
 
 fn answer<T: Serialize>(value: T) -> Answer {
@@ -1440,21 +1453,42 @@ impl Engine {
     }
 
     /// The person's answer to what a CLI asked, with what they chose for its questions. One that is asked no longer is
-    /// answered already, or its turn is over.
+    /// answered already, or its turn is over. Answers to questions stay in the main chat, as a quiet line where the
+    /// questions were (`ANSWERS`).
     fn allow(&self, channel_id: &str, id: &str, allow: bool, answers: Option<&HashMap<String, String>>) {
         let asked = {
             let mut asks = held(&self.asks);
             let Some(of_channel) = asks.get_mut(channel_id) else { return };
-            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at).2);
+            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at));
             if of_channel.is_empty() {
                 asks.remove(channel_id);
             }
             asked
         };
-        if let Some(asked) = asked {
-            asked.answer(allow, answers);
-            self.changed_channel(channel_id);
+        let Some((handle, _, asked)) = asked else { return };
+        let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers));
+        if asked.answer(allow, answers) {
+            if let Some(body) = answered {
+                let run_id = held(&self.runs).get(channel_id).map_or_else(|| random_id(8), |run| run.id.clone());
+                let draft = Draft {
+                    channel_id,
+                    run_id: &run_id,
+                    from: ANSWERS,
+                    to: vec![handle],
+                    kind: MessageKind::Message,
+                    main: true,
+                    body: &body,
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                };
+                if let Ok(message) = self.store.post(draft) {
+                    self.emit("message", &message);
+                }
+            }
         }
+        self.changed_channel(channel_id);
     }
 
     fn pending_for(&self, id: &str) -> Pending {
@@ -6565,7 +6599,9 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) | Heard::Stream(_) => {}
+                // What it told by itself, as it asked the person something, stays in its log.
+                Heard::Said(text) => self.enqueue_steps(channel_id, run_id, &agent.handle, after, vec![providers::Did::wrote(text)]),
+                Heard::Usage(_) | Heard::Session(_) | Heard::Stream(_) => {}
                 Heard::Speed(rate) => self.speed_note(channel_id, &agent.handle, rate),
                 Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
@@ -7378,7 +7414,7 @@ mod tests {
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, KeptContext, SignInSignal, MAX_FILE_BYTES};
     use crate::automations::Schedule;
-    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, AUTOMATION, DEFAULT, LEAD};
+    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, ANSWERS, AUTOMATION, DEFAULT, LEAD};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -8637,6 +8673,42 @@ mod tests {
     async fn only_the_skills_a_cli_listed_are_read() {
         let (_scratch, _project, engine) = started().await;
         assert!(engine.call("skills.read", &json!({"path": "/etc/passwd"})).await.is_err());
+    }
+
+    /// The person's answers to an agent's questions stay in the main chat, once its CLI has them, as a quiet line that is
+    /// no reply to read; a dismissed question leaves none.
+    #[tokio::test]
+    async fn answers_to_questions_stay_in_the_chat() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        let lead = context.agent(LEAD).unwrap().clone();
+        let (to, mut cli) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ask = |request: &str| {
+            let questions = json!([{"question": "Which database?", "header": "Database", "multiSelect": false,
+                "options": [{"label": "Postgres", "description": ""}, {"label": "SQLite", "description": ""}]},
+                {"question": "Which name?", "header": "Name", "multiSelect": false, "options": [{"label": "app", "description": ""}]}]);
+            let event = json!({"type": "control_request", "request_id": request,
+                "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}});
+            crate::providers::Asked::read(&event, to.downgrade()).unwrap()
+        };
+
+        engine.asks_person(&id, &lead, ask("q-1"));
+        let chosen = std::collections::HashMap::from([("Which database?".to_owned(), "SQLite".to_owned()), ("Which name?".to_owned(), " umbra ".to_owned())]);
+        engine.allow(&id, "q-1", true, Some(&chosen));
+        assert!(cli.try_recv().unwrap().contains("SQLite"));
+        let line = engine.store.messages(&id).unwrap().pop().unwrap();
+        assert_eq!((line.from.as_str(), line.main, line.to.as_slice()), (ANSWERS, true, [LEAD.to_owned()].as_slice()));
+        assert_eq!(serde_json::from_str::<Value>(&line.body).unwrap(),
+            json!({"questions": [{"question": "Which database?", "answer": "SQLite"}, {"question": "Which name?", "answer": "umbra"}]}));
+        assert_eq!(engine.store.channel(&id).unwrap().unread, 0, "answers are not a reply");
+
+        let kept = engine.store.messages(&id).unwrap().len();
+        engine.asks_person(&id, &lead, ask("q-2"));
+        engine.allow(&id, "q-2", false, None);
+        assert!(cli.try_recv().unwrap().contains("deny"));
+        assert_eq!(engine.store.messages(&id).unwrap().len(), kept);
     }
 
     /// A lead's task names skills: their bodies go under its prompt in the worker's brief, and a name that is not a

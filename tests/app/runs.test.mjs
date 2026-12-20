@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentLog, caption, chosen, dmLive, dmTurn, firstLines, formatQuestionAnswers, groupRuns, leadLog, matchQuestionAnswers, modelStarts, names, outputEnd, peerOf, question, questionsOf, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
+import {agentLog, answeredOf, caption, chosen, dmLive, dmTurn, firstLines, formatQuestionAnswers, groupRuns, leadLog, matchQuestionAnswers, modelStarts, names, outputEnd, peerOf, question, questionsOf, recommended, review, reviewBody, stepAfter, stepRows, stepsBetween, subAgents, thread, threadBody, took} from '../../packages/app/src/runs.ts';
 
 let seq = 0;
 const author = (name, role, provider = 'claude') => ({name, role, provider, model: 'm'});
@@ -432,6 +432,31 @@ test('a DM agent that answers more than once in a run has each answer where it g
   assert.deepEqual(bodies(stepsBetween(steps, before.from, before.to)), ['step 1', 'step 2']);
   assert.deepEqual(bodies(stepsBetween(steps, between.from, between.to)), ['step 3', 'step 4']);
   assert.equal(between.ms, 4000);
+});
+
+test('a DM keeps the person\'s answers to its agent\'s questions where they were given, with the work after them under them', () => {
+  // What the agent wrote before it asked is a message of its own; the answers come while its turn waits on them.
+  const request = message('q', 'user', ['lead'], 'message', true, {at: 1000});
+  const said = message('q', 'lead', ['user'], 'message', true, {at: 2000});
+  const answers = message('q', 'answers', ['lead'], 'message', true, {at: 5000, author: null,
+    body: JSON.stringify({questions: [{question: 'Which database?', answer: 'SQLite'}, {question: 'Which name?', answer: 'umbra'}]})});
+  const reply = message('q', 'lead', ['user'], 'message', true, {at: 9000});
+  const [run] = groupRuns([request, said, answers, reply]);
+  const parts = dmTurn(run);
+  assert.deepEqual(parts.map(part => (part.type === 'message' ? part.message.id : part.key)), [
+    request.id, `work-q-${request.id}`, said.id, `work-q-${said.id}`, answers.id, `work-q-${answers.id}`, reply.id,
+  ]);
+  // The turn's steps still come after what the agent said; those taken after the answers go under them.
+  let id = 0;
+  const did = (after, at) => ({id: ++id, channelId: 'w1', runId: 'q', handle: 'lead', after, kind: 'tool', body: `step ${id}`, detail: null, at, call: null, within: null});
+  const steps = [did(request.seq, 1500), did(said.seq, 2500), did(said.seq, 6000)];
+  const [, waiting, after] = parts.filter(part => part.type === 'work');
+  const bodies = list => list.map(step => step.body);
+  assert.deepEqual(bodies(stepsBetween(steps, waiting.from, waiting.to)), ['step 2']);
+  assert.deepEqual(bodies(stepsBetween(steps, after.from, after.to)), ['step 3']);
+  assert.deepEqual(answeredOf(answers), [{question: 'Which database?', answer: 'SQLite'}, {question: 'Which name?', answer: 'umbra'}]);
+  assert.equal(answeredOf(said), null);
+  assert.deepEqual(answeredOf({...answers, body: 'not kept as it should be'}), []);
 });
 
 test('a DM\'s work keeps the same ends when the chat is built again, so work a new message does not touch is not drawn again', () => {

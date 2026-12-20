@@ -1349,6 +1349,9 @@ pub struct BrowserFrame {
 pub const USER: &str = "user";
 /// An automation, as the `from` of the message it posts when it runs.
 pub const AUTOMATION: &str = "automation";
+/// The person's answers to an agent's questions, as the `from` of the quiet line in the main chat that keeps them once
+/// they are sent. Its body is `{"questions": [{"question": string, "answer": string}]}`.
+pub const ANSWERS: &str = "answers";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 

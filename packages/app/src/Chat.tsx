@@ -14,8 +14,8 @@ import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
-import {InlineQuestionCard} from './QuestionCard';
-import {dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, peerOf, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
+import {AnsweredQuestions, InlineQuestionCard} from './QuestionCard';
+import {answeredOf, dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts, peerOf, questionsOf, stepAfter, stepsBetween, took, type Mark, type Run} from './runs';
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
@@ -609,6 +609,7 @@ type Block =
   | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]}
   | {type: 'skill'; key: string; runId: string; name: string}
   | {type: 'peer'; key: string; runId: string; message: Message}
+  | {type: 'answered'; key: string; runId: string; answered: {question: string; answer: string}[]}
   | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
@@ -793,6 +794,12 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         const made = scheduledBy(message);
         if (made) {
           blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
+          return;
+        }
+        // So are the person's answers to the agent's questions, where the questions were.
+        const answered = answeredOf(message);
+        if (answered) {
+          blocks.push({type: 'answered', key: message.id, runId: run.id, answered});
           return;
         }
         // So is what another chat's agent sent, with its words folded under it.
@@ -1042,6 +1049,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
                 <PeerLine message={block.message} userName={userName} onOpenChat={onOpenChat} onOpenFile={onOpenFile} />
               </View>;
             }
+            if (block.type === 'answered') {
+              return <View key={block.key} style={styles.steps}>
+                <View style={styles.answered}><AnsweredQuestions answered={block.answered} /></View>
+              </View>;
+            }
             if (block.type === 'scheduled') {
               return <ScheduledLine key={block.key} title={block.title} automation={automationsById?.get(block.id)} onOpen={onOpenAutomation} />;
             }
@@ -1143,6 +1155,7 @@ const useStyles = themed(colors => StyleSheet.create({
   peerNode: {position: 'absolute', left: -(GUTTER - FACE / 2) - 8, top: 5, width: 16, height: 16, alignItems: 'center', justifyContent: 'center'},
   peerName: {color: colors.secondary, fontWeight: '500'},
   peerBody: {paddingTop: 2, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
+  answered: {paddingBottom: 4, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},

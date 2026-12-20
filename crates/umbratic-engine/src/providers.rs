@@ -1179,7 +1179,8 @@ pub enum Heard {
     /// Live tokens-per-second speed reported incrementally for a local model turn.
     Speed(f64),
     /// An answer of a turn that goes on after it (`Turn::apart`), or what the agent wrote just before it handed out or
-    /// collected work (`hands_out_work`): told as it was given, and no part of the reply.
+    /// collected work (`hands_out_work`) or asked the person its questions: told as it was given, and no part of the
+    /// reply.
     Said(String),
     /// The CLI asks the person whether it may use a tool, or a question of its own, and waits for the answer
     /// (`Turn::asks`).
@@ -1276,7 +1277,7 @@ enum Answers {
 
 impl Asked {
     /// Claude Code's question, as it writes it to the host that answers for the person.
-    fn read(event: &Value, to: mpsc::WeakUnboundedSender<String>) -> Option<Asked> {
+    pub(crate) fn read(event: &Value, to: mpsc::WeakUnboundedSender<String>) -> Option<Asked> {
         let request = &event["request"];
         if request["subtype"] != "can_use_tool" {
             return None;
@@ -2616,6 +2617,14 @@ impl Progress {
         }
     }
 
+    /// The agent asks the person its questions (`AskUserQuestion`). What it wrote just before, the last step so far, is
+    /// what it says to them as it waits: told as a message of its own, as its reply would be, and not kept as a step.
+    fn asks(&mut self) {
+        if self.status.is_none() && self.did.last().is_some_and(|did| did.kind == StepKind::Text && did.within.is_none()) {
+            self.status = self.did.pop().map(|did| did.body);
+        }
+    }
+
     /// The status to tell now, if there is one, kept as told.
     fn status(&mut self) -> Option<String> {
         let status = self.status.take()?;
@@ -2728,6 +2737,12 @@ fn read_end(path: &Path) -> Option<String> {
 }
 
 impl Did {
+    /// Something the agent wrote, as a step of its own: what a turn told by itself (`Heard::Said`) where it is not shown
+    /// as a message.
+    pub fn wrote(body: String) -> Did {
+        Did { kind: StepKind::Text, body, detail: None, call: None, within: None, act: None, seen: Vec::new() }
+    }
+
     /// Whether this is something the agent wrote that its `answer` says too. A long one is kept cut short, with an
     /// ellipsis for the rest: it is the answer's when the answer has what was kept. An ellipsis the agent wrote
     /// itself is part of what it wrote.
@@ -2907,6 +2922,9 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                             let (name, input) = (block["name"].as_str().unwrap_or_default(), &block["input"]);
                             if within.is_none() && hands_out_work(name) {
                                 progress.hands_work();
+                            }
+                            if within.is_none() && name == ASK_USER_QUESTION {
+                                progress.asks();
                             }
                             let tool = claude_tool(name, input);
                             if matches!(name, "Bash" | "PowerShell") {
@@ -4379,6 +4397,35 @@ pub(crate) mod tests {
         }
         told.extend(progress.rest());
         told.into_iter().map(|did| (did.kind, did.body, did.seen)).collect()
+    }
+
+    /// What an agent wrote just before it asks the person its questions is what it says to them: told as a message of
+    /// its own, before each question it asks, and not kept as a step. Its sub-agents' words stay steps.
+    #[test]
+    fn words_before_a_question_are_told_as_a_message() {
+        let said = |text: &str, tool: &str, within: Option<&str>| {
+            let content = vec![json!({"type": "text", "text": text}), json!({"type": "tool_use", "id": format!("{text}-q"), "name": tool, "input": {}})];
+            json!({"type": "assistant", "parent_tool_use_id": within, "message": {"content": content}})
+        };
+        let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
+        let (mut statuses, mut steps) = (Vec::new(), Vec::new());
+        for line in [
+            said("Let me look.", "Read", None),
+            said("Two ways to go. Which one?", "AskUserQuestion", None),
+            said("And one more thing.", "AskUserQuestion", None),
+            said("The sub-agent asks.", "AskUserQuestion", Some("toolu_task")),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done: it uses SQLite."}),
+        ] {
+            read(ProviderId::Claude, &line, &mut progress);
+            statuses.extend(progress.status());
+            steps.extend(progress.ready());
+        }
+        steps.extend(progress.rest());
+        assert_eq!(statuses, ["Two ways to go. Which one?", "And one more thing."]);
+        let texts: Vec<&str> = steps.iter().filter(|did| did.kind == StepKind::Text).map(|did| did.body.as_str()).collect();
+        assert_eq!(texts, ["Let me look.", "The sub-agent asks."]);
+        assert!(progress.untold("Done: it uses SQLite."));
+        assert!(!progress.untold("And one more thing."));
     }
 
     /// What an agent wrote just before it handed out or collected work is its status: told once a turn, as a message of
