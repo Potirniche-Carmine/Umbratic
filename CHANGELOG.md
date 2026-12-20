@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.8](docs/releases/0.3.8.md)
+
+- The pairing phrase in **Settings › Remote › Pair a device** now stays good for 24 hours (up from five minutes), or until a phone or computer uses it, so you can type it on your other device whenever you get to it.
+
 ## [0.3.7](docs/releases/0.3.7.md)
 
 - Pairing over Tailscale works again. Closing **Pair a device** with **Done** no longer cancels the pairing phrase: it stays good for five minutes or until a device uses it, and opening **Pair a device** again shows the same phrase.

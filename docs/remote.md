@@ -81,7 +81,7 @@ signature holds is told `clock`, so no one else learns the relay's time. A body 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
 | `GET /api/relay` | computer | | `{version, limits: Limits, frames}`: the relay's version, a string, and the frames counted today |
-| `POST /api/pairings` | computer | `{claimHash, short?}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `short: true` asks for an 8-byte id for a 16-word phrase; `expiresAt` is in ms, five minutes on |
+| `POST /api/pairings` | computer | `{claimHash, short?}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `short: true` asks for an 8-byte id for a 16-word phrase; `expiresAt` is in ms, a day on |
 | `GET /api/pairings` | computer | | `{pairings: [{pairingId, phoneName, pairedAt}]}`, this computer's claimed ones |
 | `DELETE /api/pairings/:id` | computer | | `{}`; both ends are cut off at once. Asked again for one it removed, `{}` again |
 | `POST /api/pairings/:id/claim` | phone, unsigned | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
@@ -229,7 +229,7 @@ An address is only kept as an `https` origin, except `http://127.0.0.1` and `htt
    and joins the new room as its desktop.
 2. It shows a QR of `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`
    for an iPhone camera, together with a **16-word pairing phrase** (`remote/phrase.rs`, `packages/app/src/remote/phrase.ts`)
-   for typing or copying to another computer, for at most five minutes. With a relay, it also shows the relay address (or
+   for typing or copying to another computer, for at most a day. With a relay, it also shows the relay address (or
    falls back to the pairing link if an older relay returns a 16-byte id). Closing the dialog leaves the pairing waiting
    until a device takes it or it expires; asking to pair again meanwhile shows the same one.
 3. The device makes its two keys, claims the pairing with its Ed25519 public key, and joins.

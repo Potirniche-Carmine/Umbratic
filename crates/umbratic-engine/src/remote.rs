@@ -43,7 +43,7 @@ use relay::{Api, Failure};
 type Answer<T = Value> = Result<T, String>;
 
 /// How long a pairing's QR is shown at most, should the relay say longer.
-const PAIRING_LASTS: i64 = 5 * 60 * 1000;
+const PAIRING_LASTS: i64 = 24 * 60 * 60 * 1000;
 /// The longest a reconnect waits.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How often the computer says `ping`, and how long a connection may be silent before it is taken for lost.

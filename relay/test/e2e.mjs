@@ -372,8 +372,8 @@ const stranger = keyPair();
   const now = await test.now();
   const p = await pairing(A);
   check(
-    "POST /api/pairings: an id of 16 bytes, and five minutes",
-    /^[A-Za-z0-9_-]{21}[AQgw]$/.test(p.pairingId) && Buffer.from(p.pairingId, "base64url").length === 16 && Math.abs(p.expiresAt - (now + 300_000)) < 5_000,
+    "POST /api/pairings: an id of 16 bytes, and a day",
+    /^[A-Za-z0-9_-]{21}[AQgw]$/.test(p.pairingId) && Buffer.from(p.pairingId, "base64url").length === 16 && Math.abs(p.expiresAt - (now + 86_400_000)) < 5_000,
     p,
   );
   check("GET /api/pairings: an unclaimed pairing is not listed", (await api(A, "GET", "/api/pairings")).json.pairings.length === 0);
@@ -415,9 +415,9 @@ const stranger = keyPair();
 
   // Expired.
   const late = await pairing(A);
-  await test.advance(300_001);
+  await test.advance(86_400_001);
   const tooLate = await claim(late, keyPair());
-  check("claim: past five minutes, expired", tooLate.status === 410 && code(tooLate) === "expired", tooLate.json);
+  check("claim: past a day, expired", tooLate.status === 410 && code(tooLate) === "expired", tooLate.json);
   const lateWrong = await claim({ ...late, claim: b64u(randomBytes(32)) }, keyPair());
   check("claim: a wrong claim on an expired pairing is still not_found", lateWrong.status === 404);
 
