@@ -2390,8 +2390,15 @@ impl Store {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(());
         };
+        // Clear a stale blocked landing when the task moves on (working, reviewing, or ended) so a later
+        // question for the lead is not mistaken for needing the person. Leave applied/pushed/undone intact.
+        let sql = if matches!(status, TaskStatus::Waiting | TaskStatus::Paused) {
+            "update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2"
+        } else {
+            "update tasks set status = ?3, resumes_at = null, landing = case when json_extract(landing, '$.status') = 'blocked' then null else landing end, updated_at = ?4 where channel_id = ?1 and id = ?2"
+        };
         self.lock()
-            .prepare_cached("update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2")
+            .prepare_cached(sql)
             .map_err(failed)?
             .execute(params![channel_id, task_id, task_status_code(status), now()])
             .map_err(failed)?;

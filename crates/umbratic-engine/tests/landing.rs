@@ -32,6 +32,11 @@ case "$prompt" in
   *'): Edit protected'*) start 'Protected' 'Write the protected change.'; reply='@You Started.' ;;
   *'): Edit shared'*) start 'Shared' 'Write the shared change.'; reply='@You Started.' ;;
   *'): Edit plain'*) start 'Plain' 'Write the plain change.'; reply='@You Started.' ;;
+  *'): Edit failing'*) start 'Failing' 'Write the failing change.'; reply='@You Started.' ;;
+  *'): Follow up task '*)
+    id=$(printf '%s\n' "$prompt" | sed -n 's/.*Follow up task \([0-9][0-9]*\).*/\1/p' | head -n 1)
+    tool message_task "{\"task\":\"$id\",\"body\":\"Ask a question.\"}"
+    reply='@You Asked.' ;;
   *'reply with only NOTHING.'*)
     id=$(printf '%s\n' "$prompt" | sed -n "s/^worker-[0-9]* finished task \([0-9][0-9]*\) '.*/\1/p" | head -n 1)
     reply=NOTHING
@@ -53,6 +58,8 @@ case "$prompt" in
   *'Task:'*'Write the protected change.'*) printf '%s\n' 'protected push test' > protected.txt; reply='Added protected.txt.' ;;
   *'Task:'*'Write the shared change.'*) printf '%s\n' 'from channel' > shared.txt; reply='Updated shared.txt.' ;;
   *'Task:'*'Write the plain change.'*) printf '%s\n' 'plain' > plain.txt; reply='Added plain.txt.' ;;
+  *'Task:'*'Write the failing change.'*) printf '%s\n' 'failing' > failing.txt; reply='Added failing.txt.' ;;
+  *'Ask a question.'*) reply='QUESTION: Should I keep going?' ;;
   *)
     reply='@You Answering without modifying any files.' ;;
 esac
@@ -192,6 +199,17 @@ async fn landing_flow_end_to_end() {
     std::fs::write(state.join("brain"), BRAIN).unwrap();
 
     let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+    let real_git = prev_path
+        .split(':')
+        .map(|dir| Path::new(dir).join("git"))
+        .find(|path| path.is_file())
+        .expect("git should be on PATH");
+    let git_stand_in = format!(
+        "#!/bin/sh\nif [ -f \"$UMBRATIC_STAND_IN/fail_land\" ]; then\n  case \"$*\" in\n    *commit-tree*) echo 'simulated commit-tree failure' >&2; exit 1 ;;\n  esac\nfi\nexec \"{}\" \"$@\"\n",
+        real_git.display()
+    );
+    std::fs::write(bin.join("git"), git_stand_in).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:{prev_path}", bin.display()));
     std::env::set_var("HOME", &home);
     std::env::set_var("UMBRATIC_STAND_IN", &state);
@@ -332,4 +350,39 @@ async fn landing_flow_end_to_end() {
     assert_eq!(std::fs::read_to_string(plain.join("plain.txt")).unwrap(), "plain\n");
     assert_eq!((&landed["landing"]["status"], &landed["landing"]["commit"], &landed["landing"]["files"]), (&json!("applied"), &Value::Null, &json!(["plain.txt"])));
     assert!(engine.call("tasks.undo", &json!({"channelId": loose, "taskId": landed["id"]})).await.is_err());
+
+    // 8. A land_task error during background review records a blocked landing, visible to both channel and Board;
+    // when the task moves on (a follow-up that later asks the lead a question), the blocked landing is cleared so it
+    // no longer looks like it needs the person.
+    let fail_land = state.join("fail_land");
+    std::fs::write(&fail_land, "1").unwrap();
+    run_prompt(&engine, &ws, "Edit failing").await;
+    let failing = task(&engine, &ws, "Failing").await;
+    assert_eq!((&failing["status"], &failing["landing"]["status"]), (&json!("waiting"), &json!("blocked")));
+    let error = failing["landing"]["error"].as_str().unwrap();
+    assert!(error.contains("simulated commit-tree failure"), "{error}");
+    let board = ask(&engine, "board", json!({})).await;
+    let board_task = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["channelId"] == ws && t["id"] == failing["id"])
+        .expect("failing task should appear on the board");
+    assert_eq!((&board_task["status"], &board_task["landing"]["status"]), (&json!("waiting"), &json!("blocked")));
+    let messages = ask(&engine, "channels.open", json!({"id": ws})).await["messages"].clone();
+    assert!(messages.as_array().unwrap().iter().any(|m| m["thread"] == failing["id"] && m["kind"] == "error" && m["body"] == error));
+
+    std::fs::remove_file(&fail_land).unwrap();
+    let id = failing["id"].as_str().unwrap();
+    run_prompt(&engine, &ws, &format!("Follow up task {id}")).await;
+    let resumed = task(&engine, &ws, "Failing").await;
+    assert_eq!((&resumed["status"], &resumed["landing"]), (&json!("waiting"), &Value::Null));
+    let board = ask(&engine, "board", json!({})).await;
+    let board_task = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["channelId"] == ws && t["id"] == failing["id"])
+        .expect("resumed task should appear on the board");
+    assert_eq!((&board_task["status"], &board_task["landing"]), (&json!("waiting"), &Value::Null));
 }
