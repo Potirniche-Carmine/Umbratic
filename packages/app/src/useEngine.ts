@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme, UpdateStep} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -1281,6 +1281,18 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
     /** Lists microphone input devices available on this computer. */
     dictationDevices(): Promise<DictationDevice[]> { return call('dictation.devices', {}); },
+    /** Starts a shell command from a code block in a channel's folder. */
+    shellRun(channelId: string, command: string, lang?: string): Promise<{id: string}> {
+      return call('shell.run', lang ? {channelId, command, lang} : {channelId, command});
+    },
+    /** Writes text to stdin of a running shell command. */
+    shellWrite(id: string, text: string): Promise<null> { return call('shell.write', {id, text}); },
+    /** Stops a running shell command and its process group. */
+    shellStop(id: string): Promise<null> { return call('shell.stop', {id}); },
+    /** Calls `heard` with output chunks and the final exit status from `shell.run`. Returns what stops it. */
+    onShell(heard: (event: ShellEvent) => void): () => void {
+      return engine ? engine.on('shell', heard) : () => undefined;
+    },
     /** Sends the next piece of a phone's dictation to the paired computer's dictation model, and gives the words so far. */
     feedDictation(id: number | null, audio: string, end: boolean): Promise<Dictated> { return call('dictation.feed', {id, audio, end}); },
     /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
@@ -1337,7 +1349,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
-    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) { return call('automations.set', {id, ...change}); },
+    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
     removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },

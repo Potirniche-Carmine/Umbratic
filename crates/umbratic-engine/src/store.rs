@@ -193,10 +193,11 @@ type Migration = fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>;
 
 /// The steps after the baseline, in order: the first brings v29 to v30, the next v30 to v31. Only ever append. Before
 /// any of them runs on a database that has data, it is copied whole to `backups/`.
-const MIGRATIONS: &[Migration] = &[|tx| {
-    // v30: widen tasks.status check constraint to include Queued (6) and Reviewing (7) and refresh partial indexes.
-    tx.execute_batch(
-        "create table tasks_new (
+const MIGRATIONS: &[Migration] = &[
+    |tx| {
+        // v30: widen tasks.status check constraint to include Queued (6) and Reviewing (7) and refresh partial indexes.
+        tx.execute_batch(
+            "create table tasks_new (
            channel_id text not null references channels(id) on delete cascade,
            id integer not null,
            handle text not null,
@@ -228,8 +229,13 @@ const MIGRATIONS: &[Migration] = &[|tx| {
          create index tasks_board_open on tasks (updated_at desc) where status in (0, 1, 5, 6, 7);
          create index tasks_board_done on tasks (updated_at desc) where status in (2, 3, 4);
          create index tasks_by_status on tasks (status) where status in (0, 5, 6, 7);",
-    )
-}];
+        )
+    },
+    |tx| {
+        // v31: optional single-model runner for automations (null = channel's team).
+        tx.execute_batch("alter table automations add column model text;")
+    },
+];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
@@ -2325,6 +2331,50 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
+    /// Whether a channel has any task still in flight (working, queued, reviewing, paused, or waiting on the lead).
+    /// A task waiting with a blocked landing waits on the person instead.
+    pub fn channel_has_active_task(&self, channel_id: &str) -> Result<bool> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select status, landing from tasks where channel_id = ?1 and status in (0, 1, 5, 6, 7)")
+            .map_err(failed)?;
+        let mut rows = query.query([channel_id]).map_err(failed)?;
+        while let Some(row) = rows.next().map_err(failed)? {
+            let status: i64 = row.get(0).map_err(failed)?;
+            let landing = col_opt_str(row, 1).map_err(failed)?;
+            if Self::task_active_for_channel(status, landing) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every channel that has a task still in flight (working, queued, reviewing, paused, or waiting on the lead).
+    pub fn active_task_channels(&self) -> Result<HashSet<String>> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select channel_id, status, landing from tasks where status in (0, 1, 5, 6, 7)")
+            .map_err(failed)?;
+        let mut rows = query.query([]).map_err(failed)?;
+        let mut out = HashSet::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            let status: i64 = row.get(1).map_err(failed)?;
+            let landing = col_opt_str(row, 2).map_err(failed)?;
+            if Self::task_active_for_channel(status, landing) {
+                out.insert(row.get(0).map_err(failed)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn task_active_for_channel(status: i64, landing: Option<&str>) -> bool {
+        matches!(status, 0 | 5 | 6 | 7)
+            || (status == 1
+                && !landing
+                    .and_then(|raw| serde_json::from_str::<crate::model::TaskLanding>(raw).ok())
+                    .is_some_and(|l| l.status == crate::model::TaskLandingStatus::Blocked))
+    }
+
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(None);
@@ -3447,13 +3497,14 @@ impl Store {
     // ---- Automations
 
     const AUTOMATIONS_ALL: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations order by created_at, rowid";
+        "select id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at from automations order by created_at, rowid";
     const AUTOMATION_ONE: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations where id = ?1";
+        "select id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at from automations where id = ?1";
 
     fn automation_row(row: &Row) -> rusqlite::Result<Automation> {
         let schedule = col_str(row, 4)?;
         let skills = col_str(row, 5)?;
+        let model: Option<String> = row.get(6)?;
         Ok(Automation {
             id: row.get(0)?,
             channel_id: row.get(1)?,
@@ -3462,10 +3513,11 @@ impl Store {
             schedule: serde_json::from_str(schedule)
                 .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
             skills: serde_json::from_str(skills).unwrap_or_default(),
-            next_run: row.get(6)?,
-            last_run: row.get(7)?,
-            paused: row.get(8)?,
-            created_at: row.get(9)?,
+            model: model.and_then(|json| serde_json::from_str(&json).ok()),
+            next_run: row.get(7)?,
+            last_run: row.get(8)?,
+            paused: row.get(9)?,
+            created_at: row.get(10)?,
         })
     }
 
@@ -3487,12 +3539,13 @@ impl Store {
     pub fn put_automation(&self, automation: &Automation) -> Result<()> {
         let schedule = serde_json::to_string(&automation.schedule).map_err(|error| error.to_string())?;
         let skills = serde_json::to_string(&automation.skills).map_err(|error| error.to_string())?;
+        let model = automation.model.as_ref().map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
         self.lock()
             .prepare_cached(
-                "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "insert into automations (id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  on conflict (id) do update set title = excluded.title, prompt = excluded.prompt, schedule = excluded.schedule,
-                   skills = excluded.skills, next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
+                   skills = excluded.skills, model = excluded.model, next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
             )
             .map_err(failed)?
             .execute(params![
@@ -3502,6 +3555,7 @@ impl Store {
                 automation.prompt,
                 schedule,
                 skills,
+                model,
                 automation.next_run,
                 automation.last_run,
                 automation.paused,
@@ -5070,5 +5124,57 @@ mod tests {
         assert_eq!(store.channel(&c1).unwrap().unread, 1);
         let snap = store.snapshot_data("settings", "current").unwrap();
         assert_eq!(snap.channels.iter().find(|c| c.id == c1).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn active_task_channels_tracks_in_flight_and_lead_waiting_tasks_only() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let a = store.add_channel(ChannelKind::Channel, "a", None, None, true).unwrap();
+        let b = store.add_channel(ChannelKind::Channel, "b", None, None, true).unwrap();
+        let c = store.add_channel(ChannelKind::Channel, "c", None, None, true).unwrap();
+        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+
+        // Channel a: task waiting on the lead (no blocked landing) -> active.
+        let t_a = store.add_task(&a.id, "worker-1", "Ask lead", true, "Need choice", &author, 1, &[]).unwrap();
+        store.set_task_status(&a.id, &t_a.task.id, TaskStatus::Waiting).unwrap();
+        assert!(store.channel_has_active_task(&a.id).unwrap());
+
+        // Channel b: task waiting with blocked landing -> waits on person, not active.
+        let t_b = store.add_task(&b.id, "worker-1", "Blocked land", true, "Land it", &author, 1, &[]).unwrap();
+        store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Waiting).unwrap();
+        store
+            .set_task_landing(
+                &b.id,
+                &t_b.task.id,
+                Some(&crate::model::TaskLanding {
+                    status: crate::model::TaskLandingStatus::Blocked,
+                    branch: "main".into(),
+                    commit: None,
+                    files_changed: 1,
+                    insertions: 2,
+                    deletions: 0,
+                    files: Vec::new(),
+                    remote_label: None,
+                    pr_url: None,
+                    error: Some("conflict".into()),
+                }),
+            )
+            .unwrap();
+        assert!(!store.channel_has_active_task(&b.id).unwrap());
+
+        // Channel c: done task -> not active; queued/paused/reviewing -> active.
+        let t_c = store.add_task(&c.id, "worker-1", "Done", false, "Read", &author, 1, &[]).unwrap();
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Done).unwrap();
+        assert!(!store.channel_has_active_task(&c.id).unwrap());
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Queued).unwrap();
+        assert!(store.channel_has_active_task(&c.id).unwrap());
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Reviewing).unwrap();
+        assert!(store.channel_has_active_task(&c.id).unwrap());
+
+        let active = store.active_task_channels().unwrap();
+        assert!(active.contains(&a.id));
+        assert!(!active.contains(&b.id));
+        assert!(active.contains(&c.id));
     }
 }

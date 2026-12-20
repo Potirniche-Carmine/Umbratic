@@ -12,8 +12,9 @@ import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
-import type {Agent, Automation, Channel, Provider, Schedule, Task} from './protocol';
+import type {Agent, Automation, Channel, Provider, Schedule, Seat, Task} from './protocol';
 import {scheduleWords} from './schedules';
+import {automationRunnerLabel} from './team';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {themed, useTheme} from './theme';
 
@@ -95,14 +96,14 @@ const ChatCard = memo(function ChatCard({card, providers, now, paused, onOpen}: 
 /** What the person does with an automation from its card. */
 export type AutomationActions = {
   run: (id: string) => void;
-  set: (id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) => Promise<unknown>;
+  set: (id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) => Promise<unknown>;
   remove: (id: string) => void;
 };
 
 /** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
  * what can be done with it; a click opens its channel. */
-const AutomationCard = memo(function AutomationCard({automation, channel, now, onOpen, onMenu}: {
-  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
+const AutomationCard = memo(function AutomationCard({automation, channel, providers, now, onOpen, onMenu}: {
+  automation: Automation; channel: Channel; providers: Provider[]; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -111,13 +112,16 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
   const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(automation, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
   const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
+  const schedule = automation.model
+    ? `${scheduleWords(automation.schedule)} · ${automationRunnerLabel(automation.model, providers)}`
+    : scheduleWords(automation.schedule);
   return <View ref={ref} collapsable={false} {...hover}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
         <View style={styles.lineIcon}><Icon name="clock" color={colors.secondary} size={15} /></View>
-        <Text selectable={false} numberOfLines={1} style={styles.who}>{scheduleWords(automation.schedule)}</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.who}>{schedule}</Text>
       </View>
       <View style={[styles.line, styles.foot]}>
         <Text selectable={false} numberOfLines={1} style={styles.where}>#{channel.name}</Text>
@@ -162,7 +166,7 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
         if (!channel) return null;
         if (card.kind === 'chat') return <ChatCard key={card.key} card={card} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
         return card.kind === 'automation'
-          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
+          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} providers={providers} now={now} onOpen={onOpen} onMenu={onMenu} />
           : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
             onOpen={onOpen} onOpenTask={onOpenTask} />;
       }) : <View style={styles.nothing}><Text selectable={false} style={styles.nothingText}>Nothing here</Text></View>}
@@ -236,7 +240,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
       <MenuRule />
       <MenuRow label="Delete…" icon="trash" danger onPress={run(setRemoving)} />
     </Popover> : null}
-    {editing && automationActions ? <AutomationDialog automation={editing} onClose={() => setEditing(null)}
+    {editing && automationActions ? <AutomationDialog automation={editing} providers={providers} onClose={() => setEditing(null)}
       onSave={change => automationActions.set(editing.id, change)} /> : null}
     {removing && automationActions ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
       onConfirm={() => automationActions.remove(removing.id)} /> : null}

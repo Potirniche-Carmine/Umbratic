@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  configureDraftImageStore, draftImagesOf, flushDrafts, hasDraft, hydrateDraftImages, keepDraftImages, loadDraftImages, markDraftCleared,
+  configureDraftImageStore, draftHeightOf, draftImagesOf, flushDrafts, hasDraft, hydrateDraftImages, hydrateDrafts, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared,
 } from '../../packages/app/src/drafts.ts';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -59,4 +59,35 @@ test('an older engine without draftImages does not break, and sending clears the
   await wait(250);
   assert.deepEqual(saves, []);
   configureDraftImageStore(null);
+});
+
+test('remembered draft height stays per channel and clears when the draft is cleared or pruned', () => {
+  keepDraft('h1', 'line 1\nline 2\nline 3');
+  keepDraftHeight('h1', 92);
+  assert.equal(draftHeightOf('h1'), 92);
+  assert.equal(draftHeightOf('h2'), undefined);
+
+  // Clearing the text clears its remembered height.
+  keepDraft('h1', '');
+  assert.equal(draftHeightOf('h1'), undefined);
+
+  // Sending clears its remembered height too.
+  keepDraft('h1', 'line 1\nline 2');
+  keepDraftHeight('h1', 70);
+  markDraftCleared('h1');
+  assert.equal(draftHeightOf('h1'), undefined);
+
+  // Pruning a removed channel clears its remembered height.
+  keepDraft('h2', 'draft');
+  keepDraftHeight('h2', 114);
+  hydrateDrafts(undefined, new Set());
+  assert.equal(draftHeightOf('h2'), undefined);
+
+  // Non-positive or undefined clears.
+  keepDraftHeight('h3', 80);
+  keepDraftHeight('h3', 0);
+  assert.equal(draftHeightOf('h3'), undefined);
+  keepDraftHeight('h3', 80);
+  keepDraftHeight('h3', undefined);
+  assert.equal(draftHeightOf('h3'), undefined);
 });

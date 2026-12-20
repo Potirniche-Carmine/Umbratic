@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {automationRun, byNextRun, formSchedule, nextRunWords, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
+import {automationRunnerLabel} from '../../packages/app/src/team.ts';
 
 // Local times, so the words are the same in any time zone the tests run in. Tuesday 15 December 2026, 10:00.
 const at = (month, day, hours, minutes = 0, year = 2026) => new Date(year, month - 1, day, hours, minutes).getTime();
@@ -56,11 +57,21 @@ test('the editor reads what is typed back into a schedule', () => {
 
 test('an automation’s run is read from its message, and the Board puts the soonest first', () => {
   const body = JSON.stringify({id: 'a1', title: 'Weekly update', prompt: 'Draft it.', skills: ['weekly-update']});
-  assert.deepEqual(automationRun({kind: 'automation', body}), {id: 'a1', title: 'Weekly update', prompt: 'Draft it.', skills: ['weekly-update']});
+  assert.deepEqual(automationRun({kind: 'automation', body}), {id: 'a1', title: 'Weekly update', prompt: 'Draft it.', skills: ['weekly-update'], model: null});
+  const withModel = JSON.stringify({id: 'a2', title: 'Check', prompt: 'Go.', skills: [], model: {provider: 'claude', model: 'claude-sonnet-4-5', effort: 'high'}});
+  assert.deepEqual(automationRun({kind: 'automation', body: withModel})?.model, {provider: 'claude', model: 'claude-sonnet-4-5', effort: 'high'});
   assert.equal(automationRun({kind: 'message', body}), null);
   assert.equal(automationRun({kind: 'automation', body: 'not json'}).title, 'Automation');
   const automation = (id, nextRun, paused = false) => ({id, nextRun, paused, createdAt: 0});
   assert.deepEqual(byNextRun([automation('a', 3), automation('b', 1, true), automation('c', 2)]).map(item => item.id), ['c', 'a', 'b']);
+});
+
+test('automationRunnerLabel returns Team or the model name with effort', () => {
+  const providers = [{id: 'claude', name: 'Claude', models: [{id: 'claude-sonnet-4-5', label: 'Sonnet 4.5', efforts: ['low', 'medium', 'high'], fast: false, default: true, local: false}]}];
+  assert.equal(automationRunnerLabel(null, providers), 'Team');
+  assert.equal(automationRunnerLabel(undefined, providers), 'Team');
+  assert.equal(automationRunnerLabel({provider: 'claude', model: 'claude-sonnet-4-5', effort: 'default', fast: false}, providers), 'Claude Sonnet 4.5');
+  assert.equal(automationRunnerLabel({provider: 'claude', model: 'claude-sonnet-4-5', effort: 'high', fast: false}, providers), 'Claude Sonnet 4.5 · High');
 });
 
 test('the line saying the lead made an automation names it and when it runs, and only its title once it is gone', () => {

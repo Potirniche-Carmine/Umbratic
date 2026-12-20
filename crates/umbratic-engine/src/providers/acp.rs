@@ -673,12 +673,14 @@ where
     match progress.text {
         Some(text) if !text.trim().is_empty() && progress.untold(&text) => Ok(Reply {
             text: text.trim().to_owned(),
+            answers: Vec::new(),
             session: progress.session,
             speed: None,
         }),
         // Its status said what it had to say.
         _ if launch.allow_empty_reply || progress.status_told.is_some() => Ok(Reply {
             text: String::new(),
+            answers: Vec::new(),
             session: progress.session,
             speed: None,
         }),

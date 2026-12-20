@@ -24,6 +24,7 @@ import {addComputer, type Computer, computerName, type Computers, openComputer, 
 import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
 import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
@@ -52,8 +53,11 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   const {dark} = useTheme(); const styles = useStyles();
   const [kept, setKept] = useState<Kept>({kind: 'reading'});
   const [error, setError] = useState<string | null>(randomError);
+  const [pairingNow, setPairingNow] = useState(false);
   // Null until the Keychain was read: nothing is written over what it holds before then.
   const computersRef = useRef<Computers | null>(null);
+  const pairTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (pairTimerRef.current) clearTimeout(pairTimerRef.current); }, []);
 
   const read = useCallback(() => {
     setKept({kind: 'reading'});
@@ -85,9 +89,20 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
       {text: 'Pair', onPress: () => {
         if (randomError) { setError(randomError); return; }
         if (!computersRef.current) { Alert.alert('Unlock Umbratic, then pair again'); return; }
-        let pairing: StoredPairing;
-        try { pairing = newPairing(link); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return; }
-        change(computers => addComputer(computers, pairing), () => setError(null));
+        // Let the spinner paint before key generation, Keychain write and the first claim/handshake.
+        setPairingNow(true);
+        if (pairTimerRef.current) clearTimeout(pairTimerRef.current);
+        pairTimerRef.current = setTimeout(() => {
+          pairTimerRef.current = null;
+          let pairing: StoredPairing;
+          try { pairing = newPairing(link); } catch (cause) {
+            setPairingNow(false);
+            setError(cause instanceof Error ? cause.message : String(cause));
+            return;
+          }
+          change(computers => addComputer(computers, pairing), () => setError(null));
+          setPairingNow(false);
+        }, 0);
       }},
     ]);
     return null;
@@ -125,6 +140,7 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   const open = kept.kind === 'kept' ? openComputer(kept.computers) : null;
   let body: React.ReactNode;
   if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
+  else if (pairingNow) body = <View style={styles.center}><ActivityIndicator size="large" /><Text style={styles.why}>Pairing…</Text></View>;
   else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
     {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
     <WideButton label="Unlock" onPress={read} />
@@ -166,6 +182,8 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 }) {
   const styles = useStyles();
   const pairing = open.pairing;
+  // Captured on mount so the label does not flip from Pairing… to Connecting… right before the first snapshot arrives.
+  const firstPairingRef = useRef(isFirstPairing(pairing));
   const keptRef = useRef({onKept, onRevoked});
   keptRef.current = {onKept, onRevoked};
   // One link for this pairing; what it changes of the pairing is kept, but does not make another.
@@ -205,6 +223,17 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 
   const api = useEngine(useMemo(() => ({link}), [link]));
   const {snapshot, actions, settings} = api;
+  const [waitElapsed, setWaitElapsed] = useState(false);
+  const [waitHadError, setWaitHadError] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaitElapsed(true), PAIRING_WAIT_MAX_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (api.error || state.retrying || state.unreachable || state.kind === 'failed' || state.kind === 'unpaired') {
+      setWaitHadError(true);
+    }
+  }, [api.error, state.retrying, state.unreachable, state.kind]);
   const [screens, setScreens] = useState<Screen[]>([]);
   // The list is the first screen: nothing is open, so nothing is read by being looked at.
   useEffect(() => { actions.goHome(); }, [actions]);
@@ -282,6 +311,18 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     </View>;
   }
 
+  const waitLabel = pairingWaitLabel(firstPairingRef.current, state, !!snapshot, {
+    hasError: waitHadError || !!api.error,
+    retried: !!state.retrying,
+    elapsed: waitElapsed,
+  });
+  if (waitLabel) {
+    return <View style={styles.center}>
+      <ActivityIndicator size="large" />
+      <Text style={styles.why}>{waitLabel}</Text>
+    </View>;
+  }
+
   const render = (screen: Screen): React.ReactNode => {
     if (screen.kind === 'board') {
       return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
@@ -320,11 +361,12 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
   const waiting = state.kind === 'paused' || state.kind === 'replaced';
+  const bannerText = words ?? (!snapshot ? api.error : null);
   return <View style={styles.fill}>
-    {words ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
+    {bannerText ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
       style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
-      {state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
-      <Text accessibilityRole="alert" style={styles.bannerText}>{words}</Text>
+      {words && state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
+      <Text accessibilityRole="alert" style={styles.bannerText}>{bannerText}</Text>
     </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
   </View>;

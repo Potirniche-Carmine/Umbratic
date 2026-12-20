@@ -431,18 +431,20 @@ pub struct SkillText {
     pub body: String,
 }
 
-/// Work a channel's lead is given on a schedule (`automations.rs`).
+/// Work a channel's lead (or a single model) is given on a schedule (`automations.rs`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Automation {
     pub id: String,
     pub channel_id: String,
     pub title: String,
-    /// What the lead is asked each time it runs.
+    /// What the lead (or the chosen model) is asked each time it runs.
     pub prompt: String,
     pub schedule: Schedule,
-    /// Umbratic's skills the lead gives the task it starts for it.
+    /// Umbratic's skills the lead gives the task it starts for it, or the chosen model reads.
     pub skills: Vec<String>,
+    /// The single model that runs this automation; `None` runs it through the channel's team (lead + workers).
+    pub model: Option<Seat>,
     /// When it runs next, in milliseconds since 1970.
     pub next_run: i64,
     pub last_run: Option<i64>,

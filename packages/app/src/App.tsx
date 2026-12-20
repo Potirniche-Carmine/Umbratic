@@ -26,6 +26,7 @@ import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
+import {ShellRunnerContext, type ShellRunner} from './Markdown';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {channelFolders, splitFolders} from './folders';
 import {FoldersDialog, NewChannelDialog} from './NewChannel';
@@ -508,6 +509,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const away = !!elsewhere;
   const fullControl = !!elsewhere?.fullControl;
   const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
+  const shellRunner = useMemo<ShellRunner | null>(() => {
+    if (!channel || !can('shell.run')) return null;
+    return {channelId: channel.id, run: actions.shellRun, write: actions.shellWrite, stop: actions.shellStop, onShell: actions.onShell};
+  }, [channel, can, actions]);
   // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
   const [viewed, setViewed] = useState<Partial<Settings>>({});
   const here = elsewhere?.here;
@@ -1267,12 +1272,14 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
             onFolders={can('channels.setFolder') ? onFolders : undefined} onNotes={can('channels.setNotes') ? onToggleNotes : undefined} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
+          <ShellRunnerContext.Provider value={shellRunner}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
+          </ShellRunnerContext.Provider>
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
             onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
@@ -1393,7 +1400,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       body={environments.list.find(item => item.id === dialog.environment.id)?.ssh
         ? 'This computer forgets it. Umbratic, its teams and messages stay on the server.'
         : 'This computer forgets the pairing. To use it again, pair it again.'} onConfirm={() => environments.remove(dialog.environment.id)} />}
-    {editingAutomation ? <AutomationDialog automation={editingAutomation} onClose={() => setEditingAutomation(null)}
+    {editingAutomation ? <AutomationDialog automation={editingAutomation} providers={snapshot?.providers ?? []} onClose={() => setEditingAutomation(null)}
       onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
