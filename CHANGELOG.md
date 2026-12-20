@@ -7,6 +7,7 @@
 - A task under a message in the chat now shows just the worker, what it does, its replies and where it stands. Its model is in the sidebar, and **View**, **Undo**, **Push** and **Open PR** are in the task's thread.
 - On the iPhone, after you scan a computer's code and tap **Pair**, a spinner shows while it connects, instead of the app seeming stuck.
 - Commands in a reply have **Run** beside **Copy**: click it to run the command on that computer, see its output under it, type into it, and **Stop** it. Code blocks also look tidier.
+- Coming back to a chat no longer makes the message box jump as it grows back to fit your unsent message.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 
