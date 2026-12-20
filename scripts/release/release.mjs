@@ -5,6 +5,5 @@ export const archiveName = target => `Umbratic-${target}.${target.startsWith('wi
 // its archive.
 export const packageNames = target => target.startsWith('macos-') ? [archiveName(target), `Umbratic-${target}.dmg`]
   : target.startsWith('windows-') ? [archiveName(target), `Umbratic-${target}-setup.exe`] : [archiveName(target)];
-// GitHub reports each uploaded asset's SHA-256 digest natively, which the in-app updater, the Linux install script
-// and the AUR package verify.
+// GitHub reports each uploaded asset's SHA-256 digest natively, which the in-app updater and the Linux install script verify.
 export const releaseAssetNames = targets.flatMap(packageNames);

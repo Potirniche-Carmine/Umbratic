@@ -1,6 +1,6 @@
 # Builds, signs and checks Umbratic for macOS, Windows and Linux (arm64 and x64 each), then puts all 10 files on
 # the release of the pushed tag and publishes it as the latest (README.md, "Releasing"). Linux archives are not
-# signed: scripts/install-linux.sh and the AUR package check them against the SHA-256 digest GitHub reports for
+# signed: scripts/install-linux.sh checks them against the SHA-256 digest GitHub reports for
 # each release file. Run it by hand ("Run workflow") for an unsigned trial build: its packages stay in the run's
 # artifacts. Every push to main makes such a trial build too, which keeps the build caches current: a tag's run can
 # only use caches saved on main.
