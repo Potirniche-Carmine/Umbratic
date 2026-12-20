@@ -35,7 +35,19 @@ case "$prompt" in
   *'reply with only NOTHING.'*)
     id=$(printf '%s\n' "$prompt" | sed -n "s/^worker-[0-9]* finished task \([0-9][0-9]*\) '.*/\1/p" | head -n 1)
     reply=NOTHING
-    if [ -n "$id" ]; then tool finish_task "{\"task\":\"$id\"}"; reply='@You Done.'; fi ;;
+    if [ -n "$id" ]; then
+      tool finish_task "{\"task\":\"$id\"}"
+      case "$said" in
+        *'sent its diff to reviewer in the background'*) reply=NOTHING ;;
+        *) reply='@You Done.' ;;
+      esac
+    else
+      case "$prompt" in
+        *'PASS: task '*|*'is done.'*)
+          printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/reviews"
+          reply='@You Done.' ;;
+      esac
+    fi ;;
   *'Task:'*'Write feature one.'*) printf '%s\n' 'feature one v1' > feature1.txt; reply='Added feature1.txt.' ;;
   *'Task:'*'Write the second change.'*) printf '%s\n' 'second' > second.txt; reply='Added second.txt.' ;;
   *'Task:'*'Write the protected change.'*) printf '%s\n' 'protected push test' > protected.txt; reply='Added protected.txt.' ;;
@@ -237,7 +249,9 @@ async fn landing_flow_end_to_end() {
     assert_eq!(std::fs::read_to_string(repo.join("feature1.txt")).unwrap(), "feature one v1\n");
     assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "base readme\nmine\n");
     let said = finished(&state).last().cloned().unwrap();
-    assert!(said.starts_with("PASS: task 1 'Feature one' is done.") && said.ends_with(&format!("\n\nApplied to release/1.2 as {}.", &head[..7])), "{said}");
+    assert!(said.starts_with("Merged task 1 'Feature one' and sent its diff to reviewer in the background."), "{said}");
+    let reviews = std::fs::read_to_string(state.join("reviews")).unwrap_or_default();
+    assert!(reviews.contains("PASS: task 1 'Feature one' is done.") && reviews.contains(&format!("Applied to release/1.2 as {}.", &head[..7])), "{reviews}");
     let diff = on_task(&engine, "tasks.diff", &ws, &feature).await;
     assert!(diff.as_str().unwrap().contains("+feature one v1"), "{diff}");
     let refused = engine.call("channels.land", &json!({"id": ws, "action": "apply"})).await.unwrap_err();
@@ -300,7 +314,7 @@ async fn landing_flow_end_to_end() {
     assert_eq!((&shared["status"], &shared["landing"]["status"], &shared["landing"]["error"]), (&json!("waiting"), &json!("blocked"), &json!(why)));
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "my unsaved edit\n");
-    assert!(finished(&state).last().unwrap().contains(why));
+    assert!(std::fs::read_to_string(state.join("reviews")).unwrap_or_default().contains(why));
     let messages = ask(&engine, "channels.open", json!({"id": ws})).await["messages"].clone();
     assert!(messages.as_array().unwrap().iter().any(|m| m["thread"] == shared["id"] && m["kind"] == "error" && m["body"] == why));
     let still = on_task(&engine, "tasks.apply", &ws, &shared).await;

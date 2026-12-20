@@ -240,7 +240,7 @@ async fn whole_run() {
     assert!(cwds[0].starts_with("codex ") && cwds[1].starts_with("claude ") && cwds[0][6..] == cwds[1][7..], "{cwds:?}");
     let told = read(&state, "prompts-claude");
     let carried = told.split("\n---\n").find(|prompt| prompt.contains("Carry on from here")).unwrap_or_else(|| panic!("{told}"));
-    assert!(carried.contains("You are worker-1,") && carried.contains("Task:\nEdit the readme."), "{carried}");
+    assert!(carried.contains("Your handle is worker-1.") && carried.contains("Task:\nEdit the readme."), "{carried}");
     assert!(carried.contains("Another agent started this task and stopped at a usage limit. Carry on from here."), "{carried}");
     assert!(carried.contains("README.md | 1 +"), "the worker is not shown what is done already: {carried}");
     assert!(told.contains("worker-1 reached a usage limit on task 1 'Limited part' and carries on with it in a fresh session."), "{told}");

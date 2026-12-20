@@ -291,9 +291,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
           selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       })}
       </Animated.View>
-    </ScrollView>
-    {/* Below the lists, so switching computers leaves the row clicked where it was. */}
-    {environments ? <View style={styles.places}>
+      {environments ? <View style={styles.places}>
         <SectionHeader title="Environments">
           <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
         </SectionHeader>
@@ -301,7 +299,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} bold={false}
           selected={environments.open === item.id} open={environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
-    </View> : null}
+      </View> : null}
+    </ScrollView>
     <View style={styles.foot}>
       {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
         style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
@@ -346,7 +345,7 @@ const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12},
   lists: {gap: 1},
-  places: {paddingHorizontal: 8, paddingBottom: 8, gap: 1},
+  places: {gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},
   sideButton: {borderRadius: 7, alignItems: 'center', justifyContent: 'center'},

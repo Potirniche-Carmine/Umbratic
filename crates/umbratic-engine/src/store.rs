@@ -191,9 +191,45 @@ create table settings (
 /// all the pending steps share.
 type Migration = fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>;
 
-/// The steps after the baseline, in order: the first brings v28 to v29, the next v29 to v30. Only ever append. Before
+/// The steps after the baseline, in order: the first brings v29 to v30, the next v30 to v31. Only ever append. Before
 /// any of them runs on a database that has data, it is copied whole to `backups/`.
-const MIGRATIONS: &[Migration] = &[];
+const MIGRATIONS: &[Migration] = &[|tx| {
+    // v30: widen tasks.status check constraint to include Queued (6) and Reviewing (7) and refresh partial indexes.
+    tx.execute_batch(
+        "create table tasks_new (
+           channel_id text not null references channels(id) on delete cascade,
+           id integer not null,
+           handle text not null,
+           title text not null,
+           status integer not null check (status between 0 and 7),
+           writes integer not null check (writes in (0, 1)),
+           request text not null,
+           author_id integer not null references authors(id),
+           author_speed real,
+           replies integer not null default 0,
+           root_seq integer not null default 0,
+           session text,
+           worktree text,
+           base text,
+           reviews integer not null default 0,
+           land_from text,
+           land_to text,
+           landing text,
+           resumes_at integer,
+           seat text,
+           skills text,
+           created_at integer not null,
+           updated_at integer not null,
+           primary key (channel_id, id)
+         ) strict, without rowid;
+         insert into tasks_new select * from tasks;
+         drop table tasks;
+         alter table tasks_new rename to tasks;
+         create index tasks_board_open on tasks (updated_at desc) where status in (0, 1, 5, 6, 7);
+         create index tasks_board_done on tasks (updated_at desc) where status in (2, 3, 4);
+         create index tasks_by_status on tasks (status) where status in (0, 5, 6, 7);",
+    )
+}];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
@@ -729,6 +765,8 @@ fn task_status_code(status: TaskStatus) -> i64 {
         TaskStatus::Failed => 3,
         TaskStatus::Stopped => 4,
         TaskStatus::Paused => 5,
+        TaskStatus::Queued => 6,
+        TaskStatus::Reviewing => 7,
     }
 }
 
@@ -739,6 +777,8 @@ fn task_status_from_code(code: i64) -> TaskStatus {
         2 => TaskStatus::Done,
         3 => TaskStatus::Failed,
         5 => TaskStatus::Paused,
+        6 => TaskStatus::Queued,
+        7 => TaskStatus::Reviewing,
         _ => TaskStatus::Stopped,
     }
 }
@@ -2113,6 +2153,38 @@ impl Store {
         root_seq: i64,
         skills: &[String],
     ) -> Result<StoredTask> {
+        self.add_task_with_status(channel_id, handle, title, TaskStatus::Working, writes, request, author, root_seq, skills)
+    }
+
+    /// Keeps a new queued task waiting for a free worker seat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_queued_task(
+        &self,
+        channel_id: &str,
+        handle: &str,
+        title: &str,
+        writes: bool,
+        request: &str,
+        author: &Author,
+        root_seq: i64,
+        skills: &[String],
+    ) -> Result<StoredTask> {
+        self.add_task_with_status(channel_id, handle, title, TaskStatus::Queued, writes, request, author, root_seq, skills)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_task_with_status(
+        &self,
+        channel_id: &str,
+        handle: &str,
+        title: &str,
+        status: TaskStatus,
+        writes: bool,
+        request: &str,
+        author: &Author,
+        root_seq: i64,
+        skills: &[String],
+    ) -> Result<StoredTask> {
         let skills_json = (!skills.is_empty()).then(|| serde_json::to_string(skills).unwrap_or_default());
         let at = now();
         let db = self.lock();
@@ -2128,10 +2200,10 @@ impl Store {
         let id = number.to_string();
         tx.prepare_cached(
             "insert into tasks (channel_id, id, handle, title, status, writes, request, author_id, author_speed, root_seq, skills, created_at, updated_at)
-             values (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?11, ?10, ?10)",
+             values (?1, ?2, ?3, ?4, ?12, ?5, ?6, ?7, ?8, ?9, ?11, ?10, ?10)",
         )
         .map_err(failed)?
-        .execute(params![channel_id, number, handle, title, writes, request, author_id, author.speed, root_seq, at, skills_json])
+        .execute(params![channel_id, number, handle, title, writes, request, author_id, author.speed, root_seq, at, skills_json, task_status_code(status)])
         .map_err(failed)?;
         tx.commit().map_err(failed)?;
         self.cache_author(new_author);
@@ -2141,7 +2213,7 @@ impl Store {
                 channel_id: channel_id.to_owned(),
                 handle: handle.to_owned(),
                 title: title.to_owned(),
-                status: TaskStatus::Working,
+                status,
                 writes,
                 request: request.to_owned(),
                 author: author.clone(),
@@ -2163,6 +2235,26 @@ impl Store {
         })
     }
 
+    /// Assigns a queued task to the worker seat that picked it up and marks it working.
+    pub fn assign_task_worker(&self, channel_id: &str, id: &str, handle: &str, author: &Author) -> Result<()> {
+        let Some(task_id) = parse_task_id(id) else {
+            return Ok(());
+        };
+        let at = now();
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        let (author_id, new_author) = self.resolve_author_in_tx(&tx, author)?;
+        tx.prepare_cached(
+            "update tasks set handle = ?3, author_id = ?4, author_speed = ?5, status = 0, updated_at = ?6 where channel_id = ?1 and id = ?2",
+        )
+        .map_err(failed)?
+        .execute(params![channel_id, task_id, handle, author_id, author.speed, at])
+        .map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        self.cache_author(new_author);
+        Ok(())
+    }
+
     const TASKS_BY_CHANNEL: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where channel_id = ?1 order by id";
@@ -2171,7 +2263,7 @@ impl Store {
            where channel_id = ?1 and id = ?2";
     const BOARD_TASKS_OPEN: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
-           where status in (0, 1, 5) order by updated_at desc limit ?1";
+           where status in (0, 1, 5, 6, 7) order by updated_at desc limit ?1";
     const BOARD_TASKS_DONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where status in (2, 3, 4) and updated_at >= ?2 order by updated_at desc limit ?1";
@@ -4105,7 +4197,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let db_path = data.path().join("umbratic.sqlite");
         let channel = {
-            let store = Store::open(&db_path).unwrap();
+            let store = Store::open_with(&db_path, &[]).unwrap();
             store.add_first_channel("general").unwrap();
             store.add_channel(ChannelKind::Channel, "work", Some("/tmp/repo"), None, false).unwrap().id
         };
@@ -4115,7 +4207,7 @@ mod tests {
         let error = Store::open_with(&db_path, &failing).err().expect("a failing migration is an error");
         assert!(error.starts_with("Umbratic could not read or write its data"), "{error}");
         {
-            let store = Store::open(&db_path).unwrap();
+            let store = Store::open_with(&db_path, &[]).unwrap();
             let columns: i64 = store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
             assert_eq!(columns, 0);
         }
@@ -4479,7 +4571,7 @@ mod tests {
         assert!(msg_plan.iter().any(|line| line.contains("messages_main_sender")), "{msg_plan:?}");
         let lead_sess_plan = plan("select channel_id, provider from sessions where handle = 'lead'");
         assert!(lead_sess_plan.iter().any(|line| line.contains("sessions_lead")), "{lead_sess_plan:?}");
-        let board_open_plan = plan("select id from tasks where status in (0, 1, 5) order by updated_at desc limit 200");
+        let board_open_plan = plan("select id from tasks where status in (0, 1, 5, 6, 7) order by updated_at desc limit 200");
         assert!(board_open_plan.iter().any(|line| line.contains("tasks_board_open")), "{board_open_plan:?}");
         assert!(!board_open_plan.iter().any(|line| line.contains("TEMP B-TREE")), "{board_open_plan:?}");
         let board_done_plan = plan("select id from tasks where status in (2, 3, 4) and updated_at >= 100 order by updated_at desc limit 200");

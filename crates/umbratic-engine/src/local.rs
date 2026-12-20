@@ -532,10 +532,12 @@ fn margin(engine: LocalEngine) -> u64 {
         LocalEngine::Strata => 2 * GIB,
     }
 }
-/// The context a model is given unless the person chose another (and a larger default does not fit cleanly).
+/// The context a model is given unless the person chose another (and plenty of memory is not available for 128K).
 pub const DEFAULT_CONTEXT: u64 = 65_536;
-/// The larger default context used when a model takes it and fits cleanly in memory (`LocalFit::Good`).
+/// The larger default context used when a model takes it and the computer has comfortable memory headroom for it.
 pub const DEFAULT_LARGE_CONTEXT: u64 = 131_072;
+/// Spare memory headroom required beyond 128K's fit before auto-defaulting from 64K to 128K.
+const LARGE_CONTEXT_HEADROOM: u64 = 4 * GIB;
 /// The bits of a KV cache entry unless the person chose others.
 pub const DEFAULT_KV: u8 = 8;
 /// What a token's KV is taken to take at 16 bits when a model's header does not say: a 7B model's, 32 layers of 8
@@ -596,12 +598,9 @@ pub fn fit(entry: &Entry, engine: LocalEngine, support: &LocalSupport, needed: u
     }
 }
 
-/// The context lengths offered for a model: one of Strata's has the one its setup made room for.
+/// The context lengths offered for a model, up to what it takes (including 64K and 128K for Strata packs).
 pub fn offered_contexts(entry: &Entry) -> Vec<u64> {
-    match entry.source {
-        Source::Strata { .. } => vec![entry.context],
-        _ => contexts(entry.context),
-    }
+    contexts(entry.context)
 }
 
 /// The context lengths offered for a model that takes at most `most`.
@@ -626,14 +625,21 @@ pub fn kvs(entry: &Entry) -> Vec<u8> {
     }
 }
 
-/// The context a model defaults to when no explicit choice has been made: 128K when the model takes it and fits
-/// cleanly in memory (`LocalFit::Good`, non-Strata), otherwise 64K (capped at the model's maximum).
+/// The context a model defaults to when no explicit choice has been made: 128K when the model takes it and the
+/// computer has comfortable memory headroom (`LocalFit::Good` plus `LARGE_CONTEXT_HEADROOM`), otherwise 64K (capped
+/// at the model's maximum).
 pub fn default_context(entry: &Entry, engine: LocalEngine, support: &LocalSupport, kv: u8) -> u64 {
-    if entry.context >= DEFAULT_LARGE_CONTEXT
-        && engine != LocalEngine::Strata
-        && support.memory > 0
-        && fit(entry, engine, support, needs(entry, engine, DEFAULT_LARGE_CONTEXT, kv)) == LocalFit::Good
-    {
+    if entry.context < DEFAULT_LARGE_CONTEXT || support.memory == 0 {
+        return DEFAULT_CONTEXT.min(entry.context);
+    }
+    let needed = needs(entry, engine, DEFAULT_LARGE_CONTEXT, kv);
+    let plenty = fit(entry, engine, support, needed) == LocalFit::Good
+        && match engine {
+            LocalEngine::Splash => needed.saturating_add(LARGE_CONTEXT_HEADROOM) <= support.room,
+            LocalEngine::Llamacpp => needed.saturating_sub(entry.experts).saturating_add(LARGE_CONTEXT_HEADROOM) <= card(support.graphics),
+            LocalEngine::Strata => support.graphics >= entry.memory.saturating_add(LARGE_CONTEXT_HEADROOM),
+        };
+    if plenty {
         DEFAULT_LARGE_CONTEXT
     } else {
         DEFAULT_CONTEXT.min(entry.context)
@@ -2815,6 +2821,7 @@ impl Local {
             Source::Strata { .. } => {
                 let model_dir = self.model_dir(&entry.id);
                 let config = strata_config(&model_dir).ok_or("Strata's configuration of the model is not in its folder. Download it again.")?;
+                let config = strata_run_config(&config, context);
                 let arguments = strata_arguments(&config, port);
                 (strata_python(&engine), arguments, Some(engine.clone()), self.strata_environment(&model_dir, false), "/health")
             }
@@ -3155,10 +3162,51 @@ fn strata_config(model_dir: &Path) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.file_name().map(|name| name.to_string_lossy()).is_some_and(|name| name.starts_with("strata-") && name.ends_with(".json")))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .is_some_and(|name| name.starts_with("strata-") && name.ends_with(".json") && name != "strata-run.json")
+        })
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// Applies the chosen `context` to Strata's run configuration when it differs from what setup wrote, saving a thin
+/// `strata-run.json` beside the original config so setup's file stays intact.
+fn strata_run_config(config: &Path, context: u64) -> PathBuf {
+    let Ok(raw) = std::fs::read_to_string(config) else { return config.to_path_buf() };
+    let Ok(mut json) = serde_json::from_str::<Value>(&raw) else { return config.to_path_buf() };
+    let wanted = context.to_string();
+    let mut changed = false;
+    if let Some(args) = json.get_mut("args").and_then(Value::as_array_mut) {
+        for idx in 0..args.len().saturating_sub(1) {
+            if matches!(args[idx].as_str(), Some("--context" | "--max-context" | "-c")) && args[idx + 1].as_str() != Some(wanted.as_str()) {
+                args[idx + 1] = Value::String(wanted.clone());
+                changed = true;
+            }
+        }
+    }
+    for key in ["context", "max_context"] {
+        if let Some(slot) = json.get_mut(key) {
+            if slot.as_u64().is_some_and(|current| current != context) {
+                *slot = Value::from(context);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return config.to_path_buf();
+    }
+    let Some(dir) = config.parent() else { return config.to_path_buf() };
+    let run_path = dir.join("strata-run.json");
+    if serde_json::to_string_pretty(&json).ok().and_then(|text| std::fs::write(&run_path, text).ok()).is_some() {
+        run_path
+    } else {
+        config.to_path_buf()
+    }
 }
 
 /// What Strata's programs have said, from their JSON lines: the bytes of each file they fetch, and why they failed.
@@ -4156,9 +4204,12 @@ elif name == 'server.py':
         let local = Local::new(root.clone(), Some(Catalog { engine: LocalEngine::Strata, release, models: strata_models() }));
         local.held().graphics = Some(16 * GIB);
 
-        // What is offered: the three packs, recommended by the card each is made for, with the one context setup makes.
+        // What is offered: the three packs, recommended by the card each is made for, with selectable contexts up to 128K.
         let compact = state(&local, "qwen4-35b-a3b-compact");
-        assert_eq!((compact.name.as_str(), compact.fit, compact.contexts.clone(), compact.kvs.clone()), ("Qwen4 35B A3B Compact", LocalFit::Good, vec![STRATA_CONTEXT], vec![8]));
+        assert_eq!(
+            (compact.name.as_str(), compact.fit, compact.contexts.clone(), compact.kvs.clone()),
+            ("Qwen4 35B A3B Compact", LocalFit::Good, vec![16_384, 32_768, 65_536, STRATA_CONTEXT], vec![8])
+        );
         assert_eq!(state(&local, "qwen4-35b-a3b-ultra").fit, LocalFit::Slow);
         local.held().graphics = Some(4 * GIB);
         assert_eq!(state(&local, "qwen4-35b-a3b-compact").fit, LocalFit::None);
@@ -4766,12 +4817,18 @@ time.sleep(60)
         assert_eq!(contexts(8192), [8192]);
         let small = Entry { context: 32_768, ..dense.clone() };
         assert_eq!(chosen(&small, None), (32_768, 8));
-        // A 48 GiB Mac fits 128K cleanly for Qwen4 (`LocalFit::Good`); constrained memory keeps the 64K default.
+        // A 48 GiB Mac fits 128K with comfortable headroom for Qwen4; tighter memory keeps the 64K default.
         assert_eq!(default_context(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), 8), 131_072);
         assert_eq!(default_context(&qwen4, LocalEngine::Splash, &support(32 * GIB, 0), 8), 65_536);
         assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), None), (131_072, 8));
         assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(32 * GIB, 0), None), (65_536, 8));
         assert_eq!(chosen_with(&qwen4, LocalEngine::Splash, &support(48 * GIB, 0), Some(&set(Some(65_536), None))), (65_536, 8));
+        // Strata packs offer 16K..128K, default to 128K when the card has >= 4 GiB spare above the pack's target, and 64K otherwise.
+        let strata_compact = strata_models().into_iter().next().unwrap();
+        assert_eq!(offered_contexts(&strata_compact), [16_384, 32_768, 65_536, 131_072]);
+        assert_eq!(default_context(&strata_compact, LocalEngine::Strata, &support(32 * GIB, 16 * GIB), 8), 131_072);
+        assert_eq!(default_context(&strata_compact, LocalEngine::Strata, &support(32 * GIB, 12 * GIB), 8), 65_536);
+        assert_eq!(chosen_with(&strata_compact, LocalEngine::Strata, &support(32 * GIB, 16 * GIB), Some(&set(Some(65_536), None))), (65_536, 8));
         assert_eq!(kvs(&qwen4), [4, 8, 16]);
         assert_eq!(kvs(&dense), [8, 16]);
         assert!(llama_models().iter().all(|entry| kvs(entry) == [4, 8, 16]));

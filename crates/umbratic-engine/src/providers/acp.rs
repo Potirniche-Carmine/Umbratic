@@ -1234,7 +1234,6 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
         "message_task",
         "finish_task",
         "stop_task",
-        "update_notes",
         "read_skill",
         "save_skill",
         "schedule",
@@ -2146,7 +2145,7 @@ mod tests {
         let agy_input = json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_name_chat", "Arguments": {"title": "Hi"}});
         assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_name_chat", &agy_input));
         assert!(is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic", "ToolName": "start_task"})));
-        assert!(is_umbratic_tool("mcp__umbratic__update_notes", "", &Value::Null));
+        assert!(is_umbratic_tool("mcp__umbratic__read_skill", "", &Value::Null));
         // Browser MCP or third-party servers must NOT be auto-approved as bridge tools.
         assert!(!is_umbratic_tool("call_mcp_tool", "MCP Tool browser_navigate", &json!({"ServerName": "umbratic_browser", "ToolName": "browser_navigate"})));
         assert!(!is_umbratic_tool("umbratic_browser", "", &Value::Null));

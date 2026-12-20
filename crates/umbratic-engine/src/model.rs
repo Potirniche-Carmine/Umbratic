@@ -1133,7 +1133,7 @@ pub struct Message {
 pub enum TaskStatus {
     /// Its worker is at it, or has reported and the lead has not finished it yet.
     Working,
-    /// Its worker asked something, or merging its work hit conflicts.
+    /// Its worker asked something, merging its work hit conflicts, or the reviewer sent it back.
     Waiting,
     Done,
     /// Its worker's turn failed.
@@ -1141,6 +1141,10 @@ pub enum TaskStatus {
     Stopped,
     /// Its worker's CLI is at a usage limit and no other could take it on: it goes on by itself at `resumes_at`.
     Paused,
+    /// Waiting in the channel's queue until a worker seat frees up.
+    Queued,
+    /// Its work is merged and the reviewer is checking its diff in the background while its worker seat is free.
+    Reviewing,
 }
 
 /// Work the lead handed to one worker seat, with the thread it is talked over in.

@@ -4,7 +4,7 @@
 //! The CLI runs with `umbratic` registered as an MCP stdio server and receives `UMBRATIC_BRIDGE_PORT`, an ephemeral
 //! `UMBRATIC_BRIDGE_TOKEN` and `UMBRATIC_BRIDGE_TOOLS` in its process environment. A DM's agent gets
 //! `umbratic_list_providers` and `umbratic_spawn_agents`; a channel's lead gets `start_task`, `message_task`,
-//! `finish_task`, `stop_task`, `update_notes`, `read_skill`, `save_skill`, `schedule`, `unschedule` and
+//! `finish_task`, `stop_task`, `read_skill`, `save_skill`, `schedule`, `unschedule` and
 //! `list_schedules`; both get the peer tools and `umbratic_add_server`; a CLI run without them (a worker, a
 //! reviewer) gets none. Each call is forwarded over loopback TCP (`127.0.0.1`) to the live engine.
 
@@ -92,10 +92,6 @@ pub enum BridgeRequest {
         token: String,
         task: String,
     },
-    UpdateNotes {
-        token: String,
-        notes: String,
-    },
     ReadSkill {
         token: String,
         name: String,
@@ -160,7 +156,6 @@ impl BridgeRequest {
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
             | BridgeRequest::StopTask { token, .. }
-            | BridgeRequest::UpdateNotes { token, .. }
             | BridgeRequest::ReadSkill { token, .. }
             | BridgeRequest::SaveSkill { token, .. }
             | BridgeRequest::Schedule { token, .. }
@@ -609,14 +604,14 @@ fn lead_tools() -> Value {
     let mut tools = json!([
         {
             "name": "start_task",
-            "description": "Start a background subagent task on an available worker seat while you keep working or talking; its report comes back to you. Omit `worker` to pick any free subagent automatically. Returns at once with the task's number and worker.",
+            "description": "Start a background subagent task on an available worker seat while you keep working or talking; its report comes back to you. Omit `worker` to pick any free seat automatically—if all seats are busy, the task is queued and dispatched as soon as a worker finishes. Gather all needed context yourself first so the worker can execute directly without exploring the repo. Returns at once with the task's number and status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "A few words naming the task." },
-                    "prompt": { "type": "string", "description": "What the worker is to do, standing on its own: the goal, the files, what done looks like." },
+                    "prompt": { "type": "string", "description": "Self-contained execution brief: the goal, exact file paths and line ranges, relevant code excerpts/types/invariants, the exact change to make, and the verification command to run." },
                     "writes": { "type": "boolean", "description": "Whether the task changes files. False for one that only reads." },
-                    "worker": { "type": "string", "description": "The worker to give it to, as worker-2. Leave it out for any free one." },
+                    "worker": { "type": "string", "description": "The worker to give it to, as worker-2. Leave it out for automatic dispatch or queuing." },
                     "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills the worker follows: each one's instructions go under the prompt." }
                 },
                 "required": ["title", "prompt", "writes"],
@@ -635,7 +630,7 @@ fn lead_tools() -> Value {
         },
         {
             "name": "finish_task",
-            "description": "Finish a task once its worker reported and you checked the result: brings a writing task's work in, has it reviewed if the team has a reviewer, applies it to the branch the person's folder is on as one commit, and says whether it passed and where it went.",
+            "description": "Finish a task once its worker reported and you checked the result: merges a writing task's work into the channel's branch and frees the worker seat immediately (auto-starting any queued task). If the team has a reviewer, review runs in the background and reports back when done; otherwise changes apply immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "task": task },
@@ -650,16 +645,6 @@ fn lead_tools() -> Value {
                 "type": "object",
                 "properties": { "task": task },
                 "required": ["task"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "update_notes",
-            "description": "Replace the channel's Notes: what the person wants, what was decided, what is under way. Your next session starts from them.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "notes": { "type": "string", "description": "The whole Notes, at most 8,000 characters." } },
-                "required": ["notes"],
                 "additionalProperties": false
             }
         },
@@ -761,7 +746,6 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
         "message_task" => BridgeRequest::MessageTask { token, task: needs("task")?, body: needs("body")? },
         "finish_task" => BridgeRequest::FinishTask { token, task: needs("task")? },
         "stop_task" => BridgeRequest::StopTask { token, task: needs("task")? },
-        "update_notes" => BridgeRequest::UpdateNotes { token, notes: needs("notes")? },
         "read_skill" => BridgeRequest::ReadSkill { token, name: needs("name")? },
         "save_skill" => BridgeRequest::SaveSkill { token, name: needs("name")?, description: needs("description")?, body: needs("body")? },
         "schedule" => BridgeRequest::Schedule {
@@ -1242,7 +1226,6 @@ mod tests {
                 "message_task",
                 "finish_task",
                 "stop_task",
-                "update_notes",
                 "read_skill",
                 "save_skill",
                 "schedule",

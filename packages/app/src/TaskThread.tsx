@@ -160,15 +160,18 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
   }, [messages]);
   const model = authorModelSummary(task.author, task.handle, agents, providers);
   const working = task.status === 'working';
+  const reviewing = task.status === 'reviewing';
   const liveRate = useSpeed(channelId, working ? task.handle : '');
   const liveSpeed = working ? (liveRate ?? activity[task.handle]?.speed ?? task.author.speed) : task.author.speed;
   const sub = liveSpeed ? `${model} \u00b7 ${speedWords(liveSpeed)}` : model;
   const person = userName?.trim() || 'You';
   // Who is at it now: its worker, else the reviewer checking its work.
-  const now = !working ? null
-    : activity[task.handle]?.working ? {handle: task.handle, steps: workerSteps.rest}
-      : activity.reviewer?.working && reviewerSteps.rest.length ? {handle: 'reviewer', steps: reviewerSteps.rest}
-        : null;
+  const now = reviewing
+    ? (activity.reviewer?.working ? {handle: 'reviewer', steps: reviewerSteps.rest} : null)
+    : !working ? null
+      : activity[task.handle]?.working ? {handle: task.handle, steps: workerSteps.rest}
+        : activity.reviewer?.working && reviewerSteps.rest.length ? {handle: 'reviewer', steps: reviewerSteps.rest}
+          : null;
 
   const nameOf = (message: Message) => (message.from === 'user' ? person : roleLabel(message.from));
   const providerOf = (message: Message) => message.author?.provider
@@ -185,7 +188,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         </View>
       </View>
       <View style={styles.actions}>
-        {working || task.status === 'paused' ? <Hoverable accessibilityRole="button" accessibilityLabel={`Stop ${taskName(task)}`} onPress={() => onStop(task.id)}
+        {working || reviewing || task.status === 'paused' || task.status === 'queued' ? <Hoverable accessibilityRole="button" accessibilityLabel={`Stop ${taskName(task)}`} onPress={() => onStop(task.id)}
           style={({hovered, pressed}) => [styles.stop, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           <View style={styles.stopSquare} />
           <Text selectable={false} style={styles.stopText}>Stop</Text>
@@ -197,7 +200,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
       <Text selectable numberOfLines={2} style={styles.title}>{`${taskName(task)} · ${task.title}`}</Text>
       <TaskStatusMark task={task} paused={paused} />
     </View>
-    <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={working} contentContainerStyle={styles.scrollBody}>
+    <FadingScroll surface={colors.panel} onward="end" label="Scroll to the end" startAtEnd follow={working || reviewing} contentContainerStyle={styles.scrollBody}>
       {messages.map(message => message.kind === 'moved' ? <MovedLine key={message.id} message={message} providers={providers} /> : <ThreadMessage key={message.id} message={message} name={nameOf(message)} provider={providerOf(message)}
         userName={userName} onOpenFile={onOpenFile}
         steps={message.from === task.handle ? workerSteps.byMessage[message.id] : message.from === 'reviewer' ? reviewerSteps.byMessage[message.id] : undefined} />)}

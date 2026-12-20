@@ -32,14 +32,12 @@ case "$prompt" in
     esac ;;
   *'(in #general): Ship the feature'*)
     tool start_task '{"title":"Part one","prompt":"Do part one.","writes":true}'
-    tool start_task '{"title":"Part one again","prompt":"Do part one again.","writes":true}'
+    tool start_task '{"title":"Part one again","prompt":"Do part one again.","writes":true,"worker":"worker-2"}'
     tool start_task '{"title":"Part two","prompt":"Do part two.","writes":false}'
     tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false}'
     tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false,"worker":"worker-1"}'
     tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false,"worker":"worker-9"}'
-    tool start_task "{\"title\":\"Part three\",\"prompt\":\"$(printf '%20001s' '' | tr ' ' x)\",\"writes\":false}"
-    tool update_notes "{\"notes\":\"$(printf '%8001s' '' | tr ' ' x)\"}"
-    tool update_notes '{"notes":"Ships the feature in two parts."}'
+    tool start_task "{\"title\":\"Part three\",\"prompt\":\"$(printf '%40001s' '' | tr ' ' x)\",\"writes\":false}"
     reply='Two parts, one each.' ;;
   *'(in #general): Ship part four'*) tool start_task '{"title":"Part four","prompt":"Do part four.","writes":true}'; reply='Starting part four.' ;;
   *'(in #general): Ship part five'*) tool start_task '{"title":"Part five","prompt":"Do part five.","writes":true}'; reply='Starting part five.' ;;
@@ -74,8 +72,13 @@ case "$prompt" in
         *'finished'*)
           tool finish_task "{\"task\":\"$id\"}"
           case "$line $said" in
-            *"'Part one'"*'FAIL: reviewer sent'*) tool message_task "{\"task\":\"$id\",\"body\":\"Add the tests the reviewer asked for.\"}" ;;
+            *'sent its diff to reviewer in the background'*) ;;
             *"'Part one'"*) reply='@You Part one is done, with tests.' ;;
+            *"'Part three'"*)
+              case "$prompt" in
+                *'No task is still running.'*)
+                  [ "$(cat part_one.txt 2>/dev/null)" = 'with tests' ] && reply='@You Part one is done, with tests.' ;;
+              esac ;;
             *"'Part five'"*) reply='@You Part five is done with JSON.' ;;
             *"'Part six'"*) reply='@You Part six is on staging.' ;;
             *"'Gated'"*) reply='@You All finished after steering.' ;;
@@ -87,7 +90,18 @@ case "$prompt" in
               esac ;;
           esac ;;
       esac
-    done < "$UMBRATIC_STAND_IN/heard" ;;
+    done < "$UMBRATIC_STAND_IN/heard"
+    printf '%s\n' "$prompt" | grep -E "^(FAIL: reviewer sent|PASS: task )" > "$UMBRATIC_STAND_IN/reviewed"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed "s/.* task \([0-9][0-9]*\) '.*/\1/")
+      case "$line" in
+        *'FAIL: reviewer sent'*"'Part one'"*) tool message_task "{\"task\":\"$id\",\"body\":\"Add the tests the reviewer asked for.\"}" ;;
+        *'PASS:'*"'Part one'"*)
+          case "$prompt" in
+            *'No task is still running.'*) reply='@You Part one is done, with tests.' ;;
+          esac ;;
+      esac
+    done < "$UMBRATIC_STAND_IN/reviewed" ;;
   *'wrote to you about your task'*'Add the tests'*) printf '%s\n' 'with tests' > part_one.txt; reply='Part one now has tests.' ;;
   *'wrote to you about your task'*'Use JSON'*) reply='Built part five with JSON.' ;;
   *'wrote to you about your task'*'Staging, please.'*) reply='Deployed part six to staging.' ;;
@@ -95,6 +109,7 @@ case "$prompt" in
   *'Task:'*'gated slow task'*) : > "$UMBRATIC_STAND_IN/gated.started"; while [ ! -f "$UMBRATIC_STAND_IN/gated.go" ]; do sleep 0.05; done; reply='Steered worker finished.' ;;
   *'Task:'*'Do part one.'*) printf '%s\n' 'first try' > part_one.txt; reply='Did part one, first try.' ;;
   *'Task:'*'Do part two.'*) reply='Did part two.' ;;
+  *'Task:'*'Do part three.'*) reply='Did part three.' ;;
   *'Task:'*'Do part eight.'*) reply='Did part eight.' ;;
   *'Task:'*'Map part A.'*) reply='Part A holds the parser.' ;;
   *'Task:'*'Map part B.'*) while [ ! -f "$UMBRATIC_STAND_IN/map.go" ]; do sleep 0.05; done; reply='Part B holds the tests.' ;;
@@ -722,7 +737,7 @@ async fn whole_run() {
     let answered = tools(&state);
     let answered: Vec<(&str, bool, String)> = answered.iter().map(|(name, failed, text)| (name.as_str(), *failed, text.clone())).collect();
     assert_eq!(
-        answered[..9],
+        answered[..7],
         [
             ("start_task", false, "Started task 1 'Part one' on worker-1.".to_owned()),
             (
@@ -734,31 +749,31 @@ async fn whole_run() {
                 )
             ),
             ("start_task", false, "Started task 2 'Part two' on worker-2.".to_owned()),
-            ("start_task", true, "Every worker is busy: worker-1 on task 1 'Part one', worker-2 on task 2 'Part two'.".to_owned()),
+            (
+                "start_task",
+                false,
+                "Queued task 3 'Part three' (all workers busy; it will start automatically as soon as a worker is free).".to_owned()
+            ),
             ("start_task", true, "worker-1 is busy with task 1 'Part one'.".to_owned()),
             ("start_task", true, "There is no worker-9 on this team. Its workers are worker-1, worker-2.".to_owned()),
             (
                 "start_task",
                 true,
-                "That prompt is 20001 characters, and a task's prompt can be at most 20000: say what the worker needs and let it read the rest."
+                "That prompt is 40001 characters, and a task's prompt can be at most 40000: keep the context pack focused on the files and lines needed."
                     .to_owned()
             ),
-            ("update_notes", true, "Notes can be at most 8000 characters, and these are 8001: keep what matters.".to_owned()),
-            ("update_notes", false, "Notes updated.".to_owned()),
         ]
     );
     let tasks = said("lead", "task");
     assert_eq!(
-        tasks.iter().map(|task| (&task["to"][0], &task["body"], &task["thread"])).collect::<Vec<_>>(),
-        [(&json!("worker-1"), &json!("Do part one."), &json!("1")), (&json!("worker-2"), &json!("Do part two."), &json!("2"))]
+        tasks.iter().map(|task| (&task["body"], &task["thread"])).collect::<Vec<_>>(),
+        [(&json!("Do part one."), &json!("1")), (&json!("Do part two."), &json!("2")), (&json!("Do part three."), &json!("3"))]
     );
-    assert_eq!(
-        said("worker-1", "report").iter().map(|report| &report["body"]).collect::<Vec<_>>(),
-        ["Did part one, first try.", "Part one now has tests."]
-    );
-    assert_eq!(said("worker-2", "report").len(), 1);
+    assert!(said("worker-1", "report").iter().any(|report| report["body"] == "Did part one, first try."));
+    assert!(said("worker-1", "report").iter().any(|report| report["body"] == "Part one now has tests."));
+    assert_eq!(said("worker-1", "report").len() + said("worker-2", "report").len(), 4);
     assert!(messages.iter().filter(|message| message["from"] != "user" && message["from"] != "lead").all(|message| message["main"] == false));
-    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["lead"]) && report["thread"] == "1"));
+    assert!(said("worker-1", "report").iter().all(|report| report["to"] == json!(["lead"]) && matches!(report["thread"].as_str(), Some("1" | "3"))));
     // The reviewer's first verdict sent the task back: the lead told its worker what to fix, in the task's session.
     assert_eq!(verdicts(&messages, "1"), ["fail", "pass"]);
     assert_eq!(verdicts(&messages, "2"), Vec::<&str>::new());
@@ -766,9 +781,9 @@ async fn whole_run() {
     assert_eq!(fixes.iter().map(|message| &message["body"]).collect::<Vec<_>>(), ["Add the tests the reviewer asked for."]);
     let answered = tools(&state);
     let finished: Vec<&(String, bool, String)> = answered.iter().filter(|(name, ..)| name == "finish_task").collect();
-    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("FAIL: reviewer sent task 1 'Part one' back:")), "{finished:?}");
-    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("PASS: task 1 'Part one' is done.")), "{finished:?}");
+    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("Merged task 1 'Part one' and sent its diff to reviewer in the background.")), "{finished:?}");
     assert!(finished.iter().any(|(_, failed, text)| !failed && text == "task 2 'Part two' is done."), "{finished:?}");
+    assert!(finished.iter().any(|(_, failed, text)| !failed && text == "task 3 'Part three' is done."), "{finished:?}");
     let answer = messages.last().unwrap();
     assert_eq!((answer["from"].as_str(), answer["to"][0].as_str(), answer["main"].as_bool()), (Some("lead"), Some("user"), Some(true)));
     assert_eq!(answer["body"], "@You Part one is done, with tests.");
@@ -782,12 +797,14 @@ async fn whole_run() {
     let kept = |task: &Value| {
         (task["id"].clone(), task["handle"].clone(), task["title"].clone(), task["status"].clone(), task["writes"].clone(), task["rootSeq"].clone())
     };
-    assert_eq!(
-        opened["tasks"].as_array().unwrap().iter().map(kept).collect::<Vec<_>>(),
-        [
-            (json!("1"), json!("worker-1"), json!("Part one"), json!("done"), json!(true), shown[1]["seq"].clone()),
-            (json!("2"), json!("worker-2"), json!("Part two"), json!("done"), json!(false), shown[1]["seq"].clone()),
-        ]
+    let opened_tasks: Vec<_> = opened["tasks"].as_array().unwrap().iter().map(kept).collect();
+    assert_eq!(opened_tasks.len(), 3);
+    assert_eq!(opened_tasks[0], (json!("1"), json!("worker-1"), json!("Part one"), json!("done"), json!(true), shown[1]["seq"].clone()));
+    assert_eq!(opened_tasks[1], (json!("2"), json!("worker-2"), json!("Part two"), json!("done"), json!(false), shown[1]["seq"].clone()));
+    assert!(
+        opened_tasks[2] == (json!("3"), json!("worker-1"), json!("Part three"), json!("done"), json!(false), shown[1]["seq"].clone())
+            || opened_tasks[2] == (json!("3"), json!("worker-2"), json!("Part three"), json!("done"), json!(false), shown[1]["seq"].clone()),
+        "{opened_tasks:?}"
     );
     assert_eq!(
         opened["tasks"][0]["replies"],
@@ -801,6 +818,8 @@ async fn whole_run() {
             .count()
     );
     assert_eq!((&opened["tasks"][0]["request"], &opened["tasks"][0]["author"]["provider"]), (&json!("Do part one."), &json!("codex")));
+    // Notes are user-owned via channels.setNotes (not writable by agents).
+    ask(&engine, "channels.setNotes", json!({"id": channel, "notes": "Ships the feature in two parts."})).await;
     assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["notes"], "Ships the feature in two parts.");
     assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "lead", "provider": "antigravity", "model": "default"}));
     assert_eq!(said("worker-1", "report")[0]["author"]["provider"], "codex");
@@ -845,7 +864,7 @@ async fn whole_run() {
 
     // What the agents were told names no CLI, no model and no effort: they know each other by handle alone.
     let told = std::fs::read_to_string(state.join("prompts")).unwrap().replace(&scratch.path().display().to_string(), "").to_lowercase();
-    assert!(told.contains("you are lead,") && told.contains("you are worker-2,") && told.contains("you are reviewer,"), "{told}");
+    assert!(told.contains("you are lead,") && told.contains("your handle is worker-2.") && told.contains("you are reviewer,"), "{told}");
     for name in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "stand-in", "anthropic", "openai", "google", "gemini", "xai"] {
         assert!(!told.contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
@@ -873,7 +892,11 @@ async fn whole_run() {
     let did = |steps: &[Value]| steps.iter().map(|step| format!("{}: {}", step["kind"].as_str().unwrap(), step["body"].as_str().unwrap())).collect::<Vec<_>>();
     let worker = log("task-1", "worker-1").await;
     assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing"].repeat(2));
-    let reports: Vec<i64> = said("worker-1", "report").iter().map(|report| report["seq"].as_i64().unwrap()).collect();
+    let reports: Vec<i64> = said("worker-1", "report")
+        .into_iter()
+        .filter(|report| report["thread"] == "1")
+        .map(|report| report["seq"].as_i64().unwrap())
+        .collect();
     let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
     assert!(after[1] < reports[0] && after[3] < reports[1] && after[2] > reports[0], "{after:?} around {reports:?}");
     let reviewer = log("task-1", "reviewer").await;
@@ -891,7 +914,9 @@ async fn whole_run() {
     assert!(log("task-1", "lead").await.is_empty());
     let lead_run = messages[0]["runId"].as_str().unwrap().to_owned();
     assert!(ask(&engine, "steps", json!({"channelId": channel, "runId": lead_run, "handle": "lead"})).await.as_array().unwrap().is_empty());
-    assert_eq!(shown, worker.len() + reviewer.len() + log("task-2", "worker-2").await.len());
+    let task3_handle = opened["tasks"][2]["handle"].as_str().unwrap().to_owned();
+    let task3_steps = ask(&engine, "steps", json!({"channelId": channel, "runId": "task-3", "handle": task3_handle})).await.as_array().cloned().unwrap();
+    assert_eq!(shown, worker.len() + reviewer.len() + log("task-2", "worker-2").await.len() + task3_steps.len());
     // A channel opens with the last tool each of its agents used, for the list of who is in the chat.
     let last: Vec<String> =
         opened["last"].as_array().unwrap().iter().map(|step| format!("{} {}", step["handle"].as_str().unwrap(), step["body"].as_str().unwrap())).collect();
@@ -930,14 +955,14 @@ async fn whole_run() {
 
     // A worker whose CLI fails shows the person why in its task's thread; the lead hears only that the turn failed.
     let messages = request(&engine, &channel, "Ship part four").await;
-    let failed: Vec<&Value> = messages.iter().filter(|message| message["thread"] == "3" && message["kind"] == "error").collect();
+    let failed: Vec<&Value> = messages.iter().filter(|message| message["thread"] == "4" && message["kind"] == "error").collect();
     assert_eq!(failed[0]["from"], "worker-1");
     assert!(failed[0]["body"].as_str().unwrap().starts_with("Codex could not run: error: model gpt-stand-in is overloaded"), "{failed:?}");
     assert_eq!(messages.last().unwrap()["body"], "@You worker-1 could not do part four.");
-    assert_eq!(task(&engine, &channel, "3").await["status"], "failed");
+    assert_eq!(task(&engine, &channel, "4").await["status"], "failed");
     assert_eq!(retold(two), 1);
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(told.contains("worker-1 could not go on with task 3 'Part four': its turn failed. You can see why in its thread."), "{told}");
+    assert!(told.contains("worker-1 could not go on with task 4 'Part four': its turn failed. You can see why in its thread."), "{told}");
     for name in ["codex", "gpt", "overloaded"] {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
@@ -948,7 +973,7 @@ async fn whole_run() {
     let messages = request(&engine, &channel, "Ship part five").await;
     let thread: Vec<(&str, &str)> = messages
         .iter()
-        .filter(|message| message["thread"] == "4")
+        .filter(|message| message["thread"] == "5")
         .map(|message| (message["from"].as_str().unwrap(), message["body"].as_str().unwrap()))
         .collect();
     assert_eq!(
@@ -964,7 +989,7 @@ async fn whole_run() {
     let mut statuses = Vec::new();
     while let Ok(event) = seen.try_recv() {
         let event: Value = serde_json::from_str(&event).unwrap();
-        if event["event"] == "task" && event["data"]["id"] == "4" && statuses.last() != Some(&event["data"]["status"]) {
+        if event["event"] == "task" && event["data"]["id"] == "5" && statuses.last() != Some(&event["data"]["status"]) {
             statuses.push(event["data"]["status"].clone());
         }
     }
@@ -976,7 +1001,7 @@ async fn whole_run() {
     // The person answers in the task's thread: the worker reads it in its task's session, and the lead hears of it.
     let messages = request(&engine, &channel, "Ship part six").await;
     assert!(messages.last().unwrap()["body"].as_str().unwrap().contains("QUESTION: Should part six target prod or staging?"));
-    assert_eq!(task(&engine, &channel, "5").await["status"], "waiting");
+    assert_eq!(task(&engine, &channel, "6").await["status"], "waiting");
     let waiting = |snapshot: &Value| (snapshot["channels"][0]["waiting"].clone(), snapshot["channels"][0]["repliedAt"].clone());
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
     assert_eq!(
@@ -987,15 +1012,15 @@ async fn whole_run() {
         engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "2"})).await.unwrap_err(),
         "task 2 'Part two' is over: start a new task for more."
     );
-    let reply = ask(&engine, "send", json!({"channelId": channel, "body": "Staging, please.", "threadId": "5"})).await;
-    assert_eq!((&reply["thread"], &reply["to"], &reply["main"]), (&json!("5"), &json!(["worker-1"]), &json!(false)));
+    let reply = ask(&engine, "send", json!({"channelId": channel, "body": "Staging, please.", "threadId": "6"})).await;
+    assert_eq!((&reply["thread"], &reply["to"], &reply["main"]), (&json!("6"), &json!(["worker-1"]), &json!(false)));
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await).0, Value::Null);
     let messages = settle(&engine, &channel).await;
     assert_eq!(messages.last().unwrap()["body"], "@You Part six is on staging.");
-    assert_eq!(task(&engine, &channel, "5").await["status"], "done");
+    assert_eq!(task(&engine, &channel, "6").await["status"], "done");
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
     assert!(told.contains("You wrote to you about your task:\n\nStaging, please."), "{told}");
-    assert!(told.contains("You (in the thread of task 5 'Part six'): Staging, please."), "{told}");
+    assert!(told.contains("You (in the thread of task 6 'Part six'): Staging, please."), "{told}");
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     assert!(calls.lines().rfind(|line| line.starts_with("codex ")).unwrap().contains(" resume codex-"), "{calls}");
 
@@ -1060,7 +1085,7 @@ async fn whole_run() {
         (messages.last().unwrap()["kind"].as_str(), messages.last().unwrap()["body"].as_str()),
         (Some("error"), Some("Stopped before the team finished."))
     );
-    assert_eq!(task(&engine, &channel, "6").await["status"], "stopped");
+    assert_eq!(task(&engine, &channel, "7").await["status"], "stopped");
     // The person stopped it themselves, so it waits on nobody.
     let snapshot = ask(&engine, "snapshot", json!({})).await;
     assert_eq!((&snapshot["channels"][0]["working"], &snapshot["channels"][0]["waiting"]), (&json!(false), &Value::Null));
@@ -1112,13 +1137,13 @@ async fn whole_run() {
     }
     let worker: i32 = std::fs::read_to_string(&long).expect("the long task started").trim().parse().unwrap();
     assert_eq!(engine.call("stop", &json!({"channelId": channel, "taskId": "99"})).await.unwrap_err(), "There is no task 99 in this channel.");
-    ask(&engine, "stop", json!({"channelId": channel, "taskId": "8"})).await;
+    ask(&engine, "stop", json!({"channelId": channel, "taskId": "9"})).await;
     gone(worker).await;
     let messages = settle(&engine, &channel).await;
-    assert_eq!(task(&engine, &channel, "8").await["status"], "stopped");
+    assert_eq!(task(&engine, &channel, "9").await["status"], "stopped");
     assert_ne!(messages.last().unwrap()["body"], "Stopped before the team finished.");
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(told.contains("You stopped task 8 'Long'."), "{told}");
+    assert!(told.contains("You stopped task 9 'Long'."), "{told}");
 
     // A CLI's plugins, connectors and skills are its own: its own commands list and change them, for the person
     // and not for a folder. Which plugins there are is what its marketplaces say. An initial non-refresh ask lists
@@ -1291,7 +1316,7 @@ async fn whole_run() {
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     let call = calls.lines().rfind(|line| line.starts_with("opencode ")).unwrap();
     assert_eq!(call, "opencode acp autoupdate=1");
-    let task = task(&engine, &channel, "9").await;
+    let task = task(&engine, &channel, "10").await;
     assert_eq!((&task["title"], &task["status"]), (&json!("Part eight"), &json!("done")));
     let providers = ask(&engine, "snapshot", json!({})).await["providers"].clone();
     assert_eq!((&providers[4]["tellsLimits"], &providers[4]["limits"]), (&json!(false), &json!([])));
@@ -1303,7 +1328,7 @@ async fn whole_run() {
     ask(&engine, "send", json!({"channelId": channel, "body": "Map the code in parts"})).await;
     for _ in 0..200 {
         let told = std::fs::read_to_string(state.join("prompts")).unwrap();
-        if told.contains("Still running:\n- task 11 'Map part B': worker-2") {
+        if told.contains("Still running:\n- task 12 'Map part B': worker-2") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1316,10 +1341,10 @@ async fn whole_run() {
     assert_eq!(lead_said, ["Splitting this in two: part A and part B.", "Both parts are back.", "@You Part A holds the parser; part B holds the tests."]);
     assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(told.contains("Still running:\n- task 11 'Map part B': worker-2"), "{told}");
+    assert!(told.contains("Still running:\n- task 12 'Map part B': worker-2"), "{told}");
     assert!(told.contains("No task is still running. You asked:\n> Map the code in parts\n\n"), "{told}");
     let status = messages[asked..].iter().find(|message| message["from"] == "lead" && message["main"] == true).unwrap();
-    for id in ["10", "11"] {
+    for id in ["11", "12"] {
         let mapped = self::task(&engine, &channel, id).await;
         assert_eq!((&mapped["status"], &mapped["rootSeq"]), (&json!("done"), &status["seq"]), "{mapped}");
     }

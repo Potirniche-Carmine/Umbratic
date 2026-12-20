@@ -50,11 +50,20 @@ case "$prompt" in
           tool finish_task "{\"task\":\"$id\"}"
           case "$said" in
             *'hit merge conflicts'*) tool message_task "{\"task\":\"$id\",\"body\":\"Resolve the merge conflicts: keep both lines.\"}" ;;
-            *'FAIL: reviewer sent'*) tool message_task "{\"task\":\"$id\",\"body\":\"Fix what the reviewer found in $title.\"}" ;;
+            *'sent its diff to reviewer in the background'*) ;;
             *) reply="@You $title is in." ;;
           esac ;;
       esac
-    done < "$UMBRATIC_STAND_IN/heard.$$" ;;
+    done < "$UMBRATIC_STAND_IN/heard.$$"
+    printf '%s\n' "$prompt" | grep -E "^(FAIL: reviewer sent|PASS:|task [0-9]+ ')" > "$UMBRATIC_STAND_IN/reviewed.$$"
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed "s/.*task \([0-9][0-9]*\) '.*/\1/")
+      title=$(printf '%s\n' "$line" | sed "s/.*task [0-9][0-9]* '\([^']*\)'.*/\1/")
+      case "$line" in
+        *'FAIL: reviewer sent'*) tool message_task "{\"task\":\"$id\",\"body\":\"Fix what the reviewer found in $title.\"}" ;;
+        *) reply="@You $title is in." ;;
+      esac
+    done < "$UMBRATIC_STAND_IN/reviewed.$$" ;;
   *'wrote to you about your task'*'Resolve the merge conflicts'*) printf '%s\n' 'merged from worker 1 and 2' > conflict.txt; reply='Resolved conflict in conflict.txt.' ;;
   *'wrote to you about your task'*'found in Draft.'*) printf '%s\n' 'Fixed after completion review' > app.txt; reply='Fixed the draft.' ;;
   *'wrote to you about your task'*'found in Stubborn.'*) printf '%s\n' 'ALWAYS_BAD again' > stubborn.txt; reply='Tried again.' ;;
@@ -303,10 +312,10 @@ async fn worktree_isolation_end_to_end() {
     let msgs = request(&engine, &ws1, "Never good").await;
     let stubborn = task_id(&tasks(ws1.clone()).await, "Stubborn");
     assert_eq!(verdicts(&msgs, &stubborn), ["fail", "fail"]);
-    let finished: Vec<String> = tools(&state).into_iter().filter(|(name, ..)| name == "finish_task").map(|(_, _, text)| text).collect();
+    let prompts = std::fs::read_to_string(state.join("prompts")).unwrap();
     assert!(
-        finished.iter().any(|text| text.starts_with(&format!("task {stubborn} 'Stubborn' is done after 2 checks, with what reviewer still found open:"))),
-        "{finished:?}"
+        prompts.contains(&format!("task {stubborn} 'Stubborn' is done after 2 checks, with what reviewer still found open:")),
+        "{prompts}"
     );
     assert_eq!(msgs.last().unwrap()["body"], "@You Stubborn is in.");
 

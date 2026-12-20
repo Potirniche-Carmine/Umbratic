@@ -276,7 +276,7 @@ export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task
   const {colors} = useTheme(); const styles = useStyles();
   const status = task.status;
   return <View style={styles.taskStatus}>
-    {status === 'working' ? <Pulse size={6} paused={paused} />
+    {status === 'working' || status === 'reviewing' ? <Pulse size={6} paused={paused} />
       : status === 'waiting' ? <CircleDot size={7} color={colors.waiting} /> : null}
     <Text selectable={false} numberOfLines={1}
       style={[styles.taskStatusText, status === 'waiting' && {color: colors.text}, status === 'failed' && {color: colors.danger}]}>
