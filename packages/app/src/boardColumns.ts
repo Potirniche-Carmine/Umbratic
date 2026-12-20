@@ -48,13 +48,13 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
     if (channel.kind === 'dm') {
       if (channel.archived) continue;
       const key = `${channel.id}/chat`;
-      if (channel.waiting) needs.push({kind: 'chat', key, channel, at: lastAt(channel)});
+      if (channel.waiting || channel.asking) needs.push({kind: 'chat', key, channel, at: lastAt(channel)});
       else if (channel.working || channel.pausedUntil) working.push({kind: 'chat', key, channel, at: lastAt(channel)});
       else if (channel.repliedAt !== null && channel.repliedAt >= since) done.push({kind: 'chat', key, channel, at: channel.repliedAt});
       continue;
     }
     live.add(channel.id);
-    if (channel.waiting === 'question') {
+    if (channel.waiting === 'question' || channel.asking) {
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
@@ -99,10 +99,15 @@ export function columnHeader(column: Pick<BoardColumn, 'title' | 'cards'>): stri
  * says nothing. */
 export function cardStatus(card: BoardCard, now = Date.now()): string {
   if (card.kind === 'automation') return nextRunWords(card.automation, now);
-  if (card.kind === 'question') return 'Question';
+  if (card.kind === 'question') {
+    const asking = card.channel.waiting !== 'question' ? card.channel.asking : null;
+    if (asking && !asking.questions?.length) return 'Approval';
+    return 'Question';
+  }
   if (card.kind === 'task') return taskStatusLabel(card.task, now);
   const {channel} = card;
   if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
+  if (channel.asking) return channel.asking.questions?.length ? 'Question' : 'Approval';
   if (channel.working) return 'Working';
   return channel.pausedUntil ? `Paused until ${clockTime(channel.pausedUntil, now)}` : '';
 }
@@ -112,8 +117,15 @@ export function cardStatus(card: BoardCard, now = Date.now()): string {
 export function cardTitle(card: BoardCard): string {
   if (card.kind === 'automation') return card.automation.title;
   if (card.kind === 'task') return card.task.title;
-  if (card.kind === 'chat') return (card.channel.waiting === 'question' && card.channel.question) || card.channel.name;
-  return card.channel.question || 'Question';
+  if (card.kind === 'chat') {
+    return (card.channel.waiting === 'question' && card.channel.question)
+      || card.channel.asking?.questions?.[0]?.question
+      || card.channel.name;
+  }
+  if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
+  const asking = card.channel.asking;
+  if (asking) return asking.questions?.[0]?.question || asking.detail || asking.tool || 'Question';
+  return 'Question';
 }
 
 /** What a landed task's card says when git would not take its changes: "Not applied". */
