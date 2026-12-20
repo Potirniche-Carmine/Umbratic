@@ -11,6 +11,7 @@ import {ServerPromptDialog} from './ServerPrompt';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
+import {homeDictation} from './dictating';
 import {dmModels, latestDm, nextChat} from './dms';
 import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
@@ -33,7 +34,7 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
@@ -753,19 +754,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     homeActions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
   }, [away, homeActions, homeConnected]);
-  const dictationControls = useMemo(() => ({
-    engine: homeSettings.dictationEngine,
-    device: homeSettings.dictationDevice,
-    localReady: dictationModel,
-    onEngine: (dictationEngine: DictationEngine) => homeActions.setSettings({dictationEngine}),
-    onDevice: (dictationDevice: string | null) => homeActions.setSettings({dictationDevice}),
-    loadDevices: homeActions.dictationDevices,
-  }), [homeSettings.dictationEngine, homeSettings.dictationDevice, dictationModel, homeActions]);
-  const speech = useMemo(
-    () => (dictationModel && homeSettings.dictationEngine === 'local'
-      ? {start: homeActions.startDictation, stop: homeActions.stopDictation, listen: homeActions.onDictation}
-      : undefined),
-    [homeActions, dictationModel, homeSettings.dictationEngine],
+  const {controls: dictationControls, speech} = useMemo(
+    () => homeDictation({actions: homeActions, settings: homeSettings}, dictationModel),
+    [homeActions, homeSettings.dictationEngine, homeSettings.dictationDevice, dictationModel],
   );
   const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
