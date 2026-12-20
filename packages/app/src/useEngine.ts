@@ -379,7 +379,7 @@ function sameBrowserState(a: Snapshot['browser'], b: Snapshot['browser']): boole
   );
 }
 
-function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
+export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   if (!prev) return next;
   let sameList = prev.channels.length === next.channels.length;
   const byId = new Map<string, Channel>();
@@ -408,6 +408,7 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
     && drafts === prev.drafts
     && draftImages === prev.draftImages
     && prev.current === next.current
+    && prev.dictation === next.dictation
     && prev.home === next.home
     && prev.data === next.data
     && prev.version === next.version
