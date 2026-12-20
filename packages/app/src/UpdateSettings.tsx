@@ -1,11 +1,12 @@
-import React, {useState, useSyncExternalStore} from 'react';
+import React, {useEffect, useState, useSyncExternalStore} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Button} from './controls';
 import {ConfirmDialog} from './Dialog';
 import {linux} from './host';
 import {themed, useTheme} from './theme';
 import {installUpdate, selfUpdating, updates} from './updateHost';
-import {updatePresentation, type UpdateController} from './updateFlow';
+import {updatePresentation, type UpdateController, type UpdateSnapshot} from './updateFlow';
+import type {UpdateStep} from './protocol';
 
 /**
  * The Updates section of Settings: the version, what the last check found, and the one button for the next step:
@@ -21,21 +22,54 @@ export function UpdateSettings({version, working, controller = updates}: {
       <Text style={styles.status}>{linux ? 'Run the install command again to update.' : 'Updates come with the desktop app.'}</Text>
     </View>;
   }
-  return <UpdateFlow version={version} working={working} controller={controller} />;
+  return <LocalUpdates version={version} working={working} controller={controller} />;
 }
 
-function UpdateFlow({version, working, controller}: {version: string; working: boolean; controller: UpdateController}) {
-  const {colors} = useTheme(); const styles = useStyles();
+function LocalUpdates({version, working, controller}: {version: string; working: boolean; controller: UpdateController}) {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
+  const step = (next: UpdateStep) => { void (next === 'restart' ? controller.restart(installUpdate) : controller[next]()); };
+  return <UpdateFlow version={version} working={working} snapshot={snapshot} onStep={step} />;
+}
+
+/** A paired computer's updater, driven from here: what its window says, and the steps it is asked to take. */
+export type RemoteUpdater = {
+  onUpdate(heard: (state: UpdateSnapshot | null) => void): () => void;
+  askUpdate(step: UpdateStep): Promise<unknown>;
+};
+
+/** Settings › Updates for another computer: its version and the same one button, which its own window acts on. */
+export function RemoteUpdateSettings({name, working, updater}: {name: string; working: boolean; updater: RemoteUpdater}) {
+  const styles = useStyles();
+  const [state, setState] = useState<UpdateSnapshot | null | undefined>(undefined);
+  const [error, setError] = useState('');
+  useEffect(() => updater.onUpdate(next => { setState(next); setError(''); }), [updater]);
+  if (state === undefined) return <View style={styles.plain} />;
+  if (!state) {
+    return <View style={styles.plain}>
+      <Text style={styles.title}>Umbratic on {name}</Text>
+      <Text style={styles.status}>Open Umbratic on {name} to update it from here.</Text>
+    </View>;
+  }
+  const step = (next: UpdateStep) => {
+    setError('');
+    updater.askUpdate(next).catch(cause => setError(cause instanceof Error ? cause.message : String(cause)));
+  };
+  return <UpdateFlow version={state.build?.version ?? ''} working={working} snapshot={error ? {...state, error} : state} onStep={step} />;
+}
+
+function UpdateFlow({version, working, snapshot, onStep}: {
+  version: string; working: boolean; snapshot: UpdateSnapshot; onStep: (step: UpdateStep) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
   const view = updatePresentation(snapshot);
   const [asking, setAsking] = useState(false);
   const native = snapshot.native;
   const progress = native.status === 'downloading' && Number.isFinite(native.progress) ? Math.max(0, Math.min(1, native.progress!)) : null;
-  const restart = () => { void controller.restart(installUpdate); };
+  const restart = () => onStep('restart');
   const press = () => {
     if (view.disabled) return;
     if (view.press === 'restart') { if (working) setAsking(true); else restart(); }
-    else void controller[view.press]();
+    else onStep(view.press);
   };
   return <View style={styles.block}>
     <View style={styles.row}>

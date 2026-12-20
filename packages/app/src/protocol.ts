@@ -1,3 +1,4 @@
+import type {UpdateSnapshot} from './updateFlow';
 /**
  * The contract between the interface and the engine (`crates/umbratic-engine/src/model.rs` holds the same shapes).
  *
@@ -1087,6 +1088,14 @@ export type Methods = {
   'stop': {params: {channelId: string; taskId?: string}; result: null};
   /** The logs folder, and the end of its logs with the home folder written `~`. For the window on this computer alone. */
   'logs.read': {params: {}; result: {path: string; text: string}};
+  /** Keeps where this computer's updater stands, for a paired computer to see (`updatestate`). For the window on this
+   * computer alone: the updater is its host's. */
+  'updates.report': {params: {state: UpdateSnapshot | null}; result: {}};
+  /** Where this computer's updater stands, as its window last said; null when no window has said. */
+  'updates.get': {params: {}; result: UpdateSnapshot | null};
+  /** Asks this computer's window to check, download, restart to update, or open the release (`updateasked`). Rejects
+   * when no window has said it has an updater. */
+  'updates.ask': {params: {do: UpdateStep}; result: {}};
   /** Seals a report on this computer and sends it to feedback.umbratic.ai (feedback/README.md). Rejects with a sentence to show. */
   'feedback.send': {params: {kind: FeedbackKind; message: string; logs: boolean}; result: null};
   /** Remote control, for the window on this computer alone: each answers with the whole state. */
@@ -1164,7 +1173,14 @@ export type Events = {
   /** A question `ssh` asks while it reaches a server, or that one is closed (unanswered in time). To this computer's
    * windows only. */
   serverprompt: ServerQuestion | {id: string; closed: true};
+  /** Where this computer's updater stands, whenever its window says. */
+  updatestate: UpdateSnapshot | null;
+  /** A paired computer asked this computer's updater to take a step. To this computer's windows only. */
+  updateasked: {do: UpdateStep};
 };
+
+/** A step of updating Umbratic, as Settings › Updates takes it. */
+export type UpdateStep = 'check' | 'prepare' | 'restart' | 'open';
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
 export type Response = {id: number; ok: true; result: unknown} | {id: number; ok: false; error: string};

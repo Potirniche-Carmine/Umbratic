@@ -6,7 +6,8 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme, UpdateStep} from './protocol';
+import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -1157,6 +1158,19 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     onRemote(heard: (remote: Remote) => void): () => void { return engine ? engine.on('remote', heard) : () => undefined; },
     /** Asks remote control something: every answer is its whole state. */
     remote<M extends RemoteMethod>(method: M, params: Methods[M]['params']): Promise<Remote> { return call(method, params); },
+    /** Where this computer's updater stands, as its window said, and each change. Returns what stops it. */
+    onUpdate(heard: (state: UpdateSnapshot | null) => void): () => void {
+      if (!engine) return () => undefined;
+      const off = engine.on('updatestate', heard);
+      call('updates.get', {}).then(heard, () => heard(null));
+      return off;
+    },
+    /** Asks the computer's window to take an update step. */
+    askUpdate(step: UpdateStep): Promise<{}> { return call('updates.ask', {do: step}); },
+    /** Tells the engine where this window's updater stands, for a paired computer. */
+    reportUpdate(state: UpdateSnapshot | null) { call('updates.report', {state}).catch(() => undefined); },
+    /** Calls `heard` with each update step a paired computer asks for. Returns what stops it. */
+    onUpdateAsked(heard: (step: UpdateStep) => void): () => void { return engine ? engine.on('updateasked', asked => heard(asked.do)) : () => undefined; },
     /** The logs folder and the end of its logs, for Copy in Settings › About. */
     readLogs(): Promise<{path: string; text: string}> { return call('logs.read', {}); },
     /** Sends a report from Send feedback, sealed on this computer. */

@@ -51,7 +51,7 @@ import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel'
 import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './team';
 import {TitleBar} from './TitleBar';
 import {chooseNotices} from './notify';
-import {updates, useUpdateNotice} from './updateHost';
+import {installUpdate, selfUpdating, updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineApi, type EngineProps, type EnvironmentsApi} from './useEngine';
 import type {StepsSource} from './Work';
 
@@ -985,6 +985,27 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
     pair: () => actions.remote('remote.pair', {}),
     revoke: (id: string) => actions.remote('remote.revoke', {id}),
   }), [actions]);
+  // Another computer's Umbratic is updated by its own window: this one sees where it stands and asks it to act. A
+  // server over SSH needs none, since it is set up again with this computer's version as it connects.
+  const awayServer = !!elsewhere?.server;
+  const awayUpdates = useMemo(() => (away && fullControl && !awayServer ? {onUpdate: actions.onUpdate, askUpdate: actions.askUpdate} : undefined),
+    [away, fullControl, awayServer, actions]);
+  // This computer's window says where its updater stands, and takes the steps a paired computer asks for.
+  useEffect(() => {
+    if (away || !selfUpdating || !hasSnapshot) return;
+    let said = '';
+    const report = () => {
+      const state = updates.getSnapshot();
+      const wire = JSON.stringify(state);
+      if (wire !== said) { said = wire; actions.reportUpdate(state); }
+    };
+    const offs = [updates.subscribe(report), actions.onUpdateAsked(step => {
+      void (step === 'restart' ? updates.restart(installUpdate) : updates[step]());
+    })];
+    report();
+    return () => offs.forEach(off => off());
+  }, [away, hasSnapshot, actions]);
+
   const onSaveWidth = useCallback((composerWidth: number) => setView({composerWidth}), [setView]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
   const accessTeam = snapshot?.team;
@@ -1221,7 +1242,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
       action={gone && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}>{remoteNotice}</Centered>;
   } else if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
-    body = <Connect providers={snapshot.providers} {...providerActions} onContinue={() => setConnecting(false)} />;
+    body = <Connect providers={snapshot.providers} computer={away ? elsewhere?.name : undefined} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <View style={styles.main}>
       <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
@@ -1322,6 +1343,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
             local={local}
             remote={away ? undefined : remoteControl}
             awayName={away ? elsewhere?.name : undefined}
+            awayUpdates={awayUpdates}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}

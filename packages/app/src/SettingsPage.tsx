@@ -20,7 +20,7 @@ import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, 
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
-import {UpdateSettings} from './UpdateSettings';
+import {RemoteUpdateSettings, UpdateSettings, type RemoteUpdater} from './UpdateSettings';
 
 export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
@@ -51,7 +51,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -72,6 +72,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   remote?: RemoteActions;
   /** Name of the remote computer when viewing its Settings from another desktop window. */
   awayName?: string;
+  /** The remote computer's own updater, driven from here, when it has one. */
+  awayUpdates?: RemoteUpdater;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
@@ -165,7 +167,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
         {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
-        {desktop ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
+        {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
           <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
             if (keepAwake === 'off' && lidAwake) {
@@ -254,7 +256,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   } else if (section === 'connections') {
     body = <>
       <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-      <ProviderList providers={providerList} {...providers} onOpen={onProvider} />
+      <ProviderList providers={providerList} computer={awayName} {...providers} onOpen={onProvider} />
       <View style={[styles.footer, styles.afterList]}>
         <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
       </View>
@@ -266,6 +268,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     body = remote ? <RemoteSettings actions={remote} /> : null;
   } else if (section === 'keyboard') {
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
+  } else if (section === 'updates' && awayName) {
+    body = awayUpdates ? <Group><View style={styles.padded}><RemoteUpdateSettings name={awayName} working={working} updater={awayUpdates} /></View></Group> : null;
   } else if (section === 'updates') {
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
@@ -296,7 +300,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   }
 
   const visibleSections = awayName
-    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local))
+    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local) || (item.id === 'updates' && !!awayUpdates))
     : SECTION_LABELS;
   return <View style={styles.page}>
     <View style={styles.nav}>

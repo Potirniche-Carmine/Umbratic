@@ -384,7 +384,11 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean, 
       keyDownEvents: keys.map(key => (typeof key === 'string'
         ? {key}
         : {key: key.key, ...(key.mod ? {metaKey: true} : {}), ...(key.shift ? {shiftKey: true} : {})})),
-      onKeyDown: (event: NativeKey) => { handler(pressedKey(event)); },
+      // A field of many lines tells every key, not only those asked for: the others are its own.
+      onKeyDown: (event: NativeKey) => {
+        const info = pressedKey(event);
+        if (isWanted(keys, info)) handler(info);
+      },
     };
   }
   if (windows) {
@@ -393,10 +397,7 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean, 
     const phase = capture ? 1 : 3;
     const onKey = (event: NativeKey) => {
       const info = pressedKey(event);
-      const wanted = keys.some(key => (typeof key === 'string'
-        ? key === info.key && !info.mod && !info.shift
-        : key.key === info.key && !!key.mod === info.mod && !!key.shift === info.shift));
-      if (wanted) handler(info);
+      if (isWanted(keys, info)) handler(info);
     };
     return {
       keyDownEvents: keys.map(key => (typeof key === 'string'
@@ -418,6 +419,15 @@ export function keyProps(keys: WantedKey[], handler: (key: KeyInfo) => boolean, 
     };
   }
   return {};
+}
+
+/** Whether a key pressed is one of `keys`, with exactly its modifiers. */
+export function isWanted(keys: readonly WantedKey[], info: KeyInfo): boolean {
+  // A letter is the same key whatever its case: Shift is told apart by `shift`.
+  const same = (wanted: string) => wanted === info.key || (wanted.length === 1 && wanted.toLowerCase() === info.key.toLowerCase());
+  return keys.some(key => (typeof key === 'string'
+    ? same(key) && !info.mod && !info.shift
+    : same(key.key) && !!key.mod === info.mod && !!key.shift === info.shift));
 }
 
 /** The key a `TextInput`'s `onKeyPress` or desktop `onKeyDown` reports, with Shift and Mod where the platform says. */
@@ -580,8 +590,8 @@ export function requestMicrophone(): Promise<boolean> {
 
 /** Keeps the computer and its screen on while Umbratic is open, or lets them sleep again (macOS IOPMAssertion + NSProcessInfo, Windows SetThreadExecutionState). */
 export function setKeepAwake(awake: boolean) {
-  if (!desktop) return;
-  window_?.setKeepAwake?.(awake);
+  if (linux) askLinux({keepAwake: awake});
+  else if (desktop) window_?.setKeepAwake?.(awake);
 }
 
 /** Checks whether the macOS closed-lid sleep watchdog is currently active in this session. */
