@@ -102,9 +102,7 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     'apps/windows/Umbratic/Updater/update-core.psm1',
     'apps/windows/Umbratic/Updater/update-helper.ps1',
     'scripts/release/local-release.mjs',
-    'scripts/release/aur.mjs',
     'scripts/install-linux.sh',
-    'packaging/aur/umbratic-bin/PKGBUILD',
     'scripts/windows/setup.iss',
   ]);
   try {

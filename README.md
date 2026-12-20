@@ -23,13 +23,13 @@ The Docs, at [umbratic.ai/docs](https://umbratic.ai/docs/), cover every part of 
 
 Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
 
-On Linux (x86_64 / aarch64), install it on Omarchy or Arch from the AUR with `yay -S umbratic-bin`, and on any distribution with:
+On Linux (x86_64 / aarch64), made for Omarchy and Arch, install it with:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Potirniche-Carmine/Umbratic/main/scripts/install-linux.sh | bash
+curl -fsSL https://umbratic.ai/install.sh | bash
 ```
 
-`yay -Syu`, or the same command again, updates it; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
+The same command again updates it; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
 
 You need at least one of the five CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
@@ -86,16 +86,6 @@ git push origin v0.2.1
 
 The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac, the Windows PC and a Linux PC of each CPU type still releases without GitHub's runners.
 
-Once the release is published, update the AUR package [umbratic-bin](https://aur.archlinux.org/packages/umbratic-bin). The first time, create an account on [aur.archlinux.org](https://aur.archlinux.org/register), add your SSH public key under **My Account**, and run `git clone ssh://aur@aur.archlinux.org/umbratic-bin.git ~/aur/umbratic-bin` (an empty repository until the first push creates the package). Then, for each release:
-
-```sh
-node scripts/release/aur.mjs 0.2.1   # the release's version and the digests GitHub reports for its Linux archives
-cp packaging/aur/umbratic-bin/PKGBUILD packaging/aur/umbratic-bin/.SRCINFO ~/aur/umbratic-bin/
-git -C ~/aur/umbratic-bin add PKGBUILD .SRCINFO && git -C ~/aur/umbratic-bin commit -m "0.2.1" && git -C ~/aur/umbratic-bin push origin HEAD:master
-```
-
-Commit the rewritten `packaging/aur/umbratic-bin` on `main` too.
-
 ### Logs
 
 The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two files of at most 2 MiB each) and sends nothing anywhere on its own. **Settings › About › Logs** copies them or opens the folder. For more detail when troubleshooting:
@@ -109,7 +99,7 @@ The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two f
 - `packages/app` — React Native interface shared across desktop hosts and browser preview
 - `macos` and `native` — macOS desktop host and in-app updater
 - `apps/windows` — Windows desktop host and in-app updater
-- `apps/linux` — Linux desktop host; `scripts/install-linux.sh` and `packaging/aur` install it
+- `apps/linux` — Linux desktop host; `scripts/install-linux.sh` installs it
 - `apps/web` — dev-only browser preview
 
 ## Later

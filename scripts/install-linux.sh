@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Installs Umbratic for this user from the latest GitHub release, or updates it when run again:
-#   curl -fsSL https://raw.githubusercontent.com/Potirniche-Carmine/Umbratic/main/scripts/install-linux.sh | bash
+#   curl -fsSL https://umbratic.ai/install.sh | bash
 # Removes it again (your teams and messages stay):
-#   curl -fsSL https://raw.githubusercontent.com/Potirniche-Carmine/Umbratic/main/scripts/install-linux.sh | bash -s -- --uninstall
+#   curl -fsSL https://umbratic.ai/install.sh | bash -s -- --uninstall
 #
 # The app goes to ~/.local/lib/umbratic, the command to ~/.local/bin/umbratic, and the menu entry and icon to
 # ~/.local/share. The archive is checked against the SHA-256 digest GitHub reports for it. No sudo.

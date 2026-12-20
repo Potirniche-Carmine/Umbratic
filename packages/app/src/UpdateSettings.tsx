@@ -18,7 +18,7 @@ export function UpdateSettings({version, working, controller = updates}: {
   if (!selfUpdating && controller === updates) {
     return <View style={styles.plain}>
       <Text style={styles.title}>Umbratic {version}</Text>
-      <Text style={styles.status}>{linux ? 'Update with yay -Syu or the install command.' : 'Updates come with the desktop app.'}</Text>
+      <Text style={styles.status}>{linux ? 'Run the install command again to update.' : 'Updates come with the desktop app.'}</Text>
     </View>;
   }
   return <UpdateFlow version={version} working={working} controller={controller} />;
