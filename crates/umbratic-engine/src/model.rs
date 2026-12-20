@@ -733,6 +733,9 @@ pub struct Channel {
     pub paused_until: Option<i64>,
     /// The CLIs whose limits paused it.
     pub paused_by: Vec<ProviderId>,
+    /// Whether any task in this channel is paused at a usage limit (display-only; does not set `working`).
+    #[serde(default)]
+    pub tasks_paused: bool,
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,

@@ -486,6 +486,8 @@ export type Channel = {
   pausedUntil: number | null;
   /** The CLIs whose limits paused it. */
   pausedBy: ProviderId[];
+  /** Whether any task in this channel is paused at a usage limit (display-only; does not set `working`). */
+  tasksPaused?: boolean;
   /** A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and the
    * Board. Writing in it brings it back. Always false on a channel. */
   archived: boolean;
