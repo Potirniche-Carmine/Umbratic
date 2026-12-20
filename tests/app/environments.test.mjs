@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, serverSetup, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -94,4 +94,34 @@ test('environment presence maps link states to green/red/connecting sidebar dots
   assert.equal(environmentPresence({kind: 'offline'}), 'offline');
   assert.equal(environmentPresence({kind: 'paused'}), 'offline');
   assert.equal(environmentPresence({kind: 'unpaired'}), 'offline');
+});
+
+test('a port given apart goes after the server', () => {
+  assert.equal(sshAddress(' pi@raspberrypi ', ''), 'pi@raspberrypi');
+  assert.equal(sshAddress('pi@raspberrypi', ' 2222 '), 'pi@raspberrypi:2222');
+});
+
+const cli = (id, change = {}) => ({id, installed: true, signedIn: true, busy: null, ...change});
+
+test('a server gets the CLIs signed in here that were never set up there', () => {
+  const here = [cli('claude'), cli('codex'), cli('grok', {signedIn: false}), cli('antigravity', {installed: false, signedIn: false})];
+  const there = [cli('claude', {installed: false, signedIn: false}), cli('codex', {signedIn: false}), cli('grok', {installed: false}), cli('antigravity', {installed: false})];
+  // Claude is installed there; Codex, there already, is only remembered; one not used here is left alone.
+  assert.deepEqual(serverSetup(here, there), {install: ['claude'], done: ['claude', 'codex']});
+  assert.deepEqual(serverSetup(here, there, []), {install: ['claude'], done: ['claude', 'codex']});
+});
+
+test('a CLI set up there once is never installed there again', () => {
+  const here = [cli('claude'), cli('codex')];
+  const removed = [cli('claude', {installed: false, signedIn: false}), cli('codex', {installed: false, signedIn: false})];
+  assert.deepEqual(serverSetup(here, removed, ['claude', 'codex']), {install: [], done: ['claude', 'codex']});
+  // One signed in here later is installed there the next time.
+  assert.deepEqual(serverSetup([...here, cli('opencode')], [...removed, cli('opencode', {installed: false, signedIn: false})], ['claude', 'codex']),
+    {install: ['opencode'], done: ['claude', 'codex', 'opencode']});
+});
+
+test('a CLI busy there waits, and one the server does not know is done', () => {
+  const here = [cli('claude'), cli('grok')];
+  assert.deepEqual(serverSetup(here, [cli('claude', {installed: false, busy: 'installing'})]), {install: [], done: ['grok']});
+  assert.deepEqual(serverSetup(here, [cli('claude', {installed: false})], ['grok']), {install: ['claude'], done: ['grok', 'claude']});
 });

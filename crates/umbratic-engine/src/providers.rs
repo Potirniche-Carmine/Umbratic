@@ -129,7 +129,17 @@ pub fn agent_name(id: ProviderId) -> String {
 }
 
 pub fn sign_in_arguments(id: ProviderId) -> Option<&'static [&'static str]> {
+    // Codex's browser sign-in returns to localhost on the computer that ran it, which a server reached over SSH is
+    // not: there it shows a link and a one-time code instead, opened on the person's own computer.
+    if id == ProviderId::Codex && no_screen() {
+        return Some(&["login", "--device-auth"]);
+    }
     facts(id).sign_in_arguments
+}
+
+/// A Linux computer with no display to open a browser on, as a server Umbratic was started on over SSH.
+fn no_screen() -> bool {
+    cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
 }
 
 /// Where commands are looked for. An app started from the Dock gets a bare PATH, so the person's shell is asked

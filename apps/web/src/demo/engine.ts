@@ -91,7 +91,7 @@ export class Engine {
   /** The pictures of unsent drafts, by channel, as the page has them. */
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+    panelWidth: null, sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
@@ -753,6 +753,10 @@ export class Engine {
       case 'dictation.stop': return {text: this.dictated?.id === (params as Methods['dictation.stop']['params']).id ? this.stopDictation() : ''};
       case 'dictation.devices': return [{id: 'Built-in Microphone', name: 'Built-in Microphone', default: true}];
       case 'dictation.transcribe': return {text: 'This is a demo transcription from Remote Control.'};
+      case 'dictation.feed': {
+        const fed = params as Methods['dictation.feed']['params'];
+        return {id: fed.id ?? 1, text: 'This is a demo transcription from Remote Control.', loading: false, done: !!fed.end, error: null};
+      }
       case 'local.remove': {
         const id = (params as Methods['local.remove']['params']).id;
         const model = this.local.models.find(item => item.id === id);

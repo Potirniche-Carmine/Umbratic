@@ -303,6 +303,8 @@ pub struct Engine {
     local: Arc<crate::local::Local>,
     /// The dictation that is going, written by a model on this computer (`dictation.rs`).
     dictation: crate::dictation::Dictation,
+    /// The dictations phones record and send as they go, written by the same model.
+    fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
     /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
@@ -759,6 +761,7 @@ impl Engine {
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
+            fed: crate::dictation::Fed::default(),
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
@@ -2070,7 +2073,7 @@ impl Engine {
             "environments.update" => return self.environments_changed(method, params),
             "environments.remove" => {
                 if let Some(id) = params["id"].as_str() {
-                    self.servers.close(id);
+                    self.servers.forget(id);
                 }
                 return self.environments_changed(method, params);
             }
@@ -2080,11 +2083,13 @@ impl Engine {
                 let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
                 return answer(self.servers.open(&environment).await?);
             }
-            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel.
+            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel. `remember` keeps a
+            // password or passphrase in the system's store of passwords.
             "environments.answer" => {
                 let id: String = given(params, "id")?;
                 let said = params.get("answer").and_then(Value::as_str).map(str::to_owned);
-                return answer(json!({"waiting": self.servers.answer(&id, said)}));
+                let remember = params["remember"].as_bool() == Some(true);
+                return answer(json!({"waiting": self.servers.answer(&id, said, remember)}));
             }
             "environments.disconnect" => {
                 self.servers.close(&given::<String>(params, "id")?);
@@ -2243,8 +2248,23 @@ impl Engine {
                 if wav.len() > 16 * 1024 * 1024 {
                     return Err("Recording is too long to transcribe.".to_owned());
                 }
-                let text = self.local.transcribe(&wav).await?;
+                let local = self.local.clone();
+                let text = crate::dictation::transcribe_whole(&wav, move |piece| {
+                    let local = local.clone();
+                    async move { local.transcribe(&piece).await }
+                })
+                .await?;
                 Ok(json!({"text": text}))
+            }
+            "dictation.feed" => {
+                let id: Option<u64> = given(params, "id")?;
+                let audio: String = given(params, "audio")?;
+                if audio.len() > 4 * 1024 * 1024 {
+                    return Err("Recording is too long to send at once.".to_owned());
+                }
+                let pcm = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
+                let end = params["end"].as_bool().unwrap_or(false);
+                answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
             }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
@@ -7453,6 +7473,15 @@ mod tests {
             vec![SignInSignal::DeviceCode("ABCD-1234".to_owned()), SignInSignal::DeviceCode("482910".to_owned())]
         );
 
+        // `codex login --device-auth`, which a server without a screen runs.
+        let mut codex = String::from(
+            "1. Open this link in your browser and sign in to your account\n   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n\n2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mQ7RT-K2M9X\x1b[0m\n",
+        );
+        assert_eq!(
+            sign_in_signals(&mut codex, false),
+            vec![SignInSignal::Link("https://auth.openai.com/codex/device".to_owned()), SignInSignal::DeviceCode("Q7RT-K2M9X".to_owned())]
+        );
+
         let mut noise = String::from("UTF-8\nSHA-256\nCTRL-C\nOpening BROWSER now...\n");
         assert_eq!(sign_in_signals(&mut noise, false), vec![]);
     }
@@ -7613,6 +7642,17 @@ mod tests {
             resumes: false,
             interrupt_when_ready: false,
         }
+    }
+
+    /// A phone's dictation is refused plainly when the model is not here, or its pieces are not sound.
+    #[tokio::test]
+    async fn a_phone_dictation_needs_the_model() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let refused = engine.call("dictation.feed", &json!({"audio": "AAAA"})).await.unwrap_err();
+        assert!(refused.contains("Turn it on in Settings"), "{refused}");
+        assert_eq!(engine.call("dictation.feed", &json!({"id": 3, "audio": "*"})).await.unwrap_err(), "Recording could not be decoded.");
+        assert!(engine.call("dictation.feed", &json!({"id": 3, "audio": "AAAAAA=="})).await.unwrap_err().contains("over"));
     }
 
     #[tokio::test]

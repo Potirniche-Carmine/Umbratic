@@ -1,6 +1,6 @@
 import React, {useState} from 'react';
 import {StyleSheet, Text} from 'react-native';
-import {Button} from './controls';
+import {Button, Checkbox} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
 import {Portal} from './Portal';
 import type {ServerQuestion} from './protocol';
@@ -9,13 +9,14 @@ import {themed} from './theme';
 /** What `ssh` asks while it reaches a server (`remote/ssh.rs`): something to type unseen (a password, a key's
  * passphrase, a code), or whether to trust a server seen for the first time, with its fingerprint. Cancel ends that
  * try at connecting. */
-export function ServerPromptDialog(props: {question: ServerQuestion; onAnswer: (answer: string | null) => void}) {
+export function ServerPromptDialog(props: {question: ServerQuestion; onAnswer: (answer: string | null, remember?: boolean) => void}) {
   return <Portal><ServerPromptBody {...props} /></Portal>;
 }
 
-function ServerPromptBody({question, onAnswer}: {question: ServerQuestion; onAnswer: (answer: string | null) => void}) {
+function ServerPromptBody({question, onAnswer}: {question: ServerQuestion; onAnswer: (answer: string | null, remember?: boolean) => void}) {
   const styles = useStyles();
   const [value, setValue] = useState('');
+  const [remember, setRemember] = useState(true);
   const cancel = () => onAnswer(null);
   if (question.kind === 'confirm') {
     // The question's last line is ssh's own "(yes/no)": the button asks it.
@@ -27,8 +28,9 @@ function ServerPromptBody({question, onAnswer}: {question: ServerQuestion; onAns
       <Text selectable style={styles.said}>{said}</Text>
     </DialogSheet>;
   }
-  const submit = () => onAnswer(value);
+  const submit = () => onAnswer(value, !!question.canSave && remember);
   const label = question.prompt.replace(/:\s*$/, '');
+  const kept = /passphrase/i.test(question.prompt) ? 'Remember passphrase' : 'Remember password';
   return <DialogSheet title={question.name} onClose={cancel} actions={<>
     <Button label="Cancel" onPress={cancel} />
     <Button label="Connect" primary onPress={submit} />
@@ -37,6 +39,7 @@ function ServerPromptBody({question, onAnswer}: {question: ServerQuestion; onAns
     <SingleLineInput autoFocus secureTextEntry autoCapitalize="none" autoCorrect={false} value={value} onChangeText={setValue}
       accessibilityLabel={label} onSubmitEditing={submit} />
     {question.again ? <Text accessibilityRole="alert" style={styles.error}>That didn't work. Try again.</Text> : null}
+    {question.canSave ? <Checkbox label={kept} value={remember} onChange={setRemember} /> : null}
   </DialogSheet>;
 }
 

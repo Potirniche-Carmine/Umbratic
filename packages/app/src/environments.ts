@@ -2,7 +2,7 @@
  * Other computers this one reaches as a phone does, through remote control (`docs/remote.md`): what the sidebar calls
  * them, what a link to one may ask for, and what the window says of it while it is not up.
  */
-import type {Methods, Settings} from './protocol';
+import type {Methods, Provider, ProviderId, Settings} from './protocol';
 import type {RemoteState, StoredPairing} from './remote/client';
 import {relayHost} from './remote/pairing';
 import {clockTime} from './tasks';
@@ -47,7 +47,7 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps', 'steps.watch',
   'dms.open', 'dms.newSession', 'dms.past', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
-  'tasks.diff', 'dictation.transcribe',
+  'tasks.diff', 'dictation.transcribe', 'dictation.feed',
 ];
 
 /** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */
@@ -93,4 +93,28 @@ export function remoteWords(state: RemoteState, computer: string): string | null
     case 'unpaired': return 'No longer paired';
     case 'failed': return state.message || 'Could not pair';
   }
+}
+
+/** The SSH address with the port, when one is given apart: `user@host:port`. */
+export function sshAddress(server: string, port: string): string {
+  const host = server.trim();
+  return port.trim() ? `${host}:${port.trim()}` : host;
+}
+
+/**
+ * What opening a server does for its CLIs: each one signed in on this computer that is not yet in `done` (set up there
+ * before) is installed there when it is not, and becomes done, so one the person later removes there stays removed.
+ * One busy there (being installed or signed in already) waits; one the server does not know is done.
+ */
+export function serverSetup(here: readonly Provider[], there: readonly Provider[], done: readonly ProviderId[] = []): {install: ProviderId[]; done: ProviderId[]} {
+  const install: ProviderId[] = [];
+  const now = [...done];
+  for (const mine of here) {
+    if (!mine.installed || !mine.signedIn || now.includes(mine.id)) continue;
+    const theirs = there.find(item => item.id === mine.id);
+    if (theirs?.busy) continue;
+    if (theirs && !theirs.installed) install.push(mine.id);
+    now.push(mine.id);
+  }
+  return {install, done: now};
 }

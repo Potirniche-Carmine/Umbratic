@@ -183,7 +183,7 @@ export type DictationDevice = {id: string; name: string; default: boolean};
 
 /** The release of the engine in use, and the newest its makers publish once they were asked. */
 export type LocalEngineState = {
-  /** The version in use: "1.8.2" of Splash, "b13361" of llama.cpp. */
+  /** The version in use: "1.9.0" of Splash, "b13361" of llama.cpp. */
   version: string;
   /** The version Umbratic comes with. */
   tested: string;
@@ -493,6 +493,8 @@ export type Channel = {
 };
 
 export type Theme = 'system' | 'light' | 'dark';
+/** When the computer and its screen stay on: never, while agents on this computer work, or while Umbratic is open. */
+export type KeepAwake = 'off' | 'working' | 'always';
 
 /** A browser the Playwright MCP server drives. Chromium is Chrome's headless shell, which Umbratic downloads once the
  * person agrees; Google Chrome and Microsoft Edge are used when installed. */
@@ -574,8 +576,8 @@ export type Settings = {
   panelWidth: number | null;
   /** Saved width of the sidebar, 200 to 400; null uses the default. */
   sidebarWidth: number | null;
-  /** Keep the computer and its screen on while Umbratic is open. */
-  keepAwake: boolean;
+  /** When to keep the computer and its screen on. */
+  keepAwake: KeepAwake;
   /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
   boardWorkers: boolean;
   /** How far back the Board's Done goes, in hours: 12, 24 or 168. */
@@ -638,12 +640,14 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
-/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH. */
-export type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string};
+/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH, with
+ * `clis`, the CLIs this computer has set up there once (`serverSetup` in `environments.ts`). */
+export type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string; clis?: ProviderId[]};
 
 /** A question `ssh` asks while it reaches a server (`serverprompt`): something to type unseen, or whether to trust a
  * server seen for the first time. `again` when the same try asks it again: the last answer did not work. */
-export type ServerQuestion = {id: string; environment: string; name: string; prompt: string; kind: 'secret' | 'confirm'; again?: boolean};
+/** `canSave`: a password or passphrase this computer can keep in its store of passwords, when the person asks. */
+export type ServerQuestion = {id: string; environment: string; name: string; prompt: string; kind: 'secret' | 'confirm'; again?: boolean; canSave?: boolean};
 
 export type Snapshot = {
   providers: Provider[];
@@ -929,8 +933,13 @@ export type Methods = {
   'dictation.stop': {params: {id: number}; result: {text: string}};
   /** Lists microphone input devices on this computer for local dictation. */
   'dictation.devices': {params: {}; result: DictationDevice[]};
-  /** Transcribes a base64-encoded WAV recording using the local dictation model. */
+  /** Transcribes a base64-encoded WAV recording using the local dictation model, cut where it is quiet into pieces
+   * the model takes at once. A phone of an older Umbratic sends its recording whole this way. */
   'dictation.transcribe': {params: {audio: string}; result: {text: string}};
+  /** The next piece of a phone's dictation, written by the local dictation model as it is said: `audio` is base64
+   * 16-bit little-endian samples, one channel at 16 kHz; no `id` starts one; `end` is the last piece, answered once
+   * all of it is written. Answered with the words so far, `done` once it is over. */
+  'dictation.feed': {params: {id?: number | null; audio: string; end?: boolean}; result: Dictated};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked
@@ -1096,7 +1105,7 @@ export type Methods = {
    * `ssh` in place of a pairing, a server over SSH, with an id of its own and, with no name, its host. */
   'environments.add': {params: {name: string; pairing?: unknown; ssh?: string; identity?: string}; result: Environment[]};
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
-  'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
+  'environments.update': {params: {id: string; name?: string; pairing?: unknown; clis?: ProviderId[]}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};
@@ -1106,7 +1115,7 @@ export type Methods = {
   /** Closes the tunnel to a server over SSH; its engine and agents go on there. */
   'environments.disconnect': {params: {id: string}; result: {}};
   /** Answers a `serverprompt` question: what the person typed, `yes` to trust a server, or null for Cancel. */
-  'environments.answer': {params: {id: string; answer: string | null}; result: {waiting: boolean}};
+  'environments.answer': {params: {id: string; answer: string | null; remember?: boolean}; result: {waiting: boolean}};
 };
 
 export type Events = {

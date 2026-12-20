@@ -11,7 +11,7 @@ import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, Provider, ProviderId, Seat, Settings, Theme} from './protocol';
+import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, Provider, ProviderId, Seat, KeepAwake, Settings, Theme} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
@@ -30,6 +30,12 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 ];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
+const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
+const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
+  off: 'The computer sleeps as it is set to.',
+  working: 'Keeps the computer and its screen on while its agents work.',
+  always: 'Keeps the computer and its screen on while Umbratic is open.',
+};
 /** Each browser's part of the Browser choice: room for the longest name, Microsoft Edge. */
 const BROWSER_SEGMENT = 108;
 
@@ -121,7 +127,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     return () => { current = false; };
   }, [active, section]);
   useEffect(() => {
-    if (!settings.keepAwake) setLidAwake(false);
+    if (settings.keepAwake === 'off') setLidAwake(false);
   }, [settings.keepAwake]);
   /** Browser access asked for while Chromium has yet to be downloaded: it is kept once the person agrees. */
   const [downloading, setDownloading] = useState<BrowserSettings | null>(null);
@@ -155,16 +161,16 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
         {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
-        {desktop ? <Row label="Keep computer awake" caption="Keeps the computer and its screen on while Umbratic is open.">
-          <Switch label="Keep computer awake" value={settings.keepAwake} onChange={keepAwake => {
+        {desktop ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
+          <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
-            if (!keepAwake && lidAwake) {
+            if (keepAwake === 'off' && lidAwake) {
               setLidAwake(false);
               void setKeepAwakeLidClosed(false).catch(() => undefined);
             }
           }} />
         </Row> : null}
-        {macos && settings.keepAwake ? <Row label="Also when lid is closed"
+        {macos && settings.keepAwake !== 'off' ? <Row label="Also when lid is closed"
           caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
           <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
             if (lidBusy) return;
@@ -518,6 +524,7 @@ const useStyles = themed(colors => StyleSheet.create({
   // Its own width, as one with no width set stretches over all the room it is given; less only where the row has not that.
   browsers: {maxWidth: '100%', flexShrink: 1},
   theme: {width: 230},
+  keepAwake: {width: 330},
   dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   dmName: {flex: 1, fontSize: 14, color: colors.text},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},

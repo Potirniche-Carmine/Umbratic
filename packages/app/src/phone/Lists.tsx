@@ -1,31 +1,39 @@
-/** The phone's lists: channels and chats, the Board by column, the models to start a chat with, and its settings. */
-import React, {memo, useMemo} from 'react';
+/** The phone's lists: channels, the models to DM and their chats, the computers paired with, the Board by column, the models to start a chat with, and its settings. */
+import React, {memo, useMemo, useState} from 'react';
 import {Alert, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from '../attention';
 import {Avatar} from '../Avatar';
 import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from '../boardColumns';
 import {useNow} from '../Chat';
-import {lastAt} from '../dms';
+import {chatsOf, lastAt, latestDm, modelDots, pastChats} from '../dms';
 import {Icon} from '../Icon';
 import type {Automation, Channel, Provider, Seat, Settings, Task} from '../protocol';
 import type {RemoteState} from '../remote/client';
 import {clockTime} from '../tasks';
+import {agentModelName} from '../team';
 import {themed, useTheme} from '../theme';
 import {Bar, DotMark, GlyphButton, Heading, Row, WideButton} from './ui';
 
 const NO_CHANNELS: Channel[] = [];
 
-/** Channels as they were made, then the chats that are not put away, newest first: each with its dot. */
-export const Home = memo(function Home({title, channels, providers, boardDot, onOpen, onBoard, onNew, onSettings}: {
-  title: string; channels: Channel[] | undefined; providers: Provider[]; boardDot: boolean;
-  onOpen: (channel: Channel) => void; onBoard: () => void; onNew: () => void; onSettings: () => void;
+/** A computer under Environments: its name, and whether it is the one on screen. */
+export type EnvironmentRow = {id: string; name: string; open: boolean};
+
+/**
+ * As the desktop's sidebar: the channels as they were made, the models to DM, each with its chats' dot and when it was
+ * last at, and the computers paired with, the open one ticked. A model opens its chats; a computer switches to it, and
+ * held down, renames or removes it.
+ */
+export const Home = memo(function Home({title, channels, dms, providers, boardDot, environments, onOpen, onDms, onBoard, onNew, onSettings, onEnvironment, onEnvironmentMenu, onAddEnvironment}: {
+  title: string; channels: Channel[] | undefined; dms: Seat[]; providers: Provider[]; boardDot: boolean; environments: EnvironmentRow[];
+  onOpen: (channel: Channel) => void; onDms: (seat: Seat) => void; onBoard: () => void; onNew: () => void; onSettings: () => void;
+  onEnvironment: (id: string) => void; onEnvironmentMenu: (id: string) => void; onAddEnvironment: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const all = channels ?? NO_CHANNELS;
   const teams = useMemo(() => all.filter(channel => channel.kind === 'channel'), [all]);
-  const chats = useMemo(() => all.filter(channel => channel.kind === 'dm' && !channel.archived)
-    .sort((a, b) => lastAt(b) - lastAt(a)), [all]);
+  const dots = useMemo(() => modelDots(all), [all]);
   return <View style={styles.screen}>
     <Bar title={title}
       left={<View>
@@ -43,25 +51,62 @@ export const Home = memo(function Home({title, channels, providers, boardDot, on
         <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
         <DotMark dot={dot(channel)} />
       </Row>)}
-      {chats.length ? <Heading text="Direct messages" /> : null}
-      {chats.map(channel => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}>
-        <View style={styles.face}><Avatar provider={channel.model?.provider ?? null} size={30} /></View>
-        <View style={styles.lines}>
-          <Text numberOfLines={1} style={[styles.name, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
-          {channel.model && modelName(channel.model, providers) !== channel.name
-            ? <Text numberOfLines={1} style={styles.meta}>{modelName(channel.model, providers)}</Text> : null}
-        </View>
-        <Text style={styles.meta}>{since(lastAt(channel), now)}</Text>
-        <DotMark dot={dot(channel)} />
+      {dms.length ? <Heading text="Direct Messages" /> : null}
+      {dms.map(seat => {
+        const key = `${seat.provider}/${seat.model}`;
+        const state = dots.get(key) ?? null;
+        const latest = latestDm(all, seat);
+        const name = seatName(seat, providers);
+        return <Row key={key} label={name} onPress={() => onDms(seat)}>
+          <View style={styles.face}><Avatar provider={seat.provider} size={30} /></View>
+          <Text numberOfLines={1} style={[styles.name, styles.grow, (state === 'waiting' || state === 'unread') && styles.strong]}>{name}</Text>
+          {latest ? <Text style={styles.meta}>{since(lastAt(latest), now)}</Text> : null}
+          <DotMark dot={state} />
+        </Row>;
+      })}
+      <Heading text="Environments" action={<GlyphButton name="plus" label="Add environment" size={18} onPress={onAddEnvironment} />} />
+      {environments.map(item => <Row key={item.id} label={item.name} onPress={() => onEnvironment(item.id)} onLongPress={() => onEnvironmentMenu(item.id)}>
+        <View style={styles.face}><Icon name="monitor" size={18} color={colors.muted} /></View>
+        <Text numberOfLines={1} style={[styles.name, styles.grow]}>{item.name}</Text>
+        {item.open ? <Icon name="check" size={18} color={colors.text} /> : null}
       </Row>)}
     </ScrollView>
   </View>;
 });
 
-function modelName(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): string {
-  const provider = providers.find(item => item.id === seat.provider);
-  return provider?.models.find(model => model.id === seat.model)?.label ?? seat.model;
+/** What a DM's model is called, as the sidebar calls it. */
+export function seatName(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): string {
+  return agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
 }
+
+/** Every chat with a model, by folder and newest first, then the archived ones, folded away until asked for. */
+export const DmChats = memo(function DmChats({seat, channels, providers, onOpen, onNew}: {
+  seat: Seat; channels: Channel[] | undefined; providers: Provider[]; onOpen: (channel: Channel) => void; onNew: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const now = useNow();
+  const [showArchived, setShowArchived] = useState(false);
+  const {groups, archived} = useMemo(() => pastChats(chatsOf(channels ?? NO_CHANNELS, seat)), [channels, seat]);
+  const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}>
+    <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
+    <Text style={styles.meta}>{since(lastAt(channel), now)}</Text>
+    <DotMark dot={dot(channel)} />
+  </Row>;
+  return <View style={styles.screen}>
+    <Bar back title={seatName(seat, providers)} right={<GlyphButton name="plus" label="New chat" onPress={onNew} />} />
+    <ScrollView contentContainerStyle={styles.list}>
+      {groups.map(group => <View key={group.folder ?? ''}>
+        {groups.length > 1 || group.folder ? <Heading text={group.name} /> : null}
+        {group.chats.map(chat)}
+      </View>)}
+      {archived.length ? <Row label="Archived" onPress={() => setShowArchived(open => !open)} style={styles.fold}>
+        <Text style={[styles.meta, styles.grow]}>Archived</Text>
+        <Icon name={showArchived ? 'chevronDown' : 'chevronRight'} size={16} color={colors.muted} />
+      </Row> : null}
+      {showArchived ? archived.map(chat) : null}
+    </ScrollView>
+  </View>;
+});
 
 /** The Board as one list: Needs you, Working, Scheduled and Done, one after another. */
 export const BoardList = memo(function BoardList({tasksById, channels, automations, settings, onCard}: {
@@ -167,6 +212,7 @@ const useStyles = themed(colors => StyleSheet.create({
   grow: {flex: 1},
   strong: {fontWeight: '600'},
   meta: {fontSize: 13, color: colors.muted},
+  fold: {minHeight: 44, marginTop: 12},
   group: {marginTop: 24, marginHorizontal: 16, borderRadius: 12, backgroundColor: colors.panel, overflow: 'hidden'},
   setting: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 10},
   rule: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},

@@ -204,6 +204,13 @@ room" describe, itself, and a phone or another computer on the same tailnet join
   remote is off). The engine also reads this computer's MagicDNS name (`Self.DNSName`) from `tailscale status --json` so
   paired devices can follow IP changes. It checks every two seconds while waiting for Tailscale and every ten seconds
   once bound. A debug build takes `UMBRATIC_TAILSCALE` in its place, for tests.
+- On Windows, Windows Defender Firewall blocks inbound connections to a program it has no rule for, and the alert it
+  shows the first time the engine listens needs an administrator to allow, while dismissing it leaves rules that block
+  the engine. Setup installs without an administrator, so the engine itself (`remote/firewall.rs`), the first time it
+  serves on the Tailscale address, checks for its rule (`Umbratic.RemoteControl.<8 hex of the engine's path>`, shown as
+  "Umbratic remote control") and, when it is not there, asks Windows to run as administrator what removes the inbound
+  rules that block the engine and allows TCP in to it on `100.64.0.0/10` alone, in any network profile. Declined, the
+  **Remote control** row says so; turning remote off and on asks again.
 - It answers to this computer alone: its `OWNER` is this computer's device key. It has no page, and to a request
   without a computer's signature it answers 404.
 - A pairing id is 16 bytes (derived from the pairing phrase's raw secret). Claimed pairings, with each device's key, are
@@ -299,6 +306,17 @@ Until it is told a pace, the computer holds nothing.
 A session always begins with no events; they start with its first request, and the phone asks for all it shows again, as
 the interface does after any reconnect. The engine sends `behind` when it dropped events.
 
+## The phone app
+
+A phone may be paired with several computers, each with a pairing of its own (its own device keys and pairing id), and
+shows one at a time: the open one's channels, the models to DM (those of the computer's Direct Messages, then any other
+model a chat is with) and, for each model, every chat with it by folder, archived ones folded away. Under
+**Environments** it lists the computers, adds one by the same pairing flow, switches to one by closing the open link and
+joining the other's room, and renames or removes one; only the open one is linked. The Keychain holds them all as one
+entry, `{"v": 2, "open": <pairing id>, "list": [{"pairing": <the pairing>, "name"?: <the name the person gave it>}]}`
+(`packages/app/src/phone/computers.ts`); a single pairing as kept before reads as that one computer, open. Removing a
+computer forgets its keys on the phone; the computer lists that phone until it is revoked there.
+
 ## What a phone may do
 
 The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from
@@ -306,10 +324,20 @@ another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `steps`,
 `steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
-`images.read`, `tasks.diff`, `dictation.transcribe`.
+`images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`.
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `dms.open` takes only a folder that a channel or
 chat already has. `send` takes images only as `data:` URLs, never paths.
+
+Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While
+it records it sends what it heard every 0.6 seconds with `dictation.feed` (`{id, audio, end}`: base64 16-bit
+little-endian samples, one channel at 16 kHz; no `id` starts a dictation), and the answer is the words written so far,
+which the field shows faint until the last piece (`end: true`) is answered with all of them. The computer writes them
+as it does its own microphone's (`crates/umbratic-engine/src/dictation.rs`): it asks the model again as the sound grows
+and cuts it where it is quiet before it is longer than the model takes at once (28 seconds), so a dictation can be as
+long as an hour. Sound that waited on a slow link goes in pieces of at most 1 MB of base64, far under a message's 24
+MB. A dictation nothing was sent to for 30 seconds is given up, and at most four phones' dictations go at once.
+`dictation.transcribe` takes a whole WAV recording, as phones of 0.3.8 and before send it, and cuts it the same way.
 
 Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
 pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.resolve`. They are held back by
@@ -417,6 +445,19 @@ reopens it on the same port, waiting from 1 up to 30 seconds between tries; the 
 engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
 engine (`$ORIGIN/lib`), so a server without sound runs it.
 
+The agents of a server run there, so its CLIs are installed and signed in there. Once both engines have looked for
+their CLIs, the window (`ServerEnvironment` in `App.tsx`, `serverSetup` in `environments.ts`) installs on the server,
+with its engine's `providers.install`, each CLI signed in on this computer that the environment's `clis` does not name
+and the server does not have, and adds every such CLI to `clis` (`environments.update {id, clis}`), installed there or
+found there. `clis` is this computer's record of the server, so a CLI the person removes there is not installed again,
+and one they sign in to here later is installed there the next time. A CLI busy there waits. When it starts an install,
+the window shows the server's **Connect at least one**, as it does for a server with no CLI signed in: the installs show
+there, and **Sign in** runs the CLI's own sign-in on the server (`providers.signIn`), its link and code shown here and
+a pasted code sent with `providers.submitCode`. No token or credential goes from one computer to the other.
+Codex's browser sign-in returns to `localhost` on the computer that ran it, so on a Linux computer with no display
+(`DISPLAY` and `WAYLAND_DISPLAY` unset, as for an engine started over SSH) `providers::sign_in_arguments` runs
+`codex login --device-auth`, which shows a link and a one-time code instead.
+
 What `ssh` would ask in a terminal (a password, a key's passphrase, whether to trust a host key it has not seen) it
 asks the window, as T3 Code and Zed do: `SSH_ASKPASS` is this engine, with `SSH_ASKPASS_REQUIRE=force` and
 `UMBRATIC_SSH_ASK=<port>:<word>:<run>`. Run that way, the engine sends the question to a door on `127.0.0.1` that only
@@ -424,8 +465,17 @@ answers that word, and prints the answer. The engine sends the window `serverpro
 kind, again}` (`kind` is `confirm` for a yes/no question, else `secret`), and the window answers with
 `environments.answer {id, answer}` (`null` is **Cancel**), or gets `serverprompt {id, closed: true}`. Answers stay in
 this engine's memory for that environment, so a reconnect asks again only when one was wrong (the same question twice in
-one run, shown with `again`); they are never written down, and Disconnect or removing the environment forgets them.
-**Cancel** ends that connect: later questions in it are not shown. A changed host key is refused by `ssh` itself.
+one run, shown with `again`), until Disconnect. A password or passphrase (not a code) also says `canSave` when this
+computer has a store of passwords (`keyring`: the Keychain, Credential Manager, or the Secret Service); answered with
+`remember: true`, it is kept there under the service `Umbratic SSH`, one entry an environment (its id), holding each
+question's answer, and answers that question in later runs and after a restart without asking. One that turns out wrong
+is forgotten there before the person is asked again; `remember: false` forgets it; removing the environment deletes the
+entry. Nothing is written to Umbratic's own files. **Cancel** ends that connect: later questions in it are not shown. A
+changed host key is refused by `ssh` itself.
+
+The window adds the **Port** to the address as `user@host:port`, and **Choose…** picks the key with the folder browser
+of this computer's engine (`browse` from `~/.ssh`), whichever environment is open. `scripts/install-linux.sh` is LF in
+every checkout (`.gitattributes`): bash on the server reads a carriage return as part of a line.
 
 Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
 keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is

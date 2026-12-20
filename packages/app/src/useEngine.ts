@@ -18,7 +18,7 @@ export type RemoteProps = {link: EngineLink};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: false, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null,
 };
@@ -1260,8 +1260,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
     /** Lists microphone input devices available on this computer. */
     dictationDevices(): Promise<DictationDevice[]> { return call('dictation.devices', {}); },
-    /** Transcribes a base64 WAV recording via the paired computer's local dictation model. */
-    transcribeDictation(audio: string): Promise<string> { return call('dictation.transcribe', {audio}).then(said => said.text); },
+    /** Sends the next piece of a phone's dictation to the paired computer's dictation model, and gives the words so far. */
+    feedDictation(id: number | null, audio: string, end: boolean): Promise<Dictated> { return call('dictation.feed', {id, audio, end}); },
     /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
      * something is wrong, is said in the window too. Returns what stops it. */
     onDictation(heard: (dictated: Dictated) => void): () => void {
@@ -1420,17 +1420,20 @@ export function useEnvironments(props: EngineProps | undefined) {
       addEnvironment: (name: string, pairing: unknown) => call('environments.add', {name, pairing}),
       /** Keeps a server reached over SSH as `user@host`, signing in with the private key file given, if one is. */
       addServer: (name: string, ssh: string, identity: string) => call('environments.add', {name, ssh, ...(identity ? {identity} : {})}),
-      /** Answers a question `ssh` asked: what was typed, `yes` to trust a server, or null for Cancel. */
-      answerQuestion: (id: string, answer: string | null) => {
+      /** Answers a question `ssh` asked: what was typed, `yes` to trust a server, or null for Cancel; `remember` keeps a
+       * password or passphrase in this computer's store of passwords. */
+      answerQuestion: (id: string, answer: string | null, remember = false) => {
         setQuestions(now => now.filter(item => item.id !== id));
-        engine?.call('environments.answer', {id, answer}).catch(() => undefined);
+        engine?.call('environments.answer', {id, answer, remember}).catch(() => undefined);
       },
+      /** Lists a folder of this computer, for choosing a private key: this computer's whichever environment is open. */
+      browse: (path?: string, files?: boolean) => (engine ? engine.call('browse', {path, files}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Sets up a server over SSH and opens the tunnel to it: its engine's address and key. */
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */
       disconnectServer: (id: string) => { engine?.call('environments.disconnect', {id}).catch(() => undefined); },
-      /** Renames an environment, or keeps what its link changed of its pairing. */
-      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown}) => call('environments.update', {id, ...change}),
+      /** Renames an environment, keeps what its link changed of its pairing, or the CLIs set up on a server. */
+      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown; clis?: ProviderId[]}) => call('environments.update', {id, ...change}),
       /** Forgets an environment and its pairing. */
       removeEnvironment: (id: string) => call('environments.remove', {id}),
       /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */

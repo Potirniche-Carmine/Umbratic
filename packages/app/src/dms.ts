@@ -95,3 +95,24 @@ export function nextChat(chats: Channel[], open: Channel, gone: ReadonlySet<stri
   if (!open.model) return null;
   return latestDm(chats.filter(chat => chat.id !== open.id && !gone.has(chat.id)), open.model);
 }
+
+/** The models the phone lists under Direct Messages: the sidebar's, then each other model a chat is with, the one
+ * last at first, so that no chat is out of reach. */
+export function phoneDmModels(kept: Seat[], providers: Provider[], channels: Channel[]): Seat[] {
+  const listed = dmModels(kept, providers);
+  const others = new Map<string, {seat: Seat; at: number}>();
+  for (const channel of channels) {
+    if (channel.kind !== 'dm' || !channel.model || listed.some(seat => chatsWith(channel, seat))) continue;
+    const key = `${channel.model.provider}/${channel.model.model}`;
+    const prev = others.get(key);
+    if (!prev || lastAt(channel) > prev.at) {
+      others.set(key, {seat: {provider: channel.model.provider, model: channel.model.model, effort: 'default', fast: false}, at: lastAt(channel)});
+    }
+  }
+  return [...listed, ...[...others.values()].sort((a, b) => b.at - a.at).map(item => item.seat)];
+}
+
+/** Every chat with a model, archived ones too. */
+export function chatsOf(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Channel[] {
+  return channels.filter(channel => chatsWith(channel, seat));
+}

@@ -1,4 +1,4 @@
-import type {Channel} from './protocol';
+import type {Channel, KeepAwake} from './protocol';
 
 /**
  * The one dot a channel or DM shows, the most pressing first: yellow while it waits on the person (the lead asked a
@@ -72,4 +72,9 @@ export function since(at: number, now: number): string {
   if (hours < 24) return `${hours}h`;
   const days = Math.floor(hours / 24);
   return days < 7 ? `${days}d` : `${Math.floor(days / 7)}w`;
+}
+
+/** Whether this computer stays awake: always, or while the agents of any of its chats work. */
+export function staysAwake(keepAwake: KeepAwake, channels: Channel[] | undefined): boolean {
+  return keepAwake === 'always' || (keepAwake === 'working' && !!channels?.some(channel => channel.working));
 }

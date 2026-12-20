@@ -746,6 +746,42 @@ pub enum Theme {
     Dark,
 }
 
+/// When Umbratic keeps the computer and its screen on: never, while agents on this computer work, or while it is open.
+/// Settings stored before there was a choice say `true` or `false`, read as `Always` and `Off`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", from = "KeepAwakeStored")]
+pub enum KeepAwake {
+    #[default]
+    Off,
+    Working,
+    Always,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeepAwakeStored {
+    Was(bool),
+    Is(KeepAwakeChoice),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum KeepAwakeChoice {
+    Off,
+    Working,
+    Always,
+}
+
+impl From<KeepAwakeStored> for KeepAwake {
+    fn from(stored: KeepAwakeStored) -> Self {
+        match stored {
+            KeepAwakeStored::Was(true) | KeepAwakeStored::Is(KeepAwakeChoice::Always) => Self::Always,
+            KeepAwakeStored::Was(false) | KeepAwakeStored::Is(KeepAwakeChoice::Off) => Self::Off,
+            KeepAwakeStored::Is(KeepAwakeChoice::Working) => Self::Working,
+        }
+    }
+}
+
 /// A browser the Playwright MCP server drives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -801,8 +837,8 @@ pub struct Settings {
     pub panel_width: Option<u32>,
     /// Saved width of the sidebar in logical pixels; None uses the default width.
     pub sidebar_width: Option<u32>,
-    /// Keep the computer and its screen on while Umbratic is open.
-    pub keep_awake: bool,
+    /// When to keep the computer and its screen on.
+    pub keep_awake: KeepAwake,
     /// The Board shows the workers' tasks. Off, it shows only those that need the person.
     pub board_workers: bool,
     /// How far back the Board's Done goes, in hours: 12, 24 or 168.
@@ -929,7 +965,7 @@ impl Default for Settings {
             composer_width: None,
             panel_width: None,
             sidebar_width: None,
-            keep_awake: false,
+            keep_awake: KeepAwake::Off,
             board_workers: true,
             board_hours: 24,
             browser: BrowserSettings::default(),
@@ -1387,6 +1423,11 @@ pub struct Environment {
     /// For a server over SSH, the private key file the person chose, offered alone; none for their SSH's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// For a server over SSH, the CLIs signed in on this computer that this computer has already set up there once
+    /// (installed, or found installed): the window installs each of the others there when it opens it, and never one
+    /// of these again, so one the person removed on the server stays removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clis: Vec<ProviderId>,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.
@@ -1448,4 +1489,20 @@ pub enum RemoteStatus {
     Connecting,
     Ready,
     Offline,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeepAwake, Settings};
+    use serde_json::json;
+
+    #[test]
+    fn keep_awake_reads_the_old_switch_and_the_new_choice() {
+        let read = |value| serde_json::from_value::<Settings>(json!({"keepAwake": value})).unwrap().keep_awake;
+        assert_eq!(read(json!(true)), KeepAwake::Always);
+        assert_eq!(read(json!(false)), KeepAwake::Off);
+        assert_eq!(read(json!("working")), KeepAwake::Working);
+        assert_eq!(serde_json::to_value(KeepAwake::Working).unwrap(), json!("working"));
+        assert!(serde_json::from_value::<Settings>(json!({"keepAwake": "sometimes"})).is_err());
+    }
 }

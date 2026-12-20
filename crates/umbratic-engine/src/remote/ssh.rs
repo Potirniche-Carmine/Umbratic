@@ -8,8 +8,9 @@
 //! Whatever `ssh` would ask at a terminal (a password, a key's passphrase, a second factor, whether to trust a server
 //! seen for the first time) it asks this engine instead: `SSH_ASKPASS` is this program, which hands the question over
 //! a door on `127.0.0.1` (`ASK_ENV` says where, with a word only this engine knows) to the windows, as the event
-//! `serverprompt`, and prints what the person answers (`environments.answer`). An answer is kept in memory alone, for
-//! that server, so a tunnel that opens again does not ask again, and is forgotten when the person disconnects.
+//! `serverprompt`, and prints what the person answers (`environments.answer`). An answer is kept in memory for that
+//! server, so a tunnel that opens again does not ask again, until the person disconnects; a password or passphrase the
+//! person asks to remember is kept in the system's store of passwords (`Vault`) until the server is removed.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -24,6 +25,7 @@ use tokio::sync::{broadcast, oneshot, OnceCell};
 use tokio::task::JoinHandle;
 
 use super::{b64, held};
+use std::sync::OnceLock;
 use crate::engine::BroadcastEvent;
 use crate::model::Environment;
 
@@ -39,6 +41,56 @@ const ANSWER_TIME: Duration = Duration::from_secs(300);
 pub const ASK_ENV: &str = "UMBRATIC_SSH_ASK";
 /// The longest a question or an answer may be.
 const MOST: u64 = 64 * 1024;
+/// What the system's store of passwords files the answers under, one entry a server, by environment id.
+const VAULT_SERVICE: &str = "Umbratic SSH";
+
+/// Where the passwords and passphrases the person asked to remember are kept, one entry a server: what each question
+/// was answered, by question.
+pub trait Vault: Send + Sync {
+    /// Whether this computer has a store to keep them in.
+    fn works(&self) -> bool;
+    fn get(&self, id: &str) -> HashMap<String, String>;
+    fn set(&self, id: &str, answers: &HashMap<String, String>);
+}
+
+/// The system's own: the Keychain on a Mac, the Credential Manager on Windows, the Secret Service on Linux.
+struct Keychain {
+    works: OnceLock<bool>,
+}
+
+impl Keychain {
+    fn entry(id: &str) -> Option<keyring::Entry> {
+        keyring::Entry::new(VAULT_SERVICE, id).ok()
+    }
+}
+
+impl Vault for Keychain {
+    fn works(&self) -> bool {
+        *self.works.get_or_init(|| {
+            Self::entry("umbratic-probe").is_some_and(|entry| matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry)))
+        })
+    }
+
+    fn get(&self, id: &str) -> HashMap<String, String> {
+        let said = Self::entry(id).and_then(|entry| entry.get_password().ok());
+        said.and_then(|said| serde_json::from_str(&said).ok()).unwrap_or_default()
+    }
+
+    fn set(&self, id: &str, answers: &HashMap<String, String>) {
+        let Some(entry) = Self::entry(id) else { return };
+        let done = if answers.is_empty() {
+            match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                done => done,
+            }
+        } else {
+            entry.set_password(&json!(answers).to_string())
+        };
+        if let Err(error) = done {
+            crate::log_info!("ssh", "the system's store of passwords did not keep a server's: {error}");
+        }
+    }
+}
 
 /// How the window reaches a server's engine: the tunnel's end on this computer, and the engine's key.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -72,16 +124,22 @@ struct Asks {
     /// Each `ssh` running, by the word in its environment: whose it is, what it asked so far, and whether the person
     /// cancelled, after which it is answered nothing more, at once.
     runs: Mutex<HashMap<String, (Target, HashSet<String>, bool)>>,
-    /// The questions waiting for the person, by id.
-    waiting: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
+    /// The questions waiting for the person, by id: what they answered, and whether to remember it.
+    waiting: Mutex<HashMap<String, oneshot::Sender<Option<(String, bool)>>>>,
     /// The answers kept for each server, by environment id and question, until the person disconnects.
     kept: Mutex<HashMap<String, HashMap<String, String>>>,
+    /// Those the person asked to remember.
+    vault: Arc<dyn Vault>,
 }
 
 impl Servers {
     /// What tells the windows of a question is the engine's own `events`.
     pub fn new(events: broadcast::Sender<BroadcastEvent>) -> Servers {
-        let asks = Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default() };
+        Self::with_vault(events, Arc::new(Keychain { works: OnceLock::new() }))
+    }
+
+    fn with_vault(events: broadcast::Sender<BroadcastEvent>, vault: Arc<dyn Vault>) -> Servers {
+        let asks = Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default(), vault };
         Servers { open: Mutex::default(), asks: Arc::new(asks) }
     }
 
@@ -114,10 +172,18 @@ impl Servers {
         held(&self.asks.kept).remove(id);
     }
 
-    /// The person's answer to question `id`, or None for Cancel: whether it was still waiting.
-    pub fn answer(&self, id: &str, answer: Option<String>) -> bool {
+    /// Closes the server of environment `id`, removed, and forgets what the person asked to remember for it.
+    pub fn forget(&self, id: &str) {
+        self.close(id);
+        let (vault, id) = (self.asks.vault.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || vault.set(&id, &HashMap::new()));
+    }
+
+    /// The person's answer to question `id`, or None for Cancel, and whether to remember it: whether it was still
+    /// waiting.
+    pub fn answer(&self, id: &str, answer: Option<String>, remember: bool) -> bool {
         match held(&self.asks.waiting).remove(id) {
-            Some(waiting) => waiting.send(answer).is_ok(),
+            Some(waiting) => waiting.send(answer.map(|answer| (answer, remember))).is_ok(),
             None => false,
         }
     }
@@ -134,6 +200,12 @@ impl Drop for Servers {
 /// The kind of question: whether to go on (`confirm`, answered yes or no), or something to type unseen (`secret`).
 fn kind(question: &str) -> &'static str {
     if question.contains("(yes/no") { "confirm" } else { "secret" }
+}
+
+/// Whether a secret is one to remember: a password or a key's passphrase, not a code that changes each time.
+fn rememberable(question: &str) -> bool {
+    let question = question.to_lowercase();
+    question.contains("password") || question.contains("passphrase")
 }
 
 impl Asks {
@@ -180,8 +252,27 @@ impl Asks {
         let _ = write.write_all(format!("{}\n", json!({"answer": answer})).as_bytes()).await;
     }
 
-    /// The answer kept for this server if the run has not asked this before (a wrong one is asked again), or the
-    /// person's, told to the windows and waited for.
+    /// What the person asked to remember for server `id`, read from the vault away from the engine's tasks.
+    async fn remembered(&self, id: &str) -> HashMap<String, String> {
+        let (vault, id) = (self.vault.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || vault.get(&id)).await.unwrap_or_default()
+    }
+
+    /// Remembers `answer` to `question` for server `id`, or with None forgets it.
+    async fn remember(&self, id: &str, question: &str, answer: Option<&str>) {
+        let mut answers = self.remembered(id).await;
+        let changed = match answer {
+            Some(answer) => answers.insert(question.to_owned(), answer.to_owned()).as_deref() != Some(answer),
+            None => answers.remove(question).is_some(),
+        };
+        if changed {
+            let (vault, id) = (self.vault.clone(), id.to_owned());
+            let _ = tokio::task::spawn_blocking(move || vault.set(&id, &answers)).await;
+        }
+    }
+
+    /// The answer kept for this server, or remembered, if the run has not asked this before; a wrong one, asked
+    /// again, is forgotten and the person asked. Else the person's, told to the windows and waited for.
     async fn ask(&self, run: &str, question: &str) -> Option<String> {
         let (target, again) = {
             let mut runs = held(&self.runs);
@@ -192,9 +283,19 @@ impl Asks {
             (target.clone(), !asked.insert(question.to_owned()))
         };
         let secret = kind(question) == "secret";
+        if secret && again {
+            if let Some(kept) = held(&self.kept).get_mut(&target.id) {
+                kept.remove(question);
+            }
+            self.remember(&target.id, question, None).await;
+        }
         if secret && !again {
             if let Some(kept) = held(&self.kept).get(&target.id).and_then(|kept| kept.get(question)) {
                 return Some(kept.clone());
+            }
+            if let Some(remembered) = self.remembered(&target.id).await.remove(question) {
+                held(&self.kept).entry(target.id.clone()).or_default().insert(question.to_owned(), remembered.clone());
+                return Some(remembered);
             }
         }
         let mut id = [0u8; 12];
@@ -202,24 +303,30 @@ impl Asks {
         let id = b64(&id);
         let (send, wait) = oneshot::channel();
         held(&self.waiting).insert(id.clone(), send);
-        self.tell(json!({"id": id, "environment": target.id, "name": target.name, "prompt": question.trim(), "kind": kind(question), "again": again}));
+        let vault = self.vault.clone();
+        let saves = secret && rememberable(question) && tokio::task::spawn_blocking(move || vault.works()).await.unwrap_or(false);
+        self.tell(json!({"id": id, "environment": target.id, "name": target.name, "prompt": question.trim(), "kind": kind(question), "again": again, "canSave": saves}));
         let answer = tokio::time::timeout(ANSWER_TIME, wait).await.ok().and_then(Result::ok).flatten();
         if held(&self.waiting).remove(&id).is_some() {
             // Not answered in time: the windows close the question.
             self.tell(json!({"id": id, "closed": true}));
         }
-        match &answer {
-            Some(answer) if secret => {
+        match answer {
+            Some((answer, remember)) if secret => {
                 held(&self.kept).entry(target.id.clone()).or_default().insert(question.to_owned(), answer.clone());
+                if saves {
+                    self.remember(&target.id, question, remember.then_some(answer.as_str())).await;
+                }
+                Some(answer)
             }
-            Some(_) => {}
+            Some((answer, _)) => Some(answer),
             None => {
                 if let Some((_, _, cancelled)) = held(&self.runs).get_mut(run) {
                     *cancelled = true;
                 }
+                None
             }
         }
-        answer
     }
 }
 
@@ -500,6 +607,13 @@ mod tests {
     }
 
     #[test]
+    fn the_setup_has_no_carriage_returns_for_bash() {
+        // A Windows checkout would give the script CRLF ends, which bash reads as part of each line
+        // (`set: pipefail\r: invalid option name`): `.gitattributes` keeps it LF.
+        assert!(!SETUP.contains('\r'));
+    }
+
+    #[test]
     fn the_engine_line_gives_its_port_and_key() {
         let key = "ab".repeat(32);
         let line = format!(r#"{{"url":"ws://127.0.0.1:40123/ws","key":"{key}","theme":"dark"}}"#);
@@ -514,7 +628,29 @@ mod tests {
         assert_eq!(kind("carmine@mini-pc's password: "), "secret");
         assert_eq!(kind("Enter passphrase for key '/Users/me/.ssh/id_ed25519': "), "secret");
         assert_eq!(kind("Verification code: "), "secret");
+        assert!(rememberable("carmine@mini-pc's password: ") && rememberable("Enter passphrase for key '/Users/me/.ssh/id_ed25519': "));
+        assert!(!rememberable("Verification code: "));
         assert_eq!(kind("The authenticity of host 'mini-pc' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "), "confirm");
+    }
+
+    /// A vault in memory, in place of the system's store of passwords.
+    #[derive(Default)]
+    struct Memory(Mutex<HashMap<String, HashMap<String, String>>>);
+
+    impl Vault for Memory {
+        fn works(&self) -> bool {
+            true
+        }
+        fn get(&self, id: &str) -> HashMap<String, String> {
+            held(&self.0).get(id).cloned().unwrap_or_default()
+        }
+        fn set(&self, id: &str, answers: &HashMap<String, String>) {
+            if answers.is_empty() {
+                held(&self.0).remove(id);
+            } else {
+                held(&self.0).insert(id.to_owned(), answers.clone());
+            }
+        }
     }
 
     /// The door hands a question to the windows, takes the answer, keeps a secret for that server, answers it from
@@ -522,7 +658,7 @@ mod tests {
     #[tokio::test]
     async fn questions_go_to_the_windows_and_their_answers_back() {
         let (events, _) = broadcast::channel(16);
-        let servers = Servers::new(events.clone());
+        let servers = Servers::with_vault(events.clone(), Arc::new(Memory::default()));
         let mut heard = events.subscribe();
         let target = Target { id: "server".into(), name: "Mini PC".into(), destination: "me@mini-pc".into(), identity: None };
         let (port, word) = servers.asks.door().await.unwrap();
@@ -533,14 +669,14 @@ mod tests {
         let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!((event["data"]["name"].as_str(), event["data"]["kind"].as_str(), event["data"]["again"].as_bool()), (Some("Mini PC"), Some("secret"), Some(false)));
-        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("hunter2".into())));
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("hunter2".into()), false));
         assert_eq!(asking.await.unwrap().as_deref(), Some("hunter2"));
 
         // The same run asking again: the answer was wrong, so the person is asked.
         let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!(event["data"]["again"].as_bool(), Some(true));
-        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("right one".into())));
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("right one".into()), false));
         assert_eq!(asking.await.unwrap().as_deref(), Some("right one"));
         drop(first);
 
@@ -554,7 +690,7 @@ mod tests {
         let asking = tokio::spawn(async move { askpass(&told_second, confirm).await });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!(event["data"]["kind"].as_str(), Some("confirm"));
-        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), None));
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), None, false));
         assert_eq!(asking.await.unwrap(), None);
         // Once cancelled, the run is answered nothing more, without asking (ssh asks a password three times).
         assert!(second.cancelled());
@@ -570,8 +706,74 @@ mod tests {
         let asking = tokio::spawn(async move { askpass(&told_third, question).await });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!(event["data"]["again"].as_bool(), Some(false));
-        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("new".into())));
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("new".into()), false));
         assert_eq!(asking.await.unwrap().as_deref(), Some("new"));
-        assert!(!servers.answer("gone", Some("x".into())));
+        assert!(!servers.answer("gone", Some("x".into()), false));
+    }
+
+    /// A password the person asks to remember is in the vault: answered from it after Disconnect and on the next start
+    /// of the engine, forgotten when it turns out wrong or the server is removed.
+    #[tokio::test]
+    async fn a_remembered_password_outlasts_disconnect_until_it_is_wrong_or_the_server_goes() {
+        let vault = Arc::new(Memory::default());
+        let (events, _) = broadcast::channel(16);
+        let servers = Servers::with_vault(events.clone(), vault.clone());
+        let mut heard = events.subscribe();
+        let target = Target { id: "pi".into(), name: "Pi".into(), destination: "me@pi".into(), identity: None };
+        let (port, word) = servers.asks.door().await.unwrap();
+        let question = "me@pi's password: ";
+        let ask = |run: &Run| {
+            let told = format!("{port}:{word}:{}", run.word);
+            tokio::spawn(async move { askpass(&told, question).await })
+        };
+
+        let first = Run::new(&servers.asks, &target);
+        let asking = ask(&first);
+        let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
+        assert_eq!(event["data"]["canSave"].as_bool(), Some(true));
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("raspberry".into()), true));
+        assert_eq!(asking.await.unwrap().as_deref(), Some("raspberry"));
+        drop(first);
+        assert_eq!(vault.get("pi").get(question).map(String::as_str), Some("raspberry"));
+
+        // Disconnected, and a new engine with the same vault: answered without asking.
+        servers.close("pi");
+        let again = Servers::with_vault(events.clone(), vault.clone());
+        let (port2, word2) = again.asks.door().await.unwrap();
+        let second = Run::new(&again.asks, &target);
+        let told = format!("{port2}:{word2}:{}", second.word);
+        assert_eq!(askpass(&told, question).await.as_deref(), Some("raspberry"));
+        assert!(heard.try_recv().is_err(), "nothing was asked");
+
+        // Wrong (the run asks again): forgotten, and the person asked; not remembered this time.
+        let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
+        let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
+        assert_eq!(event["data"]["again"].as_bool(), Some(true));
+        assert!(vault.get("pi").is_empty());
+        assert!(again.answer(event["data"]["id"].as_str().unwrap(), Some("changed".into()), false));
+        assert_eq!(asking.await.unwrap().as_deref(), Some("changed"));
+        assert!(vault.get("pi").is_empty());
+
+        // Remembered again, then the server removed: gone from the vault.
+        drop(second);
+        again.close("pi");
+        let third = Run::new(&again.asks, &target);
+        let asking = tokio::spawn({ let told = format!("{port2}:{word2}:{}", third.word); async move { askpass(&told, question).await } });
+        let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
+        assert!(again.answer(event["data"]["id"].as_str().unwrap(), Some("changed".into()), true));
+        assert_eq!(asking.await.unwrap().as_deref(), Some("changed"));
+        assert_eq!(vault.get("pi").len(), 1);
+        again.forget("pi");
+        until(|| vault.get("pi").is_empty()).await;
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
     }
 }

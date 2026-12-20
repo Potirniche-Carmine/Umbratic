@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
-import {PanResponder, Pressable, ScrollView, StyleSheet, Text, View, type GestureResponderEvent} from 'react-native';
+import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View, type GestureResponderEvent, type ViewStyle} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
@@ -142,7 +142,7 @@ function SectionHeader({title, children}: {title: string; children?: React.React
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
@@ -160,6 +160,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   onMenu: (open: boolean) => void;
   /** Absent in the website's demo. */
   environments?: SidebarEnvironments;
+  /** How the channels and direct messages of a computer just switched to ease in (`Screens`). */
+  arriving?: Animated.WithAnimatedObject<ViewStyle>;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
@@ -269,6 +271,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
 
   return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
+      <Animated.View style={[styles.lists, arriving]}>
       <Tip text={homeTip}>
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
       </Tip>
@@ -287,7 +290,10 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         return <Row key={key} seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
           selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       })}
-      {environments ? <>
+      </Animated.View>
+    </ScrollView>
+    {/* Below the lists, so switching computers leaves the row clicked where it was. */}
+    {environments ? <View style={styles.places}>
         <SectionHeader title="Environments">
           <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
         </SectionHeader>
@@ -295,8 +301,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} bold={false}
           selected={environments.open === item.id} open={environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
-      </> : null}
-    </ScrollView>
+    </View> : null}
     <View style={styles.foot}>
       {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
         style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
@@ -339,7 +344,9 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
 const useStyles = themed(colors => StyleSheet.create({
   sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   scroll: {flex: 1},
-  list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12, gap: 1},
+  list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12},
+  lists: {gap: 1},
+  places: {paddingHorizontal: 8, paddingBottom: 8, gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},
   sideButton: {borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
