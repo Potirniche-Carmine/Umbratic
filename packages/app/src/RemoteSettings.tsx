@@ -22,7 +22,6 @@ export type RemoteActions = {
   relay: (origin: string) => Promise<Remote>;
   forget: () => Promise<Remote>;
   pair: () => Promise<Remote>;
-  cancelPair: () => Promise<Remote>;
   revoke: (id: string) => Promise<Remote>;
 };
 
@@ -117,7 +116,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     </View> : null}
     {asking && asking !== 'tailscale' ? <Portal><AddressDialog way={asking} computerKey={remote.key} onClose={() => setAsking(null)}
       onUse={origin => { void run(() => actions.relay(origin)); }} /></Portal> : null}
-    {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} relay={relay} onClose={() => { setPairing(false); void run(actions.cancelPair); }} /> : null}
+    {pairing && remote.pairing ? <PairDialog pairing={remote.pairing} relay={relay} onClose={() => setPairing(false)} /> : null}
     {removing ? <ConfirmDialog title={`Remove ${removing.name}?`} body="It will no longer reach this computer. To use it again, pair it again." confirm="Remove"
       onClose={() => setRemoving(null)} onConfirm={() => { void run(() => actions.revoke(removing.id)); }} /> : null}
     {forgetting ? relay?.kind === 'tailscale' ? <ConfirmDialog title="Stop using Tailscale?" confirm="Remove"

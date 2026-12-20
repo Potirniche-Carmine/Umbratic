@@ -2021,7 +2021,6 @@ impl Engine {
             "remote.relay" => return self.remote.call(method, params).await,
             "remote.forget" => return self.remote.call(method, params).await,
             "remote.pair" => return self.remote.call(method, params).await,
-            "remote.cancelPair" => return self.remote.call(method, params).await,
             "remote.revoke" => return self.remote.call(method, params).await,
             // The other computers this one reaches, for the window on this computer alone, as remote control above.
             "environments.list" => return answer(self.environments.list()),

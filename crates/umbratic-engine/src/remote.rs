@@ -261,6 +261,8 @@ impl Drop for Serving {
 
 struct Pairing {
     id: String,
+    /// The address its phrase and QR name.
+    reached: String,
     rows: Vec<String>,
     link: String,
     phrase: Option<String>,
@@ -479,10 +481,6 @@ impl Remote {
                 Ok(())
             }
             "remote.pair" => self.pair().await,
-            "remote.cancelPair" => {
-                self.cancel_pair();
-                Ok(())
-            }
             "remote.revoke" => {
                 let id = params["id"].as_str().ok_or("That `id` value is not the right shape.")?;
                 self.revoke(id).await;
@@ -852,8 +850,13 @@ impl Remote {
     }
 
     /// Starts pairing a device: a secret for one device, its claim posted, the room joined, and the phrase & QR shown.
+    /// A pairing under way at the same address is shown again: it lasts until a device takes it or it expires, however
+    /// often the dialog is closed, so a phrase half typed on the other device stays good.
     async fn pair(&self) -> Answer<()> {
         let reached = self.reached()?;
+        if held(&self.inner).pairing.as_ref().is_some_and(|pairing| pairing.reached == reached) {
+            return Ok(());
+        }
         self.cancel_pair();
         let pairing = self.make_pairing(&reached).await?;
         let mut inner = held(&self.inner);
@@ -914,7 +917,7 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis((expires_at - now()).max(0) as u64)).await;
             remote.end_pairing(&expiry_id, None);
         });
-        Ok(Pairing { id, rows, link, phrase, expires_at, task: Some(task), _expiry: expiry })
+        Ok(Pairing { id, reached: reached.to_owned(), rows, link, phrase, expires_at, task: Some(task), _expiry: expiry })
     }
 
     fn cancel_pair(&self) {

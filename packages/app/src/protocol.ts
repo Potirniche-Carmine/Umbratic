@@ -1079,9 +1079,9 @@ export type Methods = {
   'remote.relay': {params: {origin: string}; result: Remote};
   /** Removes every phone, then forgets the relay, of either kind. */
   'remote.forget': {params: {}; result: Remote};
-  /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes. */
+  /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes, until a device takes it.
+   * Asked again while it lasts, the same pairing is shown. */
   'remote.pair': {params: {}; result: Remote};
-  'remote.cancelPair': {params: {}; result: Remote};
   /** Forgets a phone on this computer, then tells the relay. */
   'remote.revoke': {params: {id: string}; result: Remote};
   /** The other computers this one reaches, for the window on this computer alone: each answers with the whole list, in

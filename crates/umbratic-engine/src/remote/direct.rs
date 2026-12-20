@@ -535,8 +535,15 @@ async fn room(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, Q
     }
     {
         let mut inner = held(&direct);
-        if inner.shut || !inner.pairings.contains_key(&id) {
+        if inner.shut {
             return not_found();
+        }
+        // A device that still keeps a pairing this computer removed (or never made) is told so with 4403, as a
+        // relay tells it, rather than 404, which it could not tell from the computer being out of reach.
+        if !inner.pairings.contains_key(&id) {
+            return upgrade.on_upgrade(|mut socket| async move {
+                let _ = socket.send(close(4403)).await;
+            });
         }
         let room = inner.rooms.entry(id.clone()).or_default();
         if room.waiting >= MAX_WAITING {

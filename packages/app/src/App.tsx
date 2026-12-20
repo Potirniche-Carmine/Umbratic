@@ -831,7 +831,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
     tailscale: () => actions.remote('remote.tailscale', {}),
     relay: (origin: string) => actions.remote('remote.relay', {origin}), forget: () => actions.remote('remote.forget', {}),
     pair: () => actions.remote('remote.pair', {}),
-    cancelPair: () => actions.remote('remote.cancelPair', {}), revoke: (id: string) => actions.remote('remote.revoke', {id}),
+    revoke: (id: string) => actions.remote('remote.revoke', {id}),
   }), [actions]);
   const onSaveWidth = useCallback((composerWidth: number) => setView({composerWidth}), [setView]);
   // Access at the foot of the composer: the one the whole team and every DM work with.
@@ -1061,7 +1061,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   } : undefined), [environments]);
 
   let body: React.ReactNode;
-  if (!snapshot && elsewhere && remoteNotice && elsewhere.state.kind !== 'connecting') {
+  if (!snapshot && elsewhere && remoteNotice && (elsewhere.state.kind !== 'connecting' || elsewhere.state.unreachable)) {
     const gone = elsewhere.state.kind === 'unpaired' || elsewhere.state.kind === 'failed';
     const open = environments?.list.find(item => item.id === environments.open);
     body = <Centered onPress={resumable ? elsewhere.resume : undefined}
