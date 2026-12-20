@@ -10,7 +10,6 @@ import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
 import {Arrive, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {useViewport} from './Portal';
-import {ChangesLine, type ChangesActions} from './ChangesLine';
 import {landingView} from './landing';
 import {speedWords} from './localModels';
 import type {Activity, Agent, Author, Automation, Landing, LandingAction, Message, MessageImage, Provider, Task} from './protocol';
@@ -303,18 +302,14 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
   </Hoverable>;
 });
 
-/** The rows of the tasks a lead message started, each with where its changes went under it once it is done. */
-const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, changes, onOpen}: {
-  tasks: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions; onOpen: (taskId: string) => void;
+/** The rows of the tasks a lead message started. */
+const TaskRows = memo(function TaskRows({tasks, paused, onOpen}: {
+  tasks: Task[]; paused?: boolean; onOpen: (taskId: string) => void;
 }) {
   const styles = useStyles();
   const now = useNow();
   return <View style={styles.taskRows}>
-    {tasks.map(task => <React.Fragment key={task.id}>
-      <TaskRow task={task} now={now} paused={paused} onOpen={onOpen}
-        name={`${roleLabel(task.handle)} · ${authorModelSummary(task.author, task.handle, agents, providers)}`} />
-      {task.landing && changes ? <View style={styles.taskChanges}><ChangesLine task={task} actions={changes} /></View> : null}
-    </React.Fragment>)}
+    {tasks.map(task => <TaskRow key={task.id} task={task} name={roleLabel(task.handle)} now={now} paused={paused} onOpen={onOpen} />)}
   </View>;
 });
 
@@ -322,9 +317,9 @@ const TaskRows = memo(function TaskRows({tasks, agents, providers, paused, chang
 type Receipt = 'Queued' | 'Sent' | 'Read';
 
 /** `mark` sits under the message, at its right edge. */
-const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, onSendNow, tasks, agents, providers, paused, changes, onChoose, onOpenAgent, onOpenTask, onOpenFile, onPreviewImage}: {
+const ChatMessage = memo(function ChatMessage({message, head, first, last, userName, sender, asked, answer, mark, onSendNow, tasks, paused, onChoose, onOpenAgent, onOpenTask, onOpenFile, onPreviewImage}: {
   message: Message; head: boolean; first: boolean; last: boolean; userName?: string; sender: string; asked: AskedQuestion; answer: string | null;
-  mark?: Receipt; onSendNow?: () => void; tasks?: Task[]; agents: Agent[]; providers: Provider[]; paused?: boolean; changes?: ChangesActions;
+  mark?: Receipt; onSendNow?: () => void; tasks?: Task[]; paused?: boolean;
   onChoose?: (choice: string) => void; onOpenAgent: (handle: string, runId?: string) => void; onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
   onPreviewImage?: (preview: ImagePreview) => void;
 }) {
@@ -367,7 +362,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         : <>
           {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
-      {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} agents={agents} providers={providers} paused={paused} changes={changes} onOpen={onOpenTask} /> : null}
+      {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} paused={paused} onOpen={onOpenTask} /> : null}
       {author?.speed ? <Text selectable={false} style={styles.speed}>{speedWords(author.speed)}</Text> : null}
       {mark === 'Sent' && onSendNow ? <Hoverable accessibilityRole="button" accessibilityLabel="Send now" onPress={onSendNow}
         style={({hovered, pressed}) => [styles.sendNow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
@@ -677,14 +672,12 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
   /** A DM's landing card. */
   landing?: Landing | null;
-  /** What the line under a channel's finished task does. */
-  changes?: ChangesActions;
   providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
   /** True when SQLite still holds older messages before the loaded window. */
   hasMoreEarlier?: boolean;
@@ -1035,7 +1028,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
                 ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
               const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
                 userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onSendNow={onSendNow} onChoose={block === newest && !working ? onSend : undefined}
-                tasks={placed?.[block.message.id]} agents={agents} providers={providers} paused={paused} changes={changes}
+                tasks={placed?.[block.message.id]} paused={paused}
                 onOpenAgent={onOpenAgent} onOpenTask={onOpenTask} onOpenFile={onOpenFile} onPreviewImage={setPreview} />;
               return shouldArrive(block.key) ? <Arrive key={block.key} fresh>{msgEl}</Arrive> : msgEl;
             }
@@ -1162,18 +1155,16 @@ const useStyles = themed(colors => StyleSheet.create({
   unseen: {opacity: 0},
   // A lead message's tasks, Slack-style: one quiet row each, under its words.
   taskRows: {marginTop: 6, marginLeft: -8, gap: 2, maxWidth: 720},
-  // Under the task's name: past its padding, its face and the space after it.
-  taskChanges: {paddingLeft: 32, paddingRight: 8, marginTop: -2, marginBottom: 4},
   taskRow: {flexDirection: 'row', alignItems: 'center', gap: 8, height: 30, paddingHorizontal: 8, borderRadius: 8,
     borderWidth: 1, borderColor: 'transparent'},
   taskRowHovered: {backgroundColor: colors.raised, borderColor: colors.inputBorder},
-  taskWho: {fontSize: 13, fontWeight: '600', color: colors.text, flexShrink: 0, maxWidth: '40%'},
-  taskTitle: {fontSize: 13, color: colors.secondary, flex: 1, minWidth: 0},
-  taskReplies: {fontSize: 12.5, fontWeight: '500', flexShrink: 0},
+  taskWho: {fontSize: 13, lineHeight: 16, fontWeight: '600', color: colors.text, flexShrink: 0, maxWidth: '40%'},
+  taskTitle: {fontSize: 13, lineHeight: 16, color: colors.secondary, flex: 1, minWidth: 0},
+  taskReplies: {fontSize: 12.5, lineHeight: 16, fontWeight: '500', flexShrink: 0},
   taskStatus: {flexDirection: 'row', alignItems: 'center', gap: 5, flexShrink: 0},
-  taskStatusText: {fontSize: 12.5, color: colors.muted},
+  taskStatusText: {fontSize: 12.5, lineHeight: 16, color: colors.muted},
   // Room for the widest of now, 59m, 23h: a task that changes keeps its row's words in place.
-  taskTime: {fontSize: 12.5, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 28, textAlign: 'right'},
+  taskTime: {fontSize: 12.5, lineHeight: 16, color: colors.faint, fontVariant: ['tabular-nums'], flexShrink: 0, minWidth: 28, textAlign: 'right'},
   landingWrap: {marginLeft: GUTTER, marginTop: 14, maxWidth: 620},
   landingHead: {flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', columnGap: 10, rowGap: 2},
   landingSummary: {fontSize: 12.5, lineHeight: 18, color: colors.muted},
