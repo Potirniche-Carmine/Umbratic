@@ -36,18 +36,22 @@ export function GlyphButton({name, label, onPress, size = 20, color, disabled}: 
 }
 
 /** A row of a list, the whole of it a button. */
-export function Row({onPress, children, label, style}: {onPress: () => void; children: ReactNode; label?: string; style?: StyleProp<ViewStyle>}) {
+export function Row({onPress, onLongPress, children, label, style}: {
+  onPress: () => void; onLongPress?: () => void; children: ReactNode; label?: string; style?: StyleProp<ViewStyle>;
+}) {
   const styles = useStyles();
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress}
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} onLongPress={onLongPress}
     style={({pressed}) => [styles.row, pressed && styles.rowPressed, style]}>
     {children}
   </Pressable>;
 }
 
-/** A list's heading. */
-export function Heading({text}: {text: string}) {
+/** A list's heading, with what `action` holds at its end. */
+export function Heading({text, action}: {text: string; action?: ReactNode}) {
   const styles = useStyles();
-  return <Text accessibilityRole="header" maxFontSizeMultiplier={1.6} style={styles.heading}>{text}</Text>;
+  const heading = <Text accessibilityRole="header" maxFontSizeMultiplier={1.6} style={[styles.heading, !!action && styles.headingText]}>{text}</Text>;
+  if (!action) return heading;
+  return <View style={styles.headingRow}>{heading}{action}</View>;
 }
 
 /** The dot of a channel, a chat or the Board: yellow waits on the person, blue is unread, grey is at work. */
@@ -81,6 +85,8 @@ const useStyles = themed(colors => StyleSheet.create({
   row: {minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 8},
   rowPressed: {backgroundColor: colors.fill},
   heading: {fontSize: 13, fontWeight: '600', color: colors.muted, paddingHorizontal: 16, paddingTop: 22, paddingBottom: 6},
+  headingRow: {flexDirection: 'row', alignItems: 'flex-end', paddingRight: 6},
+  headingText: {flex: 1, paddingBottom: 12},
   wide: {minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20, paddingVertical: 12},
   widePlain: {backgroundColor: colors.fill},
   wideLabel: {fontSize: 17, fontWeight: '600'},

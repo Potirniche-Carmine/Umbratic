@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {chatGroups, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats} from '../../packages/app/src/dms.ts';
+import {chatGroups, chatsOf, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats, phoneDmModels} from '../../packages/app/src/dms.ts';
 
 const provider = (id, signedIn, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn,
   models: models.map(model => ({id: model, label: model, efforts: [], fast: false})),
@@ -92,4 +92,18 @@ test('deleting the open chat goes to the newest other one that stays and is not 
   assert.equal(nextChat(chats, chats[0], new Set(['open'])).id, 'newer');
   assert.equal(nextChat(chats, chats[0], new Set(['open', 'newer'])).id, 'older');
   assert.equal(nextChat(chats, chats[0], new Set(['open', 'newer', 'older'])), null);
+});
+
+test('the phone lists the sidebar\'s models, then each other model a chat is with, the one last at first', () => {
+  const providers = [provider('claude', true, ['opus', 'haiku']), provider('codex', true, ['gpt-6.2-sol'])];
+  const chats = [
+    dm('a', seat('claude', 'opus'), {createdAt: 9}),
+    dm('b', seat('claude', 'haiku'), {createdAt: 1, archived: true}),
+    dm('c', seat('grok', 'grok-5'), {createdAt: 2, repliedAt: 20}),
+    dm('d', seat('claude', 'haiku'), {createdAt: 3}),
+    {...dm('team', seat('claude', 'sonnet')), kind: 'channel', model: null},
+  ];
+  assert.deepEqual(phoneDmModels([], providers, chats), [seat('claude', 'opus'), seat('codex', 'gpt-6.2-sol'), seat('grok', 'grok-5'), seat('claude', 'haiku')]);
+  assert.deepEqual(phoneDmModels([seat('claude', 'haiku')], providers, chats), [seat('claude', 'haiku'), seat('grok', 'grok-5'), seat('claude', 'opus')]);
+  assert.deepEqual(chatsOf(chats, seat('claude', 'haiku')).map(chat => chat.id), ['b', 'd']);
 });

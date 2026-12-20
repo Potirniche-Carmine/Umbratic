@@ -1,20 +1,24 @@
 /**
- * The iPhone app: pairs with a computer through the relay (`docs/remote.md`), then shows its channels and chats, the
- * Board and each chat through the same `useEngine` as the desktop, over the remote link.
+ * The iPhone app: pairs with one computer or more through the relay (`docs/remote.md`), then shows the open one's
+ * channels, the models to DM and their chats, the Board and each chat through the same `useEngine` as the desktop, over
+ * the remote link. One computer is open at a time; the others wait under Environments.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
+import {ActionSheetIOS, ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
-import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
+import {latestDm, phoneDmModels} from '../dms';
+import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {ThemeProvider, themed, useTheme} from '../theme';
 import {useEngine} from '../useEngine';
 import type {StepsSource} from '../Work';
 import {ChatScreen, TaskScreen} from './ChatScreen';
-import {BoardList, Home, NewChat, PhoneSettings, stateWords} from './Lists';
+import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
+  switchComputer, updateComputer} from './computers';
+import {BoardList, DmChats, Home, NewChat, PhoneSettings, stateWords} from './Lists';
 import {deviceName, forget, installSystemRandom, keep, readKept} from './native';
 import {Pair} from './Pair';
 import {Stack} from './Stack';
@@ -29,24 +33,36 @@ export default function Phone() {
   </ThemeProvider>;
 }
 
-type Kept = {kind: 'reading'} | {kind: 'locked'; message: string} | {kind: 'none'} | {kind: 'paired'; pairing: StoredPairing};
+type Kept = {kind: 'reading'} | {kind: 'locked'; message: string} | {kind: 'kept'; computers: Computers};
 
 function Root() {
   const {dark} = useTheme(); const styles = useStyles();
   const [kept, setKept] = useState<Kept>({kind: 'reading'});
   const [error, setError] = useState<string | null>(randomError);
+  // Null until the Keychain was read: nothing is written over what it holds before then.
+  const computersRef = useRef<Computers | null>(null);
 
   const read = useCallback(() => {
     setKept({kind: 'reading'});
     readKept().then(text => {
-      let pairing: StoredPairing | null = null;
-      try { pairing = text ? readPairing(JSON.parse(text)) : null; } catch { pairing = null; }
-      setKept(pairing ? {kind: 'paired', pairing} : {kind: 'none'});
+      computersRef.current = readComputers(text);
+      setKept({kind: 'kept', computers: computersRef.current});
     }, cause => setKept({kind: 'locked', message: cause instanceof Error ? cause.message : String(cause)}));
   }, []);
   useEffect(read, [read]);
 
-  /** Pairs with what a QR link or 16-word phrase names once the person confirms. Returns an error message or null. */
+  /** Changes the list of computers, on screen and in the Keychain. */
+  const change = useCallback((next: (computers: Computers) => Computers, after?: () => void) => {
+    if (!computersRef.current) return;
+    const computers = next(computersRef.current);
+    if (computers === computersRef.current) return;
+    computersRef.current = computers;
+    setKept({kind: 'kept', computers});
+    (computers.list.length ? keep(JSON.stringify(computers)) : forget()).then(after, cause => setError(cause instanceof Error ? cause.message : String(cause)));
+  }, []);
+
+  /** Pairs with what a QR link or 16-word phrase names once the person confirms, beside the computers already paired
+   * with, and opens it. Returns an error message or null. */
   const offer = useCallback((text: string, address?: string): string | null => {
     const parsed = parsePairInput(text, {address, debug: __DEV__});
     if (!parsed.ok) return parsed.error;
@@ -55,14 +71,14 @@ function Root() {
       {text: 'Cancel', style: 'cancel'},
       {text: 'Pair', onPress: () => {
         if (randomError) { setError(randomError); return; }
+        if (!computersRef.current) { Alert.alert('Unlock Umbratic, then pair again'); return; }
         let pairing: StoredPairing;
         try { pairing = newPairing(link); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return; }
-        keep(JSON.stringify(pairing)).then(() => { setError(null); setKept({kind: 'paired', pairing}); },
-          cause => setError(cause instanceof Error ? cause.message : String(cause)));
+        change(computers => addComputer(computers, pairing), () => setError(null));
       }},
     ]);
     return null;
-  }, []);
+  }, [change]);
 
   // umbratic://pair?… from the camera, Safari or another app: asked about, never taken by itself.
   useEffect(() => {
@@ -71,19 +87,44 @@ function Root() {
     return () => listening.remove();
   }, [offer]);
 
-  const unpair = useCallback(() => {
-    forget().then(() => setKept({kind: 'none'}), cause => setError(cause instanceof Error ? cause.message : String(cause)));
-  }, []);
+  const remove = useCallback((id: string) => change(computers => removeComputer(computers, id)), [change]);
+  const rename = useCallback((id: string) => {
+    const computer = computersRef.current?.list.find(item => item.pairing.pairingId === id);
+    if (!computer) return;
+    Alert.prompt('Rename', undefined, [
+      {text: 'Cancel', style: 'cancel'},
+      {text: 'Rename', onPress: (name?: string) => change(computers => renameComputer(computers, id, name ?? ''))},
+    ], 'plain-text', computerName(computer));
+  }, [change]);
+  const menu = useCallback((id: string) => {
+    const computer = computersRef.current?.list.find(item => item.pairing.pairingId === id);
+    if (!computer) return;
+    const name = computerName(computer);
+    ActionSheetIOS.showActionSheetWithOptions({title: name, options: ['Rename…', 'Remove…', 'Cancel'], destructiveButtonIndex: 1, cancelButtonIndex: 2}, index => {
+      if (index === 0) rename(id);
+      else if (index === 1) Alert.alert(`Remove ${name}?`, undefined, [
+        {text: 'Cancel', style: 'cancel'},
+        {text: 'Remove', style: 'destructive', onPress: () => remove(id)},
+      ]);
+    });
+  }, [rename, remove]);
 
+  const open = kept.kind === 'kept' ? openComputer(kept.computers) : null;
   let body: React.ReactNode;
   if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
   else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
     {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
     <WideButton label="Unlock" onPress={read} />
   </View>;
-  else if (kept.kind === 'none') body = <Pair onLink={offer} error={error} />;
-  else body = <Paired key={kept.pairing.pairingId} pairing={kept.pairing} onUnpair={unpair}
-    onKept={pairing => { if (pairing) keep(JSON.stringify(pairing)).catch(() => undefined); else forget().catch(() => undefined); }} />;
+  else if (!open) body = <Pair onLink={offer} error={error} />;
+  else body = <Paired key={open.pairing.pairingId} computer={open} computers={kept.computers} error={error} onLink={offer}
+    onSwitch={id => change(computers => switchComputer(computers, id))} onMenu={menu} onRemove={() => remove(open.pairing.pairingId)}
+    onKept={pairing => change(computers => updateComputer(computers, pairing))}
+    onRevoked={() => {
+      const name = computerName(open);
+      change(computers => removeComputer(computers, open.pairing.pairingId));
+      if (computersRef.current?.list.length) Alert.alert(`No longer paired with ${name}`); else setError(`No longer paired with ${name}`);
+    }} />;
   // Fills the window, so the keyboard's top is where its padding ends.
   return <KeyboardAvoidingView behavior="padding" style={styles.root}>
     <SafeAreaView style={styles.fill}>
@@ -97,16 +138,24 @@ type Screen =
   | {kind: 'chat'}
   | {kind: 'task'; channelId: string; taskId: string}
   | {kind: 'board'}
+  | {kind: 'dms'; seat: Seat}
   | {kind: 'new'}
+  | {kind: 'pair'}
   | {kind: 'settings'};
 
-/** Everything while paired: the link through the relay, and the screens over it. */
-function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (pairing: StoredPairing | null) => void; onUnpair: () => void}) {
+/** Everything while a computer is open: the link through the relay, and the screens over it. */
+function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onRemove, onKept, onRevoked}: {
+  computer: Computer; computers: Computers; error: string | null; onLink: (text: string, address?: string) => string | null;
+  onSwitch: (id: string) => void; onMenu: (id: string) => void; onRemove: () => void;
+  onKept: (pairing: StoredPairing) => void; onRevoked: () => void;
+}) {
   const styles = useStyles();
-  const keptRef = useRef(onKept);
-  keptRef.current = onKept;
+  const pairing = open.pairing;
+  const keptRef = useRef({onKept, onRevoked});
+  keptRef.current = {onKept, onRevoked};
   // One link for this pairing; what it changes of the pairing is kept, but does not make another.
-  const link = useMemo(() => new RemoteEngine({pairing, name: deviceName, onPairing: updated => keptRef.current(updated)}),
+  const link = useMemo(() => new RemoteEngine({pairing, name: deviceName,
+    onPairing: updated => { if (updated) keptRef.current.onKept(updated); else keptRef.current.onRevoked(); }}),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pairing.pairingId]);
   useEffect(() => () => link.close(), [link]);
@@ -132,11 +181,13 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
     setScreens(next);
   }, [actions]);
 
-  const computer = state.computer?.name ?? pairing.computerName ?? relayHostOf(pairing);
+  const computer = open.name ?? state.computer?.name ?? computerName(open);
   const words = stateWords(state, computer);
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
+  const dms = useMemo(() => phoneDmModels(settings.dmModels ?? [], providers, channels ?? []), [settings.dmModels, providers, channels]);
+  const environments = useMemo(() => computers.list.map(item => ({id: item.pairing.pairingId, name: computerName(item), open: item === open})), [computers, open]);
   const openChannel = useCallback((target: Channel) => { actions.open(target.id); push({kind: 'chat'}); }, [actions, push]);
   const openCard = useCallback((card: BoardCard) => {
     if (card.kind === 'task') { actions.open(card.task.channelId); push({kind: 'chat'}); push({kind: 'task', channelId: card.task.channelId, taskId: card.task.id}); return; }
@@ -147,6 +198,12 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
     actions.openDm(seat);
     setScreens(current => [...current.filter(screen => screen.kind !== 'new'), {kind: 'chat'}]);
   }, [actions]);
+  // A new chat in the folder of the model's latest one, as New chat does on the desktop.
+  const newChatWith = useCallback((seat: Seat) => {
+    const latest = latestDm(channels ?? [], seat);
+    if (latest) void actions.newChat(latest.id); else actions.openDm(seat);
+    push({kind: 'chat'});
+  }, [actions, channels, push]);
   const steps = useMemo<StepsSource>(() => ({
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
@@ -158,7 +215,7 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
   if (state.kind === 'unpaired' || state.kind === 'failed') {
     return <View style={[styles.center, styles.padded]}>
       <Text style={styles.big}>{words}</Text>
-      <WideButton label="Pair again" onPress={onUnpair} />
+      <WideButton label="Pair again" onPress={onRemove} />
     </View>;
   }
 
@@ -167,7 +224,9 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
       return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
     }
     if (screen.kind === 'new') return <NewChat providers={providers} onPick={startChat} />;
-    if (screen.kind === 'settings') return <PhoneSettings computer={computer} state={state} onUnpair={() => { link.close(); onUnpair(); }} />;
+    if (screen.kind === 'dms') return <DmChats seat={screen.seat} channels={channels} providers={providers} onOpen={openChannel} onNew={() => newChatWith(screen.seat)} />;
+    if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
+    if (screen.kind === 'settings') return <PhoneSettings computer={computer} state={state} onUnpair={() => { link.close(); onRemove(); }} />;
     if (screen.kind === 'task') {
       const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
       const owner = channels?.find(item => item.id === screen.channelId);
@@ -188,8 +247,10 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
 
-  const home = <Home title={computer} channels={channels} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}
-    onOpen={openChannel} onBoard={() => push({kind: 'board'})} onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})} />;
+  const home = <Home title={computer} channels={channels} dms={dms} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}
+    environments={environments} onOpen={openChannel} onDms={seat => push({kind: 'dms', seat})} onBoard={() => push({kind: 'board'})}
+    onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})}
+    onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
   const waiting = state.kind === 'paused' || state.kind === 'replaced';
   return <View style={styles.fill}>
@@ -200,10 +261,6 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
     </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
   </View>;
-}
-
-function relayHostOf(pairing: StoredPairing): string {
-  return relayHost(pairing.relay);
 }
 
 const useStyles = themed(colors => StyleSheet.create({
