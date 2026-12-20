@@ -315,6 +315,13 @@ pub struct Engine {
     clock: Clock,
     /// Wakes the task that runs the automations when they change.
     automations_changed: Arc<Notify>,
+    /// Single-model automation runs in progress, keyed by channel id. Kept out of `self.runs` so team automations,
+    /// worker reports, and user messages never queue into a model automation's turn.
+    automation_runs: Mutex<HashMap<String, ActiveAutomation>>,
+    /// Single-model automations waiting for their channel's active run (lead or earlier model run) to end.
+    waiting_automations: Mutex<HashMap<String, Vec<(Automation, bool)>>>,
+    /// Items that arrived for a channel's lead while a single-model automation was running, started when it ends.
+    waiting_lead: Mutex<HashMap<String, Vec<Item>>>,
     /// One look at the automations at a time, so a run that is due fires once.
     firing: Mutex<()>,
     /// The models that run on this computer (`local.rs`).
@@ -505,6 +512,13 @@ struct Worker {
 }
 
 struct ActiveReview {
+    task: JoinHandle<()>,
+    cancel: Arc<Notify>,
+}
+
+/// A single-model automation run in progress, kept out of `self.runs` so nothing queues into it.
+struct ActiveAutomation {
+    id: String,
     task: JoinHandle<()>,
     cancel: Arc<Notify>,
 }
@@ -794,6 +808,9 @@ impl Engine {
             repo_locks: Mutex::default(),
             clock,
             automations_changed: Arc::new(Notify::new()),
+            automation_runs: Mutex::default(),
+            waiting_automations: Mutex::default(),
+            waiting_lead: Mutex::default(),
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
@@ -1449,7 +1466,7 @@ impl Engine {
         // in between.
         let working = held(&self.workers).keys().any(|(channel, _)| channel == id)
             || held(&self.reviews).keys().any(|(channel, _)| channel == id);
-        working || held(&self.runs).contains_key(id)
+        working || held(&self.runs).contains_key(id) || held(&self.automation_runs).contains_key(id)
     }
 
     fn pending_of(run: &Run) -> Pending {
@@ -3730,38 +3747,97 @@ impl Engine {
         runs.insert(channel_id, run);
     }
 
-    /// Starts a single-model automation run through the same lifecycle as a lead/DM turn, registered in `runs`
-    /// so **Stop** and **Clear** cancel it, steps are recorded, and mid-turn answers are posted.
-    #[allow(clippy::too_many_arguments)]
+    /// Starts a single-model automation run in its own slot (`self.automation_runs`), keeping it out of `self.runs`
+    /// so team automations and worker reports never queue into it. Runs through `self.turn_in` so steps are recorded,
+    /// `Heard::Said` answers are posted, the channel shows as working, and **Stop**/**Clear** cancel it.
     fn start_automation_run(
         self: &Arc<Self>,
-        runs: &mut HashMap<String, Run>,
         stored: StoredChannel,
         folder: PathBuf,
         settings: &Settings,
         run_id: String,
         agent: Agent,
-        items: Vec<Item>,
+        prompt: String,
     ) {
         let channel_id = stored.id.clone();
         let base = self.context(stored, folder, settings, run_id.clone());
         let context = Arc::new(Context { direct: true, automation: true, want_worktrees: false, team: vec![agent], ..(*base).clone() });
-        let (cancel, interrupt) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let task = tokio::spawn(self.clone().run(context, items, cancel.clone(), interrupt.clone()));
-        let run = Run {
-            id: run_id,
-            task,
-            waiting: Vec::new(),
-            live: None,
-            asked: HashMap::new(),
-            started: Vec::new(),
-            read: Vec::new(),
-            cancel,
-            interrupt,
-            resumes: false,
-            interrupt_when_ready: false,
+        let cancel = Arc::new(Notify::new());
+        let task = tokio::spawn(self.clone().run_single_automation(context, prompt, cancel.clone()));
+        held(&self.automation_runs).insert(channel_id, ActiveAutomation { id: run_id, task, cancel });
+    }
+
+    async fn run_single_automation(self: Arc<Self>, context: Arc<Context>, prompt: String, cancel: Arc<Notify>) {
+        struct AutomationGuard {
+            engine: Arc<Engine>,
+            channel_id: String,
+            run_id: String,
+        }
+        impl Drop for AutomationGuard {
+            fn drop(&mut self) {
+                let removed = {
+                    let mut active = held(&self.engine.automation_runs);
+                    if active.get(&self.channel_id).is_some_and(|run| run.id == self.run_id) {
+                        active.remove(&self.channel_id)
+                    } else {
+                        None
+                    }
+                };
+                if removed.is_some() {
+                    self.engine.changed_channel(&self.channel_id);
+                    self.engine.dispatch_after_channel_idle(&self.channel_id);
+                }
+            }
+        }
+        let _guard = AutomationGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
+        let lead = context.team[0].clone();
+        let turned = tokio::select! {
+            biased;
+            _ = cancel.notified() => return,
+            turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &[]) => turned,
         };
-        runs.insert(channel_id, run);
+        match turned {
+            Ok((reply, speed)) => {
+                let spoken = reply.trim();
+                if !spoken.is_empty() {
+                    self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, spoken, None, false, speed);
+                }
+            }
+            Err(error) => {
+                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+            }
+        }
+    }
+
+    /// Once a channel is idle (neither a lead run nor a single-model automation is active), starts any lead items
+    /// that arrived during a model run first, or otherwise the next waiting single-model automation.
+    fn dispatch_after_channel_idle(self: &Arc<Self>, channel_id: &str) {
+        if held(&self.runs).contains_key(channel_id) || held(&self.automation_runs).contains_key(channel_id) {
+            return;
+        }
+        let lead_items = held(&self.waiting_lead).remove(channel_id).unwrap_or_default();
+        if !lead_items.is_empty() {
+            let mut runs = held(&self.runs);
+            if !runs.contains_key(channel_id) {
+                if let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) {
+                    let folder = self.folder_of(&stored);
+                    self.start_run(&mut runs, stored, folder, &settings, random_id(8), lead_items);
+                    drop(runs);
+                    self.changed_channel(channel_id);
+                    return;
+                }
+            }
+        }
+        let next = {
+            let mut waiting = held(&self.waiting_automations);
+            waiting.get_mut(channel_id).and_then(|queue| if queue.is_empty() { None } else { Some(queue.remove(0)) })
+        };
+        if let Some((automation, scheduled)) = next {
+            let id = automation.id.clone();
+            if let Err(error) = self.run_automation(automation, scheduled) {
+                crate::log_warn!("engine", "queued automation {id} could not run: {error}");
+            }
+        }
     }
 
     /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
@@ -3769,6 +3845,10 @@ impl Engine {
         let mut runs = held(&self.runs);
         if let Some(run) = runs.get_mut(channel_id) {
             run.waiting.push(item);
+            return;
+        }
+        if held(&self.automation_runs).contains_key(channel_id) {
+            held(&self.waiting_lead).entry(channel_id.to_owned()).or_default().push(item);
             return;
         }
         let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) else { return };
@@ -3815,6 +3895,9 @@ impl Engine {
     /// Stops a channel's lead and every task of it. `say` leaves a line in the chat where the work was cut off.
     async fn stop(&self, channel_id: &str, say: bool) {
         let run = held(&self.runs).remove(channel_id);
+        let automation_run = held(&self.automation_runs).remove(channel_id);
+        held(&self.waiting_automations).remove(channel_id);
+        held(&self.waiting_lead).remove(channel_id);
         let workers: Vec<Worker> = {
             let mut workers = held(&self.workers);
             let keys: Vec<TaskKey> = workers.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
@@ -3830,7 +3913,7 @@ impl Engine {
         if paused {
             let _ = self.store.set_channel_paused(channel_id, None, &[], &[]);
         }
-        if run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
+        if run.is_none() && automation_run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
             return;
         }
         let lead_author = if say {
@@ -3843,10 +3926,19 @@ impl Engine {
         if let Some(run) = &run {
             run.cancel.notify_waiters();
         }
-        let run_id = run.as_ref().map_or_else(|| random_id(8), |run| run.id.clone());
+        let run_id = run
+            .as_ref()
+            .map(|run| run.id.clone())
+            .or_else(|| automation_run.as_ref().map(|run| run.id.clone()))
+            .unwrap_or_else(|| random_id(8));
         if let Some(run) = run {
             run.task.abort();
             stopping.push(run.task);
+        }
+        if let Some(automation_run) = automation_run {
+            automation_run.cancel.notify_waiters();
+            automation_run.task.abort();
+            stopping.push(automation_run.task);
         }
         for worker in workers {
             worker.cancel.notify_waiters();
@@ -4504,6 +4596,7 @@ impl Engine {
             }
             items = self.finish(&context.channel_id);
             if items.is_empty() {
+                self.dispatch_after_channel_idle(&context.channel_id);
                 return self.changed_channel(&context.channel_id);
             }
             self.changed_channel(&context.channel_id);
@@ -4604,7 +4697,7 @@ impl Engine {
                         .unwrap_or(&seat.model);
                     let reason = if provider.is_some_and(|provider| !provider.installed) { "isn't installed" } else { "isn't signed in" };
                     (
-                        Some(format!("(Note: {} {} is not signed in or installed, so this ran with the team.)", seat.provider.as_str(), seat.model)),
+                        Some("The model chosen for this automation isn't available, so the team runs it.".to_owned()),
                         Some(format!("{label} {reason}, so the team ran this.")),
                     )
                 }
@@ -4638,68 +4731,53 @@ impl Engine {
                     }
                 }
                 Ok(skills) => {
-                    let mut runs = held(&self.runs);
-                    if runs.contains_key(&stored.id) {
-                        drop(runs);
-                        let busy = format!("Could not run '{}': this channel is already busy.", automation.title);
-                        if let Ok(message) = self.store.post(Draft {
-                            channel_id: &automation.channel_id,
-                            run_id: &run_id,
-                            from: AUTOMATION,
-                            to: vec![USER.to_owned()],
-                            kind: MessageKind::Error,
-                            main: true,
-                            body: &busy,
-                            images: Vec::new(),
-                            verdict: None,
-                            author: None,
-                            thread: None,
-                        }) {
-                            self.emit("message", &message);
-                            self.changed_channel(&automation.channel_id);
+                    let busy = held(&self.runs).contains_key(&stored.id) || held(&self.automation_runs).contains_key(&stored.id);
+                    if busy {
+                        let mut waiting = held(&self.waiting_automations);
+                        let queue = waiting.entry(stored.id.clone()).or_default();
+                        if !queue.iter().any(|(queued, _)| queued.id == automation.id) {
+                            queue.push((automation, scheduled));
                         }
-                    } else {
-                        let settings = self.settings()?;
-                        let folder = self.folder_of(&stored);
-                        if stored.folder.is_none() {
-                            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-                        }
-                        let message = self.store.post(Draft {
-                            channel_id: &automation.channel_id,
-                            run_id: &run_id,
-                            from: AUTOMATION,
-                            to: vec![LEAD.to_owned()],
-                            kind: MessageKind::Automation,
-                            main: true,
-                            body: &body,
-                            images: Vec::new(),
-                            verdict: None,
-                            author: None,
-                            thread: None,
-                        })?;
-                        let model_name = held(&self.providers)
-                            .iter()
-                            .find(|provider| provider.id == seat.provider)
-                            .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model))
-                            .map(|model| model.label.clone())
-                            .unwrap_or_else(|| seat.model.clone());
-                        let agent = Agent {
-                            handle: LEAD.to_owned(),
-                            name: model_name,
-                            role: Role::Lead,
-                            provider: seat.provider,
-                            model: seat.model.clone(),
-                            effort: seat.effort.clone(),
-                            fast: seat.fast,
-                            auto: false,
-                        };
-                        let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
-                        let item = Item::plain(prompt, Vec::new(), true, None);
-                        self.start_automation_run(&mut runs, stored, folder, &settings, run_id, agent, vec![item]);
-                        drop(runs);
-                        self.emit("message", &message);
-                        self.changed_channel(&automation.channel_id);
+                        return Ok(());
                     }
+                    let settings = self.settings()?;
+                    let folder = self.folder_of(&stored);
+                    if stored.folder.is_none() {
+                        std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+                    }
+                    let message = self.store.post(Draft {
+                        channel_id: &automation.channel_id,
+                        run_id: &run_id,
+                        from: AUTOMATION,
+                        to: vec![LEAD.to_owned()],
+                        kind: MessageKind::Automation,
+                        main: true,
+                        body: &body,
+                        images: Vec::new(),
+                        verdict: None,
+                        author: None,
+                        thread: None,
+                    })?;
+                    let model_name = held(&self.providers)
+                        .iter()
+                        .find(|provider| provider.id == seat.provider)
+                        .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model))
+                        .map(|model| model.label.clone())
+                        .unwrap_or_else(|| seat.model.clone());
+                    let agent = Agent {
+                        handle: LEAD.to_owned(),
+                        name: model_name,
+                        role: Role::Lead,
+                        provider: seat.provider,
+                        model: seat.model.clone(),
+                        effort: seat.effort.clone(),
+                        fast: seat.fast,
+                        auto: false,
+                    };
+                    let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
+                    self.start_automation_run(stored, folder, &settings, run_id, agent, prompt);
+                    self.emit("message", &message);
+                    self.changed_channel(&automation.channel_id);
                 }
             }
         } else {
@@ -4743,6 +4821,9 @@ impl Engine {
             });
             match runs.get_mut(&stored.id) {
                 Some(run) => run.waiting.push(item),
+                None if held(&self.automation_runs).contains_key(&stored.id) => {
+                    held(&self.waiting_lead).entry(stored.id.clone()).or_default().push(item);
+                }
                 // A lead paused at a usage limit reads it when it goes on.
                 None if stored.paused_until.is_some() => {
                     let mut waiting = stored.paused_items.clone();
