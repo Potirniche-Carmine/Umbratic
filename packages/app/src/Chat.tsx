@@ -608,7 +608,8 @@ type Block =
   | {type: 'skill'; key: string; runId: string; name: string}
   | {type: 'peer'; key: string; runId: string; message: Message}
   | {type: 'answered'; key: string; runId: string; answered: {question: string; answer: string}[]}
-  | {type: 'scheduled'; key: string; runId: string; id: string; title: string};
+  | {type: 'scheduled'; key: string; runId: string; id: string; title: string}
+  | {type: 'notice'; key: string; runId: string; text: string};
 
 /** What belongs together: a request and the answer, and after an answer that asked the person something, what they
  * chose and what came of that. */
@@ -786,6 +787,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
         const made = scheduledBy(message);
         if (made) {
           blocks.push({type: 'scheduled', key: message.id, runId: run.id, ...made});
+          return;
+        }
+        // So is a quiet notice from an automation (e.g. falling back to the team).
+        if (message.from === 'automation' && message.kind === 'message' && !message.author) {
+          blocks.push({type: 'notice', key: message.id, runId: run.id, text: message.body});
           return;
         }
         // So are the person's answers to the agent's questions, where the questions were.
@@ -1022,7 +1028,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
           {thread.blocks.map((block, index) => {
             if (block.type === 'message') {
               const sender = automationRun(block.message)?.title
-                ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers) : person);
+                ?? (block.message.author ? authorModelName(block.message.author, block.message.from, agents, providers)
+                  : block.message.from === 'automation' ? 'Automation' : person);
               const msgEl = <ChatMessage key={block.key} message={block.message} head={block.head} first={index === 0} last={index === thread.blocks.length - 1}
                 userName={userName} sender={sender} asked={block.asked} answer={block.answer} mark={marks.get(block.message.id)} onSendNow={onSendNow} onChoose={block === newest && !working ? onSend : undefined}
                 tasks={placed?.[block.message.id]} paused={paused}
@@ -1046,6 +1053,11 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             }
             if (block.type === 'scheduled') {
               return <ScheduledLine key={block.key} title={block.title} automation={automationsById?.get(block.id)} onOpen={onOpenAutomation} />;
+            }
+            if (block.type === 'notice') {
+              return <View key={block.key} style={styles.steps}>
+                <Line text={block.text} />
+              </View>;
             }
             if (direct) {
               const newestWork = block.runId === lastRunId;
