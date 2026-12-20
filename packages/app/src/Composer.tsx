@@ -9,7 +9,7 @@ import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {dictating, finishDictating, onDictated, onDictating, startDictating, stopDictating} from './dictating';
-import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
+import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, stillCurrent, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
 import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
 import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
@@ -706,11 +706,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // and hydrate the newly opened channel's draft synchronously before paint without tearing down native TextInput or
   // PanResponder instances.
   useEffect(() => {
-    if (activeChannelRef.current === channelId && draftRef.current === draft) keepDraft(channelId, draft);
+    if (stillCurrent(activeChannelRef.current, channelId, draftRef.current, draft)) keepDraft(channelId, draft);
   }, [channelId, draft]);
   // The pictures go with the text: kept for the channel at once, saved shortly after.
   useEffect(() => {
-    if (activeChannelRef.current === channelId) {
+    if (stillCurrent(activeChannelRef.current, channelId, imagesRef.current, images)) {
       keepDraftImages(channelId, images.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri})));
     }
   }, [channelId, images]);

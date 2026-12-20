@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  configureDraftImageStore, draftHeightOf, draftImagesOf, flushDrafts, hasDraft, hydrateDraftImages, hydrateDrafts, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared,
+  configureDraftImageStore, draftHeightOf, draftImagesOf, flushDrafts, hasDraft, hydrateDraftImages, hydrateDrafts, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared, stillCurrent,
 } from '../../packages/app/src/drafts.ts';
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -90,4 +90,14 @@ test('remembered draft height stays per channel and clears when the draft is cle
   keepDraftHeight('h3', 80);
   keepDraftHeight('h3', undefined);
   assert.equal(draftHeightOf('h3'), undefined);
+});
+
+test('after a switch, an effect holding the last channel\'s pictures or text does not save them for the new one', () => {
+  const a = [png(1)];
+  const b = [png(2)];
+  // The switch to B set the ref to B's pictures before A's effect ran.
+  assert.equal(stillCurrent('b', 'b', b, a), false);
+  assert.equal(stillCurrent('a', 'b', b, b), false);
+  assert.equal(stillCurrent('b', 'b', b, b), true);
+  assert.equal(stillCurrent('b', 'b', 'next', 'last'), false);
 });
