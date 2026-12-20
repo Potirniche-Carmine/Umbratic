@@ -2354,6 +2354,29 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether a channel has any task paused at a usage limit.
+    pub fn channel_has_paused_task(&self, channel_id: &str) -> Result<bool> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select 1 from tasks where channel_id = ?1 and status = 5 limit 1")
+            .map_err(failed)?;
+        Ok(query.exists([channel_id]).map_err(failed)?)
+    }
+
+    /// Every channel that has a task paused at a usage limit.
+    pub fn paused_task_channels(&self) -> Result<HashSet<String>> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select distinct channel_id from tasks where status = 5")
+            .map_err(failed)?;
+        let mut rows = query.query([]).map_err(failed)?;
+        let mut out = HashSet::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.insert(row.get(0).map_err(failed)?);
+        }
+        Ok(out)
+    }
+
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(None);
@@ -5139,5 +5162,14 @@ mod tests {
         assert!(!active.contains(&a.id));
         assert!(!active.contains(&b.id));
         assert!(active.contains(&c.id));
+
+        assert!(!store.channel_has_paused_task(&a.id).unwrap());
+        assert!(store.channel_has_paused_task(&b.id).unwrap());
+        assert!(!store.channel_has_paused_task(&c.id).unwrap());
+
+        let paused = store.paused_task_channels().unwrap();
+        assert!(!paused.contains(&a.id));
+        assert!(paused.contains(&b.id));
+        assert!(!paused.contains(&c.id));
     }
 }

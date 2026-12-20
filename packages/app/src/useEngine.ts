@@ -226,6 +226,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.createdAt === b.createdAt
     && a.notes === b.notes
     && a.pausedUntil === b.pausedUntil
+    && a.tasksPaused === b.tasksPaused
     && a.archived === b.archived
     && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)

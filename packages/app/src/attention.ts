@@ -9,7 +9,7 @@ export type Dot = 'waiting' | 'unread' | 'working';
 export function dot(channel: Channel): Dot | null {
   if (channel.waiting) return 'waiting';
   if (channel.unread > 0) return 'unread';
-  return channel.working ? 'working' : null;
+  return (channel.working || channel.tasksPaused) ? 'working' : null;
 }
 
 /** The dot of the Board for every channel and DM that is not archived: yellow before blue. Agents at work show none. */

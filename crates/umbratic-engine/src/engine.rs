@@ -1411,6 +1411,7 @@ impl Engine {
         lead: Option<(ProviderId, &str, u64)>,
         team: Option<Team>,
         working: bool,
+        tasks_paused: bool,
         pending: Pending,
         handoffs: &HashMap<String, String>,
         contexts: &HashMap<String, KeptContext>,
@@ -1455,6 +1456,7 @@ impl Engine {
             notes: stored.notes.clone(),
             paused_until: stored.paused_until,
             paused_by: stored.paused_by.clone(),
+            tasks_paused,
             archived: stored.archived,
             created_at: stored.created_at,
         }
@@ -1574,6 +1576,7 @@ impl Engine {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
         let working = self.busy(id) || self.store.channel_has_active_task(id).unwrap_or(false);
+        let tasks_paused = self.store.channel_has_paused_task(id).unwrap_or(false);
         let pending = self.pending_for(id);
         let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
@@ -1594,13 +1597,14 @@ impl Engine {
                     lead,
                     Some(channel_team.clone()),
                     working,
+                    tasks_paused,
                     pending,
                     &handoffs,
                     &contexts,
                 ));
             }
         };
-        Ok(Self::build_channel_with_lead(stored, &data, lead, None, working, pending, &handoffs, &contexts))
+        Ok(Self::build_channel_with_lead(stored, &data, lead, None, working, tasks_paused, pending, &handoffs, &contexts))
     }
 
     fn dms_past_channels(&self, provider: ProviderId, model: &str) -> Answer<Vec<Channel>> {
@@ -1625,7 +1629,7 @@ impl Engine {
             .into_iter()
             .map(|stored| {
                 let lead = Some((provider, model, fallback_window));
-                Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts)
+                Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), false, pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts)
             })
             .collect();
         Ok(channels)
@@ -1639,6 +1643,7 @@ impl Engine {
         if let Ok(with_tasks) = self.store.active_task_channels() {
             active.extend(with_tasks);
         }
+        let paused_tasks = self.store.paused_task_channels().unwrap_or_default();
         let mut pending = self.pending();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -1663,16 +1668,16 @@ impl Engine {
                     }
                 };
                 let lead = Some((seat.provider, seat.model.as_str(), window));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), false, pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             } else if stored.team.is_some() {
                 let channel_team = Self::team_of(stored, &data.team_setup, &connected_list);
                 let lead = channel_team
                     .agents
                     .first()
                     .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), paused_tasks.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             } else {
-                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), paused_tasks.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             }
         }
         drop(observed_windows);
@@ -5672,6 +5677,27 @@ impl Engine {
             match self.land_task(&channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await {
                 Ok(landed) => landed,
                 Err(error) => {
+                    let blocked = match fresh.task.landing.clone() {
+                        Some(mut landing) => {
+                            landing.status = TaskLandingStatus::Blocked;
+                            landing.commit = None;
+                            landing.error = Some(error.clone());
+                            landing
+                        }
+                        None => TaskLanding {
+                            status: TaskLandingStatus::Blocked,
+                            branch: String::new(),
+                            commit: None,
+                            files_changed: 0,
+                            insertions: 0,
+                            deletions: 0,
+                            files: Vec::new(),
+                            remote_label: None,
+                            pr_url: None,
+                            error: Some(error.clone()),
+                        },
+                    };
+                    let _ = self.store.set_task_landing(&channel_id, &kept.task.id, Some(&blocked));
                     let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
                     self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &error, None, context.team.first().map(Author::from));
                     said.push_str(&format!("\n\n{error}"));

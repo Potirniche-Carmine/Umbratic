@@ -23,6 +23,7 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
       task('3', 'a', {status: 'working', createdAt: NOW - 500}),
       task('4', 'a', {status: 'done', updatedAt: NOW - 300}),
       task('5', 'a', {status: 'failed', updatedAt: NOW - 200}),
+      task('6', 'a', {status: 'waiting', landing: landing({status: 'blocked', error: 'Landing failed'}), updatedAt: NOW - 20}),
     ],
     b: [
       task('1', 'b', {status: 'paused', resumesAt: NOW + 60000, createdAt: NOW - 400}),
@@ -34,7 +35,7 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
   assert.deepEqual(ids(boardColumns(tasksById, channels, NOW)), [
     // A task git would not take waits on the person; a lead's question is a card of its own.
     // A task waiting on the lead (no blocked landing) stays in Working instead of Needs you.
-    ['needs', ['a/2', 'b/question']],
+    ['needs', ['a/2', 'a/6', 'b/question']],
     ['working', ['b/1', 'a/3', 'a/1']],
     ['scheduled', []],
     // Over a week ago drops off; tasks of DMs and of channels that are gone are left out, and a DM nobody wrote in has no card.

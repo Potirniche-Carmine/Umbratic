@@ -10,9 +10,14 @@ const dm = (id, more = {}) => channel(id, {kind: 'dm', worktree: false, model: {
 test('a channel shows one dot: yellow before blue before grey', () => {
   assert.equal(dot(channel('a')), null);
   assert.equal(dot(channel('a', {working: true})), 'working');
+  assert.equal(dot(channel('a', {tasksPaused: true})), 'working');
+  assert.equal(dot(channel('a', {tasksPaused: true, unread: 1})), 'unread');
+  assert.equal(dot(channel('a', {tasksPaused: true, waiting: 'question'})), 'waiting');
   assert.equal(dot(channel('a', {working: true, unread: 2})), 'unread');
   assert.equal(dot(channel('a', {unread: 1, waiting: 'question'})), 'waiting');
   assert.equal(dot(channel('a', {working: true, waiting: 'stopped'})), 'waiting');
+  assert.equal(summary([channel('a', {tasksPaused: true})]), null);
+  assert.equal(staysAwake('working', [channel('a', {tasksPaused: true})]), false);
 });
 
 test('Home shows yellow or blue, never grey', () => {
