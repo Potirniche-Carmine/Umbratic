@@ -39,13 +39,30 @@
 		<false/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>100.64.0.0/10</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<false/>
+			</dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Umbratic uses the camera to scan the pairing code your computer shows.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Umbratic uses the microphone to dictate messages to your computer.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Umbratic keeps the keys that reach your computer behind Face ID.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Umbratic uses the microphone to dictate messages to your computer.</string>
 	<key>RCTNewArchEnabled</key>
 	<false/>
 	<key>UIApplicationSceneManifest</key>
