@@ -55,19 +55,21 @@ const local = (id: string, name: string, size: number, needs: number, done: numb
   maxContext: 262_144, contexts: [16_384, 32_768, 65_536, 131_072, 262_144], kv: 8, kvs: [8, 16], output: 16_384,
   state: done >= size ? 'ready' : 'absent', done, total: size, step: null, error: null, loaded: false, inUse: false, subagents: true, ...change});
 
-/** The models that run on the made-up Mac: Splash is there, one model is downloaded, one has too little memory for it,
+/** The models that run on the made-up Mac: Splash is there, one model is downloaded, two have too little memory for them,
  * one was stopped part of the way down, and one GGUF was brought into the models folder. */
 export const LOCAL: LocalModels = {
   support: {engine: 'splash', supported: true, reason: null, memory: MEMORY, room: ROOM, graphics: 0},
   folder: `${HOME}/Library/Application Support/Umbratic/local/models`,
   engineReady: true,
-  engineSize: 142_486_895,
-  engine: {version: '1.8.2', tested: '1.8.2', latest: null, newer: false, checking: false, updating: false, done: 0, total: 0, error: null},
+  engineSize: 125_667_850,
+  engine: {version: '1.9.0', tested: '1.9.0', latest: null, newer: false, checking: false, updating: false, done: 0, total: 0, error: null},
   models: [
     local('qwen4-35b-a3b', 'Qwen4 35B A3B', 35_974_913_368, 21, 35_974_913_368, {loaded: true, maxContext: 1_048_576, kvs: [4, 8, 16],
       contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
     local('qwen3.6-27b', 'Qwen3.6 27B', 20_666_062_280, 24, 0),
     local('qwen4-35b-a3b-uncensored', 'Qwen4 35B A3B Uncensored', 39_367_040_536, 22, 15_746_816_214, {fit: 'slow', maxContext: 1_048_576, kvs: [4, 8, 16],
+      contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
+    local('muse-glimmer-1.5-30b', 'Muse Glimmer 1.5 30B', 21_230_601_864, 23, 0, {maxContext: 1_048_576,
       contexts: [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]}),
     local('qwen3.5-9b-q4-k-m', 'Qwen3.5-9B', 5_680_522_464, 7, 5_680_522_464, {imported: true, detail: 'Q4_K_M'}),
   ],
@@ -79,7 +81,8 @@ export const LOCAL: LocalModels = {
 export const DICTATED = 'Add a retry to the upload queue, and say in Settings when a file is still waiting to be sent.';
 
 /** What a token of each model's context takes at 16 bits, which the demo's estimate follows a change of settings with. */
-export const KV_TOKEN: Record<string, number> = {'qwen4-35b-a3b': 20_480, 'qwen4-35b-a3b-uncensored': 20_480, 'qwen3.6-27b': 65_536, 'qwen3.5-9b-q4-k-m': 32_768};
+export const KV_TOKEN: Record<string, number> = {'qwen4-35b-a3b': 20_480, 'qwen4-35b-a3b-uncensored': 20_480, 'qwen3.6-27b': 65_536,
+  'muse-glimmer-1.5-30b': 13_312, 'qwen3.5-9b-q4-k-m': 32_768};
 
 /** The folders the folder browser shows, and the files in them that a chat names. */
 export const DISK: Record<string, string[]> = {

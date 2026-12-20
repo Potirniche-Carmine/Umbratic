@@ -34,6 +34,9 @@ refresh_menus() {
 }
 
 uninstall_app() {
+  # A server's engine, started over SSH, stops with it.
+  local server="${XDG_DATA_HOME:-$HOME/.local/share}/umbratic-server/engine.pid"
+  if engine_running "$server"; then kill "$(cat "$server")"; fi
   if [[ -L "$bin/umbratic" && "$(readlink "$bin/umbratic")" == "$app/"* ]]; then rm -f "$bin/umbratic"; fi
   rm -rf "$app"
   rm -f "$applications/umbratic.desktop" "$icon"

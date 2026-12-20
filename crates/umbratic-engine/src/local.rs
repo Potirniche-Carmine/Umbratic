@@ -69,7 +69,7 @@ const STRATA_EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
 /// A release of an engine: one archive, pinned by its address, size and SHA-256.
 #[derive(Clone, Debug)]
 pub struct Release {
-    /// The folder it is unpacked to under `engines/`: "splash-1.8.2", "llama-b13361", "strata-0.1.84" (Strata's
+    /// The folder it is unpacked to under `engines/`: "splash-1.9.0", "llama-b13361", "strata-0.1.84" (Strata's
     /// Control, which installs and serves its engine).
     pub name: String,
     pub url: String,
@@ -163,14 +163,22 @@ const QWEN27B_KV: u64 = 16 * 4 * 512 * 2;
 /// The rest of that file, under 3.2 GB, is what every token goes through.
 const QWEN4_EXPERTS: u64 = 20_703_084_544;
 const UNCENSORED_EXPERTS: u64 = 21_344_813_056;
+/// Meta's Muse Glimmer 1.5 30B, its INT4 checkpoint as Q4_K, and the draft Splash fetches beside it, Meta's own
+/// `meta-models/Muse-Glimmer-1.5-30B-assistant`. Of its 52 layers, the 13 that attend over every key keep a token's
+/// KV, 2 heads of 128; the other 39 keep only their last 2,048 keys, whatever the context.
+const GLIMMER: &str = "meta-models/Muse-Glimmer-1.5-30B-GGUF";
+const GLIMMER_AT: &str = "916bf4e6737f6e99751310a7d4c569f21da516aa";
+const GLIMMER_FILE: u64 = 15_686_273_440;
+const GLIMMER_DRAFT: u64 = 5_544_328_424;
+const GLIMMER_KV: u64 = 13 * 2 * 256 * 2;
 
-/// Splash 1.8.2, for macOS 26 on Apple silicon.
+/// Splash 1.9.0, for macOS 26 on Apple silicon: the first to run Muse Glimmer.
 pub fn splash_release() -> Release {
     Release {
-        name: "splash-1.8.2".into(),
-        url: "https://github.com/incoai/splash/releases/download/1.8.2/splash-1.8.2-arm64-macos26.tar.gz".into(),
-        size: 142_486_895,
-        sha256: "8c4c9fa83cec4aebeaea3a4e2a2d393b8c47b720511ccd51a563008aac50ecbd".into(),
+        name: "splash-1.9.0".into(),
+        url: "https://github.com/incoai/splash/releases/download/1.9.0/splash-1.9.0-arm64-macos26.tar.gz".into(),
+        size: 125_667_850,
+        sha256: "96a41123b4618e9023dbea8360a407200884be4b99f16c18652344a395a8bfe3".into(),
     }
 }
 
@@ -257,7 +265,7 @@ const ENGINE: &str = ".engine";
 /// In the root: the release the person brought the engine up to.
 const CHOSEN: &str = "engine.json";
 
-/// A release's version, as the folder it is unpacked to says it: "1.8.2" of "splash-1.8.2", "b13361" of "llama-b13361".
+/// A release's version, as the folder it is unpacked to says it: "1.9.0" of "splash-1.9.0", "b13361" of "llama-b13361".
 fn version(release: &Release) -> &str {
     release.name.split_once('-').map_or(release.name.as_str(), |(_, version)| version)
 }
@@ -318,7 +326,7 @@ fn runs(engine: LocalEngine, dir: &Path) -> bool {
     }
 }
 
-/// Splash's archive for a Mac of this macOS, among a release's: "splash-1.8.2-arm64-macos26.tar.gz" is for macOS 26
+/// Splash's archive for a Mac of this macOS, among a release's: "splash-1.9.0-arm64-macos26.tar.gz" is for macOS 26
 /// and later, and the latest one this Mac's macOS reaches is the one.
 fn splash_asset<'a>(names: impl Iterator<Item = &'a str>, tag: &str, macos: u64) -> Option<&'a str> {
     let front = format!("splash-{tag}-arm64-macos");
@@ -329,7 +337,7 @@ fn splash_asset<'a>(names: impl Iterator<Item = &'a str>, tag: &str, macos: u64)
         .map(|(_, name)| name)
 }
 
-/// What Splash offers: the three models, in the GGUF form Splash lists first for each, with the draft each needs.
+/// What Splash offers: the four models, in the GGUF form Splash lists first for each, with the draft each needs.
 /// Qwen4's second file is the table Splash reads from the disk as it goes; Splash serves Qwen3.6 27B as its Qwen3.8
 /// 27B family, of 16 attending layers.
 pub fn splash_models() -> Vec<Entry> {
@@ -376,6 +384,20 @@ pub fn splash_models() -> Vec<Entry> {
             streams: true,
             experts: 0,
             source: splash(&format!("{UNCENSORED}:AD-Q4_K_M"), UNCENSORED_AT),
+        },
+        Entry {
+            id: "muse-glimmer-1.5-30b".into(),
+            name: "Muse Glimmer 1.5 30B".into(),
+            size: GLIMMER_FILE + GLIMMER_DRAFT,
+            memory: 0,
+            context: 1_048_576,
+            output: 16_384,
+            weights: GLIMMER_FILE + GLIMMER_DRAFT,
+            kv_token: GLIMMER_KV,
+            four_bit: false,
+            streams: false,
+            experts: 0,
+            source: splash(&format!("{GLIMMER}:INT4-Q4_K"), GLIMMER_AT),
         },
     ]
 }
@@ -1209,6 +1231,7 @@ impl Local {
         local.lists_devices();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(Self::keep_stopping_idle(Arc::downgrade(&local)));
+            local.brings_engine_along();
         }
         local
     }
@@ -1530,6 +1553,40 @@ impl Local {
         if kept.name != catalog.release.name {
             let engines = self.root.join("engines");
             crate::store::remove_own_folder(&engines, &engines.join(&kept.name));
+        }
+    }
+
+    /// Fetches the engine Umbratic now comes with when a model here ran on an earlier one, so that the model stays
+    /// ready, told as an update of the engine is; the earlier one's folder goes once it is here. Not for Strata, whose
+    /// setup brings its engine along with its Control (`bring_engine`).
+    fn brings_engine_along(self: &Arc<Self>) {
+        let (Some(catalog), Some(release)) = (&self.catalog, self.release()) else { return };
+        let engine = catalog.engine;
+        let downloaded = catalog.models.iter().any(|entry| self.model_dir(&entry.id).join(READY).is_file()) || !self.held().brought.is_empty();
+        if engine == LocalEngine::Strata || !downloaded || self.engine_ready() {
+            return;
+        }
+        self.held().downloads.insert(ENGINE.to_owned(), Download::new(Progress { done: 0, total: release.size, step: Some(LocalStep::Engine) }));
+        let local = self.clone();
+        let task = tokio::spawn(async move {
+            let done = {
+                let _one = local.fetching_engine.lock().await;
+                if local.engine_ready() { Ok(()) } else { local.fetch_engine(ENGINE, &release, release.size).await }
+            };
+            if done.is_ok() {
+                let engines = local.root.join("engines");
+                let kind = release.name.split('-').next().unwrap_or_default().to_owned() + "-";
+                for entry in std::fs::read_dir(&engines).into_iter().flatten().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(&kind) && name != release.name {
+                        crate::store::remove_own_folder(&engines, &entry.path());
+                    }
+                }
+            }
+            local.finished(ENGINE, done);
+        });
+        if let Some(download) = self.held().downloads.get_mut(ENGINE) {
+            download.task = Some(task.abort_handle());
         }
     }
 
@@ -3598,12 +3655,13 @@ mod tests {
         unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
     }
 
-    /// The same three models on a Mac and on Windows, each pinned to a commit, with no CUDA build among the engines.
+    /// The same three models on a Mac and on Windows, and on a Mac Muse Glimmer too, which only Splash runs; each
+    /// pinned to a commit, with no CUDA build among the engines.
     #[test]
-    fn the_offer_is_the_same_three_models() {
+    fn the_offer_is_the_same_three_models_and_muse_glimmer_on_a_mac() {
         let ids = |models: &[Entry]| models.iter().map(|entry| (entry.id.clone(), entry.name.clone())).collect::<Vec<_>>();
-        assert_eq!(ids(&splash_models()), ids(&llama_models()));
-        assert_eq!(ids(&splash_models()).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["qwen4-35b-a3b", "qwen3.6-27b", "qwen4-35b-a3b-uncensored"]);
+        assert_eq!(ids(&splash_models())[..3], ids(&llama_models())[..]);
+        assert_eq!(ids(&splash_models()).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["qwen4-35b-a3b", "qwen3.6-27b", "qwen4-35b-a3b-uncensored", "muse-glimmer-1.5-30b"]);
         for entry in llama_models() {
             let Source::Gguf { files } = &entry.source else { panic!("llama.cpp takes GGUF files") };
             assert_eq!(entry.size, files.iter().map(|file| file.size).sum::<u64>());
@@ -3825,6 +3883,35 @@ mod tests {
         assert!(!root.join("models/good").exists() && root.join("engines/llama-b1").is_dir());
         assert!(local.ready_models().is_empty());
         assert!(local.download("nothing").is_err());
+    }
+
+    /// When Umbratic comes with a newer engine than the one a downloaded model ran on, it is fetched as Umbratic opens,
+    /// and the model stays ready on it; the earlier engine's folder goes.
+    #[tokio::test]
+    async fn a_newer_engine_umbratic_comes_with_is_fetched_for_the_models_here() {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        script(&source.join("pack/llama-b3/llama-server"), "#!/bin/sh\n");
+        let archive = source.join("llama-b3-bin-macos-arm64.tar.gz");
+        assert!(std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(source.join("pack")).arg("llama-b3").status().unwrap().success());
+        let bytes = std::fs::read(&archive).unwrap();
+        let model = Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, experts: 0, source: Source::Gguf { files: Vec::new() } };
+        let catalog = Catalog { engine: LocalEngine::Llamacpp, release: Release { name: "llama-b3".into(), url: url(&archive), size: bytes.len() as u64, sha256: sha(&bytes) }, models: vec![model] };
+        let root = dir.path().join("local");
+        script(&root.join("engines/llama-b1/llama-server"), "#!/bin/sh\n");
+        std::fs::write(root.join("engines/llama-b1").join(READY), "").unwrap();
+        std::fs::create_dir_all(root.join("models/m")).unwrap();
+        std::fs::write(root.join("models/m").join(READY), "").unwrap();
+
+        let local = Local::new(root.clone(), Some(catalog));
+        until("the engine", || !local.list().engine.unwrap().updating).await;
+        let listed = local.list();
+        assert!(listed.engine_ready && listed.engine.unwrap().error.is_none());
+        assert_eq!(listed.models[0].state, LocalState::Ready);
+        assert!(root.join("engines/llama-b3/llama-server").is_file() && !root.join("engines/llama-b1").exists());
     }
 
     /// The engine is brought up to the newest release its makers publish, which for llama.cpp a numbered release names

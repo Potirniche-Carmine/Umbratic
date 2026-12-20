@@ -249,7 +249,7 @@ pub struct DictationDevice {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalEngineState {
-    /// The version in use: "1.8.2" of Splash, "b13361" of llama.cpp.
+    /// The version in use: "1.9.0" of Splash, "b13361" of llama.cpp.
     pub version: String,
     /// The version Umbratic comes with.
     pub tested: String,

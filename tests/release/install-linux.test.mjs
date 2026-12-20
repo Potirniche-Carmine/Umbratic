@@ -173,8 +173,18 @@ esac
   assert.match(missing.stderr, /Could not get Umbratic v9\.9\.9/);
   assert.deepEqual(JSON.parse(serve('v0.3.8').stdout.trim()), said);
   assert.match(serve('latest').stderr, /--server needs a version/);
+
+  // Uninstalling stops the server's engine too.
+  const pid = Number(readFileSync(join(data, 'engine.pid'), 'utf8'));
+  assert.equal(f.run(['--uninstall'], {XDG_DATA_HOME: home}).status, 0);
+  for (let tries = 0; tries < 50 && alive(pid); tries++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  assert.equal(alive(pid), false);
   f.assertData();
 });
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
 
 test('--uninstall removes the app, the command, the menu entry and the icon, and keeps the data', {skip: !supported}, t => {
   const f = fixture(t);
