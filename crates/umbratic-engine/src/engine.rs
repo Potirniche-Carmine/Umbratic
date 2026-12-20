@@ -296,6 +296,9 @@ pub struct Engine {
     playwright_browsers: PathBuf,
     /// Cached installed-browser and downloaded-Chromium probe results so `snapshot()` skips disk `stat`s.
     browser_cache: Mutex<Option<(Vec<crate::model::Browser>, bool)>>,
+    /// The app's own updater as this computer's window last told it (`updates.report`), for a paired computer to see
+    /// and drive: the updater lives in the window's host, not in the engine.
+    app_update: Mutex<Option<Value>>,
     /// Chromium's download.
     chromium: Mutex<crate::model::Download>,
     /// Loopback MCP bridge port (`127.0.0.1`), started lazily on the first Direct-mode run.
@@ -778,6 +781,7 @@ impl Engine {
             // Tests keep their browsers in their own data folder, so nothing they do reaches the person's cache.
             playwright_browsers: if cfg!(test) { data.join("ms-playwright") } else { providers::playwright_browsers() },
             browser_cache: Mutex::default(),
+            app_update: Mutex::default(),
             chromium: Mutex::default(),
             bridge_port: tokio::sync::OnceCell::new(),
             bridge_grants: Mutex::default(),
@@ -2084,6 +2088,25 @@ impl Engine {
                 let folder = crate::logging::folder(&self.data_dir);
                 let text = crate::logging::tail(&folder, 512 * 1024);
                 return answer(json!({"path": folder.to_string_lossy(), "text": text}));
+            }
+            // The window on this computer says where its updater stands; a paired computer reads it and asks it to act.
+            "updates.report" => {
+                let state = params.get("state").cloned().filter(|state| !state.is_null());
+                *held(&self.app_update) = state.clone();
+                self.emit("updatestate", &state);
+                return answer(json!({}));
+            }
+            "updates.get" => return answer(held(&self.app_update).clone()),
+            "updates.ask" => {
+                let what: String = given(params, "do")?;
+                if !matches!(what.as_str(), "check" | "prepare" | "restart" | "open") {
+                    return Err(format!("Unknown update step: {what}"));
+                }
+                if held(&self.app_update).is_none() {
+                    return Err("Open Umbratic on that computer to update it from here.".to_owned());
+                }
+                self.emit("updateasked", &json!({"do": what}));
+                return answer(json!({}));
             }
             "feedback.send" => {
                 let kind: String = given(params, "kind")?;
@@ -8461,6 +8484,25 @@ mod tests {
         assert_eq!(engine.initial_theme(), crate::model::Theme::System);
         engine.call("settings.set", &json!({"theme": "dark"})).await.unwrap();
         assert_eq!(engine.initial_theme(), crate::model::Theme::Dark);
+    }
+
+    /// A paired computer sees where this computer's updater stands and asks its window to act; with no window that
+    /// reported one, it is told to open Umbratic there.
+    #[tokio::test]
+    async fn a_window_reports_its_updater_and_hears_what_is_asked() {
+        let (_scratch, _project, engine) = started().await;
+        assert!(engine.call("updates.get", &json!({})).await.unwrap().is_null());
+        assert!(engine.call("updates.ask", &json!({"do": "check"})).await.is_err());
+        let mut events = engine.events();
+        let state = json!({"build": {"version": "0.3.10"}, "native": {"status": "idle"}});
+        engine.call("updates.report", &json!({"state": state})).await.unwrap();
+        let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((heard["event"].as_str(), &heard["data"]), (Some("updatestate"), &state));
+        assert_eq!(engine.call("updates.get", &json!({})).await.unwrap(), state);
+        engine.call("updates.ask", &json!({"do": "prepare"})).await.unwrap();
+        let asked: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
+        assert_eq!((asked["event"].as_str(), &asked["data"]), (Some("updateasked"), &json!({"do": "prepare"})));
+        assert!(engine.call("updates.ask", &json!({"do": "rm"})).await.is_err());
     }
 
     /// What opens with the handle of a DM's subagent at work is that subagent's to read, once; anything else is the

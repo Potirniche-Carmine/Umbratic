@@ -6,7 +6,7 @@ import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable, SteadyText} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
-import {copyText, noFocusRing, openLink} from './host';
+import {copyText, noFocusRing, onReturn, openLink} from './host';
 import {Icon} from './Icon';
 import {Spin} from './motion';
 import {Portal} from './Portal';
@@ -198,12 +198,14 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   </View>;
 });
 
-function ProviderDetailsBody({provider, onClose}: {provider: Provider; onClose: () => void}) {
+function ProviderDetailsBody({provider, computer, onClose}: {provider: Provider; computer?: string; onClose: () => void}) {
   const styles = useStyles();
   const command = terminalCommand(provider);
+  // Another computer's CLI signs in on that computer: a terminal here would sign this one in.
+  const where = computer ? ` on ${computer}` : '';
   return <DialogSheet title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
     {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
-    <Text style={styles.detailsLead}>{provider.error ? 'You can also run this in a terminal:' : 'Run this in a terminal and sign in there:'}</Text>
+    <Text style={styles.detailsLead}>{provider.error ? `You can also run this in a terminal${where}:` : `Run this in a terminal${where} and sign in there:`}</Text>
     <CommandBox command={command} onCopy={() => copyText(command)} />
   </DialogSheet>;
 }
@@ -212,8 +214,8 @@ function ProviderDetailsBody({provider, onClose}: {provider: Provider; onClose: 
  * What went wrong with a CLI in full, or how to sign in to one that does so only in a terminal, or to add a provider
  * to one on free models alone, with the command.
  */
-function ProviderDetails({provider, onClose}: {provider: Provider; onClose: () => void}) {
-  return <Portal><ProviderDetailsBody provider={provider} onClose={onClose} /></Portal>;
+function ProviderDetails({provider, computer, onClose}: {provider: Provider; computer?: string; onClose: () => void}) {
+  return <Portal><ProviderDetailsBody provider={provider} computer={computer} onClose={onClose} /></Portal>;
 }
 
 export type ProviderActions = {
@@ -232,18 +234,23 @@ export type ProviderActions = {
  * The CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. With
  * `onOpen`, a row opens its CLI's page.
  */
-export function ProviderList({providers, onRefresh: _onRefresh, onOpen, ...actions}: {
+export function ProviderList({providers, computer, onRefresh, onOpen, ...actions}: {
   providers: Provider[]; onOpen?: (id: ProviderId) => void;
+  /** The other computer whose CLIs these are, by name: its terminal is where one signs in. */
+  computer?: string;
 } & Omit<ProviderActions, 'onRefresh'> & {onRefresh?: ProviderActions['onRefresh']}) {
   const styles = useStyles();
   const [details, setDetails] = useState<ProviderId | null>(null);
-  const closeDetails = useCallback(() => setDetails(null), []);
+  // A CLI that signs in only in its own terminal is looked at again once the person is back from it: as they close
+  // how to, and as they come back to the window with it open.
+  const closeDetails = useCallback(() => { setDetails(null); void onRefresh?.(); }, [onRefresh]);
+  useEffect(() => (details && onRefresh ? onReturn(() => { void onRefresh(); }) : undefined), [details, onRefresh]);
   // The dialog goes away with what it was about: an error that cleared, or a sign-in or a provider that took.
   const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn || provider.freeOnly));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
       onDetails={setDetails} onOpen={onOpen} {...actions} />)}
-    {explained ? <ProviderDetails provider={explained} onClose={closeDetails} /> : null}
+    {explained ? <ProviderDetails provider={explained} computer={computer} onClose={closeDetails} /> : null}
   </View>;
 }
 
@@ -258,14 +265,14 @@ export function Logo({style, color}: {style?: StyleProp<ViewStyle>; color?: stri
 }
 
 /** Shown until a CLI is connected: the CLIs, how to connect each, and manual refresh / continue controls. */
-export function Connect({providers, onContinue, ...actions}: {providers: Provider[]; onContinue: () => void} & ProviderActions) {
+export function Connect({providers, computer, onContinue, ...actions}: {providers: Provider[]; computer?: string; onContinue: () => void} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
   return <ScrollView {...noFocusRing} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
     <View style={styles.column}>
       <Logo style={styles.logo} />
       <Text style={styles.title}>Connect at least one</Text>
-      <ProviderList providers={providers} {...actions} />
+      <ProviderList providers={providers} computer={computer} {...actions} />
       <View style={styles.connectActions}>
         <RefreshButton onRefresh={() => actions.onRefresh(true)} accessibilityLabel="Refresh coding agents" style={styles.connectRefresh} />
         <Button label="Continue" primary disabled={!ready} onPress={onContinue} style={styles.connectContinue} />

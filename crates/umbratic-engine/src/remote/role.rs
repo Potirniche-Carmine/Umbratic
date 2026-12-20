@@ -58,9 +58,9 @@ const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 
 /// Methods reserved for a window on this computer itself: never allowed from another paired computer.
 const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
-const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send"];
+const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report"];
 /// Events that stay on the host computer alone.
-const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation"];
+const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation", "updateasked"];
 
 /// Whether a phone may call `method` at all.
 pub fn allowed(method: &str) -> bool {
@@ -428,16 +428,18 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask"] {
             assert!(computer_allowed(ok), "{ok}");
         }
-        for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send"] {
+        for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
             assert!(!computer_allowed(denied), "{denied}");
         }
         assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));
         assert!(computer_event(r#"{"event":"remote","data":{}}"#).is_none());
         assert!(computer_event(r#"{"event":"dictation","data":{}}"#).is_none());
         assert!(computer_event(r#"{"event":"local","data":{}}"#).is_some());
+        assert!(computer_event(r#"{"event":"updateasked","data":{"do":"check"}}"#).is_none());
+        assert!(computer_event(r#"{"event":"updatestate","data":null}"#).is_some());
     }
 
     #[tokio::test]
