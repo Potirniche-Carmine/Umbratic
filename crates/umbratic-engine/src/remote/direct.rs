@@ -126,9 +126,14 @@ pub(super) async fn tailscale_said(program: &Path, arguments: &[&str], within: D
     }
 }
 
+/// The tailnet IPv4 in what `tailscale ip -4` printed, whatever its line endings (Windows' are `\r\n`).
+fn tailnet_ip_in(said: &str) -> Option<Ipv4Addr> {
+    said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip))
+}
+
 async fn tailscale_ip_from_cli(program: &Path) -> Option<Ipv4Addr> {
     let said = tailscale_said(program, &["ip", "-4"], Duration::from_secs(5)).await?;
-    let ip = said.lines().find_map(|line| line.trim().parse::<Ipv4Addr>().ok()).filter(|ip| in_tailnet(*ip));
+    let ip = tailnet_ip_in(&said);
     if ip.is_none() {
         crate::log_warn!("remote", "Tailscale CLI at {} returned no tailnet IPv4 (stdout: {:?})", program.display(), said.trim());
     }
@@ -670,6 +675,14 @@ mod tests {
         for outside in ["100.63.255.255", "100.128.0.1", "10.0.0.1", "192.168.1.2", "127.0.0.1", "101.64.0.1"] {
             assert!(!in_tailnet(outside.parse().unwrap()), "{outside}");
         }
+    }
+
+    #[test]
+    fn tailscale_ip_is_read_with_windows_line_endings() {
+        assert_eq!(tailnet_ip_in("100.101.102.103\r\n"), Some(Ipv4Addr::new(100, 101, 102, 103)));
+        assert_eq!(tailnet_ip_in("\u{feff}\r\n100.70.1.2\r\n"), Some(Ipv4Addr::new(100, 70, 1, 2)));
+        assert_eq!(tailnet_ip_in("192.168.1.2\r\n"), None);
+        assert_eq!(tailnet_ip_in(""), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 ## [0.3.9](docs/releases/0.3.9.md)
 
+- On Windows, your iPhone and other computers can now reach your PC over Tailscale instead of showing **Connecting…** forever. Windows Firewall was blocking them: once Umbratic serves over Tailscale (when you choose it in **Settings › Remote**, or the next time Umbratic opens if you already use it), Windows asks whether to let Windows PowerShell make changes to your device; click **Yes** once, and Umbratic lets only Tailscale's addresses through. If you click **No**, **Settings › Remote** says so, and turning **Remote control** off and on asks again.
 - Adding a server with **SSH** from Windows no longer stops at `set: pipefail: invalid option name`: the Windows app sent its setup with Windows line endings, which bash on the server could not read.
 - **Add environment › SSH** has a **Port** field beside `user@server`, and **Choose…** beside **Private key** to pick your key from your `.ssh` folder.
 - When a server asks for a password or your key's passphrase, **Remember password** (or **Remember passphrase**) keeps it in your computer's password store (the Keychain on a Mac, Credential Manager on Windows), so Umbratic signs in by itself next time, even after **Disconnect** or a restart. A remembered password that stops working is forgotten and you are asked again, and removing the server forgets it. One-time codes are never remembered.
