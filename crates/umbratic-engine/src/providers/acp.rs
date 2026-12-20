@@ -1572,16 +1572,6 @@ fn apply_session_update(
         }
         "tool_call" => {
             progress.idle = false;
-            // Flush any commentary the model streamed before calling this tool so it shows live in the steps log
-            // rather than being overwritten when the next text chunk arrives.
-            if !progress.paused {
-                if let Some(commentary) = progress.text.take() {
-                    let trimmed = commentary.trim();
-                    if !trimmed.is_empty() {
-                        progress.wrote(trimmed);
-                    }
-                }
-            }
             let call_id = text_of(&update["toolCallId"]).unwrap_or_default();
             let locations: Vec<String> = update["locations"]
                 .as_array()
@@ -1714,16 +1704,26 @@ fn log_tool_call(
         return doing;
     }
 
-    // Antigravity names an MCP tool in what it gives `call_mcp_tool`.
-    let raw_tool = state.raw_input.get("ToolName").or_else(|| state.raw_input.get("toolName")).and_then(Value::as_str).unwrap_or_default();
-    if state.within.is_none() && [state.name.as_str(), state.title.as_str(), raw_tool].into_iter().any(hands_out_work) {
-        progress.hands_work();
-    }
-
     // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
     if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
         progress.flush_grok_pending(true);
-        progress.grok_pending = Some((text, Vec::new()));
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            progress.grok_pending = Some((trimmed.to_owned(), Vec::new()));
+        }
+    }
+
+    // Antigravity names an MCP tool in what it gives `call_mcp_tool`.
+    let raw_tool = state.raw_input.get("ToolName").or_else(|| state.raw_input.get("toolName")).and_then(Value::as_str).unwrap_or_default();
+    if state.within.is_none() && [state.name.as_str(), state.title.as_str(), raw_tool].into_iter().any(hands_out_work) {
+        if progress.status.is_none() && progress.status_told.is_none() {
+            if let Some((text, steps)) = progress.grok_pending.take() {
+                progress.status = Some(text);
+                progress.did.extend(steps);
+                progress.text = None;
+            }
+        }
+        progress.hands_work();
     }
 
     let before = progress.did.len();
@@ -2356,5 +2356,62 @@ mod tests {
         run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |_| {}).await.unwrap();
         let applied = server.await.unwrap();
         assert_eq!(applied, [("model".to_owned(), "gemini-4-neon".to_owned()), ("variant".to_owned(), "low".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn text_before_trailing_tool_call_is_returned_as_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            while let Some(line) = reader.next_line().await.unwrap() {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg.get("id").cloned();
+                let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "sess-1", "update": update}});
+                let replies = match msg["method"].as_str().unwrap_or_default() {
+                    "initialize" => vec![json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})],
+                    "session/new" => vec![json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "sess-1"}})],
+                    "session/prompt" => vec![
+                        update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "PASS\nLooks good."}})),
+                        update(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Read file", "kind": "read", "status": "in_progress"})),
+                        update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})),
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                    ],
+                    _ => vec![],
+                };
+                let done = msg["method"] == "session/prompt";
+                for reply in replies {
+                    writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                if done {
+                    break;
+                }
+            }
+        });
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+        let writer_task = tokio::spawn(async move {
+            let mut w = client_out;
+            while let Some(line) = write_rx.recv().await {
+                if w.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut launch = test_launch(dir.path());
+        launch.access = Access::Read;
+        let mut text_steps = Vec::new();
+        let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |heard| {
+            if let Heard::Did(batch) = heard {
+                text_steps.extend(batch.into_iter().filter(|did| did.kind == StepKind::Text).map(|did| did.body));
+            }
+        })
+        .await
+        .unwrap();
+        let _ = writer_task.await;
+        server.await.unwrap();
+        assert_eq!(reply.text, "PASS\nLooks good.");
+        assert!(text_steps.is_empty(), "reply should not be duplicated as a text step: {text_steps:?}");
     }
 }
