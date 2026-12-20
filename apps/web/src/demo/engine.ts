@@ -174,7 +174,7 @@ export class Engine {
 
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, looked: true, channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
-      settings: {...this.settings}, browser: this.browser(), drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+      settings: {...this.settings}, browser: this.browser(), dictation: false, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
   }
 
   private browser(): BrowserState {

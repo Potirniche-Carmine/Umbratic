@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.11](docs/releases/0.3.11.md)
+
+- On the iPhone, the microphone in the message box shows only when your computer has **Cohere Transcribe** turned on. Otherwise type, or use the microphone on the iPhone keyboard. Update Umbratic on your computer as well.
+
 ## [0.3.10](docs/releases/0.3.10.md)
 
 - The iPhone app now notifies you when an agent asks you something, when a task is waiting, done or failed, when an agent finishes its reply, and when an automation posts. It does this while the app is open, and for about half a minute after you leave it. Nothing arrives once the app is closed. The first time you open a computer, iPhone asks whether Umbratic may send notifications; tap **Allow**. Tap a notification to open its chat or task.
