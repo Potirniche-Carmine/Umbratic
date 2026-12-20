@@ -33,7 +33,8 @@ test('an environment is called by where it is reached until its computer says it
 
 test('another computer is asked only what it lets a phone ask, unless full computer control is granted', () => {
   assert.equal(canCall(false, 'settings.set'), true);
-  assert.equal(canCall(true, 'settings.set'), false);
+  // Settings only as narrowed for a phone: your name, the Board, Keep computer awake, Queue messages and a model's effort.
+  assert.equal(canCall(true, 'settings.set'), true);
   assert.equal(canCall(true, 'channels.rename'), false);
   assert.equal(canCall(true, 'browse'), false);
   assert.equal(canCall(true, 'send'), true);

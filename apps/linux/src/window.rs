@@ -139,7 +139,7 @@ fn open_outside(target: &str) {
     let _ = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
-/// A request of the interface: `{"open": "<folder>"}` or `{"notify": {"title": …, "body": …}}`.
+/// A request of the interface: `{"open": "<folder>"}` or `{"notify": {"title": …, "body": …, "sound": …}}`.
 fn asked(body: &str) {
     let Ok(asked) = serde_json::from_str::<Value>(body) else { return };
     if let Some(folder) = asked.get("open").and_then(Value::as_str) {
@@ -147,8 +147,15 @@ fn asked(body: &str) {
     }
     if let Some(notice) = asked.get("notify") {
         let text = |name: &str| notice.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+        // Settings › General › Notification sound off asks the daemon to keep it quiet.
+        let quiet = notice.get("sound").and_then(Value::as_bool) == Some(false);
+        let mut args = vec!["--app-name=Umbratic".to_owned(), "--icon=umbratic".to_owned()];
+        if quiet {
+            args.push("--hint=boolean:suppress-sound:true".to_owned());
+        }
+        args.extend(["--".to_owned(), text("title"), text("body")]);
         let _ = Command::new("notify-send")
-            .args(["--app-name=Umbratic", "--icon=umbratic", "--", &text("title"), &text("body")])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

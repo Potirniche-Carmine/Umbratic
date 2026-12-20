@@ -46,8 +46,8 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'channels.git', 'steps', 'steps.watch',
-  'dms.open', 'dms.newSession', 'dms.past', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
-  'tasks.diff', 'dictation.transcribe', 'dictation.feed',
+  'dms.open', 'dms.newSession', 'dms.past', 'dms.setEffort', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
+  'tasks.diff', 'dictation.transcribe', 'dictation.feed', 'settings.set',
 ];
 
 /** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */
@@ -69,7 +69,7 @@ export function canCall(remote: boolean, method: keyof Methods, fullControl = fa
 /** How this window is laid out and behaves: this computer's, kept as they are while another computer is open. */
 export const VIEW_SETTINGS: readonly (keyof Settings)[] = [
   'theme', 'sendWithEnter', 'queueMessages', 'shortcuts', 'sidebarWidth', 'panelWidth', 'composerWidth', 'boardWorkers', 'boardHours',
-  'checkUpdates', 'keepAwake', 'dictationEngine', 'dictationDevice',
+  'checkUpdates', 'keepAwake', 'dictationEngine', 'dictationDevice', 'notifications',
 ];
 
 /** Another computer's settings as this window uses them: its own, but this window's layout and behaviour. */

@@ -108,7 +108,6 @@ limit phones are turned away until the next UTC day.
 | Limit | Value | |
 | --- | --- | --- |
 | `maxFrameBytes` | 65536 | |
-| `maxPhones` | 3 | paired with one computer |
 | `dailyFrames` | 1 600 000 | frames a day, from every device together |
 | `fastFrames`, `fastEveryMs` | 800 000, 250 | below `fastFrames`, the computer sends at most every 250 ms |
 | `slowFrames`, `slowEveryMs` | 1 400 000, 1000 | from `fastFrames` to `slowFrames` |

@@ -27,6 +27,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("dms.open", &["provider", "model", "effort", "fast", "folder"]),
     ("dms.newSession", &["id"]),
     ("dms.past", &["provider", "model"]),
+    ("dms.setEffort", &["id", "effort", "fast"]),
     ("send", &["channelId", "body", "images", "threadId", "queue"]),
     ("send.now", &["channelId"]),
     ("send.cancel", &["channelId", "messageId"]),
@@ -36,10 +37,13 @@ const METHODS: &[(&str, &[&str])] = &[
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
     ("dictation.feed", &["id", "audio", "end"]),
+    // Only what the phone's Settings shows of the computer, and the effort last chosen for a model: nothing that reaches
+    // files, CLIs or the network.
+    ("settings.set", &["userName", "queueMessages", "keepAwake", "boardWorkers", "boardHours", "efforts"]),
 ];
 
 /// The events a phone hears.
-const EVENTS: &[&str] = &["snapshot", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
+const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
 const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "recovered", "home", "data", "version"];
@@ -147,6 +151,12 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
                 if !known {
                     return Err(REFUSED.to_owned());
                 }
+            }
+        }
+        // Nothing but the settings listed: a change of none of them is no change.
+        "settings.set" => {
+            if kept.is_empty() {
+                return Err(REFUSED.to_owned());
             }
         }
         // Images only as `data:` URLs: a path would have the engine read a file of the computer's.
@@ -362,9 +372,10 @@ mod tests {
     fn a_phone_hears_only_its_events() {
         // As the engine writes them: the event's name first.
         let line = |name: &str, data: Value| format!(r#"{{"event":"{name}","data":{data}}}"#);
-        for name in ["settings", "extensions", "local", "dictation", "browsers", "browserframe", "remote", "somethingNew"] {
+        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "remote", "somethingNew"] {
             assert!(event(&line(name, json!({}))).is_none(), "{name}");
         }
+        assert!(event(&line("settings", json!({"userName": "Ada"}))).is_some());
         let message = line("message", json!({"id": "m"}));
         assert_eq!(event(&message), Some((message.clone(), None)));
         assert!(event(&line("cleared", json!({"channelId": "c"}))).is_some());
@@ -377,10 +388,10 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["settings.set", "team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "automations.run"] {
+        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
-        assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
+        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
@@ -449,5 +460,9 @@ mod tests {
         let data_url = json!({"channelId": "c", "body": "hi", "images": [{"uri": "data:image/png;base64,AA==", "path": "/x"}]});
         assert_eq!(narrow(&engine, "send", &data_url).await.unwrap()["images"], json!([{"uri": "data:image/png;base64,AA=="}]));
         assert_eq!(narrow(&engine, "settings.set", &json!({})).await, Err(REFUSED.to_owned()));
+        // Only the settings the phone shows: browser access, local models' internet and the like are dropped.
+        let asked = json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}, "browser": {"claude": true}, "localInternet": true, "copyIgnored": ["id_rsa"]});
+        assert_eq!(narrow(&engine, "settings.set", &asked).await, Ok(json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}})));
+        assert_eq!(narrow(&engine, "settings.set", &json!({"localInternet": true})).await, Err(REFUSED.to_owned()));
     }
 }

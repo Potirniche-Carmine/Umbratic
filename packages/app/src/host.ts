@@ -596,18 +596,29 @@ export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
   return window_.setKeepAwakeLidClosed(enabled).then(Boolean);
 }
 
-/** A system notification, and the channel or task a click on it opens. */
-export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string};
+/** A system notification, the channel or task a click on it opens, and whether it plays the system's sound. */
+export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string; sound?: boolean};
 
-/** Shows a system notification (Notification Center on a Mac, a toast on Windows, the notification daemon on Linux).
- * Nothing in a browser. */
+/** The iPhone app's notifications (`native/ios/UMNotifications.mm`). */
+const phoneNotices = Platform.OS === 'ios'
+  ? NativeModules.UmbraticNotifications as {notify(notice: SystemNotice): void; addListener(name: string): void; removeListeners(count: number): void} | undefined
+  : undefined;
+
+/** Shows a system notification (Notification Center on a Mac or an iPhone, a toast on Windows, the notification daemon
+ * on Linux). Nothing in a browser. */
 export function notify(notice: SystemNotice) {
   if (desktop) window_?.notify?.(notice);
-  else if (linux) askLinux({notify: {title: notice.title, body: notice.body}});
+  else if (phoneNotices) phoneNotices.notify(notice);
+  else if (linux) askLinux({notify: {title: notice.title, body: notice.body, sound: notice.sound !== false}});
 }
 
 /** Calls `open` with the channel or task of each notification the person clicks. Returns what stops it. */
 export function onNotificationClick(open: (target: {channelId?: string; taskId?: string}) => void): () => void {
+  if (phoneNotices) {
+    const listening = new NativeEventEmitter(NativeModules.UmbraticNotifications).addListener(
+      'UmbraticNotificationClick', (event: {channelId?: string; taskId?: string}) => { if (event) open(event); });
+    return () => listening.remove();
+  }
   if (!desktop || !window_) return () => undefined;
   const listening = windowEmitter().addListener(
     'UmbraticNotificationClick',

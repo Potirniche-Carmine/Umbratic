@@ -89,9 +89,9 @@ signature holds is told `clock`, so no one else learns the relay's time. A body 
 | `GET /<a computer's code>` | who knows the code | | the relay's page |
 
 A computer sees and removes only the pairings it made. A claim that does not match, or names no pairing, is the error
-`not_found` (404); the right claim past its time is `expired` (410), one another phone took is `taken` (409), and one
-past `maxPhones` is `too_many_phones` (409), which `POST /api/pairings` answers too. At most eight pairings wait to be
-claimed at once; the oldest makes way.
+`not_found` (404); the right claim past its time is `expired` (410), and one another phone took is `taken` (409). A
+computer may pair as many devices as its owner pairs: only that computer can make a pairing. At most eight pairings wait
+to be claimed at once; the oldest makes way.
 
 A pairing id is 16 bytes in base64url (ten at random, then the first six bytes of their HMAC-SHA256 under the relay's
 **mark key**), or 8 bytes when `short: true` is asked for a 16-word phrase (four at random, then the first four bytes of
@@ -140,13 +140,12 @@ frames at once, or more than 512 a second after that, is closed with 4429.
 
 ### Limits
 
-`Limits` is `{maxFrameBytes, maxPhones, dailyFrames, fastFrames, fastEveryMs, slowFrames, slowEveryMs, lastEveryMs,
+`Limits` is `{maxFrameBytes, dailyFrames, fastFrames, fastEveryMs, slowFrames, slowEveryMs, lastEveryMs,
 idleAfterSeconds, idleEveryMs, pauseAfterSeconds}`. They are constants of the relay:
 
 | Limit | Value | |
 | --- | --- | --- |
 | `maxFrameBytes` | 65536 | |
-| `maxPhones` | 3 | paired with one computer |
 | `dailyFrames` | 1 600 000 | frames a day, from every device together |
 | `fastFrames`, `fastEveryMs` | 800 000, 250 | below `fastFrames`, the computer's pace |
 | `slowFrames`, `slowEveryMs` | 1 400 000, 1000 | from `fastFrames` to `slowFrames` |
@@ -215,8 +214,8 @@ room" describe, itself, and a phone or another computer on the same tailnet join
   without a computer's signature it answers 404.
 - A pairing id is 16 bytes (derived from the pairing phrase's raw secret). Claimed pairings, with each device's key, are
   kept in `remote/direct.json`, readable by the person alone; a pairing waiting to be claimed is kept in memory only.
-- It tells no pace and counts no frames: `joined` is `{"type":"joined","peer":<…>,"limits":{maxFrameBytes, maxPhones}}`,
-  with `maxFrameBytes = 65536` and `maxPhones = 16`. A socket that does not prove its device within ten seconds is closed
+- It tells no pace and counts no frames: `joined` is `{"type":"joined","peer":<…>,"limits":{maxFrameBytes}}`,
+  with `maxFrameBytes = 65536`, and it pairs as many devices as the person pairs. A socket that does not prove its device within ten seconds is closed
   with 4401.
 - The link's `r` is `http://<the Tailscale address>:<port>`, and the 16-word phrase encodes that same IPv4 and port. A
   device accepts `http` for an address in `100.64.0.0/10`, and for no other but this computer's own in a debug build.
@@ -323,10 +322,12 @@ The engine has a list for the phone role; a method that is not on it is answered
 another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `channels.git`, `steps`,
-`steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
-`images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`.
+`steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `dms.setEffort`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
+`images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
 
-Narrowed: `channels.open` never makes the chat `current` on the computer. `dms.open` takes only a folder that a channel or
+Narrowed: `channels.open` never makes the chat `current` on the computer. `settings.set` takes only what the phone's
+Settings shows of the computer (`userName`, `queueMessages`, `keepAwake`, `boardWorkers`, `boardHours`) and the effort last
+chosen for a model (`efforts`), and a change of none of them is refused. `dms.open` takes only a folder that a channel or
 chat already has. `send` takes images only as `data:` URLs, never paths.
 
 Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While
@@ -339,13 +340,18 @@ long as an hour. Sound that waited on a slow link goes in pieces of at most 1 MB
 MB. A dictation nothing was sent to for 30 seconds is given up, and at most four phones' dictations go at once.
 `dictation.transcribe` takes a whole WAV recording, as phones of 0.3.8 and before send it, and cuts it the same way.
 
-Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
+Held back: everything else, among it every other setting, access, teams, sign-in, installs, browsing and reading files, applying or
 pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.resolve`. They are held back by
 not being listed.
 
-What the phone hears is narrowed too: only the events `snapshot`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
+What the phone hears is narrowed too: only the events `snapshot`, `settings`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
 `context`, `step`, `task`, `automations` and `stream`. In a snapshot, a sign-in link or code of a CLI, its account, and
 unsent drafts are left out.
+
+Notifications: the phone posts them itself (`native/ios/UMNotifications.mm`) from the events it hears, as the desktop
+does (`packages/app/src/notify.ts`), so they come only while its link is up: while the app is open, and for 25 seconds
+after it is left, which the phone asks iOS for before the link rests. There is no push service, and the relay and the
+computer send the phone nothing more for them.
 
 ## On the computer
 
@@ -416,7 +422,7 @@ when a paired computer's MagicDNS name was recorded so Tailscale IP changes reco
 
 `pairing` is kept as the client gives it, once it is an object with an 8-byte or 16-byte `pairingId`, which is the id,
 and an `http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters;
-with none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not
+with none, it is the relay's host. As many are kept as the person adds. A device never lists, changes or hears of them, and they are not
 in a snapshot.
 
 ## Servers over SSH

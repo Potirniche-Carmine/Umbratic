@@ -1,4 +1,4 @@
-import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import React, {forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {ActivityIndicator, Animated, Easing, PanResponder, ScrollView, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
 import {Avatar, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
@@ -8,9 +8,10 @@ import {canDictate, cursorStyle, desktop, fileUri, hoverProps, keyProps, lockDra
 import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
+import {dictating, finishDictating, onDictated, onDictating, startDictating, stopDictating} from './dictating';
 import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
 import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
-import {joinSpeech, steadySpeech} from './speech';
+import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
@@ -476,13 +477,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [sideHovered, setSideHovered] = useState<'left' | 'right' | null>(null);
   const [plusHovered, setPlusHovered] = useState(false);
   const [micHovered, setMicHovered] = useState(false);
-  const [dictating, setDictating] = useState(false);
-  const [dictationLoading, setDictationLoading] = useState(false);
+  /** The system's dictation, or a browser's, types into this box. */
+  const [systemOn, setSystemOn] = useState(false);
+  /** The model's dictation, which goes on in the chat it began in while others are open (`dictating.ts`). */
+  const live = useSyncExternalStore(onDictating, dictating);
+  const modelOn = !!live && !live.starting;
+  const dictationOn = systemOn || modelOn;
+  const dictationLoading = !!live?.loading;
   const [dictationAnchor, setDictationAnchor] = useState<Rect | null>(null);
   const [dictationDevices, setDictationDevices] = useState<DictationDevice[]>([]);
   const [micMenuHovered, setMicMenuHovered] = useState(false);
-  /** The model on this computer is writing what is said: its words are in the field, faint until it is stopped. */
-  const [writing, setWriting] = useState(false);
+  /** The model on this computer is writing what is said into this chat: its words are in the field, faint until it is
+   * stopped. */
+  const writing = modelOn && live.channelId === channelId;
   const [focused, setFocused] = useState(false);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [accessAnchor, setAccessAnchor] = useState<Rect | null>(null);
@@ -522,10 +529,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   /** Set when Enter has sent, so the newline a native field may still insert after it is dropped. */
   const sent = useRef(false);
   const stopDictationRef = useRef<((ask?: boolean) => void) | null>(null);
-  /** While the model writes: stops it once its last words are in the field. */
-  const finishDictationRef = useRef<(() => void) | null>(null);
-  /** The model's dictation was asked for and has not begun: the microphone is being opened. */
-  const startingDictationRef = useRef(false);
+  /** Puts the model's words in the field while their chat is open. */
+  const showSpokenRef = useRef<(text: string) => void>(() => undefined);
   const dictationSessionRef = useRef(0);
   const dictationBaseRef = useRef('');
   const dictationFinalRef = useRef('');
@@ -628,10 +633,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   useEffect(() => () => {
     lockDragCursor(null);
     if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
+    // The system's dictation ends with the box; the model's goes on in its chat.
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
   }, []);
+  useEffect(() => onDictated((id, text) => { if (id === activeChannelRef.current) showSpokenRef.current(text); }), []);
 
   const makeSidePan = (dragSide: 'left' | 'right') => {
     const flushDrag = () => {
@@ -697,13 +704,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const prevId = activeChannelRef.current;
     activeChannelRef.current = channelId;
     void flushDrafts(prevId);
+    // The system's dictation types into the box, so it ends here; the model's goes on in the chat it began in.
     dictationSessionRef.current++;
     stopDictationRef.current?.();
     stopDictationRef.current = null;
-    finishDictationRef.current = null;
-    setDictating(false);
-    setDictationLoading(false);
-    setWriting(false);
+    setSystemOn(false);
     const nextDraft = draftOf(channelId);
     draftRef.current = nextDraft;
     caretRef.current = nextDraft.length;
@@ -806,30 +811,34 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
   };
 
-  /** Ends dictation at once, with the words that are in the field. `ask` false: the system has already stopped (the
-   * field or the window lost the focus), so only the button goes off. */
-  const stopDictation = useCallback((ask = true) => {
+  showSpokenRef.current = showSpoken;
+
+  /** Ends the system's dictation at once, with the words that are in the field. `ask` false: the system has already
+   * stopped (the field or the window lost the focus), so only the button goes off. */
+  const stopSystem = useCallback((ask = true) => {
     dictationSessionRef.current++;
     stopDictationRef.current?.(ask);
     stopDictationRef.current = null;
-    finishDictationRef.current = null;
-    setDictating(false);
-    setDictationLoading(false);
-    setWriting(false);
+    setSystemOn(false);
   }, []);
-  /** Ends dictation as the person does: the model writes its last words first. */
+  /** Ends this box's dictation at once, with the words that are in the field: the model's only when it writes here. */
+  const stopDictation = useCallback(() => {
+    stopSystem();
+    if (dictating()?.channelId === activeChannelRef.current) stopDictating();
+  }, [stopSystem]);
+  /** Ends dictation as the person does, from any chat: the model writes its last words first. */
   const endDictation = useCallback(() => {
-    if (finishDictationRef.current) finishDictationRef.current();
-    else stopDictation();
-  }, [stopDictation]);
+    if (dictating()) finishDictating();
+    else stopSystem();
+  }, [stopSystem]);
   // Escape ends dictation first, wherever the focus is.
-  useEscape(endDictation, dictating);
+  useEscape(endDictation, dictationOn);
   // The system's dictation stops when the window loses the focus; only clear its button state.
-  // Local model dictation stays on until explicitly stopped, even while another app or Settings is open.
+  // Local model dictation stays on until explicitly stopped, even while another app, chat or Settings is open.
   useEffect(() => {
-    if (!desktop || !dictating) return;
-    return onWindowBlur(() => { if (!finishDictationRef.current) stopDictation(false); });
-  }, [dictating, stopDictation]);
+    if (!desktop || !systemOn) return;
+    return onWindowBlur(() => stopSystem(false));
+  }, [systemOn, stopSystem]);
 
   const change = (text: string) => {
     if (sent.current) {
@@ -845,7 +854,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       // ends the dictation: the model writes all of it anew each time, and would write over the edit.
       if (text === draftRef.current) return;
       stopDictation();
-    } else if (dictating) {
+    } else if (systemOn) {
       dictationBaseRef.current = text;
       dictationFinalRef.current = '';
       dictationInterimRef.current = '';
@@ -1062,62 +1071,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, []);
 
   const toggleDictation = () => {
-    if (dictating) {
+    if (dictationOn) {
       endDictation();
       return;
     }
     // The microphone is being opened for the model: it is on in a moment.
-    if (startingDictationRef.current) return;
+    if (live) return;
     input.current?.focus();
+    if (speech) {
+      // The model on this computer writes: all it heard so far comes each time, and goes after what the draft held. It
+      // goes on in this chat while others are open.
+      startDictating(speech, channelId);
+      return;
+    }
     const session = ++dictationSessionRef.current;
     dictationBaseRef.current = draftRef.current;
     dictationFinalRef.current = '';
     dictationInterimRef.current = '';
-    if (speech) {
-      // The model on this computer writes: all it heard so far comes each time, and goes after what the field held.
-      startingDictationRef.current = true;
-      const mine = () => dictationSessionRef.current === session;
-      speech.start().then(id => {
-        startingDictationRef.current = false;
-        // Ended before it began (sent, another channel): the microphone closes again.
-        if (!mine()) { speech.stop(id).catch(() => undefined); return; }
-        // What was typed while the microphone opened stays before the words, and the caret waits after it.
-        dictationBaseRef.current = draftRef.current;
-        applyCursor(draftRef.current.length);
-        let shown = '';
-        const show = (spoken: string) => {
-          shown = spoken;
-          showSpoken(joinSpeech(dictationBaseRef.current, spoken));
-        };
-        const over = () => {
-          if (!mine()) return;
-          off();
-          stopDictationRef.current = null;
-          finishDictationRef.current = null;
-          setDictating(false);
-          setDictationLoading(false);
-          setWriting(false);
-        };
-        const off = speech.listen(dictated => {
-          if (dictated.id !== id || !mine()) return;
-          setDictationLoading(!!dictated.loading && !dictated.done);
-          // While it listens, a shorter say of the words shown leaves them as they are; its last words are all of it.
-          show(dictated.done ? dictated.text : steadySpeech(shown, dictated.text));
-          if (dictated.done) over();
-        });
-        // Ended at once (sent, edited, another channel): the microphone closes, and the words in the field stay.
-        stopDictationRef.current = () => { off(); speech.stop(id).catch(() => undefined); };
-        let finishing = false;
-        finishDictationRef.current = () => {
-          if (finishing) return;
-          finishing = true;
-          speech.stop(id).then(said => { if (mine() && said) show(said); over(); }, over);
-        };
-        setDictating(true);
-        setWriting(true);
-      }, () => { startingDictationRef.current = false; });
-      return;
-    }
     const syncSpeech = () => {
       if (dictationSessionRef.current !== session) return;
       const spoken = joinSpeech(dictationFinalRef.current, dictationInterimRef.current);
@@ -1138,17 +1108,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       onEnd: () => {
         if (dictationSessionRef.current !== session) return;
         stopDictationRef.current = null;
-        setDictating(false);
+        setSystemOn(false);
       },
       onError: () => {
         if (dictationSessionRef.current !== session) return;
         stopDictationRef.current = null;
-        setDictating(false);
+        setSystemOn(false);
       },
     });
     if (stop) {
       stopDictationRef.current = stop;
-      setDictating(true);
+      setSystemOn(true);
     }
   };
 
@@ -1235,7 +1205,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const isDirect = !!agentName;
   const leadName = agentName ?? 'Lead';
   const dictateAvailable = !!speech || canDictate();
-  const micTip = dictateAvailable ? (dictationLoading ? 'Loading dictation\u2026' : dictating ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
+  const micTip = dictateAvailable ? (dictationLoading ? 'Loading dictation\u2026' : dictationOn ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
   const empty = !draft.trim() && images.length === 0;
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
@@ -1315,8 +1285,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           // Local model dictation stays on until explicitly stopped (even if focus leaves for Settings or another app).
           onBlur={() => {
             setFocused(false);
-            if (!desktop || !dictating) return;
-            if (!finishDictationRef.current) stopDictation(false);
+            if (desktop && systemOn) stopSystem(false);
           }}
           onKeyPress={onKeyPress} {...desktopKeys}
           {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste, hideVerticalScrollIndicator: true} : {})}
@@ -1363,11 +1332,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         <View style={styles.micGroup}>
           <Tip text={micTip}>
             <Hoverable accessibilityRole="button" focusable={false}
-              accessibilityLabel={dictationLoading ? 'Loading dictation' : dictating ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
-              accessibilityState={{disabled: !dictateAvailable, selected: dictating}} disabled={!dictateAvailable} hitSlop={6}
+              accessibilityLabel={dictationLoading ? 'Loading dictation' : dictationOn ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
+              accessibilityState={{disabled: !dictateAvailable, selected: dictationOn}} disabled={!dictateAvailable} hitSlop={6}
               onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
               style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
-              <DictateGlyph active={dictating} loading={dictationLoading} hovered={micHovered} available={dictateAvailable} />
+              <DictateGlyph active={dictationOn} loading={dictationLoading} hovered={micHovered} available={dictateAvailable} />
             </Hoverable>
           </Tip>
           {dictation ? (

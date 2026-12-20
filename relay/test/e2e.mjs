@@ -11,7 +11,6 @@ const BASE = (process.env.BASE_URL || "http://127.0.0.1:8799").replace(/\/$/, ""
 const WS = BASE.replace(/^http/, "ws");
 const LIMITS = {
   maxFrameBytes: 65536,
-  maxPhones: 3,
   dailyFrames: 1_600_000,
   fastFrames: 800_000,
   fastEveryMs: 250,
@@ -421,22 +420,20 @@ const stranger = keyPair();
   const lateWrong = await claim({ ...late, claim: b64u(randomBytes(32)) }, keyPair());
   check("claim: a wrong claim on an expired pairing is still not_found", lateWrong.status === 404);
 
-  // maxPhones, for one computer.
-  const [p2, p3, p4] = [await pairing(A), await pairing(A), await pairing(A)];
+  // A computer may pair as many devices as its owner pairs.
+  const [p2, p3, p4, p5] = [await pairing(A), await pairing(A), await pairing(A), await pairing(A)];
   await claim(p2, keyPair());
   await claim(p3, keyPair());
   const fourth = await claim(p4, keyPair());
-  check("maxPhones: a fourth phone's claim is too_many_phones", fourth.status === 409 && code(fourth) === "too_many_phones", fourth.json);
-  const more = await api(A, "POST", "/api/pairings", { claimHash: b64u(randomBytes(32)) });
-  check("maxPhones: and so is a new pairing", more.status === 409 && code(more) === "too_many_phones", more.json);
-  const bMore = await api(B, "POST", "/api/pairings", { claimHash: b64u(randomBytes(32)) });
-  check("maxPhones is for one computer: the other may still pair", bMore.status === 200, bMore.json);
+  check("a fourth device's claim is taken", fourth.status === 200, fourth.json);
+  const fifth = await claim(p5, keyPair());
+  check("and a fifth", fifth.status === 200, fifth.json);
 
   // Removing.
   const removed = await remove(A, p3);
   check("DELETE /api/pairings/:id: {}", removed.status === 200 && removed.text === "{}", removed.text);
   const listed = (await api(A, "GET", "/api/pairings")).json.pairings.map((x) => x.pairingId);
-  check("a removed pairing is no longer listed", listed.length === 2 && !listed.includes(p3.pairingId), listed);
+  check("a removed pairing is no longer listed", listed.length === 4 && !listed.includes(p3.pairingId), listed);
   const twice = await remove(A, p3);
   check("removing it again is {} again", twice.status === 200 && twice.text === "{}");
   const byB = await remove(B, p3);
@@ -449,8 +446,7 @@ const stranger = keyPair();
   check("removing an id that is not one is not_found", malformed.status === 404);
 
   // At most eight wait to be claimed; the oldest makes way.
-  await remove(A, p);
-  await remove(A, p2);
+  for (const x of [p, p2, p4, p5]) await remove(A, x);
   const first = await pairing(A);
   const d = await join(first.pairingId, "desktop", A.privateKey);
   check("a computer joins its unclaimed pairing's room", d.joined?.json.peer === false, d.joined?.json);

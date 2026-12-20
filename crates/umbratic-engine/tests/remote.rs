@@ -280,7 +280,7 @@ async fn in_room(relay: Shared, id: String, role: String, socket: WebSocket) {
         if let Some(other) = other {
             let _ = other.send(AxMessage::Text(json!({"type": "peer", "here": true}).to_string().into()));
         }
-        let limits = json!({"maxFrameBytes": 1 << 20, "maxPhones": 3, "dailyFrames": 1_600_000, "fastFrames": 800_000, "fastEveryMs": 100});
+        let limits = json!({"maxFrameBytes": 1 << 20, "dailyFrames": 1_600_000, "fastFrames": 800_000, "fastEveryMs": 100});
         let _ = tx.send(AxMessage::Text(json!({"type": "joined", "peer": peer, "limits": limits, "framesLeft": 1_600_000}).to_string().into()));
         // The computer's pace, as soon as both ends are here: what it holds back goes to the phone as batches.
         let desktop = if role == "desktop" { Some(&tx) } else { other.as_ref() };
@@ -715,7 +715,8 @@ async fn a_phone_drives_the_engine_through_the_relay() {
 
     // What is held back is refused, and does nothing.
     for (method, params) in [
-        ("settings.set", json!({"userName": "Mallory"})),
+        // Only the settings the phone shows: browser access and the like are not among them.
+        ("settings.set", json!({"localInternet": true, "browser": {"claude": true}})),
         ("files.read", json!({"channelId": channel["id"], "path": "x"})),
         ("remote.revoke", json!({"id": phone_id})),
         ("channels.remove", json!({"id": channel["id"]})),
@@ -729,7 +730,12 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     }
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;
     assert_eq!(opened["error"], "Not available from another device.");
-    assert_eq!(call(&engine, "snapshot", json!({})).await["settings"]["userName"], "");
+    assert_eq!(call(&engine, "snapshot", json!({})).await["settings"]["localInternet"], false);
+    // What the phone's Settings shows of the computer it may change.
+    let named = phone.ask("settings.set", json!({"userName": "Ada", "localInternet": true})).await;
+    assert_eq!(named["ok"], true);
+    let settings = call(&engine, "snapshot", json!({})).await["settings"].clone();
+    assert_eq!((settings["userName"].clone(), settings["localInternet"].clone()), (json!("Ada"), json!(false)));
     assert_eq!(call(&engine, "remote.get", json!({})).await["phones"].as_array().unwrap().len(), 1);
     assert_eq!(call(&engine, "environments.list", json!({})).await, json!([]));
 

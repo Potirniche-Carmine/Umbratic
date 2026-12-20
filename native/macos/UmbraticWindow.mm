@@ -939,7 +939,8 @@ RCT_EXPORT_METHOD(notify:(NSDictionary *)notice)
   UNMutableNotificationContent *content = [UNMutableNotificationContent new];
   content.title = [notice[@"title"] isKindOfClass:NSString.class] ? notice[@"title"] : @"Umbratic";
   content.body = [notice[@"body"] isKindOfClass:NSString.class] ? notice[@"body"] : @"";
-  content.sound = UNNotificationSound.defaultSound;
+  // Silent only when Settings › General › Notification sound is off.
+  content.sound = [notice[@"sound"] isEqual:@NO] ? nil : UNNotificationSound.defaultSound;
   NSMutableDictionary *target = [NSMutableDictionary new];
   for (NSString *key in @[@"channelId", @"taskId"]) {
     if ([notice[key] isKindOfClass:NSString.class]) target[key] = notice[key];

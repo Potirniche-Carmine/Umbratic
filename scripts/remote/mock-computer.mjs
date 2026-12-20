@@ -38,7 +38,7 @@ const {responder, Assembler, chunksOf, MAX_FROM_PHONE, MAX_FROM_COMPUTER, claimO
   toBase64url, fromBase64url, utf8, fromUtf8, equal, randomBytes} = await import(pathToFileURL(out).href);
 
 const NO_AD = new Uint8Array(0);
-const LIMITS = {maxFrameBytes: 65536, maxPhones: 3, dailyFrames: 1_600_000, fastFrames: 800_000, fastEveryMs: 250, slowFrames: 1_400_000,
+const LIMITS = {maxFrameBytes: 65536, dailyFrames: 1_600_000, fastFrames: 800_000, fastEveryMs: 250, slowFrames: 1_400_000,
   slowEveryMs: 1000, lastEveryMs: 5000, idleAfterSeconds: 120, idleEveryMs: 5000, pauseAfterSeconds: 600};
 /** Events of which a batch keeps only the newest of each subject. */
 const LATEST = new Set(['stream', 'activity', 'snapshot', 'channel', 'context']);

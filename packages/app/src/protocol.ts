@@ -600,7 +600,12 @@ export type Settings = {
   dictationEngine: DictationEngine;
   /** Preferred microphone input device name for local dictation, or null for system default. */
   dictationDevice: string | null;
+  /** Which system notifications this computer's window shows: set in Settings › General › Notifications. */
+  notifications: NotificationSettings;
 };
+
+/** Which system notifications the desktop shows, and whether they play the system's sound. */
+export type NotificationSettings = {questions: boolean; tasks: boolean; automations: boolean; sound: boolean};
 
 /** How a local model runs, set in Settings › Local models. A change applies the next time it starts. */
 export type LocalModelSettings = {

@@ -17,6 +17,8 @@
 		1E0500000000000000000013 /* UMScanner.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000014 /* UMScanner.mm */; };
 		1E0500000000000000000015 /* UMPhotoPicker.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000016 /* UMPhotoPicker.mm */; };
 		1E0500000000000000000028 /* UMAudioRecorder.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000029 /* UMAudioRecorder.mm */; };
+		1E050000000000000000002A /* UMNotifications.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E050000000000000000002B /* UMNotifications.mm */; };
+		1E050000000000000000002C /* UMPreferences.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E050000000000000000002D /* UMPreferences.mm */; };
 		2C3F5F146F1C55FA6FA7F18B /* libPods-Umbratic-iOS.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 779BD52A93DBE0DC9C29D902 /* libPods-Umbratic-iOS.a */; };
 /* End PBXBuildFile section */
 
@@ -32,8 +34,10 @@
 		1E0500000000000000000012 /* UMKeychain.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMKeychain.mm; path = ../native/ios/UMKeychain.mm; sourceTree = "<group>"; };
 		1E0500000000000000000014 /* UMScanner.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMScanner.mm; path = ../native/ios/UMScanner.mm; sourceTree = "<group>"; };
 		1E0500000000000000000016 /* UMPhotoPicker.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMPhotoPicker.mm; path = ../native/ios/UMPhotoPicker.mm; sourceTree = "<group>"; };
-		1E0500000000000000000029 /* UMAudioRecorder.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMAudioRecorder.mm; path = ../native/ios/UMAudioRecorder.mm; sourceTree = "<group>"; };
 		1E0500000000000000000017 /* Umbratic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Umbratic.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1E0500000000000000000029 /* UMAudioRecorder.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMAudioRecorder.mm; path = ../native/ios/UMAudioRecorder.mm; sourceTree = "<group>"; };
+		1E050000000000000000002B /* UMNotifications.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMNotifications.mm; path = ../native/ios/UMNotifications.mm; sourceTree = "<group>"; };
+		1E050000000000000000002D /* UMPreferences.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMPreferences.mm; path = ../native/ios/UMPreferences.mm; sourceTree = "<group>"; };
 		21860E411585CCA8DCA039AC /* Pods-Umbratic-iOS.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Umbratic-iOS.release.xcconfig"; path = "Target Support Files/Pods-Umbratic-iOS/Pods-Umbratic-iOS.release.xcconfig"; sourceTree = "<group>"; };
 		75A489F5554DE28BD7003992 /* Pods-Umbratic-iOS.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Umbratic-iOS.debug.xcconfig"; path = "Target Support Files/Pods-Umbratic-iOS/Pods-Umbratic-iOS.debug.xcconfig"; sourceTree = "<group>"; };
 		779BD52A93DBE0DC9C29D902 /* libPods-Umbratic-iOS.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-Umbratic-iOS.a"; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -87,6 +91,8 @@
 				1E0500000000000000000014 /* UMScanner.mm */,
 				1E0500000000000000000016 /* UMPhotoPicker.mm */,
 				1E0500000000000000000029 /* UMAudioRecorder.mm */,
+				1E050000000000000000002B /* UMNotifications.mm */,
+				1E050000000000000000002D /* UMPreferences.mm */,
 			);
 			name = "Umbratic Native";
 			sourceTree = "<group>";
@@ -272,6 +278,8 @@
 				1E0500000000000000000013 /* UMScanner.mm in Sources */,
 				1E0500000000000000000015 /* UMPhotoPicker.mm in Sources */,
 				1E0500000000000000000028 /* UMAudioRecorder.mm in Sources */,
+				1E050000000000000000002A /* UMNotifications.mm in Sources */,
+				1E050000000000000000002C /* UMPreferences.mm in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

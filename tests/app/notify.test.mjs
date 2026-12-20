@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createNotifier} from '../../packages/app/src/notify.ts';
+import {chooseNotices, createNotifier, noticeShown} from '../../packages/app/src/notify.ts';
 
 const author = (name = 'Codex') => ({name, role: 'lead', provider: 'codex', model: 'gpt'});
 const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
@@ -22,7 +22,7 @@ test("a lead's question to the person is told once, with the question as its bod
   const {sent, notifier} = setup();
   notifier.channel(channel('web', {waiting: 'question', question: 'Which database should I use?', repliedAt: 5}));
   notifier.channel(channel('web', {waiting: 'question', question: 'Which database should I use?', repliedAt: 5, unread: 2}));
-  assert.deepEqual(sent, [{title: 'web', body: 'Which database should I use?', channelId: 'web'}]);
+  assert.deepEqual(sent, [{kind: 'questions', title: 'web', body: 'Which database should I use?', channelId: 'web'}]);
   // Answered, then asked again: a new question.
   notifier.channel(channel('web'));
   notifier.channel(channel('web', {waiting: 'question', question: 'And the port?', repliedAt: 9}));
@@ -56,9 +56,9 @@ test('a task that waits, is done or failed is told once, with its title as the b
   notifier.task(task('2', {status: 'failed', title: 'Fix the login', updatedAt: 5}));
   notifier.task(task('2', {status: 'stopped', updatedAt: 6}));
   assert.deepEqual(sent, [
-    {title: 'web: Task waiting', body: 'Task 1', channelId: 'web', taskId: '1'},
-    {title: 'web: Task done', body: 'Task 1', channelId: 'web', taskId: '1'},
-    {title: 'web: Task failed', body: 'Fix the login', channelId: 'web', taskId: '2'},
+    {kind: 'tasks', title: 'web: Task waiting', body: 'Task 1', channelId: 'web', taskId: '1'},
+    {kind: 'tasks', title: 'web: Task done', body: 'Task 1', channelId: 'web', taskId: '1'},
+    {kind: 'tasks', title: 'web: Task failed', body: 'Fix the login', channelId: 'web', taskId: '2'},
   ]);
 });
 
@@ -69,7 +69,7 @@ test("an automation's post in the main chat is told once; other messages are not
   notifier.message(message('m2', {kind: 'message', from: 'lead', author: author('Lead'), body: 'Done.'}));
   notifier.message(message('m3', {main: false}));
   notifier.message(message('m4', {kind: 'message', from: 'user', body: 'Hi'}));
-  assert.deepEqual(sent, [{title: 'web: Nightly build', body: 'Build and test everything.', channelId: 'web'}]);
+  assert.deepEqual(sent, [{kind: 'automations', title: 'web: Nightly build', body: 'Build and test everything.', channelId: 'web'}]);
 });
 
 test('nothing is told about the channel the person is looking at, nor later', () => {
@@ -99,7 +99,7 @@ test('what an agent asks before it uses a tool is told once, and again for the n
   const asking = {id: 'r-1', agent: 'Worker 2', tool: 'Bash', detail: 'git push --force'};
   notifier.channel(channel('web', {working: true, asking}));
   notifier.channel(channel('web', {working: true, asking, unread: 1}));
-  assert.deepEqual(sent, [{title: 'web', body: 'Worker 2 asks to use Bash: git push --force', channelId: 'web'}]);
+  assert.deepEqual(sent, [{kind: 'questions', title: 'web', body: 'Worker 2 asks to use Bash: git push --force', channelId: 'web'}]);
   notifier.channel(channel('web', {working: true}));
   notifier.channel(channel('web', {working: true, asking: {...asking, id: 'r-2', tool: 'Write', detail: ''}}));
   assert.equal(sent[1].body, 'Worker 2 asks to use Write');
@@ -107,4 +107,35 @@ test('what an agent asks before it uses a tool is told once, and again for the n
   const looking = setup('web');
   looking.notifier.channel(channel('web', {working: true, asking}));
   assert.deepEqual(looking.sent, []);
+});
+
+test("a run that ends with a reply is told once, with the agent's last words; one that asks or failed is not", () => {
+  const {sent, notifier} = setup();
+  notifier.channel(channel('web', {working: true}));
+  notifier.message(message('m1', {kind: 'message', from: 'lead', author: author('Lead'), body: 'Looking…'}));
+  notifier.message(message('m2', {kind: 'message', from: 'lead', author: author('Lead'), body: 'The tests pass now.'}));
+  notifier.message(message('m3', {kind: 'message', from: 'worker-1', author: author('Worker'), main: false, body: 'Inside a thread'}));
+  notifier.channel(channel('web', {working: false, repliedAt: 7}));
+  notifier.channel(channel('web', {working: false, repliedAt: 7, unread: 1}));
+  assert.deepEqual(sent, [{kind: 'replies', title: 'web', body: 'The tests pass now.', channelId: 'web'}]);
+  // Asked a question: told as a question, not as a reply.
+  notifier.channel(channel('web', {working: true}));
+  notifier.message(message('m4', {kind: 'message', from: 'lead', author: author('Lead'), body: 'Which port?'}));
+  notifier.channel(channel('web', {working: false, waiting: 'question', question: 'Which port?', repliedAt: 9}));
+  assert.deepEqual(sent.map(notice => notice.kind), ['replies', 'questions']);
+  // Failed: nothing.
+  notifier.channel(channel('api', {working: true}));
+  notifier.message(message('m5', {channelId: 'api', kind: 'message', from: 'lead', author: author('Lead'), body: 'Trying'}));
+  notifier.channel(channel('api', {working: false, waiting: 'stopped', repliedAt: 3}));
+  assert.equal(sent.length, 2);
+});
+
+test('only the kinds chosen are shown, with or without sound', () => {
+  chooseNotices({questions: true, tasks: false, automations: true, sound: false});
+  assert.deepEqual(noticeShown('questions'), {sound: false});
+  assert.equal(noticeShown('tasks'), null);
+  // The desktop's settings have no replies: they are not shown there.
+  assert.equal(noticeShown('replies'), null);
+  chooseNotices({questions: true, tasks: true, replies: true, automations: true, sound: true});
+  assert.deepEqual(noticeShown('replies'), {sound: true});
 });

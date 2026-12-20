@@ -1,6 +1,6 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
 import React, {memo, useCallback, useMemo, useState} from 'react';
-import {Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ActionSheetIOS, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
@@ -12,7 +12,7 @@ import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
 import {statusWord, taskName, taskThread} from '../tasks';
-import {authorModelSummary, roleLabel} from '../team';
+import {agentModelName, authorModelSummary, effortLabel, modelLabel, resolvedModel, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
 import {dictationHint, MicButton, spokenIn, typedIn, useDictation, type Feed} from './Dictation';
@@ -39,7 +39,46 @@ export type ChatProps = {
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
+  /** A DM's model, as its bar offers it: another model opens a chat with it in the same folder. */
+  onPickModel?: (seat: Seat) => void;
+  /** A DM's effort and Fast. */
+  onEffort?: (change: {effort?: string; fast?: boolean}) => void;
 };
+
+/** A DM's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
+function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void) {
+  const seat = channel.kind === 'dm' ? channel.model : null;
+  if (!seat) return {line: null, tune: undefined};
+  const model = resolvedModel(seat, providers);
+  const name = agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
+  const line = [name, model?.efforts.length ? effortLabel(seat.effort) : null, seat.fast ? 'Fast' : null].filter(Boolean).join(' · ');
+  const pick = (title: string, labels: string[], chosen: number, then: (index: number) => void) => {
+    const options = [...labels.map((label, index) => (index === chosen ? `${label} ✓` : label)), 'Cancel'];
+    ActionSheetIOS.showActionSheetWithOptions({title, options, cancelButtonIndex: options.length - 1}, index => {
+      if (index < labels.length) then(index);
+    });
+  };
+  const models = () => {
+    const ready = providers.filter(provider => provider.signedIn && provider.models.length)
+      .flatMap(provider => provider.models.map(item => ({provider, item})));
+    pick('Model', ready.map(({provider, item}) => `${provider.agent} ${modelLabel(item)}`),
+      ready.findIndex(({provider, item}) => provider.id === seat.provider && item.id === model?.id),
+      index => onPickModel?.({provider: ready[index].provider.id, model: ready[index].item.id, effort: 'default', fast: false}));
+  };
+  const efforts = () => {
+    const list = model?.efforts ?? [];
+    pick('Effort', list.map(effortLabel), list.indexOf(seat.effort), index => onEffort?.({effort: list[index]}));
+  };
+  const actions: [string, () => void][] = [];
+  if (onPickModel) actions.push(['Model…', models]);
+  if (onEffort && model?.efforts.length) actions.push(['Effort…', efforts]);
+  if (onEffort && model?.fast) actions.push([seat.fast ? 'Turn Off Fast' : 'Turn On Fast', () => onEffort({fast: !seat.fast})]);
+  if (!actions.length) return {line, tune: undefined};
+  const tune = () => ActionSheetIOS.showActionSheetWithOptions(
+    {title: line, options: [...actions.map(([label]) => label), 'Cancel'], cancelButtonIndex: actions.length},
+    index => { actions[index]?.[1](); });
+  return {line, tune};
+}
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   const {channel, providers} = props;
@@ -58,8 +97,9 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   }, [tasks, props.onOpenTask]);
   const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
   const noop = useCallback(() => undefined, []);
+  const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort);
   return <View style={styles.screen}>
-    <Bar back title={channel.name}
+    <Bar back title={channel.name} subtitle={tuning.line} onSubtitle={tuning.tune} subtitleLabel={tuning.line ? `${tuning.line}. Change model or effort` : undefined}
       right={props.onNewChat ? <GlyphButton name="plus" label="New chat" onPress={props.onNewChat} /> : null} />
     <View style={styles.chat}>
       <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}

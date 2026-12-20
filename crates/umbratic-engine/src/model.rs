@@ -821,6 +821,26 @@ impl BrowserSettings {
     }
 }
 
+/// Which system notifications the desktop shows, set in Settings › General › Notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationSettings {
+    /// What a lead or an agent asks the person.
+    pub questions: bool,
+    /// A task that waits on the person, is done or failed.
+    pub tasks: bool,
+    /// What an automation posts.
+    pub automations: bool,
+    /// Each notification plays the system's sound.
+    pub sound: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        NotificationSettings { questions: true, tasks: true, automations: true, sound: true }
+    }
+}
+
 /// What the person set in Settings. A field that was never stored has its value from `default`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -862,6 +882,8 @@ pub struct Settings {
     pub dictation_engine: DictationEngine,
     /// Selected microphone device name for local dictation, or None for the system default.
     pub dictation_device: Option<String>,
+    /// Which system notifications the desktop shows.
+    pub notifications: NotificationSettings,
 }
 
 /// How a local model runs, set in Settings › Local models. A change applies the next time it starts.
@@ -977,6 +999,7 @@ impl Default for Settings {
             local_models: BTreeMap::new(),
             dictation_engine: DictationEngine::default(),
             dictation_device: None,
+            notifications: NotificationSettings::default(),
         }
     }
 }

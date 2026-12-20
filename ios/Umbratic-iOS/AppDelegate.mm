@@ -28,10 +28,14 @@
 
 @end
 
+// native/ios/UMNotifications.mm: a tap on a notification that opens the app is heard from launch on.
+extern void UmbraticInstallNotifications(void);
+
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
+  UmbraticInstallNotifications();
   _reactNativeDelegate = [ReactNativeDelegate new];
   _reactNativeDelegate.dependencyProvider = [RCTAppDependencyProvider new];
   _reactNativeFactory = [[RCTReactNativeFactory alloc] initWithDelegate:_reactNativeDelegate];

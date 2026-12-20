@@ -27,9 +27,8 @@ use tokio::sync::mpsc;
 
 use super::{b64, cut, key32, noise, now, random32, relay, unb64, write_private};
 
-/// The longest frame passed on, and the most devices paired directly over Tailscale.
+/// The longest frame passed on. A computer pairs as many devices as its owner pairs.
 const MAX_FRAME_BYTES: usize = 65536;
-const MAX_PHONES: usize = 16;
 /// How long a pairing waits to be claimed, and how many wait at once.
 const PAIRING_LASTS: i64 = 24 * 60 * 60 * 1000;
 const MAX_UNCLAIMED: usize = 8;
@@ -407,11 +406,8 @@ impl Direct {
 
     /// Creates a pairing in-process (avoiding loopback HTTP/curl spawns for Tailscale).
     /// When `preferred_id` is `Some`, uses that exact pairing id; otherwise generates a random 16-byte id.
-    pub fn create_pairing(&self, claim_hash: &[u8; 32], preferred_id: Option<&str>) -> Result<(String, i64), String> {
+    pub fn create_pairing(&self, claim_hash: &[u8; 32], preferred_id: Option<&str>) -> (String, i64) {
         let mut inner = held(self);
-        if inner.pairings.values().filter(|pairing| pairing.phone_key.is_some()).count() >= MAX_PHONES {
-            return Err(format!("A computer can have at most {MAX_PHONES} devices. Remove one to pair another."));
-        }
         let mut waiting: Vec<(String, i64)> = inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_none()).map(|(id, pairing)| (id.clone(), pairing.made_at)).collect();
         waiting.sort_by_key(|(_, made_at)| *made_at);
         for (id, _) in waiting.iter().take((waiting.len() + 1).saturating_sub(MAX_UNCLAIMED)) {
@@ -421,7 +417,7 @@ impl Direct {
         let made_at = now();
         let expires_at = made_at + PAIRING_LASTS;
         inner.pairings.insert(id.clone(), Pairing { claim_hash: b64(claim_hash), made_at, expires_at, ..Pairing::default() });
-        Ok((id, expires_at))
+        (id, expires_at)
     }
 
     /// The ids of all claimed pairings currently stored in this direct relay.
@@ -459,11 +455,7 @@ async fn about(State(direct): State<Arc<Direct>>, headers: HeaderMap) -> Respons
     if !direct.signed(&headers, "GET", "/api/relay", b"") {
         return if headers.contains_key("authorization") { unauthorized() } else { not_found() };
     }
-    reply(StatusCode::OK, json!({"version": "direct", "limits": {"maxFrameBytes": MAX_FRAME_BYTES, "maxPhones": MAX_PHONES}, "frames": 0}))
-}
-
-fn too_many() -> Response {
-    refusal(StatusCode::CONFLICT, "too_many_phones", &format!("A computer can have at most {MAX_PHONES} devices. Remove one to pair another."))
+    reply(StatusCode::OK, json!({"version": "direct", "limits": {"maxFrameBytes": MAX_FRAME_BYTES}, "frames": 0}))
 }
 
 async fn make(State(direct): State<Arc<Direct>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -472,10 +464,8 @@ async fn make(State(direct): State<Arc<Direct>>, headers: HeaderMap, body: axum:
     }
     let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
     let Some(claim_hash) = asked["claimHash"].as_str().and_then(key32) else { return refusal(StatusCode::BAD_REQUEST, "invalid", "claimHash must be 32 bytes in base64url.") };
-    match direct.create_pairing(&claim_hash, None) {
-        Ok((id, expires_at)) => reply(StatusCode::OK, json!({"pairingId": id, "expiresAt": expires_at})),
-        Err(_) => too_many(),
-    }
+    let (id, expires_at) = direct.create_pairing(&claim_hash, None);
+    reply(StatusCode::OK, json!({"pairingId": id, "expiresAt": expires_at}))
 }
 
 async fn list(State(direct): State<Arc<Direct>>, headers: HeaderMap) -> Response {
@@ -509,7 +499,6 @@ async fn claim(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, 
     let (Some(claim), Some(key)) = (asked["claim"].as_str().and_then(key32), asked["publicKey"].as_str().and_then(key32)) else { return refused() };
     let name = cut(asked["name"].as_str().unwrap_or_default());
     let mut inner = held(&direct);
-    let phones = inner.pairings.values().filter(|pairing| pairing.phone_key.is_some()).count();
     let Some(pairing) = inner.pairings.get_mut(&id).filter(|pairing| pairing.claim_hash == b64(&Sha256::digest(claim))) else { return refused() };
     if pairing.phone_key == Some(key) {
         return reply(StatusCode::OK, json!({}));
@@ -519,9 +508,6 @@ async fn claim(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, 
     }
     if now() >= pairing.expires_at {
         return refusal(StatusCode::GONE, "expired", "This pairing code has expired. Show a new code on your computer.");
-    }
-    if phones >= MAX_PHONES {
-        return too_many();
     }
     if name.is_empty() {
         return refusal(StatusCode::BAD_REQUEST, "invalid", "The phone has no name.");
@@ -622,7 +608,7 @@ async fn in_room(direct: Arc<Direct>, id: String, role: String, socket: WebSocke
         let _ = writer.await;
         return;
     };
-    let _ = tx.send(Message::Text(json!({"type": "joined", "peer": peer, "limits": {"maxFrameBytes": MAX_FRAME_BYTES, "maxPhones": MAX_PHONES}}).to_string().into()));
+    let _ = tx.send(Message::Text(json!({"type": "joined", "peer": peer, "limits": {"maxFrameBytes": MAX_FRAME_BYTES}}).to_string().into()));
     while let Some(Ok(message)) = incoming.next().await {
         match message {
             Message::Binary(bytes) if bytes.len() > MAX_FRAME_BYTES => {
