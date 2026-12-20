@@ -922,12 +922,11 @@ impl Engine {
         self.store.close_cleanly();
     }
 
-    /// Whether any lead run, worker, review, or active task is currently running in this engine.
+    /// Whether any lead run, worker, or review is currently running in this engine.
     pub fn is_working(&self) -> bool {
         !held(&self.runs).is_empty()
             || !held(&self.workers).is_empty()
             || !held(&self.reviews).is_empty()
-            || self.store.active_task_channels().is_ok_and(|channels| !channels.is_empty())
     }
 
     fn write_working_marker(&self, working: bool) {
@@ -1620,7 +1619,7 @@ impl Engine {
     fn single_channel(&self, id: &str) -> Answer<Channel> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
-        let working = self.busy(id) || self.store.channel_has_active_task(id).unwrap_or(false);
+        let working = self.busy(id);
         let tasks_paused = self.store.channel_has_paused_task(id).unwrap_or(false);
         let pending = self.pending_for(id);
         let providers = held(&self.providers);
@@ -1685,9 +1684,6 @@ impl Engine {
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
-        if let Ok(with_tasks) = self.store.active_task_channels() {
-            active.extend(with_tasks);
-        }
         let paused_tasks = self.store.paused_task_channels().unwrap_or_default();
         let mut pending = self.pending();
         let providers = held(&self.providers).clone();
@@ -5113,7 +5109,10 @@ impl Engine {
         if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
             run.started.push(kept.task.id.clone());
         }
-        self.launch_task(context, kept.clone(), agent, wt, &task_skills).await?;
+        if let Err(error) = self.launch_task(context, kept.clone(), agent, wt, &task_skills).await {
+            self.end_task(&kept, TaskStatus::Failed);
+            return Err(error);
+        }
         Ok(format!("Started {} on {}.", named(&kept), agent.handle))
     }
 
@@ -5336,15 +5335,13 @@ impl Engine {
                 let _ = self.store.set_task_session(&channel_id, &task_id, Some(session));
             }
             self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Report, &reply.text, None, Some(Author::from(&agent).at(reply.speed)));
-            // What was written to it meanwhile is its next turn. With nothing, its report wakes the lead and it is done
-            // until written to again.
+            // What was written to it meanwhile is its next turn. With nothing, its report wakes the lead and it waits
+            // on the lead until finished or written to again.
             let mut queued = done.take(false);
             if queued.is_empty() {
                 let asks = team::asks(&reply.text);
-                if asks {
-                    let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Waiting);
-                    self.task_changed(&channel_id, &task_id);
-                }
+                let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Waiting);
+                self.task_changed(&channel_id, &task_id);
                 self.tell_lead(&channel_id, Item::plain(team::worker_report(&agent.handle, &named, &reply.text, asks), Vec::new(), false, None));
                 queued = done.release();
                 if queued.is_empty() {
