@@ -6091,7 +6091,14 @@ impl Engine {
         if reply.session.is_some() {
             self.mark_has_session(&context.channel_id, agent);
         }
-        Ok((reply.text, reply.speed))
+        // For a channel lead whose live CLI emitted multiple `result` events in one turn,
+        // filter `NOTHING` out of each answer before joining them so a quiet answer never leaks.
+        let text = if !context.direct && !reply.answers.is_empty() {
+            reply.answers.iter().map(|answer| team::spoken(answer)).filter(|said| !said.is_empty()).collect::<Vec<_>>().join("\n\n")
+        } else {
+            reply.text
+        };
+        Ok((text, reply.speed))
     }
 
     fn mark_has_session(&self, channel_id: &str, agent: &Agent) {
