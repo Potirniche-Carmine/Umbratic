@@ -1041,6 +1041,8 @@ pub struct Snapshot {
     pub settings: Settings,
     /// The browser agents use with Browser access, and whether it is ready.
     pub browser: BrowserState,
+    /// Whether the dictation model (Cohere Transcribe) is on this computer and ready.
+    pub dictation: bool,
     pub drafts: BTreeMap<String, String>,
     /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
     #[serde(rename = "draftImages")]

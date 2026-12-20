@@ -46,7 +46,7 @@ const METHODS: &[(&str, &[&str])] = &[
 const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "recovered", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
@@ -315,6 +315,7 @@ mod tests {
             current: None,
             settings: Settings::default(),
             browser: BrowserState { current: Browser::Chromium, installed: Vec::new(), downloaded: false, download: Download::default(), megabytes: 0 },
+            dictation: true,
             drafts: BTreeMap::from([("c1".to_owned(), "my unsent password idea".to_owned())]),
             draft_images: vec!["c1".to_owned()],
             recovered: false,
@@ -351,6 +352,7 @@ mod tests {
         }
         assert_eq!(redacted["drafts"], json!({}));
         assert_eq!(redacted["draftImages"], json!([]));
+        assert_eq!(redacted["dictation"], json!(true));
         assert_eq!(redacted["providers"][0]["busy"], "signingIn");
         assert_eq!(keys(&redacted), keys(&whole));
         // A field nobody decided on is left out.

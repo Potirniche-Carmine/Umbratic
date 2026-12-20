@@ -1662,6 +1662,7 @@ impl Engine {
             team,
             current,
             browser: self.browser_state(&data.settings.browser),
+            dictation: self.local.dictation_ready(),
             settings: (*data.settings).clone(),
             drafts,
             draft_images,

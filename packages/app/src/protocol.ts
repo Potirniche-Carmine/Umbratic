@@ -668,6 +668,8 @@ export type Snapshot = {
   settings: Settings;
   /** The browser agents use with Browser access, and whether it is ready. */
   browser: BrowserState;
+  /** Whether the dictation model (Cohere Transcribe) is on this computer and ready. Older computers omit it. */
+  dictation?: boolean;
   /** Saved unsent composer drafts keyed by channel id (only non-empty drafts). */
   drafts: Record<string, string>;
   /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images. */
