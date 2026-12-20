@@ -1413,8 +1413,8 @@ export function useEnvironments(props: EngineProps | undefined) {
     return {
       /** Keeps a pairing with another computer; one with the same id is replaced. */
       addEnvironment: (name: string, pairing: unknown) => call('environments.add', {name, pairing}),
-      /** Renames an environment, keeps what its link changed of its pairing, or disconnects from it or connects again. */
-      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown; disconnected?: boolean}) => call('environments.update', {id, ...change}),
+      /** Renames an environment, or keeps what its link changed of its pairing. */
+      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown}) => call('environments.update', {id, ...change}),
       /** Forgets an environment and its pairing. */
       removeEnvironment: (id: string) => call('environments.remove', {id}),
       /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */

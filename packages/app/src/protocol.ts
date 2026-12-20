@@ -638,8 +638,7 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
-/** Another computer paired with; `disconnected` while the person has disconnected from it, until it is opened again. */
-export type Environment = {id: string; name: string; pairing: unknown; disconnected?: boolean};
+export type Environment = {id: string; name: string; pairing: unknown};
 
 export type Snapshot = {
   providers: Provider[];
@@ -1091,7 +1090,7 @@ export type Methods = {
   /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. */
   'environments.add': {params: {name: string; pairing: unknown}; result: Environment[]};
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
-  'environments.update': {params: {id: string; name?: string; pairing?: unknown; disconnected?: boolean}; result: Environment[]};
+  'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};

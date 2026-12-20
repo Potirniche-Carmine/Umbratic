@@ -1372,15 +1372,12 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
 }
 
 /// Another computer this one reaches through remote control, added by the person (`remote/environments.rs`): the
-/// pairing as the interface's remote client keeps it, opaque to the engine, the name shown for it, and whether the
-/// person disconnected from it, so the interface does not connect to it until it is opened again.
+/// pairing as the interface's remote client keeps it, opaque to the engine, and the name shown for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
     pub pairing: serde_json::Value,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disconnected: bool,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.

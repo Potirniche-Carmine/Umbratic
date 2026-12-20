@@ -4,7 +4,7 @@
  */
 import type {Methods, Settings} from './protocol';
 import type {RemoteState, StoredPairing} from './remote/client';
-import {isTailscaleOrigin, relayHost} from './remote/pairing';
+import {relayHost} from './remote/pairing';
 import {clockTime} from './tasks';
 
 /** This computer's row in Environments. */
@@ -35,13 +35,7 @@ export function namedAfter(environment: {name: string; pairing: unknown}, comput
 /** Presence dot shown beside a paired environment in the sidebar (green = online, red = offline, pulse = connecting). */
 export type EnvironmentPresence = 'online' | 'offline' | 'connecting';
 
-/** Whether an environment pairs directly over Tailscale (zero relay quota, safe to keep warm in the background). */
-export function isTailscaleEnvironment(environment: {pairing: unknown}): boolean {
-  const relay = (environment.pairing as {relay?: unknown} | null)?.relay;
-  return typeof relay === 'string' && isTailscaleOrigin(relay);
-}
-
-/** Maps a warm remote link's live state to the sidebar status dot (undefined for an unopened relay environment). */
+/** Maps a warm remote link's live state to the sidebar status dot (undefined for one not connected). */
 export function environmentPresence(state: RemoteState | undefined): EnvironmentPresence | undefined {
   if (!state) return undefined;
   if (state.kind === 'ready') return 'online';

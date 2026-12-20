@@ -366,20 +366,19 @@ team/settings, landing git changes, and managing local models) while keeping `re
 dictation, and feedback strictly local to the host computer. A phone paired without `"kind": "computer"` remains on the
 restricted `Role::Phone` allowlist and can never elevate on reconnect.
 
-Paired Tailscale environments stay connected in the background for instant switching and presence status in the sidebar;
-relay environments connect when first opened and stay warm in that session so idle relays do not consume frames.
-**Disconnect** in an environment's sidebar menu closes its link and keeps it closed, across restarts too, until the
-person opens it or chooses **Connect**.
+Paired environments have no link at launch. One connects when the person opens it or chooses **Connect** in its
+sidebar menu, then stays connected in the background for that session, for instant switching and its presence dot,
+until they choose **Disconnect**, which closes the link.
 
 With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
 person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
 every change sends as the event `environments`, the whole list:
 
 ```ts
-type Environment = {id: string; name: string; pairing: unknown; disconnected?: boolean};
+type Environment = {id: string; name: string; pairing: unknown};
 ```
 
-`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?, disconnected?}`,
+`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
 `environments.remove {id}`, `environments.resolve {host}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
