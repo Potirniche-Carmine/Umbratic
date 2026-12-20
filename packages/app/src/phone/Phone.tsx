@@ -361,11 +361,13 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
   const waiting = state.kind === 'paused' || state.kind === 'replaced';
-  const bannerText = words ?? (!snapshot ? api.error : null);
+  // Until the first snapshot arrives, the banner says it is still connecting (or why it is not).
+  const bannerText = words ?? (!snapshot ? api.error ?? 'Connecting…' : null);
+  const connecting = (!snapshot && !api.error) || (!!words && state.kind === 'connecting');
   return <View style={styles.fill}>
     {bannerText ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
       style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
-      {words && state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
+      {connecting ? <ActivityIndicator size="small" /> : null}
       <Text accessibilityRole="alert" style={styles.bannerText}>{bannerText}</Text>
     </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
