@@ -1138,9 +1138,9 @@ export type Methods = {
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};
   /** Sets up the server over SSH (installs and starts Umbratic there as needed) and opens a tunnel to its engine: how
    * the window reaches it, as it reaches this computer's engine. Answers at once while the tunnel is open. */
-  'environments.connect': {params: {id: string}; result: {url: string; key: string}};
+  'environments.connect': {params: {id: string}; result: {url: string; key: string; version?: string}};
   /** Re-runs setup for a server over SSH at this computer's version and opens a fresh tunnel to it. */
-  'environments.serverUpdate': {params: {id: string}; result: {url: string; key: string}};
+  'environments.serverUpdate': {params: {id: string}; result: {url: string; key: string; version?: string}};
   /** Closes the tunnel to a server over SSH; its engine and agents go on there. */
   'environments.disconnect': {params: {id: string}; result: {}};
   /** Answers a `serverprompt` question: what the person typed, `yes` to trust a server, or null for Cancel. */

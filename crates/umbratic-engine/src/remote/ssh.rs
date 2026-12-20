@@ -92,11 +92,14 @@ impl Vault for Keychain {
     }
 }
 
-/// How the window reaches a server's engine: the tunnel's end on this computer, and the engine's key.
+/// How the window reaches a server's engine: the tunnel's end on this computer, the engine's key, and the version
+/// the running server engine reported (when known).
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Reached {
     pub url: String,
     pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// A server as `ssh` is told to reach it.
@@ -162,22 +165,22 @@ impl Servers {
             }
         }
         let target = Target { id: environment.id.clone(), name: environment.name.clone(), destination, identity: environment.identity.clone() };
-        self.setup_and_tunnel(&environment.id, target).await
+        self.setup_and_tunnel(&environment.id, target, false).await
     }
 
-    /// Re-runs setup for the server of `environment` at this computer's version (installing and restarting its engine
-    /// when its version differs) and opens a fresh tunnel to it, replacing any open one.
+    /// Re-runs setup for the server of `environment` at this computer's version (forcing a restart even if agents are
+    /// working, since the person confirmed) and opens a fresh tunnel to it, replacing any open one.
     pub async fn update(&self, environment: &Environment) -> Result<Reached, String> {
         let destination = environment.ssh.clone().ok_or("That computer is not a server over SSH.")?;
         let target = Target { id: environment.id.clone(), name: environment.name.clone(), destination, identity: environment.identity.clone() };
-        self.setup_and_tunnel(&environment.id, target).await
+        self.setup_and_tunnel(&environment.id, target, true).await
     }
 
-    async fn setup_and_tunnel(&self, id: &str, target: Target) -> Result<Reached, String> {
-        let (remote, key) = setup(&self.asks, &target).await?;
+    async fn setup_and_tunnel(&self, id: &str, target: Target, replace: bool) -> Result<Reached, String> {
+        let info = setup(&self.asks, &target, replace).await?;
         let local = free_port().await?;
-        let child = tunnel(&self.asks, &target, local, remote).await?;
-        let reached = Reached { url: format!("ws://127.0.0.1:{local}/ws"), key };
+        let child = tunnel(&self.asks, &target, local, info.port).await?;
+        let reached = Reached { url: format!("ws://127.0.0.1:{local}/ws"), key: info.key, version: info.version };
         let task = tokio::spawn(keep_up(self.asks.clone(), target, local, child));
         if let Some((_, earlier)) = held(&self.open).insert(id.to_owned(), (reached.clone(), task)) {
             earlier.abort();
@@ -484,17 +487,30 @@ impl Drop for Run {
     }
 }
 
-/// Runs the setup on the server: its engine's port there, and its key.
-async fn setup(asks: &Arc<Asks>, target: &Target) -> Result<(u16, String), String> {
-    setup_with(asks, target, "ssh").await
+/// What the server reports when `install-linux.sh --server` prints its engine line.
+#[derive(Clone, Debug, PartialEq)]
+struct ServerInfo {
+    port: u16,
+    key: String,
+    version: Option<String>,
 }
 
-async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str) -> Result<(u16, String), String> {
+/// Runs the setup on the server: its engine's port there, its key, and its running version when reported.
+/// `replace` is true only for an explicit Update after the person confirmed; connect and reconnect keep it false so
+/// working agents are never interrupted.
+async fn setup(asks: &Arc<Asks>, target: &Target, replace: bool) -> Result<ServerInfo, String> {
+    setup_with(asks, target, "ssh", replace).await
+}
+
+async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str, replace: bool) -> Result<ServerInfo, String> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let run = Run::new(asks, target);
     let destination = target.destination.as_str();
     let mut command = ssh_bin(asks, target, &run.word, program).await?;
     command.arg("--").arg(destination).args(["bash", "-s", "--", "--server", &version]);
+    if replace {
+        command.arg("--replace");
+    }
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("Could not run ssh: {error}. Install OpenSSH to reach a server."))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -523,13 +539,14 @@ async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str) -> Result<
     address(line).ok_or_else(|| format!("{} did not say where its engine is.", host_name(destination)))
 }
 
-/// The port and key in the line the server's engine prints when it starts.
-fn address(line: &str) -> Option<(u16, String)> {
+/// The port, key and optional running version in the line the server's engine prints when it starts.
+fn address(line: &str) -> Option<ServerInfo> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     let url = value["url"].as_str()?;
     let port = url.strip_prefix("ws://127.0.0.1:")?.strip_suffix("/ws")?.parse().ok()?;
     let key = value["key"].as_str().filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
-    Some((port, key.to_owned()))
+    let version = value["version"].as_str().map(str::trim).filter(|version| !version.is_empty()).map(str::to_owned);
+    Some(ServerInfo { port, key: key.to_owned(), version })
 }
 
 /// A port on this computer no one listens on.
@@ -589,8 +606,8 @@ async fn keep_up(asks: Arc<Asks>, target: Target, local: u16, mut tunneled: Tunn
         loop {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
-            let Ok((remote, _)) = setup(&asks, &target).await else { continue };
-            match tunnel(&asks, &target, local, remote).await {
+            let Ok(info) = setup(&asks, &target, false).await else { continue };
+            match tunnel(&asks, &target, local, info.port).await {
                 Ok(next) => {
                     tunneled = next;
                     wait = Duration::from_secs(1);
@@ -660,13 +677,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn setup_passes_this_engine_version_and_reads_address() {
+    async fn setup_passes_this_engine_version_and_mode_and_reads_address() {
         use std::os::unix::fs::PermissionsExt;
         let folder = tempfile::tempdir().unwrap();
         let fake_ssh = folder.path().join("fake-ssh");
         let key = "cd".repeat(32);
         let script = format!(
-            "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' \"$*\" > \"{args}\"\nprintf '{{\"url\":\"ws://127.0.0.1:41234/ws\",\"key\":\"{key}\"}}\\n'\n",
+            "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' \"$*\" > \"{args}\"\nprintf '{{\"url\":\"ws://127.0.0.1:41234/ws\",\"key\":\"{key}\",\"version\":\"0.3.10\"}}\\n'\n",
             args = folder.path().join("args").display(),
         );
         std::fs::write(&fake_ssh, script).unwrap();
@@ -675,11 +692,20 @@ mod tests {
         let (events, _) = broadcast::channel(16);
         let servers = Servers::with_vault(events, Arc::new(Memory::default()));
         let target = Target { id: "s1".into(), name: "Box".into(), destination: "me@box".into(), identity: None };
-        let got = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap()).await.unwrap();
-        assert_eq!(got, (41234, key));
-        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
         let expected_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+
+        // Automatic connect/reconnect must NOT pass --replace.
+        let got = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap(), false).await.unwrap();
+        assert_eq!(got, ServerInfo { port: 41234, key: key.clone(), version: Some("0.3.10".into()) });
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
         assert!(args.contains(&format!("--server {expected_version}")), "got args: {args}");
+        assert!(!args.contains("--replace"), "connect must not pass --replace, got args: {args}");
+
+        // Explicit update passes --replace.
+        let got = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap(), true).await.unwrap();
+        assert_eq!(got, ServerInfo { port: 41234, key, version: Some("0.3.10".into()) });
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
+        assert!(args.contains(&format!("--server {expected_version} --replace")), "got args: {args}");
     }
 
     #[cfg(unix)]
@@ -694,7 +720,7 @@ mod tests {
         let (events, _) = broadcast::channel(16);
         let servers = Servers::with_vault(events, Arc::new(Memory::default()));
         let target = Target { id: "s1".into(), name: "Box".into(), destination: "me@box".into(), identity: None };
-        let err = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap()).await.unwrap_err();
+        let err = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap(), false).await.unwrap_err();
         assert_eq!(err, "Could not get Umbratic v9.9.9 from GitHub.");
     }
 
@@ -706,10 +732,14 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_line_gives_its_port_and_key() {
+    fn the_engine_line_gives_its_port_key_and_version() {
         let key = "ab".repeat(32);
-        let line = format!(r#"{{"url":"ws://127.0.0.1:40123/ws","key":"{key}","theme":"dark"}}"#);
-        assert_eq!(address(&line), Some((40123, key.clone())));
+        let line = format!(r#"{{"url":"ws://127.0.0.1:40123/ws","key":"{key}","theme":"dark","version":"0.3.10"}}"#);
+        assert_eq!(address(&line), Some(ServerInfo { port: 40123, key: key.clone(), version: Some("0.3.10".into()) }));
+        let without_version = format!(r#"{{"url":"ws://127.0.0.1:40123/ws","key":"{key}","theme":"dark"}}"#);
+        assert_eq!(address(&without_version), Some(ServerInfo { port: 40123, key: key.clone(), version: None }));
+        let empty_version = format!(r#"{{"url":"ws://127.0.0.1:40123/ws","key":"{key}","version":"  "}}"#);
+        assert_eq!(address(&empty_version), Some(ServerInfo { port: 40123, key: key.clone(), version: None }));
         assert_eq!(address(&format!(r#"{{"url":"ws://10.0.0.1:40123/ws","key":"{key}"}}"#)), None);
         assert_eq!(address(r#"{"url":"ws://127.0.0.1:40123/ws","key":"short"}"#), None);
         assert_eq!(address("Installed Umbratic 0.3.8."), None);
