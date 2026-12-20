@@ -2151,6 +2151,11 @@ impl Engine {
                 let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
                 return answer(self.servers.open(&environment).await?);
             }
+            "environments.serverUpdate" => {
+                let id: String = given(params, "id")?;
+                let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
+                return answer(self.servers.update(&environment).await?);
+            }
             // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel. `remember` keeps a
             // password or passphrase in the system's store of passwords.
             "environments.answer" => {

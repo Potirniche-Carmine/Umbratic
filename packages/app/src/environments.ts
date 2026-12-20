@@ -54,7 +54,7 @@ export const REMOTE_METHODS: readonly (keyof Methods)[] = [
 export const LOCAL_ONLY_METHODS: readonly (keyof Methods)[] = [
   'remote.get', 'remote.set', 'remote.tailscale', 'remote.relay', 'remote.forget', 'remote.pair', 'remote.revoke',
   'environments.list', 'environments.add', 'environments.update', 'environments.remove', 'environments.resolve',
-  'environments.connect', 'environments.disconnect', 'environments.answer',
+  'environments.connect', 'environments.serverUpdate', 'environments.disconnect', 'environments.answer',
   'dictation.start', 'dictation.stop', 'dictation.devices', 'feedback.send',
 ];
 
@@ -99,6 +99,14 @@ export function remoteWords(state: RemoteState, computer: string): string | null
 export function sshAddress(server: string, port: string): string {
   const host = server.trim();
   return port.trim() ? `${host}:${port.trim()}` : host;
+}
+
+/** Whether a server's reported version differs from this computer's (ignoring a leading `v` and whitespace). */
+export function serverVersionDiffers(server: string | undefined, local: string | undefined): boolean {
+  const clean = (version: string | undefined) => (version ?? '').trim().replace(/^v/, '');
+  const a = clean(server);
+  const b = clean(local);
+  return a.length > 0 && b.length > 0 && a !== b;
 }
 
 /**

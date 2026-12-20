@@ -413,7 +413,7 @@ type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
 ```
 
 `environments.list`, `environments.add {name, pairing}` or `{name, ssh}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.disconnect {id}`.
+`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.serverUpdate {id}`, `environments.disconnect {id}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
 in `100.64.0.0/10`, checking OS lookup and `tailscale status --json`, plus `127.0.0.1` in debug builds). The client uses

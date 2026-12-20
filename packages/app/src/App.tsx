@@ -19,7 +19,7 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, remoteWords, serverSetup, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, remoteWords, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
 import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
@@ -41,6 +41,7 @@ import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import type {ServerUpdater} from './UpdateSettings';
 import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
@@ -183,18 +184,18 @@ function Frame({children}: {children: React.ReactNode}) {
  * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename,
  * disconnect from or connect to again, and remove. */
 type Switcher = {
-  list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
+  list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; outdated: Record<string, boolean | undefined>; open: string | null; onOpen: (id: string | null) => void;
   add: (pairing: Pairing, name: string) => Promise<string | null>; addServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
   resolveHost: (host: string) => Promise<string | null>; browse: (path?: string, files?: boolean) => Promise<Browse>;
   rename: (id: string, name: string) => void; connect: (id: string, on: boolean) => void; remove: (id: string) => void;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag,
- * and Go on (for a server over SSH, also Try again once it could not be reached). */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number};
+ * and Go on (for a server over SSH, also Try again once it could not be reached, and its update action). */
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number; serverUpdate?: ServerUpdater};
 
 /** State reported upward by each mounted `<WarmEnvironment />` so switching back to a connected environment is instantaneous. */
-type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number};
+type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number; serverUpdate?: ServerUpdater};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -207,7 +208,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost,
+  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, updateServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost,
     browse: browseHere} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // The environments connected in this session, by id: none at launch.
@@ -278,7 +279,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
         return rest;
       }
       const existing = prev[id];
-      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume && existing.setup === entry.setup) return prev;
+      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume && existing.setup === entry.setup && existing.serverUpdate === entry.serverUpdate) return prev;
       return {...prev, [id]: entry};
     });
   }, []);
@@ -320,19 +321,32 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     return out;
   }, [environments, warmEntries]);
 
+  const localVersion = localApi.snapshot?.version ?? '';
+  const outdated = useMemo<Record<string, boolean | undefined>>(() => {
+    const out: Record<string, boolean | undefined> = {};
+    for (const item of environments) {
+      if (!item.ssh) continue;
+      const entry = warmEntries[item.id];
+      if (entry?.state.kind === 'ready' && serverVersionDiffers(entry.api.snapshot?.version, localVersion)) {
+        out[item.id] = true;
+      }
+    }
+    return out;
+  }, [environments, warmEntries, localVersion]);
+
   const switcher = useMemo<Switcher>(() => ({
-    list: environments, connected: warmedIds, presence, open: activeTarget?.id ?? null, onOpen: openEnvironment, add, addServer: addServerEnvironment,
+    list: environments, connected: warmedIds, presence, outdated, open: activeTarget?.id ?? null, onOpen: openEnvironment, add, addServer: addServerEnvironment,
     resolveHost: resolveEnvironmentHost, browse: browseHere,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     connect,
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-  }), [environments, warmedIds, presence, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
+  }), [environments, warmedIds, presence, outdated, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
 
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
   const elsewhere = useMemo<Elsewhere | undefined>(
     () => (activeTarget && activeWarm
-      ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume, server: !!activeTarget.ssh, setup: activeWarm.setup}
+      ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume, server: !!activeTarget.ssh, setup: activeWarm.setup, serverUpdate: activeWarm.serverUpdate}
       : undefined),
     [activeTarget, activeWarm, here, fullControl],
   );
@@ -355,7 +369,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       environment={environment}
       active={activeTarget?.id === environment.id}
       mine={mine}
+      localVersion={localVersion}
       connect={connectServer}
+      updateServer={updateServer}
       disconnect={disconnectServer}
       update={updateEnvironment}
       onReport={onWarmReport}
@@ -415,11 +431,12 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
 
 /** Headless link to a server over SSH: has this computer's engine set it up and open the tunnel, then talks to the
  * server's engine through it as to this computer's own. Closing it closes the tunnel; the server's agents go on. */
-function ServerEnvironment({environment, active, mine, connect, disconnect, update, onReport}: {
+function ServerEnvironment({environment, active, mine, localVersion, connect, updateServer, disconnect, update, onReport}: {
   environment: Environment; active: boolean;
   /** The CLIs on this computer, once its engine has looked. */
   mine: Provider[] | undefined;
-  connect: EnvironmentsApi['connectServer']; disconnect: EnvironmentsApi['disconnectServer'];
+  localVersion: string;
+  connect: EnvironmentsApi['connectServer']; updateServer: EnvironmentsApi['updateServer']; disconnect: EnvironmentsApi['disconnectServer'];
   update: EnvironmentsApi['updateEnvironment'];
   onReport: (id: string, entry: WarmEntry | null) => void;
 }) {
@@ -429,6 +446,13 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
   const [reached, setReached] = useState<{url: string; key: string} | null>(null);
   const [why, setWhy] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [updating, setUpdating] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const liveRef = useRef(true);
+  useEffect(() => {
+    liveRef.current = true;
+    return () => { liveRef.current = false; };
+  }, []);
   useEffect(() => {
     let live = true;
     setWhy(null);
@@ -441,12 +465,37 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
   const [status, setStatus] = useState<EngineStatus>('connecting');
   useEffect(() => (link ? link.onStatus(setStatus) : undefined), [link]);
   const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active);
+  const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
     if (why) return {kind: 'failed', message: `${why} · Click to try again`};
-    if (link && status === 'open') return {kind: 'ready', computer: {name: environment.name, version: '', role: 'computer'}};
+    if (link && status === 'open') return {kind: 'ready', computer: {name: environment.name, version: serverVersion, role: 'computer'}};
     return {kind: 'connecting'};
-  }, [why, link, status, environment.name]);
+  }, [why, link, status, environment.name, serverVersion]);
   const resume = useCallback(() => setAttempt(count => count + 1), []);
+  const runUpdate = useCallback(() => {
+    setUpdating(true);
+    setUpdateError('');
+    updateServer(id).then(
+      found => {
+        if (!liveRef.current) return;
+        setWhy(null);
+        setReached(found);
+        setUpdating(false);
+      },
+      cause => {
+        if (!liveRef.current) return;
+        setUpdateError(failure(cause));
+        setUpdating(false);
+      },
+    );
+  }, [updateServer, id]);
+  const serverUpdate = useMemo<ServerUpdater>(() => ({
+    version: serverVersion,
+    localVersion,
+    updating,
+    error: updateError,
+    onUpdate: runUpdate,
+  }), [serverVersion, localVersion, updating, updateError, runUpdate]);
   // Once both engines have looked: installs there the CLIs signed in here that were never set up there, and keeps
   // which are, in this computer's record of the server. How many times it started installs, so the window shows them.
   const [setup, setSetup] = useState(0);
@@ -466,8 +515,8 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
     if (plan.done.length !== (clis?.length ?? 0)) update(id, {clis: plan.done}).catch(() => undefined);
   }, [mine, theirs, clis, installProvider, update, id]);
   useEffect(() => {
-    onReportRef.current(id, {api, state, resume, setup});
-  }, [id, api, state, resume, setup]);
+    onReportRef.current(id, {api, state, resume, setup, serverUpdate});
+  }, [id, api, state, resume, setup, serverUpdate]);
   return null;
 }
 
@@ -1233,7 +1282,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
     here: thisComputer({macos, windows}),
-    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id], disconnected: !environments.connected.includes(item.id)})),
+    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id], outdated: environments.outdated[item.id], disconnected: !environments.connected.includes(item.id)})),
     open: environments.open,
     onOpen: id => { if (id !== environments.open) environments.onOpen(id); },
     onAdd: () => setDialog({kind: 'addEnvironment'}),
@@ -1354,6 +1403,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             remote={away ? undefined : remoteControl}
             awayName={away ? elsewhere?.name : undefined}
             awayUpdates={awayUpdates}
+            serverUpdates={away && awayServer ? elsewhere?.serverUpdate : undefined}
             extensionsByProvider={extensionsByProvider}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}

@@ -20,7 +20,7 @@ import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, 
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
-import {RemoteUpdateSettings, UpdateSettings, type RemoteUpdater} from './UpdateSettings';
+import {RemoteUpdateSettings, ServerUpdateSettings, UpdateSettings, type RemoteUpdater, type ServerUpdater} from './UpdateSettings';
 
 export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
@@ -51,7 +51,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, serverUpdates, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -74,6 +74,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   awayName?: string;
   /** The remote computer's own updater, driven from here, when it has one. */
   awayUpdates?: RemoteUpdater;
+  /** The SSH server's version and update action, when viewing a server over SSH. */
+  serverUpdates?: ServerUpdater;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
@@ -269,7 +271,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   } else if (section === 'keyboard') {
     body = <Keyboard settings={settings} recording={recording} onRecord={onRecord} onSet={onSet} />;
   } else if (section === 'updates' && awayName) {
-    body = awayUpdates ? <Group><View style={styles.padded}><RemoteUpdateSettings name={awayName} working={working} updater={awayUpdates} /></View></Group> : null;
+    body = serverUpdates
+      ? <Group><View style={styles.padded}><ServerUpdateSettings name={awayName} working={working} server={serverUpdates} /></View></Group>
+      : awayUpdates ? <Group><View style={styles.padded}><RemoteUpdateSettings name={awayName} working={working} updater={awayUpdates} /></View></Group> : null;
   } else if (section === 'updates') {
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
@@ -300,7 +304,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   }
 
   const visibleSections = awayName
-    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local) || (item.id === 'updates' && !!awayUpdates))
+    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local) || (item.id === 'updates' && (!!awayUpdates || !!serverUpdates)))
     : SECTION_LABELS;
   return <View style={styles.page}>
     <View style={styles.nav}>

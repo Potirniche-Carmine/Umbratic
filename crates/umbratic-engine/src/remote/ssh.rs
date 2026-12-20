@@ -132,6 +132,16 @@ struct Asks {
     vault: Arc<dyn Vault>,
 }
 
+/// Whether a server's reported version differs from this computer's (ignoring a leading `v` and whitespace).
+pub fn version_differs(server: &str, local: &str) -> bool {
+    fn normalize(version: &str) -> &str {
+        let trimmed = version.trim();
+        trimmed.strip_prefix('v').unwrap_or(trimmed)
+    }
+    let (server, local) = (normalize(server), normalize(local));
+    !server.is_empty() && !local.is_empty() && server != local
+}
+
 impl Servers {
     /// What tells the windows of a question is the engine's own `events`.
     pub fn new(events: broadcast::Sender<BroadcastEvent>) -> Servers {
@@ -152,12 +162,24 @@ impl Servers {
             }
         }
         let target = Target { id: environment.id.clone(), name: environment.name.clone(), destination, identity: environment.identity.clone() };
+        self.setup_and_tunnel(&environment.id, target).await
+    }
+
+    /// Re-runs setup for the server of `environment` at this computer's version (installing and restarting its engine
+    /// when its version differs) and opens a fresh tunnel to it, replacing any open one.
+    pub async fn update(&self, environment: &Environment) -> Result<Reached, String> {
+        let destination = environment.ssh.clone().ok_or("That computer is not a server over SSH.")?;
+        let target = Target { id: environment.id.clone(), name: environment.name.clone(), destination, identity: environment.identity.clone() };
+        self.setup_and_tunnel(&environment.id, target).await
+    }
+
+    async fn setup_and_tunnel(&self, id: &str, target: Target) -> Result<Reached, String> {
         let (remote, key) = setup(&self.asks, &target).await?;
         let local = free_port().await?;
         let child = tunnel(&self.asks, &target, local, remote).await?;
         let reached = Reached { url: format!("ws://127.0.0.1:{local}/ws"), key };
         let task = tokio::spawn(keep_up(self.asks.clone(), target, local, child));
-        if let Some((_, earlier)) = held(&self.open).insert(environment.id.clone(), (reached.clone(), task)) {
+        if let Some((_, earlier)) = held(&self.open).insert(id.to_owned(), (reached.clone(), task)) {
             earlier.abort();
         }
         Ok(reached)
@@ -408,9 +430,13 @@ pub fn host_name(destination: &str) -> String {
 /// key offered alone when the person chose one. A server seen for the first time is asked about, and one whose key
 /// changed is refused, as `ssh` does at a terminal.
 async fn ssh(asks: &Arc<Asks>, target: &Target, run: &str) -> Result<Command, String> {
+    ssh_bin(asks, target, run, "ssh").await
+}
+
+async fn ssh_bin(asks: &Arc<Asks>, target: &Target, run: &str, program: &str) -> Result<Command, String> {
     let (port, word) = asks.door().await?;
     let me = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut command = Command::new("ssh");
+    let mut command = Command::new(program);
     command.args(["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR"]);
     if let Some(identity) = &target.identity {
         command.arg("-i").arg(identity).args(["-o", "IdentitiesOnly=yes"]);
@@ -460,10 +486,14 @@ impl Drop for Run {
 
 /// Runs the setup on the server: its engine's port there, and its key.
 async fn setup(asks: &Arc<Asks>, target: &Target) -> Result<(u16, String), String> {
+    setup_with(asks, target, "ssh").await
+}
+
+async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str) -> Result<(u16, String), String> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let run = Run::new(asks, target);
     let destination = target.destination.as_str();
-    let mut command = ssh(asks, target, &run.word).await?;
+    let mut command = ssh_bin(asks, target, &run.word, program).await?;
     command.arg("--").arg(destination).args(["bash", "-s", "--", "--server", &version]);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("Could not run ssh: {error}. Install OpenSSH to reach a server."))?;
@@ -604,6 +634,68 @@ mod tests {
         assert_eq!(host_name("carmine@mini-pc"), "mini-pc");
         assert_eq!(host_name("ssh://me@server.example.com:2222"), "server.example.com");
         assert_eq!(host_name("build-box"), "build-box");
+    }
+
+    #[test]
+    fn version_differs_ignores_v_prefix_and_empty_versions() {
+        assert!(!version_differs("0.3.11", "0.3.11"));
+        assert!(!version_differs("v0.3.11", "0.3.11"));
+        assert!(!version_differs("0.3.11", "v0.3.11"));
+        assert!(!version_differs(" 0.3.11 ", "0.3.11"));
+        assert!(version_differs("0.3.10", "0.3.11"));
+        assert!(version_differs("v0.3.10", "0.3.11"));
+        assert!(version_differs("0.3.12", "0.3.11"));
+        assert!(!version_differs("", "0.3.11"));
+        assert!(!version_differs("0.3.10", ""));
+        assert!(!version_differs("", ""));
+    }
+
+    #[tokio::test]
+    async fn update_refuses_non_ssh_environment() {
+        let (events, _) = broadcast::channel(16);
+        let servers = Servers::with_vault(events, Arc::new(Memory::default()));
+        let paired = Environment { id: "p1".into(), name: "Mac".into(), pairing: json!({}), ssh: None, identity: None, clis: Vec::new() };
+        assert_eq!(servers.update(&paired).await, Err("That computer is not a server over SSH.".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_passes_this_engine_version_and_reads_address() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let fake_ssh = folder.path().join("fake-ssh");
+        let key = "cd".repeat(32);
+        let script = format!(
+            "#!/usr/bin/env bash\ncat > /dev/null\nprintf '%s\\n' \"$*\" > \"{args}\"\nprintf '{{\"url\":\"ws://127.0.0.1:41234/ws\",\"key\":\"{key}\"}}\\n'\n",
+            args = folder.path().join("args").display(),
+        );
+        std::fs::write(&fake_ssh, script).unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (events, _) = broadcast::channel(16);
+        let servers = Servers::with_vault(events, Arc::new(Memory::default()));
+        let target = Target { id: "s1".into(), name: "Box".into(), destination: "me@box".into(), identity: None };
+        let got = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap()).await.unwrap();
+        assert_eq!(got, (41234, key));
+        let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
+        let expected_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(args.contains(&format!("--server {expected_version}")), "got args: {args}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn setup_reports_server_failure_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let fake_ssh = folder.path().join("fake-ssh");
+        std::fs::write(&fake_ssh, "#!/usr/bin/env bash\ncat > /dev/null\necho 'Umbratic: Could not get Umbratic v9.9.9 from GitHub.' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (events, _) = broadcast::channel(16);
+        let servers = Servers::with_vault(events, Arc::new(Memory::default()));
+        let target = Target { id: "s1".into(), name: "Box".into(), destination: "me@box".into(), identity: None };
+        let err = setup_with(&servers.asks, &target, fake_ssh.to_str().unwrap()).await.unwrap_err();
+        assert_eq!(err, "Could not get Umbratic v9.9.9 from GitHub.");
     }
 
     #[test]

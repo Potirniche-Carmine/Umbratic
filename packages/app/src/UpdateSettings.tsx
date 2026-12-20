@@ -2,6 +2,7 @@ import React, {useEffect, useState, useSyncExternalStore} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Button} from './controls';
 import {ConfirmDialog} from './Dialog';
+import {serverVersionDiffers} from './environments';
 import {linux} from './host';
 import {themed, useTheme} from './theme';
 import {installUpdate, selfUpdating, updates} from './updateHost';
@@ -36,6 +37,49 @@ export type RemoteUpdater = {
   onUpdate(heard: (state: UpdateSnapshot | null) => void): () => void;
   askUpdate(step: UpdateStep): Promise<unknown>;
 };
+
+/** State and action for Settings › Updates on an SSH server, which has no app updater of its own. */
+export type ServerUpdater = {
+  version: string;
+  localVersion: string;
+  updating: boolean;
+  error: string;
+  onUpdate: () => void;
+};
+
+/** Settings › Updates for a server over SSH: shows its version against this computer's and updates it over SSH. */
+export function ServerUpdateSettings({name, working, server}: {name: string; working: boolean; server: ServerUpdater}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [asking, setAsking] = useState(false);
+  const outdated = serverVersionDiffers(server.version, server.localVersion);
+  const title = server.version ? `Umbratic ${server.version}` : `Umbratic on ${name}`;
+  const status = server.updating
+    ? 'Updating…'
+    : server.error
+      ? server.error
+      : outdated
+        ? `This computer has ${server.localVersion}.`
+        : 'Up to date.';
+  const showButton = server.updating || outdated || !!server.error;
+  const label = server.updating ? 'Updating…' : outdated ? 'Update' : 'Try again';
+  const press = () => {
+    if (server.updating) return;
+    if (working) setAsking(true);
+    else server.onUpdate();
+  };
+  return <View style={styles.block}>
+    <View style={styles.row}>
+      <View style={styles.copy}>
+        <Text style={styles.title} accessibilityLiveRegion="polite">{title}</Text>
+        <Text accessibilityRole={!server.updating && server.error ? 'alert' : undefined} accessibilityLiveRegion="polite"
+          style={[styles.status, !server.updating && !!server.error && {color: colors.danger}]}>{status}</Text>
+      </View>
+      {showButton ? <Button label={label} primary={outdated && !server.error} disabled={server.updating} onPress={press} style={styles.action} /> : null}
+    </View>
+    {asking && <ConfirmDialog title="Update server?" body="A team is still working. Updating restarts the server's engine and stops it." confirm="Update"
+      onClose={() => setAsking(false)} onConfirm={server.onUpdate} />}
+  </View>;
+}
 
 /** Settings › Updates for another computer: its version and the same one button, which its own window acts on. */
 export function RemoteUpdateSettings({name, working, updater}: {name: string; working: boolean; updater: RemoteUpdater}) {

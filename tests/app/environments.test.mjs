@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, serverSetup, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -51,6 +51,7 @@ test('another computer is asked only what it lets a phone ask, unless full compu
   assert.equal(canCall(true, 'local.download', true), true);
   assert.equal(canCall(true, 'remote.pair', true), false);
   assert.equal(canCall(true, 'environments.add', true), false);
+  assert.equal(canCall(true, 'environments.serverUpdate', true), false);
   assert.equal(canCall(true, 'dictation.start', true), false);
 });
 
@@ -125,4 +126,15 @@ test('a CLI busy there waits, and one the server does not know is done', () => {
   const here = [cli('claude'), cli('grok')];
   assert.deepEqual(serverSetup(here, [cli('claude', {installed: false, busy: 'installing'})]), {install: [], done: ['grok']});
   assert.deepEqual(serverSetup(here, [cli('claude', {installed: false})], ['grok']), {install: ['claude'], done: ['grok', 'claude']});
+});
+
+test('serverVersionDiffers compares normalized versions', () => {
+  assert.equal(serverVersionDiffers('0.3.11', '0.3.11'), false);
+  assert.equal(serverVersionDiffers('v0.3.11', '0.3.11'), false);
+  assert.equal(serverVersionDiffers('0.3.10', '0.3.11'), true);
+  assert.equal(serverVersionDiffers('v0.3.10', ' 0.3.11 '), true);
+  assert.equal(serverVersionDiffers('0.3.12', '0.3.11'), true);
+  assert.equal(serverVersionDiffers('', '0.3.11'), false);
+  assert.equal(serverVersionDiffers(undefined, '0.3.11'), false);
+  assert.equal(serverVersionDiffers('0.3.10', ''), false);
 });

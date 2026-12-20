@@ -1463,6 +1463,8 @@ export function useEnvironments(props: EngineProps | undefined) {
       browse: (path?: string, files?: boolean) => (engine ? engine.call('browse', {path, files}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Sets up a server over SSH and opens the tunnel to it: its engine's address and key. */
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
+      /** Re-runs setup for a server over SSH at this computer's version and opens a fresh tunnel to it. */
+      updateServer: (id: string) => (engine ? engine.call('environments.serverUpdate', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */
       disconnectServer: (id: string) => { engine?.call('environments.disconnect', {id}).catch(() => undefined); },
       /** Renames an environment, keeps what its link changed of its pairing, or the CLIs set up on a server. */
