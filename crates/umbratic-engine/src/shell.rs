@@ -97,40 +97,35 @@ impl Shells {
                 tokio::spawn(async move { pump(pipe, id, emit).await })
             });
 
-            let exit_code = tokio::select! {
-                status = child.wait() => status.ok().and_then(|s| s.code()),
+            let (exit_code, forced) = tokio::select! {
+                status = child.wait() => (status.ok().and_then(|s| s.code()), false),
                 _ = &mut kill_rx => {
                     terminate_process_group(pid, false);
-                    let code = match tokio::time::timeout(Duration::from_millis(300), child.wait()).await {
-                        Ok(status) => {
-                            // Even when the leader exits promptly after SIGTERM, background grandchildren may still live
-                            // in the process group; escalate to SIGKILL so nothing leaks.
-                            if process_group_alive(pid) {
-                                terminate_process_group(pid, true);
-                            }
-                            status.ok().and_then(|s| s.code())
-                        }
+                    match tokio::time::timeout(Duration::from_millis(300), child.wait()).await {
+                        Ok(status) => (status.ok().and_then(|s| s.code()), false),
                         Err(_) => {
                             terminate_process_group(pid, true);
                             let _ = child.start_kill();
-                            tokio::time::timeout(Duration::from_millis(500), child.wait())
+                            let code = tokio::time::timeout(Duration::from_millis(500), child.wait())
                                 .await
                                 .ok()
                                 .and_then(Result::ok)
-                                .and_then(|s| s.code())
+                                .and_then(|s| s.code());
+                            (code, true)
                         }
-                    };
-                    code
+                    }
                 }
             };
 
-            // Give output readers a moment to flush trailing bytes after exit.
-            if let Some(task) = out_task {
-                let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+            // Kill any leftover processes in the group before removing the run so nothing started by the
+            // command outlives it, and so inherited stdout/stderr pipes close before draining below.
+            if !forced {
+                cleanup_process_group(pid, Duration::from_millis(300)).await;
             }
-            if let Some(task) = err_task {
-                let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
-            }
+
+            // Drain stdout/stderr concurrently, aborting and awaiting any reader whose pipe stays open
+            // (e.g. a process that escaped the group with setsid), so `exit` is always the final event.
+            tokio::join!(drain_reader(out_task), drain_reader(err_task));
 
             state_ref.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&run_id);
             emit(json!({"id": run_id, "exit": exit_code}));
@@ -161,7 +156,11 @@ impl Shells {
             (entry.pid, entry.kill.take())
         };
         if let Some(tx) = kill {
-            let _ = tx.send(());
+            // If the shell already exited and kill_rx was dropped during post-exit cleanup,
+            // escalate to SIGKILL immediately so Stop still cuts off lingering children.
+            if tx.send(()).is_err() {
+                terminate_process_group(pid, true);
+            }
         } else {
             terminate_process_group(pid, true);
         }
@@ -203,6 +202,36 @@ fn build_command(cwd: &Path, command: &str, lang: Option<&str>) -> Command {
             cmd.args(["-NoProfile", "-Command", command]).current_dir(cwd);
             cmd
         }
+    }
+}
+
+async fn cleanup_process_group(pid: Option<u32>, wait: Duration) {
+    #[cfg(unix)]
+    {
+        if !process_group_alive(pid) {
+            return;
+        }
+        terminate_process_group(pid, false);
+        let deadline = tokio::time::Instant::now() + wait;
+        while process_group_alive(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if process_group_alive(pid) {
+            terminate_process_group(pid, true);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = wait;
+        terminate_process_group(pid, true);
+    }
+}
+
+async fn drain_reader(task: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task else { return };
+    if tokio::time::timeout(Duration::from_millis(250), &mut task).await.is_err() {
+        task.abort();
+        let _ = task.await;
     }
 }
 
@@ -420,29 +449,136 @@ mod tests {
         assert!(got_exit, "expected exit event after stop");
 
         // Wait briefly for the kernel to reap (or mark zombie) the killed grandchild.
+        assert_process_gone(gc).await;
+    }
+
+    #[cfg(unix)]
+    fn is_process_alive(pid: i32) -> bool {
+        // SAFETY: kill(pid, 0) probes existence only.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        // In containers/sandboxes where PID 1 does not promptly reap reparented children,
+        // a killed process sits in state 'Z' (zombie) even though it is no longer running.
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after) = stat.rsplit_once(')') {
+                let state = after.1.trim_start().chars().next();
+                if matches!(state, Some('Z' | 'X' | 'x')) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(unix)]
+    async fn assert_process_gone(pid: i32) {
         let mut alive = true;
         let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < reap_deadline {
-            // SAFETY: kill(pid, 0) probes existence only.
-            let rc = unsafe { libc::kill(gc, 0) };
-            if rc != 0 {
+            if !is_process_alive(pid) {
                 alive = false;
                 break;
             }
-            // In containers/sandboxes where PID 1 does not promptly reap reparented children,
-            // a killed process sits in state 'Z' (zombie) even though it is no longer running.
-            #[cfg(target_os = "linux")]
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{gc}/stat")) {
-                if let Some(after) = stat.rsplit_once(')') {
-                    let state = after.1.trim_start().chars().next();
-                    if matches!(state, Some('Z' | 'X' | 'x')) {
-                        alive = false;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!alive, "expected background process {pid} to be gone");
+    }
+
+    #[cfg(unix)]
+    async fn collect_events(rx: &mut mpsc::UnboundedReceiver<Value>, timeout: Duration) -> Vec<Value> {
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                Ok(Some(val)) => {
+                    let is_exit = val.get("exit").is_some();
+                    events.push(val);
+                    if is_exit {
                         break;
                     }
                 }
+                Ok(None) => break,
+                Err(_) => continue,
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(!alive, "expected background grandchild {gc} to be gone after stop");
+        // Keep draining briefly after exit to catch any stray post-exit output event.
+        while let Ok(Some(val)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            events.push(val);
+        }
+        events
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_kills_background_child_and_exit_is_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("bg.pid");
+        let cmd = format!(
+            "(sleep 30; echo late) & echo $! > {}; echo first",
+            pid_file.display()
+        );
+        let shells = Shells::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let id = shells
+            .run(dir.path(), &cmd, Some("sh"), move |val| {
+                let _ = tx.send(val);
+            })
+            .unwrap();
+
+        let events = collect_events(&mut rx, Duration::from_secs(5)).await;
+        assert!(!events.is_empty(), "expected events");
+        for ev in &events {
+            assert_eq!(ev["id"].as_str(), Some(id.as_str()));
+        }
+        assert!(
+            events.last().unwrap().get("exit").is_some(),
+            "expected exit to be the last event, got: {events:?}"
+        );
+        let exit_count = events.iter().filter(|e| e.get("exit").is_some()).count();
+        assert_eq!(exit_count, 1, "expected exactly one exit event, got: {events:?}");
+
+        let output: String = events.iter().filter_map(|e| e["output"].as_str()).collect();
+        assert!(output.contains("first"), "expected 'first' in output: {output:?}");
+        assert!(!output.contains("late"), "unexpected 'late' in output: {output:?}");
+
+        let bg_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("expected bg.pid file")
+            .trim()
+            .parse()
+            .expect("expected numeric pid in bg.pid");
+        assert_process_gone(bg_pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_output_after_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = Shells::default();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        let id = shells
+            .run(
+                dir.path(),
+                "echo one; echo two >&2; (sleep 30; echo late) & echo three",
+                Some("sh"),
+                move |val| {
+                    let _ = tx.send(val);
+                },
+            )
+            .unwrap();
+
+        let events = collect_events(&mut rx, Duration::from_secs(5)).await;
+        let exit_pos = events
+            .iter()
+            .position(|e| e.get("exit").is_some())
+            .expect("expected exit event");
+        assert_eq!(exit_pos, events.len() - 1, "output arrived after exit: {events:?}");
+        for ev in &events {
+            assert_eq!(ev["id"].as_str(), Some(id.as_str()));
+        }
+        let output: String = events.iter().filter_map(|e| e["output"].as_str()).collect();
+        assert!(output.contains("one") && output.contains("two") && output.contains("three"), "missing output: {output:?}");
+        assert!(!output.contains("late"), "unexpected 'late' in output: {output:?}");
     }
 }
