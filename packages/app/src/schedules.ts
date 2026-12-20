@@ -1,4 +1,4 @@
-import type {Automation, Message, Schedule} from './protocol';
+import type {Automation, Message, Schedule, Seat} from './protocol';
 
 /** The days a weekly schedule names, Monday first, as the engine keeps them. */
 export const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
@@ -60,14 +60,14 @@ export function nextRunWords(automation: Pick<Automation, 'nextRun' | 'paused'>,
 }
 
 /** What an automation's run in the chat says: its message's body. */
-export type AutomationRun = {id: string; title: string; prompt: string; skills: string[]};
+export type AutomationRun = {id: string; title: string; prompt: string; skills: string[]; model?: Seat | null};
 
 /** An `automation` message's run, or null for any other message. */
 export function automationRun(message: Pick<Message, 'kind' | 'body'>): AutomationRun | null {
   if (message.kind !== 'automation') return null;
   try {
     const run = JSON.parse(message.body) as Partial<AutomationRun>;
-    return {id: run.id ?? '', title: run.title || 'Automation', prompt: run.prompt ?? '', skills: run.skills ?? []};
+    return {id: run.id ?? '', title: run.title || 'Automation', prompt: run.prompt ?? '', skills: run.skills ?? [], model: run.model ?? null};
   } catch {
     return {id: '', title: 'Automation', prompt: message.body, skills: []};
   }

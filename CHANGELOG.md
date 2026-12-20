@@ -6,6 +6,7 @@
 - On the iPhone, the microphone in the message box shows only when your computer has **Cohere Transcribe** turned on. Otherwise type, or use the microphone on the iPhone keyboard. Update Umbratic on your computer as well.
 - A task under a message in the chat now shows just the worker, what it does, its replies and where it stands. Its model is in the sidebar, and **View**, **Undo**, **Push** and **Open PR** are in the task's thread.
 - On the iPhone, after you scan a computer's code and tap **Pair**, a spinner shows while it connects, instead of the app seeming stuck.
+- Choose who runs an automation: **Runs with** in **Edit automation** picks **Team** or one model from your signed-in coding agents. When you ask the lead for an automation, it asks you which.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 

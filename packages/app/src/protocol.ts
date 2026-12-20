@@ -707,16 +707,18 @@ export type Schedule =
   | {kind: 'weekly'; days: string[]; time: string}
   | {kind: 'every'; minutes: number};
 
-/** Work a channel's lead is given on a schedule. The lead makes one when the person asks it in the chat. */
+/** Work a channel's lead (or a single model) is given on a schedule. The lead makes one when the person asks it in the chat. */
 export type Automation = {
   id: string;
   channelId: string;
   title: string;
-  /** What the lead is asked each time it runs. */
+  /** What the lead (or the chosen model) is asked each time it runs. */
   prompt: string;
   schedule: Schedule;
-  /** Umbratic's skills the lead gives the task it starts for it. */
+  /** Umbratic's skills the lead gives the task it starts for it, or the chosen model reads. */
   skills: string[];
+  /** The single model that runs this automation; null/undefined runs it through the channel's team. */
+  model?: Seat | null;
   /** When it runs next, in milliseconds since 1970. */
   nextRun: number;
   lastRun: number | null;
@@ -989,7 +991,7 @@ export type Methods = {
   /** Every channel's automations. The `automations` event keeps them current. */
   'automations.list': {params: {}; result: Automation[]};
   /** Pauses, resumes or edits one. A new schedule, or one resumed, runs next from now. */
-  'automations.set': {params: {id: string; paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}; result: Automation};
+  'automations.set': {params: {id: string; paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}; result: Automation};
   'automations.remove': {params: {id: string}; result: null};
   /** Runs it now; its schedule stays as it is. */
   'automations.run': {params: {id: string}; result: null};

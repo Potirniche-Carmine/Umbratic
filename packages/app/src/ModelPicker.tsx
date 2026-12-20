@@ -125,7 +125,7 @@ type ModelPickerProps = {
   anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
   /** The resolved seat currently active (e.g. when `value` is null on Auto), pinned first so changing effort is instant. */
   current?: Seat | null;
-  auto?: boolean; unset?: boolean; actions?: PickerAction[];
+  auto?: boolean; autoLabel?: string; unset?: boolean; actions?: PickerAction[];
   onPick: (seat: Seat | null) => void; onClose: () => void;
 };
 
@@ -140,7 +140,7 @@ export const ModelPicker = memo(function ModelPicker(props: ModelPickerProps) {
 });
 
 /** Kept inside the Portal subtree so the search field's value updates in the same pass as its typing on Windows. */
-function ModelPickerBody({anchor, label, providers, value, current, auto, unset, actions, onPick, onClose}: ModelPickerProps) {
+function ModelPickerBody({anchor, label, providers, value, current, auto, autoLabel, unset, actions, onPick, onClose}: ModelPickerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   // While searching, the list keeps the height it had before, so the field does not move as rows go.
@@ -215,7 +215,7 @@ function ModelPickerBody({anchor, label, providers, value, current, auto, unset,
         contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled" onScroll={onScroll} scrollEventThrottle={16}
         onLayout={event => { if (!searching) setListHeight(event.nativeEvent.layout.height); }}>
         {showAuto ? <Plain id="auto" aim={aim}>
-          <MenuRow label="Auto" selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
+          <MenuRow label={autoLabel ?? 'Auto'} selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
             onPress={close(pickAuto)} />
         </Plain> : null}
         {pinned ? <>

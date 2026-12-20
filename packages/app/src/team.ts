@@ -177,6 +177,14 @@ export function authorModelSummary(author: Author, handle: string, agents: Agent
   return effort ? `${name} · ${effort}` : name;
 }
 
+/** Label for who runs an automation: "Team" or the chosen model's name (with effort if pinned). */
+export function automationRunnerLabel(model: Seat | null | undefined, providers: Provider[]): string {
+  if (!model) return 'Team';
+  const name = agentModelName({provider: model.provider, model: model.model, name: model.model}, providers);
+  const effort = agentEffortLabel(model, providers);
+  return effort ? `${name} · ${effort}` : name;
+}
+
 /** The effort a seat is pinned to, as a word ("High", "Extra high"), or null when it is left to the CLI. */
 export function agentEffortLabel(agent: Pick<Seat, 'provider' | 'model' | 'effort'>, providers: Provider[]): string | null {
   const model = resolvedModel(agent, providers);

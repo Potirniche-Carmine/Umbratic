@@ -1337,7 +1337,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
-    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) { return call('automations.set', {id, ...change}); },
+    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
     removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },

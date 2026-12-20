@@ -110,6 +110,9 @@ pub enum BridgeRequest {
         schedule: Value,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skills: Vec<String>,
+        /// Optional single model (`{provider, model, effort?}`) to run instead of the channel's team.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<Value>,
     },
     Unschedule {
         token: String,
@@ -674,7 +677,7 @@ fn lead_tools() -> Value {
         },
         {
             "name": "schedule",
-            "description": "Schedule recurring work in this channel: at each run you are given its prompt, as from the person. Times are local to this computer. Returns its id and next run.",
+            "description": "Schedule recurring work in this channel. Times are local to this computer. Before calling `schedule`, ask the person which model should run it using your question tool, offering \"The team\" (lead + workers) and the signed-in CLIs' models listed in your brief, recommended option first. Omit `model` when they choose the team. Returns its id and next run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -684,7 +687,17 @@ fn lead_tools() -> Value {
                         "type": "object",
                         "description": "One of {\"kind\":\"once\",\"at\":<ms since 1970>}, {\"kind\":\"daily\",\"time\":\"09:00\"}, {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}, at least 60 minutes."
                     },
-                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills its task follows." }
+                    "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills its task follows." },
+                    "model": {
+                        "type": "object",
+                        "description": "Optional single model to run instead of the channel's team: {\"provider\":\"claude\",\"model\":\"<model-id>\",\"effort\":\"<optional>\"}. Omit to run with the channel's team.",
+                        "properties": {
+                            "provider": { "type": "string", "description": "Signed-in CLI provider id (e.g. claude, codex, antigravity, grok)." },
+                            "model": { "type": "string", "description": "Model id from that CLI's signed-in models list." },
+                            "effort": { "type": "string", "description": "Optional reasoning effort supported by that model." }
+                        },
+                        "required": ["provider", "model"]
+                    }
                 },
                 "required": ["title", "prompt", "schedule"],
                 "additionalProperties": false
@@ -757,6 +770,10 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
                 schedule => schedule.clone(),
             },
             skills: names(&arguments["skills"]),
+            model: match &arguments["model"] {
+                Value::Null => None,
+                model => Some(model.clone()),
+            },
         },
         "unschedule" => BridgeRequest::Unschedule { token, id: needs("id")? },
         "list_schedules" => BridgeRequest::ListSchedules { token },
@@ -1211,7 +1228,7 @@ mod tests {
             call(3, "finish_task", json!({"task": 3})),
             call(4, "message_task", json!({"task": "3"})),
             call(5, "umbratic_spawn_agents", json!({"agents": []})),
-            call(6, "schedule", json!({"title": "Weekly update", "prompt": "Draft it.", "schedule": {"kind": "weekly", "days": ["fri"], "time": "09:00"}, "skills": "weekly-update"})),
+            call(6, "schedule", json!({"title": "Weekly update", "prompt": "Draft it.", "schedule": {"kind": "weekly", "days": ["fri"], "time": "09:00"}, "skills": "weekly-update", "model": {"provider": "claude", "model": "claude-sonnet-4-5", "effort": "medium"}})),
             call(7, "schedule", json!({"title": "Weekly update", "prompt": "Draft it."})),
             call(8, "list_schedules", json!({})),
         ]
@@ -1247,8 +1264,9 @@ mod tests {
             if token == "lead-token" && title == "Fix login" && skills == &["triage-bug"]));
         assert!(matches!(&captured[1], BridgeRequest::FinishTask { task, .. } if task == "3"));
         assert_eq!(replies[6]["result"]["isError"], true);
-        assert!(matches!(&captured[2], BridgeRequest::Schedule { title, schedule, skills, .. }
-            if title == "Weekly update" && schedule["days"] == json!(["fri"]) && skills == &["weekly-update"]));
+        assert!(matches!(&captured[2], BridgeRequest::Schedule { title, schedule, skills, model, .. }
+            if title == "Weekly update" && schedule["days"] == json!(["fri"]) && skills == &["weekly-update"]
+            && model.as_ref().is_some_and(|m| m["provider"] == "claude" && m["model"] == "claude-sonnet-4-5" && m["effort"] == "medium")));
         assert!(matches!(&captured[3], BridgeRequest::ListSchedules { token } if token == "lead-token"));
     }
 }
