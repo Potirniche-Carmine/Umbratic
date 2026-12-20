@@ -2331,48 +2331,27 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
-    /// Whether a channel has any task still in flight (working, queued, reviewing, paused, or waiting on the lead).
-    /// A task waiting with a blocked landing waits on the person instead.
+    /// Whether a channel has any task actively running, queued, or being reviewed (not waiting or paused).
     pub fn channel_has_active_task(&self, channel_id: &str) -> Result<bool> {
         let db = self.read_lock();
         let mut query = db
-            .prepare_cached("select status, landing from tasks where channel_id = ?1 and status in (0, 1, 5, 6, 7)")
+            .prepare_cached("select 1 from tasks where channel_id = ?1 and status in (0, 6, 7) limit 1")
             .map_err(failed)?;
-        let mut rows = query.query([channel_id]).map_err(failed)?;
-        while let Some(row) = rows.next().map_err(failed)? {
-            let status: i64 = row.get(0).map_err(failed)?;
-            let landing = col_opt_str(row, 1).map_err(failed)?;
-            if Self::task_active_for_channel(status, landing) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(query.exists([channel_id]).map_err(failed)?)
     }
 
-    /// Every channel that has a task still in flight (working, queued, reviewing, paused, or waiting on the lead).
+    /// Every channel that has a task actively running, queued, or being reviewed (not waiting or paused).
     pub fn active_task_channels(&self) -> Result<HashSet<String>> {
         let db = self.read_lock();
         let mut query = db
-            .prepare_cached("select channel_id, status, landing from tasks where status in (0, 1, 5, 6, 7)")
+            .prepare_cached("select distinct channel_id from tasks where status in (0, 6, 7)")
             .map_err(failed)?;
         let mut rows = query.query([]).map_err(failed)?;
         let mut out = HashSet::new();
         while let Some(row) = rows.next().map_err(failed)? {
-            let status: i64 = row.get(1).map_err(failed)?;
-            let landing = col_opt_str(row, 2).map_err(failed)?;
-            if Self::task_active_for_channel(status, landing) {
-                out.insert(row.get(0).map_err(failed)?);
-            }
+            out.insert(row.get(0).map_err(failed)?);
         }
         Ok(out)
-    }
-
-    fn task_active_for_channel(status: i64, landing: Option<&str>) -> bool {
-        matches!(status, 0 | 5 | 6 | 7)
-            || (status == 1
-                && !landing
-                    .and_then(|raw| serde_json::from_str::<crate::model::TaskLanding>(raw).ok())
-                    .is_some_and(|l| l.status == crate::model::TaskLandingStatus::Blocked))
     }
 
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
@@ -5127,7 +5106,7 @@ mod tests {
     }
 
     #[test]
-    fn active_task_channels_tracks_in_flight_and_lead_waiting_tasks_only() {
+    fn active_task_channels_tracks_working_queued_and_reviewing_tasks_only() {
         let data = tempfile::tempdir().unwrap();
         let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
         let a = store.add_channel(ChannelKind::Channel, "a", None, None, true).unwrap();
@@ -5135,45 +5114,29 @@ mod tests {
         let c = store.add_channel(ChannelKind::Channel, "c", None, None, true).unwrap();
         let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
 
-        // Channel a: task waiting on the lead (no blocked landing) -> active.
+        // Channel a: waiting task (whether on lead or blocked landing) does not keep the channel working.
         let t_a = store.add_task(&a.id, "worker-1", "Ask lead", true, "Need choice", &author, 1, &[]).unwrap();
         store.set_task_status(&a.id, &t_a.task.id, TaskStatus::Waiting).unwrap();
-        assert!(store.channel_has_active_task(&a.id).unwrap());
+        assert!(!store.channel_has_active_task(&a.id).unwrap());
 
-        // Channel b: task waiting with blocked landing -> waits on person, not active.
-        let t_b = store.add_task(&b.id, "worker-1", "Blocked land", true, "Land it", &author, 1, &[]).unwrap();
-        store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Waiting).unwrap();
-        store
-            .set_task_landing(
-                &b.id,
-                &t_b.task.id,
-                Some(&crate::model::TaskLanding {
-                    status: crate::model::TaskLandingStatus::Blocked,
-                    branch: "main".into(),
-                    commit: None,
-                    files_changed: 1,
-                    insertions: 2,
-                    deletions: 0,
-                    files: Vec::new(),
-                    remote_label: None,
-                    pr_url: None,
-                    error: Some("conflict".into()),
-                }),
-            )
-            .unwrap();
+        // Channel b: paused task at a usage limit is not working.
+        let t_b = store.add_task(&b.id, "worker-1", "Paused task", true, "Wait", &author, 1, &[]).unwrap();
+        store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Paused).unwrap();
         assert!(!store.channel_has_active_task(&b.id).unwrap());
 
-        // Channel c: done task -> not active; queued/paused/reviewing -> active.
+        // Channel c: done -> not active; working/queued/reviewing -> active.
         let t_c = store.add_task(&c.id, "worker-1", "Done", false, "Read", &author, 1, &[]).unwrap();
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Done).unwrap();
         assert!(!store.channel_has_active_task(&c.id).unwrap());
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Working).unwrap();
+        assert!(store.channel_has_active_task(&c.id).unwrap());
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Queued).unwrap();
         assert!(store.channel_has_active_task(&c.id).unwrap());
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Reviewing).unwrap();
         assert!(store.channel_has_active_task(&c.id).unwrap());
 
         let active = store.active_task_channels().unwrap();
-        assert!(active.contains(&a.id));
+        assert!(!active.contains(&a.id));
         assert!(!active.contains(&b.id));
         assert!(active.contains(&c.id));
     }

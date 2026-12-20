@@ -67,6 +67,31 @@ test('a card says where its task stands in the chat’s words, and what it chang
   assert.equal(cardChanges(landing({status: 'blocked', filesChanged: 1, insertions: 4, deletions: 0})), 'Not applied');
 });
 
+test('a channel with a permission request or AskUserQuestion in asking appears in Needs you', () => {
+  const perm = channel('perm', {
+    repliedAt: NOW - 100,
+    asking: {id: 'r-1', agent: 'Worker 1', tool: 'Bash', detail: 'npm test'},
+  });
+  const asked = channel('asked', {
+    repliedAt: NOW - 50,
+    asking: {id: 'r-2', agent: 'Worker 2', tool: 'AskUserQuestion', detail: '', questions: [{question: 'Which env?', header: 'Env', options: [], multiSelect: false}]},
+  });
+  const both = channel('both', {
+    waiting: 'question',
+    question: 'Ship it?',
+    repliedAt: NOW - 20,
+    asking: {id: 'r-3', agent: 'Lead', tool: 'Bash', detail: 'git push'},
+  });
+  const [needs] = boardColumns({}, [perm, asked, both], NOW);
+  assert.deepEqual(needs.cards.map(card => card.key), ['both/question', 'asked/question', 'perm/question']);
+  assert.equal(cardTitle(needs.cards[0]), 'Ship it?');
+  assert.equal(cardStatus(needs.cards[0], NOW), 'Question');
+  assert.equal(cardTitle(needs.cards[1]), 'Which env?');
+  assert.equal(cardStatus(needs.cards[1], NOW), 'Question');
+  assert.equal(cardTitle(needs.cards[2]), 'npm test');
+  assert.equal(cardStatus(needs.cards[2], NOW), 'Approval');
+});
+
 test('tasks the Board is sent join those the interface knows', () => {
   const known = {a: [task('1', 'a'), task('2', 'a')]};
   assert.equal(mergeTasks(known, []), known);
