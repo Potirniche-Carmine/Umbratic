@@ -1,5 +1,4 @@
 import {lastAt} from './dms';
-import {formatDiffSummary} from './landing';
 import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
 import {clockTime, taskStatusLabel} from './tasks';
@@ -22,9 +21,9 @@ export type BoardColumn = {id: BoardColumnId; title: string; cards: BoardCard[]}
 
 const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Working', scheduled: 'Scheduled', done: 'Done'};
 
-/** A task waits on the person: its worker asked, or git would not take its changes. */
+/** A task waits on the person when git would not take its changes. */
 export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean {
-  return task.status === 'waiting' || task.landing?.status === 'blocked';
+  return task.landing?.status === 'blocked';
 }
 
 const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
@@ -65,11 +64,11 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
     if (!tasks || !tasks.length) continue;
     for (let i = 0; i < tasks.length; i++) {
       const task = tasks[i];
-      if (task.status === 'waiting' || task.landing?.status === 'blocked') {
+      if (task.landing?.status === 'blocked') {
         needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
       } else if (!workers) {
         continue;
-      } else if (task.status === 'working' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
+      } else if (task.status === 'working' || task.status === 'waiting' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
         done.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
@@ -117,11 +116,9 @@ export function cardTitle(card: BoardCard): string {
   return card.channel.question || 'Question';
 }
 
-/** What a landed task's card says it changed: "3 files · +17 −2", and "Not applied · …" while git would not take it. */
-export function cardChanges(landing: TaskLanding | null): string | null {
-  if (!landing) return null;
-  const counts = formatDiffSummary(landing.filesChanged, landing.insertions, landing.deletions);
-  return landing.status === 'blocked' ? `Not applied · ${counts}` : counts;
+/** What a landed task's card says when git would not take its changes: "Not applied". */
+export function cardChanges(landing: Pick<TaskLanding, 'status'> | null): string | null {
+  return landing?.status === 'blocked' ? 'Not applied' : null;
 }
 
 /** Tasks the Board was sent, put in with those the interface knows of each channel. */

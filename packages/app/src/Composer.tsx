@@ -9,7 +9,7 @@ import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {dictating, finishDictating, onDictated, onDictating, startDictating, stopDictating} from './dictating';
-import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
+import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
 import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
 import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
@@ -27,6 +27,14 @@ const LINE = 22;
 const MIN_HEIGHT = LINE * 2 + 4;
 const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
+
+function initialDraftHeight(channelId: string, text: string): number {
+  if (!text) return MIN_HEIGHT;
+  const saved = draftHeightOf(channelId);
+  if (saved !== undefined) return Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, saved));
+  const lines = text.split('\n').length;
+  return Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, lines * LINE + 4));
+}
 
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {
@@ -470,7 +478,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [webBoxWidth, setWebBoxWidth] = useState(0);
   const [wideEnoughToResizeX, setWideEnoughToResizeX] = useState(true);
   const [draft, setDraft] = useState(() => draftOf(channelId));
-  const [height, setHeight] = useState(MIN_HEIGHT);
+  const [height, setHeight] = useState(() => initialDraftHeight(channelId, draftOf(channelId)));
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
@@ -561,6 +569,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (draft.length === 0 || (draft.length <= safeChars && heightRef.current === MIN_HEIGHT)) {
         if (node.style.height !== `${MIN_HEIGHT}px`) node.style.height = `${MIN_HEIGHT}px`;
         if (node.style.overflowY !== 'hidden') node.style.overflowY = 'hidden';
+        if (activeChannelRef.current === channelId && draftRef.current === draft) {
+          keepDraftHeight(channelId, undefined);
+        }
         setHeight(prev => (prev === MIN_HEIGHT ? prev : MIN_HEIGHT));
         return;
       }
@@ -571,6 +582,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const next = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, measured));
     node.style.height = `${next}px`;
     node.style.overflowY = measured > MAX_HEIGHT ? 'auto' : 'hidden';
+    if (activeChannelRef.current === channelId && draftRef.current === draft) {
+      keepDraftHeight(channelId, next > MIN_HEIGHT ? next : undefined);
+    }
     if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') node.scrollTop = prevScroll;
     if (pendingWebCursorRef.current !== null) {
       const cursor = pendingWebCursorRef.current;
@@ -592,7 +606,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
     }
     setHeight(prev => (prev === next ? prev : next));
-  }, [draft, preferredWidth, webBoxWidth]);
+  }, [channelId, draft, preferredWidth, webBoxWidth]);
 
   // After a list continued at a new line commits to macOS NSTextView, reveal the caret line.
   useEffect(() => {
@@ -689,9 +703,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panRight = useMemo(() => makeSidePan('right'), []);
 
   // Keep the composer mounted across channel switches: save the active draft, flush the previous channel on switch,
-  // and hydrate the newly opened channel's draft without tearing down native TextInput or PanResponder instances.
+  // and hydrate the newly opened channel's draft synchronously before paint without tearing down native TextInput or
+  // PanResponder instances.
   useEffect(() => {
-    if (activeChannelRef.current === channelId) keepDraft(channelId, draft);
+    if (activeChannelRef.current === channelId && draftRef.current === draft) keepDraft(channelId, draft);
   }, [channelId, draft]);
   // The pictures go with the text: kept for the channel at once, saved shortly after.
   useEffect(() => {
@@ -699,7 +714,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       keepDraftImages(channelId, images.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri})));
     }
   }, [channelId, images]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeChannelRef.current === channelId) return;
     const prevId = activeChannelRef.current;
     activeChannelRef.current = channelId;
@@ -710,7 +725,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     stopDictationRef.current = null;
     setSystemOn(false);
     const nextDraft = draftOf(channelId);
+    const nextHeight = initialDraftHeight(channelId, nextDraft);
     draftRef.current = nextDraft;
+    heightRef.current = nextHeight;
     caretRef.current = nextDraft.length;
     selectionRef.current = {start: nextDraft.length, end: nextDraft.length};
     pendingWebCursorRef.current = null;
@@ -721,7 +738,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setOnListLine(isMarkdownListLine(nextDraft, nextDraft.length));
     setImages(prev => (nextImages.length ? nextImages : prev.length ? EMPTY_IMAGES : prev));
     setSelection(undefined);
-    setHeight(MIN_HEIGHT);
+    setHeight(nextHeight);
     setPlusAnchor(null);
     setAccessAnchor(null);
     setMentionAnchor(null);

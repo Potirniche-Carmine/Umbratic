@@ -1550,7 +1550,7 @@ impl Engine {
     fn single_channel(&self, id: &str) -> Answer<Channel> {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
-        let working = self.busy(id);
+        let working = self.busy(id) || self.store.channel_has_active_task(id).unwrap_or(false);
         let pending = self.pending_for(id);
         let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
@@ -1613,6 +1613,9 @@ impl Engine {
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
+        if let Ok(with_tasks) = self.store.active_task_channels() {
+            active.extend(with_tasks);
+        }
         let mut pending = self.pending();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -4840,6 +4843,7 @@ impl Engine {
         if let Ok(Some(kept)) = self.store.task(channel_id, id) {
             self.emit("task", &kept.task);
         }
+        self.changed_channel(channel_id);
     }
 
     /// A task that can still be worked on: one not done and not stopped.

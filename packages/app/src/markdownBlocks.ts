@@ -328,3 +328,21 @@ export function parseBlocks(source: string): Block[] {
   flush();
   return blocks;
 }
+
+const RUNNABLE_LANGS = new Set([
+  'bash', 'sh', 'shell', 'zsh', 'console', 'terminal', 'powershell', 'ps1', 'pwsh', 'cmd', 'bat',
+]);
+
+/** Whether a fenced code block with `lang` (or none) can be run as a shell command. */
+export function isRunnableLang(lang?: string): boolean {
+  const key = lang?.trim().toLowerCase();
+  if (!key) return true;
+  return RUNNABLE_LANGS.has(key);
+}
+
+/** The command text to run for a code block. For `console`, strips a leading `$ ` prompt from lines. */
+export function prepareShellCommand(text: string, lang?: string): string {
+  const key = lang?.trim().toLowerCase();
+  if (key !== 'console') return text;
+  return text.split('\n').map(line => line.replace(/^\s*\$\s/, '')).join('\n');
+}

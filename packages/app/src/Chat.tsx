@@ -270,15 +270,17 @@ export function useNow(enabled = true): number {
   return useSyncExternalStore(enabled ? subscribeHalfMinute : noopSubscribe, getSharedNow, getSharedNow);
 }
 
-/** Where a task stands: a pulse while it works, the yellow dot while it waits on the person, else a word or two. */
-export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task: Pick<Task, 'status' | 'resumesAt'>; paused?: boolean}) {
+/** Where a task stands: a pulse while it works or waits on the lead, the yellow dot while git refused its changes, else a word or two. */
+export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task: Pick<Task, 'status' | 'resumesAt' | 'landing'>; paused?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const status = task.status;
+  const blocked = task.landing?.status === 'blocked';
+  const waitingOnLead = status === 'waiting' && !blocked;
   return <View style={styles.taskStatus}>
-    {status === 'working' || status === 'reviewing' ? <Pulse size={6} paused={paused} />
-      : status === 'waiting' ? <CircleDot size={7} color={colors.waiting} /> : null}
+    {status === 'working' || status === 'reviewing' || waitingOnLead ? <Pulse size={6} paused={paused} />
+      : blocked ? <CircleDot size={7} color={colors.waiting} /> : null}
     <Text selectable={false} numberOfLines={1}
-      style={[styles.taskStatusText, status === 'waiting' && {color: colors.text}, status === 'failed' && {color: colors.danger}]}>
+      style={[styles.taskStatusText, blocked && {color: colors.text}, status === 'failed' && {color: colors.danger}]}>
       {taskStatusLabel(task)}
     </Text>
   </View>;
