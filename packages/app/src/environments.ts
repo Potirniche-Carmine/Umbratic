@@ -94,3 +94,9 @@ export function remoteWords(state: RemoteState, computer: string): string | null
     case 'failed': return state.message || 'Could not pair';
   }
 }
+
+/** The SSH address with the port, when one is given apart: `user@host:port`. */
+export function sshAddress(server: string, port: string): string {
+  const host = server.trim();
+  return port.trim() ? `${host}:${port.trim()}` : host;
+}

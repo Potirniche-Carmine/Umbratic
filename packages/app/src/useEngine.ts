@@ -1420,11 +1420,14 @@ export function useEnvironments(props: EngineProps | undefined) {
       addEnvironment: (name: string, pairing: unknown) => call('environments.add', {name, pairing}),
       /** Keeps a server reached over SSH as `user@host`, signing in with the private key file given, if one is. */
       addServer: (name: string, ssh: string, identity: string) => call('environments.add', {name, ssh, ...(identity ? {identity} : {})}),
-      /** Answers a question `ssh` asked: what was typed, `yes` to trust a server, or null for Cancel. */
-      answerQuestion: (id: string, answer: string | null) => {
+      /** Answers a question `ssh` asked: what was typed, `yes` to trust a server, or null for Cancel; `remember` keeps a
+       * password or passphrase in this computer's store of passwords. */
+      answerQuestion: (id: string, answer: string | null, remember = false) => {
         setQuestions(now => now.filter(item => item.id !== id));
-        engine?.call('environments.answer', {id, answer}).catch(() => undefined);
+        engine?.call('environments.answer', {id, answer, remember}).catch(() => undefined);
       },
+      /** Lists a folder of this computer, for choosing a private key: this computer's whichever environment is open. */
+      browse: (path?: string, files?: boolean) => (engine ? engine.call('browse', {path, files}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Sets up a server over SSH and opens the tunnel to it: its engine's address and key. */
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */

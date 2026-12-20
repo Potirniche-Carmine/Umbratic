@@ -3,10 +3,13 @@ import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Button, Segmented} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
 import {pressEscape} from './escape';
+import {sshAddress} from './environments';
+import {FolderBrowser} from './FolderBrowser';
 import {desktop, keyProps, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Portal} from './Portal';
 import {parsePairInput, type Pairing} from './remote/pairing';
 import {parsePhrase, phraseWords, WORD_COUNT} from './remote/phrase';
+import type {Browse} from './protocol';
 import {themed, useTheme} from './theme';
 
 type Props = {
@@ -18,6 +21,8 @@ type Props = {
   onAddServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4. */
   resolveHost: (host: string) => Promise<string | null>;
+  /** Lists a folder of this computer, for choosing the private key. */
+  browse: (path?: string, files?: boolean) => Promise<Browse>;
   onClose: () => void;
 };
 
@@ -27,12 +32,14 @@ export function AddEnvironmentDialog(props: Props) {
   return <Portal><AddEnvironmentBody {...props} /></Portal>;
 }
 
-function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
+function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: Props) {
   const styles = useStyles();
   const {colors} = useTheme();
   const [way, setWay] = useState<'phrase' | 'ssh'>('phrase');
   const [server, setServer] = useState('');
+  const [port, setPort] = useState('');
   const [identity, setIdentity] = useState('');
+  const [choosingKey, setChoosingKey] = useState(false);
   const [value, setValue] = useState('');
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
@@ -62,7 +69,7 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
     if (busy || !server.trim()) return;
     setError(null);
     setBusy(true);
-    const why = await onAddServer(server.trim(), name.trim(), identity.trim());
+    const why = await onAddServer(sshAddress(server, port), name.trim(), identity.trim());
     if (!live.current) return;
     if (!why) { onClose(); return; }
     setBusy(false);
@@ -119,14 +126,23 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
   </>}>
     <Segmented label="Add with" value={way} options={[{id: 'phrase', label: 'Pairing phrase'}, {id: 'ssh', label: 'SSH'}]}
       onChange={next => { setWay(next); setError(null); }} />
-    {ssh ? <SingleLineInput autoFocus autoCapitalize="none" autoCorrect={false} keyboardType="url" value={server} maxLength={255}
-      onChangeText={text => { setServer(text); setError(null); }}
-      placeholder="user@server" accessibilityLabel="SSH address"
-      onSubmitEditing={() => { void add(); }} /> : null}
-    {ssh ? <SingleLineInput autoCapitalize="none" autoCorrect={false} value={identity} maxLength={1024}
-      onChangeText={text => { setIdentity(text); setError(null); }}
-      placeholder="Private key (optional), such as ~/.ssh/id_ed25519" accessibilityLabel="Private key"
-      onSubmitEditing={() => { void add(); }} /> : <>
+    {ssh ? <View style={styles.row}>
+      <SingleLineInput autoFocus autoCapitalize="none" autoCorrect={false} keyboardType="url" value={server} maxLength={255}
+        onChangeText={text => { setServer(text); setError(null); }}
+        placeholder="user@server" accessibilityLabel="SSH address" style={styles.grow}
+        onSubmitEditing={() => { void add(); }} />
+      <SingleLineInput autoCapitalize="none" autoCorrect={false} keyboardType="number-pad" value={port} maxLength={5}
+        onChangeText={text => { setPort(text.replace(/\D/g, '')); setError(null); }}
+        placeholder="22" accessibilityLabel="Port" style={styles.port}
+        onSubmitEditing={() => { void add(); }} />
+    </View> : null}
+    {ssh ? <View style={styles.row}>
+      <SingleLineInput autoCapitalize="none" autoCorrect={false} value={identity} maxLength={1024}
+        onChangeText={text => { setIdentity(text); setError(null); }}
+        placeholder="Private key (optional)" accessibilityLabel="Private key" style={styles.grow}
+        onSubmitEditing={() => { void add(); }} />
+      <Button label="Choose…" onPress={() => setChoosingKey(true)} accessibilityLabel="Choose a private key" />
+    </View> : <>
     <Pressable focusable={false} tabIndex={-1} onPress={() => inputRef.current?.focus()}
       onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
       style={[styles.phraseBox, focused && {borderColor: colors.muted}]}>
@@ -161,6 +177,8 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
         onSubmitEditing={() => { void add(); }} />
     </View> : null}
     {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+    {choosingKey ? <FolderBrowser start="~/.ssh" files browse={browse}
+      onChoose={path => { setIdentity(path); setError(null); setChoosingKey(false); }} onClose={() => setChoosingKey(false)} /> : null}
   </DialogSheet>;
 }
 
@@ -172,6 +190,9 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: 'transparent', borderWidth: 0, textAlignVertical: 'top'},
   count: {marginTop: -6, alignSelf: 'flex-end', fontSize: 12, color: colors.faint, fontVariant: ['tabular-nums']},
   field: {gap: 6},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  grow: {flex: 1},
+  port: {width: 72},
   label: {fontSize: 12.5, color: colors.muted},
   lead: {marginRight: 'auto'},
   error: {fontSize: 13, lineHeight: 18, color: colors.danger},

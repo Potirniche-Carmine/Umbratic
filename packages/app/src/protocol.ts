@@ -183,7 +183,7 @@ export type DictationDevice = {id: string; name: string; default: boolean};
 
 /** The release of the engine in use, and the newest its makers publish once they were asked. */
 export type LocalEngineState = {
-  /** The version in use: "1.8.2" of Splash, "b13361" of llama.cpp. */
+  /** The version in use: "1.9.0" of Splash, "b13361" of llama.cpp. */
   version: string;
   /** The version Umbratic comes with. */
   tested: string;
@@ -643,7 +643,8 @@ export type Environment = {id: string; name: string; pairing: unknown; ssh?: str
 
 /** A question `ssh` asks while it reaches a server (`serverprompt`): something to type unseen, or whether to trust a
  * server seen for the first time. `again` when the same try asks it again: the last answer did not work. */
-export type ServerQuestion = {id: string; environment: string; name: string; prompt: string; kind: 'secret' | 'confirm'; again?: boolean};
+/** `canSave`: a password or passphrase this computer can keep in its store of passwords, when the person asks. */
+export type ServerQuestion = {id: string; environment: string; name: string; prompt: string; kind: 'secret' | 'confirm'; again?: boolean; canSave?: boolean};
 
 export type Snapshot = {
   providers: Provider[];
@@ -1106,7 +1107,7 @@ export type Methods = {
   /** Closes the tunnel to a server over SSH; its engine and agents go on there. */
   'environments.disconnect': {params: {id: string}; result: {}};
   /** Answers a `serverprompt` question: what the person typed, `yes` to trust a server, or null for Cancel. */
-  'environments.answer': {params: {id: string; answer: string | null}; result: {waiting: boolean}};
+  'environments.answer': {params: {id: string; answer: string | null; remember?: boolean}; result: {waiting: boolean}};
 };
 
 export type Events = {

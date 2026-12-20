@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -94,4 +94,9 @@ test('environment presence maps link states to green/red/connecting sidebar dots
   assert.equal(environmentPresence({kind: 'offline'}), 'offline');
   assert.equal(environmentPresence({kind: 'paused'}), 'offline');
   assert.equal(environmentPresence({kind: 'unpaired'}), 'offline');
+});
+
+test('a port given apart goes after the server', () => {
+  assert.equal(sshAddress(' pi@raspberrypi ', ''), 'pi@raspberrypi');
+  assert.equal(sshAddress('pi@raspberrypi', ' 2222 '), 'pi@raspberrypi:2222');
 });

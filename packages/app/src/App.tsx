@@ -33,7 +33,7 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
@@ -182,7 +182,7 @@ function Frame({children}: {children: React.ReactNode}) {
 type Switcher = {
   list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
   add: (pairing: Pairing, name: string) => Promise<string | null>; addServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
-  resolveHost: (host: string) => Promise<string | null>;
+  resolveHost: (host: string) => Promise<string | null>; browse: (path?: string, files?: boolean) => Promise<Browse>;
   rename: (id: string, name: string) => void; connect: (id: string, on: boolean) => void; remove: (id: string) => void;
 };
 
@@ -204,7 +204,8 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost,
+    browse: browseHere} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // The environments connected in this session, by id: none at launch.
   const [warmedIds, setWarmedIds] = useState<string[]>([]);
@@ -312,11 +313,11 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
 
   const switcher = useMemo<Switcher>(() => ({
     list: environments, connected: warmedIds, presence, open: activeTarget?.id ?? null, onOpen: openEnvironment, add, addServer: addServerEnvironment,
-    resolveHost: resolveEnvironmentHost,
+    resolveHost: resolveEnvironmentHost, browse: browseHere,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     connect,
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-  }), [environments, warmedIds, presence, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, updateEnvironment, connect, removeEnvironment]);
+  }), [environments, warmedIds, presence, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
 
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
@@ -352,7 +353,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       environments={hasSettings ? switcher : undefined}
       elsewhere={elsewhere}
     />
-    {questions[0] ? <ServerPromptDialog key={questions[0].id} question={questions[0]} onAnswer={answer => answerQuestion(questions[0].id, answer)} /> : null}
+    {questions[0] ? <ServerPromptDialog key={questions[0].id} question={questions[0]} onAnswer={(answer, remember) => answerQuestion(questions[0].id, answer, remember)} /> : null}
   </Frame></ThemeProvider>;
 }
 
@@ -528,25 +529,39 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   const escapeActive = useEscapeActive();
   const confirmActive = useConfirmActive();
   const reduceMotion = useReducedMotion();
-  // Switching computers eases the new one's screen in rather than swapping it at once. Before paint, so the new
-  // screen is never seen whole first; the sidebar, where the switch was made, stays still.
+  // Switching computers eases the new one's screen and its channels in rather than swapping them at once, and again
+  // when a computer still connecting has its own to show. Before paint, so the new screen is never seen whole first;
+  // the Environments rows, where the switch was made, stay still.
   const arriving = useRef(new Animated.Value(1)).current;
-  const shownEnv = useRef(envKey);
+  const shown = `${envKey}:${api.snapshot ? 'here' : 'coming'}`;
+  const shownEnv = useRef(shown);
+  // Switched to a computer that had nothing to show yet: its first screen eases in too.
+  const awaited = useRef(false);
   useLayoutEffect(() => {
-    if (shownEnv.current === envKey) return;
-    shownEnv.current = envKey;
+    const before = shownEnv.current;
+    if (before === shown) return;
+    shownEnv.current = shown;
+    if (!before.startsWith(`${envKey}:`)) {
+      awaited.current = !api.snapshot;
+    } else if (awaited.current && api.snapshot) {
+      awaited.current = false;
+    } else {
+      // Launch, or the same computer losing its link and getting it back: nothing moves.
+      return;
+    }
     if (reduceMotion) { arriving.setValue(1); return; }
     arriving.setValue(0);
     const ease = Animated.timing(arriving, {toValue: 1, duration: DURATION.environment, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     ease.start();
     return () => ease.stop();
-    // Only a switch starts it: Reduce Motion changing midway lets the one under way finish.
+    // Only a switch, or what was switched to arriving, starts it: Reduce Motion changing midway lets the one under way finish.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [envKey]);
+  }, [shown]);
   const arrivingStyle = useMemo(() => ({
     opacity: arriving,
-    transform: [{translateY: arriving.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}],
+    transform: [{translateY: arriving.interpolate({inputRange: [0, 1], outputRange: [4, 0]})}],
   }), [arriving]);
+  const listsArriving = useMemo(() => ({opacity: arriving}), [arriving]);
 
   const settingsOpen = !!snapshot && !!settingsAt;
   const [settingsShown, setSettingsShown] = useState(settingsOpen);
@@ -1249,7 +1264,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
         onRemove={can('channels.remove') ? onRemoveChannel : undefined}
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
-        environments={sidebarEnvironments} />}
+        environments={sidebarEnvironments} arriving={listsArriving} />}
       <Animated.View style={[styles.main, arrivingStyle]}>{body}</Animated.View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
@@ -1304,7 +1319,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
       onSubmit={userName => actions.setSettings({userName})} />}
     {dialog?.kind === 'jump' && snapshot && <Jump channels={channels ?? snapshot.channels} providers={snapshot.providers} onOpen={onOpenChannel} onClose={close} />}
     {dialog?.kind === 'browse' && <FolderBrowser start={dialog.start} files={dialog.files} browse={actions.browse} onChoose={dialog.choose} onClose={close} />}
-    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} onAddServer={environments.addServer} resolveHost={environments.resolveHost} onClose={close} />}
+    {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} onAddServer={environments.addServer} resolveHost={environments.resolveHost} browse={environments.browse} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}

@@ -424,8 +424,17 @@ answers that word, and prints the answer. The engine sends the window `serverpro
 kind, again}` (`kind` is `confirm` for a yes/no question, else `secret`), and the window answers with
 `environments.answer {id, answer}` (`null` is **Cancel**), or gets `serverprompt {id, closed: true}`. Answers stay in
 this engine's memory for that environment, so a reconnect asks again only when one was wrong (the same question twice in
-one run, shown with `again`); they are never written down, and Disconnect or removing the environment forgets them.
-**Cancel** ends that connect: later questions in it are not shown. A changed host key is refused by `ssh` itself.
+one run, shown with `again`), until Disconnect. A password or passphrase (not a code) also says `canSave` when this
+computer has a store of passwords (`keyring`: the Keychain, Credential Manager, or the Secret Service); answered with
+`remember: true`, it is kept there under the service `Umbratic SSH`, one entry an environment (its id), holding each
+question's answer, and answers that question in later runs and after a restart without asking. One that turns out wrong
+is forgotten there before the person is asked again; `remember: false` forgets it; removing the environment deletes the
+entry. Nothing is written to Umbratic's own files. **Cancel** ends that connect: later questions in it are not shown. A
+changed host key is refused by `ssh` itself.
+
+The window adds the **Port** to the address as `user@host:port`, and **Choose…** picks the key with the folder browser
+of this computer's engine (`browse` from `~/.ssh`), whichever environment is open. `scripts/install-linux.sh` is LF in
+every checkout (`.gitattributes`): bash on the server reads a carriage return as part of a line.
 
 Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
 keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is

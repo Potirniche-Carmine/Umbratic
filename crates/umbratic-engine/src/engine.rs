@@ -2070,7 +2070,7 @@ impl Engine {
             "environments.update" => return self.environments_changed(method, params),
             "environments.remove" => {
                 if let Some(id) = params["id"].as_str() {
-                    self.servers.close(id);
+                    self.servers.forget(id);
                 }
                 return self.environments_changed(method, params);
             }
@@ -2080,11 +2080,13 @@ impl Engine {
                 let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
                 return answer(self.servers.open(&environment).await?);
             }
-            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel.
+            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel. `remember` keeps a
+            // password or passphrase in the system's store of passwords.
             "environments.answer" => {
                 let id: String = given(params, "id")?;
                 let said = params.get("answer").and_then(Value::as_str).map(str::to_owned);
-                return answer(json!({"waiting": self.servers.answer(&id, said)}));
+                let remember = params["remember"].as_bool() == Some(true);
+                return answer(json!({"waiting": self.servers.answer(&id, said, remember)}));
             }
             "environments.disconnect" => {
                 self.servers.close(&given::<String>(params, "id")?);

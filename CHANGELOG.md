@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](docs/releases/0.3.9.md)
+
+- Adding a server with **SSH** from Windows no longer stops at `set: pipefail: invalid option name`: the Windows app sent its setup with Windows line endings, which bash on the server could not read.
+- **Add environment › SSH** has a **Port** field beside `user@server`, and **Choose…** beside **Private key** to pick your key from your `.ssh` folder.
+- When a server asks for a password or your key's passphrase, **Remember password** (or **Remember passphrase**) keeps it in your computer's password store (the Keychain on a Mac, Credential Manager on Windows), so Umbratic signs in by itself next time, even after **Disconnect** or a restart. A remembered password that stops working is forgotten and you are asked again, and removing the server forgets it. One-time codes are never remembered.
+- Switching between computers under **Environments** is softer: the channels and direct messages ease in with the rest of the window, a computer still connecting eases its screen in once it arrives, and **Environments** now sits at the bottom of the sidebar, so the row you clicked stays where it is.
+
 ## [0.3.8](docs/releases/0.3.8.md)
 
 - **Muse Glimmer 1.5 30B**, Meta's new model, is in **Settings › Local models** on a Mac: click **Download** to run it on your Mac, with up to a million tokens of context. It needs a Mac with about 36 GB of memory or more. Umbratic now runs local models on Splash 1.9.0, which it fetches the next time you start one.

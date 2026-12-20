@@ -8,7 +8,7 @@ import {macos} from './host';
 export const NATIVE_DRIVER = macos;
 export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
-export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180, environment: 220} as const;
+export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180, environment: 280} as const;
 export const SPRING = {pressIn: 0.12, pressOut: 0.2, segment: 0.2, toggle: 0.2, popover: 0.18, modal: 0.22} as const;
 
 // Whether the person asked their computer for less motion: asked once, and heard of when it changes.
