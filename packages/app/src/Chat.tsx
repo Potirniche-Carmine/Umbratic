@@ -18,6 +18,7 @@ import {answeredOf, dmLive, dmTurn, groupRuns, matchQuestionAnswers, modelStarts
 import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
+import {createFollow, followOnContentSize, followOnLayout, followOnScroll, pauseFollow, resetFollow} from './follow';
 import {SUBAGENT, agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
 import {Steps, useNote, useSteps, useStream, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
@@ -710,16 +711,13 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     for (const id of queued ?? []) byId.set(id, 'Queued');
     return byId;
   }, [queued, sent, read]);
-  const atBottom = useRef(true);
+  const follow = useRef(createFollow());
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
   const [shownThreads, setShownThreads] = useState(INITIAL_THREADS);
   const [prevChannelId, setPrevChannelId] = useState(channelId);
   // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
   const measuredHeights = useRef<Map<string, number>>(new Map());
-  const lastY = useRef(0);
-  const height = useRef(0);
-  const contentHeightRef = useRef(0);
   const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
   const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
   const channelChanged = prevChannelId !== channelId;
@@ -727,8 +725,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     setPrevChannelId(channelId);
     if (shownThreads !== INITIAL_THREADS) setShownThreads(INITIAL_THREADS);
     measuredHeights.current.clear();
-    atBottom.current = true;
-    lastY.current = 0;
+    resetFollow(follow.current);
     anchorAdjustRef.current = null;
   }
   const activeShownThreads = channelChanged ? INITIAL_THREADS : shownThreads;
@@ -910,18 +907,24 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
 
   useEffect(() => {
     if (!virtualize) return;
-    if (atBottom.current) {
+    if (follow.current.following) {
       const len = visibleThreads.length;
       const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
       setWindowRange(prev => (prev[0] === start && prev[1] === len ? prev : [start, len]));
     } else {
-      updateWindow(lastY.current, height.current);
+      updateWindow(follow.current.lastY, follow.current.viewHeight);
     }
   }, [virtualize, visibleThreads.length, updateWindow]);
 
+  // Switching between two non-empty channels of the same height skips onContentSizeChange/onLayout: scroll explicitly.
+  const hasThreads = threads.length > 0;
+  useEffect(() => {
+    if (hasThreads && follow.current.following) scroll.current?.scrollToEnd({animated: false});
+  }, [channelId, hasThreads]);
+
   const showEarlier = useCallback(() => {
-    atBottom.current = false;
-    anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: contentHeightRef.current, prevY: lastY.current};
+    pauseFollow(follow.current);
+    anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: follow.current.contentHeight, prevY: follow.current.lastY};
     setShownThreads(count => count + OLDER_THREADS_STEP);
     if (hasMoreEarlier && hiddenCount <= OLDER_THREADS_STEP) {
       onLoadEarlier?.();
@@ -949,23 +952,15 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   }, [threads, landing, loading]);
 
   // Only scrolling up lets go of the end, and the first step up does, so new work coming in never pulls the person
-  // back down while they start to read up. Moving up while held at the very end is the chat shrinking under it, not
-  // the person. The scroll that follows a message arrives after the scroll to the end and can find the next message
-  // already there, a little short of the end it measures by then: that is still the end.
+  // back down while they start to read up. Non-user drops (shrink, subpixel rounding, bounce) keep it following.
   const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent;
     const y = contentOffset.y;
-    if (Math.abs(y - lastY.current) > 1) noteScrolling();
-    const end = contentSize.height - layoutMeasurement.height;
-    if (y < lastY.current && y < end - 2) atBottom.current = false;
-    else if (y >= end - 40) atBottom.current = true;
-    lastY.current = y;
-    height.current = layoutMeasurement.height;
+    if (followOnScroll(follow.current, y, layoutMeasurement.height, contentSize.height).scrolled) noteScrolling();
     updateWindow(y, layoutMeasurement.height);
   }, [updateWindow]);
   const onContentSizeChange = useCallback((_: number, nextHeight: number) => {
-    contentHeightRef.current = nextHeight;
-    if (atBottom.current) {
+    if (followOnContentSize(follow.current, nextHeight)) {
       scroll.current?.scrollToEnd({animated: false});
       return;
     }
@@ -973,22 +968,22 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
     if (anchor && nextHeight > anchor.prevHeight && visibleLenRef.current > anchor.prevCount) {
       const targetY = anchor.prevY + (nextHeight - anchor.prevHeight);
       anchorAdjustRef.current = null;
-      lastY.current = targetY;
+      follow.current.lastY = targetY;
       scroll.current?.scrollTo({y: targetY, animated: false});
-      updateWindow(targetY, height.current);
+      updateWindow(targetY, follow.current.viewHeight);
     }
   }, [updateWindow]);
   // The chat's own height changes as the message box under it grows with what the person writes, and shrinks once
   // it is sent: at the end, the chat stays at the end rather than leaving its last lines behind the box.
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const next = event.nativeEvent.layout.height;
-    if (next === height.current) return;
-    height.current = next;
-    if (atBottom.current) scroll.current?.scrollToEnd({animated: false});
-    else updateWindow(lastY.current, next);
+    const {changed, scrollToEnd} = followOnLayout(follow.current, next);
+    if (!changed) return;
+    if (scrollToEnd) scroll.current?.scrollToEnd({animated: false});
+    else updateWindow(follow.current.lastY, next);
   }, [updateWindow]);
   // Work the person unfolds opens downwards from where they pressed, rather than pushing what they read up.
-  const letGo = useCallback(() => { atBottom.current = false; }, []);
+  const letGo = useCallback(() => { pauseFollow(follow.current); }, []);
 
   if (!threads.length) {
     if (loading) return <View style={styles.scroll} />;

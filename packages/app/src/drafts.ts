@@ -171,6 +171,14 @@ export function hydrateDraftImages(serverIds: string[] | undefined, liveIds: Set
   if (changed) notify();
 }
 
+/**
+ * Whether what an effect saw is still the open channel's: a channel switch hydrates the next channel's draft before
+ * the effects of the last render run, so an effect holding the previous channel's text or pictures must not save them.
+ */
+export function stillCurrent<T>(activeId: string | null, id: string, current: T, seen: T): boolean {
+  return activeId === id && current === seen;
+}
+
 export function draftOf(id: string): string {
   return drafts.get(id) ?? '';
 }
