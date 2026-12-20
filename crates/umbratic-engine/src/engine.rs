@@ -333,6 +333,8 @@ pub struct Engine {
     environments: crate::remote::environments::Environments,
     /// The tunnels open to servers over SSH, by environment id (`remote/ssh.rs`).
     servers: crate::remote::ssh::Servers,
+    /// Last value written to `engine.working` in the data folder so we only touch disk when busy/idle flips.
+    working_marked: AtomicBool,
     /// FIFO coalescing queue for persisting agent steps off the Tokio runtime.
     step_queue: Arc<(Mutex<StepQueue>, Condvar)>,
     /// Number of enqueued steps not yet committed and emitted (lets `flush_steps` short-circuit when idle).
@@ -737,6 +739,7 @@ impl Engine {
     pub fn start_with_clock(data: &Path, ask_shell: bool, clock: Clock) -> Answer<Arc<Engine>> {
         std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
         only_mine(data);
+        let _ = std::fs::write(data.join("engine.version"), format!("{}\n", env!("CARGO_PKG_VERSION")));
         let store = Store::open(&data.join("umbratic.sqlite"))?;
         let connected_providers: HashSet<ProviderId> = store
             .setting(CONNECTED_PROVIDERS)?
@@ -803,12 +806,14 @@ impl Engine {
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
             servers: crate::remote::ssh::Servers::new(events.clone()),
+            working_marked: AtomicBool::new(false),
             step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
             pending_steps: AtomicUsize::new(0),
             streams: Mutex::default(),
             open_write_seq: AtomicU64::new(0),
         });
         Self::spawn_step_writer(&engine);
+        engine.write_working_marker(engine.is_working());
         let told_browsers = Arc::downgrade(&engine);
         engine.browsers.when_changed(move |list| {
             if let Some(engine) = told_browsers.upgrade() {
@@ -882,7 +887,34 @@ impl Engine {
         }
         self.browsers.shutdown();
         self.shells.shutdown();
+        let _ = std::fs::remove_file(self.data_dir.join("engine.working"));
+        let _ = std::fs::remove_file(self.data_dir.join("engine.version"));
         self.store.close_cleanly();
+    }
+
+    /// Whether any lead run, worker, review, or active task is currently running in this engine.
+    pub fn is_working(&self) -> bool {
+        !held(&self.runs).is_empty()
+            || !held(&self.workers).is_empty()
+            || !held(&self.reviews).is_empty()
+            || self.store.active_task_channels().is_ok_and(|channels| !channels.is_empty())
+    }
+
+    fn write_working_marker(&self, working: bool) {
+        self.working_marked.store(working, Ordering::Release);
+        let path = self.data_dir.join("engine.working");
+        if working {
+            let _ = std::fs::write(&path, "working\n");
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn sync_working_marker(&self) {
+        let working = self.is_working();
+        if self.working_marked.swap(working, Ordering::AcqRel) != working {
+            self.write_working_marker(working);
+        }
     }
 
     fn spawn_step_writer(engine: &Arc<Self>) {
@@ -1820,6 +1852,7 @@ impl Engine {
 
     /// Tells every window what there is now.
     fn changed(&self) {
+        self.sync_working_marker();
         if self.events.receiver_count() == 0 {
             return;
         }
@@ -1830,6 +1863,7 @@ impl Engine {
 
     /// Pushes a lightweight single-channel update instead of broadcasting the entire snapshot.
     fn changed_channel(&self, id: &str) {
+        self.sync_working_marker();
         if self.events.receiver_count() == 0 {
             return;
         }
@@ -9784,6 +9818,47 @@ mod tests {
         engine.ready().await;
         let after = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
         assert_eq!((after["looked"].as_bool(), after["providers"].as_array().map(Vec::len)), (Some(true), Some(ProviderId::ALL.len())));
+    }
+
+    #[tokio::test]
+    async fn writes_engine_version_and_working_marker() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        // A stale working marker left behind by a killed process is cleared on start when idle.
+        std::fs::write(data.join("engine.working"), "working\n").unwrap();
+
+        let engine = Engine::start(&data, false).unwrap();
+        assert_eq!(std::fs::read_to_string(data.join("engine.version")).unwrap().trim(), env!("CARGO_PKG_VERSION"));
+        assert!(!engine.is_working());
+        assert!(!data.join("engine.working").exists());
+
+        // An active run sets the working marker; clearing it removes the marker.
+        held(&engine.runs).insert("c1".into(), crate::engine::Run {
+            id: "r1".into(),
+            task: tokio::spawn(async {}),
+            waiting: Vec::new(),
+            live: None,
+            asked: std::collections::HashMap::new(),
+            started: Vec::new(),
+            read: Vec::new(),
+            cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+            interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+            resumes: false,
+            interrupt_when_ready: false,
+        });
+        engine.changed();
+        assert!(engine.is_working());
+        assert_eq!(std::fs::read_to_string(data.join("engine.working")).unwrap().trim(), "working");
+
+        held(&engine.runs).remove("c1");
+        engine.changed();
+        assert!(!engine.is_working());
+        assert!(!data.join("engine.working").exists());
+
+        engine.shutdown();
+        assert!(!data.join("engine.version").exists());
+        assert!(!data.join("engine.working").exists());
     }
 
     /// Subagents' reports whose `umbratic_spawn_agents` call was cut off (the asking turn interrupted, its bridge
