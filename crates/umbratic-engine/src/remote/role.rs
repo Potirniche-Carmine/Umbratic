@@ -33,6 +33,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("images.read", &["path"]),
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
+    ("dictation.feed", &["id", "audio", "end"]),
 ];
 
 /// The events a phone hears.
@@ -378,6 +379,8 @@ mod tests {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("send") && allowed("channels.allow") && allowed("steps.watch"));
+        // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
+        assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
         let long = format!(r#"{{"id":9,"ok":true,"result":"{}"}}"#, "x".repeat(MOST_FROM_COMPUTER));
         assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
@@ -412,7 +415,7 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed"] {
             assert!(computer_allowed(ok), "{ok}");
         }
         for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send"] {

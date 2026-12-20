@@ -15,7 +15,7 @@ type KeychainModule = {
   deviceName?: string;
 };
 type PhotosModule = {pick(limit: number): Promise<(ImageAttachment & {width: number; height: number})[]>};
-type AudioModule = {start(): Promise<boolean>; stop(): Promise<string>; cancel(): Promise<void>};
+type AudioModule = {start(): Promise<boolean>; take(): Promise<string>; stop(): Promise<string>; cancel(): Promise<void>};
 
 const random = NativeModules.UmbraticRandom as RandomModule | undefined;
 const keychain = NativeModules.UmbraticKeychain as KeychainModule | undefined;
@@ -77,6 +77,13 @@ export function startRecording(): Promise<boolean> {
   return audioRecorder.start();
 }
 
+/** What the microphone heard since it was last asked, as base64 16-bit samples at 16 kHz; empty when nothing. */
+export function takeRecording(): Promise<string> {
+  if (!audioRecorder) return Promise.resolve('');
+  return audioRecorder.take();
+}
+
+/** Closes the microphone, and gives the last of what it heard, as `takeRecording` does. */
 export function stopRecording(): Promise<string> {
   if (!audioRecorder) return Promise.resolve('');
   return audioRecorder.stop();

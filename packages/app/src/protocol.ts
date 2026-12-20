@@ -930,8 +930,13 @@ export type Methods = {
   'dictation.stop': {params: {id: number}; result: {text: string}};
   /** Lists microphone input devices on this computer for local dictation. */
   'dictation.devices': {params: {}; result: DictationDevice[]};
-  /** Transcribes a base64-encoded WAV recording using the local dictation model. */
+  /** Transcribes a base64-encoded WAV recording using the local dictation model, cut where it is quiet into pieces
+   * the model takes at once. A phone of an older Umbratic sends its recording whole this way. */
   'dictation.transcribe': {params: {audio: string}; result: {text: string}};
+  /** The next piece of a phone's dictation, written by the local dictation model as it is said: `audio` is base64
+   * 16-bit little-endian samples, one channel at 16 kHz; no `id` starts one; `end` is the last piece, answered once
+   * all of it is written. Answered with the words so far, `done` once it is over. */
+  'dictation.feed': {params: {id?: number | null; audio: string; end?: boolean}; result: Dictated};
   /**
    * The CLI's plugins, connectors and skills as it last listed them, at once: the engine asks every CLI as it starts
    * and every five hours. With `refresh` (a manual refresh), or if the CLI has listed nothing yet, the CLI is asked

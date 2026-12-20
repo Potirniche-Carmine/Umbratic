@@ -14,7 +14,7 @@ import {statusWord, taskName, taskThread} from '../tasks';
 import {authorModelSummary, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
-import {dictationHint, MicButton, useDictation} from './Dictation';
+import {dictationHint, MicButton, spokenIn, typedIn, useDictation, type Feed} from './Dictation';
 import {pickPhotos} from './native';
 import {Bar, GlyphButton, TARGET} from './ui';
 
@@ -35,7 +35,7 @@ export type ChatProps = {
   connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
-  onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onTranscribe?: (audio: string) => Promise<string>; onNewChat?: () => void;
+  onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
 };
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
@@ -69,9 +69,9 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}
     {channel.asking?.questions?.length
       ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} connected={props.connected}
-        onAnswer={props.onAllow} onTranscribe={props.onTranscribe} />
+        onAnswer={props.onAllow} onFeed={props.onFeed} />
       : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} /> : null}
-    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onTranscribe={props.onTranscribe} />
+    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onFeed={props.onFeed} />
   </View>;
 });
 
@@ -98,9 +98,9 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
  * there are several), its options as numbered rows (boxes to tick when several may be chosen), and last a field for
  * their own answer, typed or said. One tap answers the one question; with several, a choice moves on to the next one
  * still open and Send sends them all. The X dismisses it. */
-const Questions = memo(function Questions({asking, questions, connected, onAnswer, onTranscribe}: {
+const Questions = memo(function Questions({asking, questions, connected, onAnswer, onFeed}: {
   asking: Asking; questions: AskQuestion[]; connected: boolean;
-  onAnswer: (id: string, allow: boolean, answers?: Record<string, string>) => void; onTranscribe?: (audio: string) => Promise<string>;
+  onAnswer: (id: string, allow: boolean, answers?: Record<string, string>) => void; onFeed?: Feed;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [chosen, setChosen] = useState<Record<number, string[]>>({});
@@ -116,7 +116,7 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
     setOther(current => ({...current, [index]: next(current[index] ?? '')}));
     if (!questions[index].multiSelect) setChosen(current => ({...current, [index]: []}));
   };
-  const dictation = useDictation(onTranscribe, connected, said => write(at, before => joinSpeech(before.trimEnd(), said)));
+  const dictation = useDictation(onFeed, connected, said => write(at, before => joinSpeech(before.trimEnd(), said)));
   const answered = (index: number) => ready([questions[index]], {0: chosen[index] ?? []}, {0: other[index] ?? ''});
   const send = (picked: Record<number, string[]>, typed: Record<number, string>) => {
     if (busy || !ready(questions, picked, typed)) return;
@@ -193,9 +193,11 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
       <View style={[styles.option, !!written.trim() && {backgroundColor: colors.fill}]}>
         {mark(!!written.trim(), question.options.length + 1)}
         <View style={styles.own}>
-          <TextInput editable={!busy} value={written} onChangeText={text => write(at, () => text)} onSubmitEditing={submit}
+          <TextInput editable={!busy} value={spokenIn(dictation, written)} onSubmitEditing={submit}
+            onChangeText={next => typedIn(dictation, written, next, text => write(at, () => text))}
             placeholder={dictationHint(dictation, 'Type something…')} placeholderTextColor={colors.placeholder}
-            returnKeyType={several && !allReady ? 'next' : 'send'} accessibilityLabel={`Your own answer: ${question.question}`} style={styles.ownField} />
+            returnKeyType={several && !allReady ? 'next' : 'send'} accessibilityLabel={`Your own answer: ${question.question}`}
+            style={[styles.ownField, !!dictation.heard && {color: colors.placeholder}]} />
           {dictation.available ? <MicButton dictation={dictation} /> : null}
         </View>
       </View>
@@ -211,14 +213,14 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
 
 /** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
  * computer, so what is written stays in the box until it can be sent. */
-const Composer = memo(function Composer({connected, working, onSend, onStop, onTranscribe}: {
+const Composer = memo(function Composer({connected, working, onSend, onStop, onFeed}: {
   connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
-  onTranscribe?: (audio: string) => Promise<string>;
+  onFeed?: Feed;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [photos, setPhotos] = useState<ImageAttachment[]>([]);
-  const dictation = useDictation(onTranscribe, connected, said => setText(before => joinSpeech(before.trimEnd(), said)));
+  const dictation = useDictation(onFeed, connected, said => setText(before => joinSpeech(before.trimEnd(), said)));
   const empty = !text.trim() && !photos.length;
   const send = () => {
     if (empty) return;
@@ -246,9 +248,9 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onT
     </ScrollView> : null}
     <View style={styles.box}>
       <GlyphButton name="plus" label="Add photos" size={22} color={colors.muted} disabled={photos.length >= MOST_PHOTOS} onPress={addPhotos} />
-      <TextInput value={text} onChangeText={setText} multiline
-        placeholder={dictationHint(dictation, 'Message')}
-        placeholderTextColor={colors.placeholder} style={styles.field} accessibilityLabel="Message" />
+      <TextInput value={spokenIn(dictation, text)} onChangeText={next => typedIn(dictation, text, next, setText)} multiline
+        placeholder={dictationHint(dictation, 'Message')} placeholderTextColor={colors.placeholder}
+        style={[styles.field, !!dictation.heard && {color: colors.placeholder}]} accessibilityLabel="Message" />
       {dictation.available ? <View style={styles.micAt}><MicButton dictation={dictation} /></View> : null}
       <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={off}
         onPress={stop ? onStop : send} style={({pressed}) => [styles.send, {backgroundColor: off ? colors.fill : colors.ink}, pressed && styles.pressed]}>

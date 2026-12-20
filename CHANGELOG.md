@@ -6,6 +6,7 @@
 - **Add environment › SSH** has a **Port** field beside `user@server`, and **Choose…** beside **Private key** to pick your key from your `.ssh` folder.
 - When a server asks for a password or your key's passphrase, **Remember password** (or **Remember passphrase**) keeps it in your computer's password store (the Keychain on a Mac, Credential Manager on Windows), so Umbratic signs in by itself next time, even after **Disconnect** or a restart. A remembered password that stops working is forgotten and you are asked again, and removing the server forgets it. One-time codes are never remembered.
 - Switching between computers under **Environments** is softer: the channels and direct messages ease in with the rest of the window, a computer still connecting eases its screen in once it arrives, and **Environments** now sits at the bottom of the sidebar, so the row you clicked stays where it is.
+- Dictating on your iPhone through your computer now writes your words as you speak: they show faint in the message box while you talk and settle when you tap the microphone again. Long dictations work too, where before anything longer than about half a minute failed with **Dictation's model could not write what it heard** once you stopped. Update Umbratic on your computer as well.
 
 ## [0.3.8](docs/releases/0.3.8.md)
 

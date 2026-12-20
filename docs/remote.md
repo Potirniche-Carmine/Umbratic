@@ -306,10 +306,20 @@ another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `steps`,
 `steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
-`images.read`, `tasks.diff`, `dictation.transcribe`.
+`images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`.
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `dms.open` takes only a folder that a channel or
 chat already has. `send` takes images only as `data:` URLs, never paths.
+
+Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While
+it records it sends what it heard every 0.6 seconds with `dictation.feed` (`{id, audio, end}`: base64 16-bit
+little-endian samples, one channel at 16 kHz; no `id` starts a dictation), and the answer is the words written so far,
+which the field shows faint until the last piece (`end: true`) is answered with all of them. The computer writes them
+as it does its own microphone's (`crates/umbratic-engine/src/dictation.rs`): it asks the model again as the sound grows
+and cuts it where it is quiet before it is longer than the model takes at once (28 seconds), so a dictation can be as
+long as an hour. Sound that waited on a slow link goes in pieces of at most 1 MB of base64, far under a message's 24
+MB. A dictation nothing was sent to for 30 seconds is given up, and at most four phones' dictations go at once.
+`dictation.transcribe` takes a whole WAV recording, as phones of 0.3.8 and before send it, and cuts it the same way.
 
 Held back: everything else, among it settings, access, teams, sign-in, installs, browsing and reading files, applying or
 pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.resolve`. They are held back by

@@ -47,7 +47,7 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps', 'steps.watch',
   'dms.open', 'dms.newSession', 'dms.past', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
-  'tasks.diff', 'dictation.transcribe',
+  'tasks.diff', 'dictation.transcribe', 'dictation.feed',
 ];
 
 /** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */

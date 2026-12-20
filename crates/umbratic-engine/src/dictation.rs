@@ -10,6 +10,9 @@
 //! (it is not allowed, or it is muted), when no window is left to tell, and after `LIMIT`. One goes at a time, and
 //! each has a number: starting another ends the one going, and only who knows a dictation's number stops it, so the
 //! microphone is never left open by one message box for another.
+//!
+//! A phone dictates with this computer's model too (`Fed`): it records with its own microphone and sends the sound in
+//! pieces as it goes (`dictation.feed`), each answered with the words so far, which are written the same way.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -224,6 +227,70 @@ fn quietest(recording: &[f32]) -> usize {
     (from + quiet * TENTH + TENTH / 2).clamp(1, recording.len())
 }
 
+/// The first piece of a recording longer than the model takes at once, cut from it where it is quietest within what
+/// the model takes; none when it is short enough. A recording that grew while the model was writing is cut more than
+/// once, each piece short enough.
+fn cut(recording: &mut Vec<f32>) -> Option<Vec<f32>> {
+    (recording.len() > LONGEST).then(|| {
+        let at = quietest(&recording[..LONGEST]);
+        recording.drain(..at).collect()
+    })
+}
+
+/// 16-bit little-endian samples, as a phone sends them, as the model takes them.
+fn pcm16(bytes: &[u8]) -> Vec<f32> {
+    bytes.chunks_exact(2).map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / f32::from(i16::MAX)).collect()
+}
+
+/// The sound of a WAV file of 16-bit samples, at any rate and with any number of channels, as the model takes it.
+fn wav_samples(file: &[u8]) -> Result<Vec<f32>, String> {
+    let unread = || "Recording could not be read.".to_owned();
+    if file.len() < 12 || &file[..4] != b"RIFF" || &file[8..12] != b"WAVE" {
+        return Err(unread());
+    }
+    let (mut at, mut format) = (12, None);
+    while at + 8 <= file.len() {
+        let size = u32::from_le_bytes(file[at + 4..at + 8].try_into().map_err(|_| unread())?) as usize;
+        let body = &file[at + 8..(at + 8).saturating_add(size).min(file.len())];
+        match &file[at..at + 4] {
+            b"fmt " if body.len() >= 16 => {
+                let word = |from: usize| u16::from_le_bytes([body[from], body[from + 1]]);
+                let rate = u32::from_le_bytes(body[4..8].try_into().map_err(|_| unread())?) as usize;
+                format = Some((word(0), word(2) as usize, rate, word(14)));
+            }
+            b"data" => {
+                let Some((1, channels, rate, 16)) = format else { return Err(unread()) };
+                let mut out = Vec::with_capacity(body.len() / 2 / channels.max(1));
+                Resampler::new(rate, channels).feed(pcm16(body).into_iter(), &mut out);
+                return Ok(out);
+            }
+            _ => {}
+        }
+        at += 8 + size + size % 2;
+    }
+    Err(unread())
+}
+
+/// What a whole recording says, cut where it is quiet into pieces the model takes at once: a phone of an older
+/// Umbratic sends its recording whole when it is stopped (`dictation.transcribe`).
+pub async fn transcribe_whole<A, F>(file: &[u8], ask: A) -> Result<String, String>
+where
+    A: Fn(Vec<u8>) -> F,
+    F: Future<Output = Result<String, String>>,
+{
+    let mut recording = wav_samples(file)?;
+    let mut written = String::new();
+    while let Some(first) = cut(&mut recording) {
+        if sounds(&first) {
+            written = joined(&written, &ask(wav(&first)).await?);
+        }
+    }
+    if recording.len() >= SHORTEST && sounds(&recording) {
+        written = joined(&written, &ask(wav(&recording)).await?);
+    }
+    Ok(written)
+}
+
 /// A recording as a WAV file's bytes: one channel of 16-bit samples at `RATE`.
 fn wav(recording: &[f32]) -> Vec<u8> {
     let data = (recording.len() * 2) as u32;
@@ -333,8 +400,8 @@ where
         // Whether the model was asked this time: only then is there anything new to tell.
         let mut wrote = false;
         // A recording grown long is cut, and what came before the cut is written for good.
-        while recording.len() > LONGEST && failed.is_none() {
-            let first: Vec<f32> = recording.drain(..quietest(&recording)).collect();
+        while failed.is_none() {
+            let Some(first) = cut(&mut recording) else { break };
             (said, asked) = (String::new(), 0);
             if sounds(&first) {
                 wrote = true;
@@ -467,6 +534,127 @@ impl Dictation {
         match going.take_if(|going| id.is_none_or(|id| id == going.id)) {
             Some(going) => going.stopped().await,
             None => String::new(),
+        }
+    }
+}
+
+/// Sound a phone sends as it records (`dictation.feed`), kept until its dictation takes it.
+struct Sent {
+    heard: Arc<Mutex<Vec<f32>>>,
+}
+
+impl Hears for Sent {
+    fn take(&mut self) -> Vec<f32> {
+        std::mem::take(&mut *held(&self.heard))
+    }
+
+    fn failed(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A phone's dictation that has not been sent anything for this long is given up: the phone went away.
+const FED_GONE: Duration = Duration::from_secs(30);
+/// The most phones' dictations going at once; another ends the oldest.
+const MOST_FED: usize = 4;
+/// A phone's microphone is its own: silence from it is not this computer's to explain, so only `LIMIT` ends it.
+const FED_LIMITS: Limits = Limits { every: EVERY, deaf_after: LIMIT, limit: LIMIT };
+
+/// Dictations a phone records and sends as it goes, written here with the same model, as it is said: each piece it
+/// sends is answered with all the words so far. The phone's microphone is its own, so this computer's stays closed,
+/// and a phone's dictation never ends this computer's own.
+#[derive(Default)]
+pub struct Fed {
+    going: Mutex<std::collections::HashMap<u64, Feeding>>,
+    last: AtomicU64,
+}
+
+struct Feeding {
+    heard: Arc<Mutex<Vec<f32>>>,
+    /// What the model wrote so far, or all of it and how it ended.
+    told: Arc<Mutex<Dictated>>,
+    fed: Arc<Mutex<Instant>>,
+    stop: Arc<Notify>,
+    task: tokio::task::JoinHandle<String>,
+}
+
+impl Fed {
+    /// Takes the next piece of a phone's dictation: `id` none starts one. `pcm` is 16-bit little-endian samples, one
+    /// channel at 16 kHz; `end` says it is the last, and the answer waits for all of it to be written. The answer
+    /// is the words so far, and `done` once it is over; an error when the model could not write them, or the
+    /// dictation is over.
+    pub async fn feed(&self, local: Arc<Local>, id: Option<u64>, pcm: &[u8], end: bool) -> Result<Dictated, String> {
+        if id.is_none() && !local.dictation_ready() {
+            return Err("Dictation's model is not on this computer. Turn it on in Settings.".to_owned());
+        }
+        // The model's server starts as it is first asked, so what is said while it loads is written all the same.
+        let ask = move |recording: Vec<u8>| {
+            let local = local.clone();
+            async move { local.transcribe(&recording).await }
+        };
+        self.feed_with(id, pcm, end, ask, FED_LIMITS).await
+    }
+
+    async fn feed_with<A, F>(&self, id: Option<u64>, pcm: &[u8], end: bool, ask: A, limits: Limits) -> Result<Dictated, String>
+    where
+        A: Fn(Vec<u8>) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        if !pcm.len().is_multiple_of(2) {
+            return Err("Recording could not be read.".to_owned());
+        }
+        let over = || "This dictation is over. Tap Dictate to start again.".to_owned();
+        let (id, told, stop, task) = {
+            let mut going = held(&self.going);
+            going.retain(|_, feeding| !(feeding.task.is_finished() && held(&feeding.fed).elapsed() >= FED_GONE));
+            let id = match id {
+                Some(id) => id,
+                None => {
+                    while going.len() >= MOST_FED {
+                        let Some(oldest) = going.keys().min().copied() else { break };
+                        if let Some(feeding) = going.remove(&oldest) {
+                            feeding.stop.notify_one();
+                        }
+                    }
+                    let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+                    let heard = Arc::new(Mutex::new(Vec::new()));
+                    let told = Arc::new(Mutex::new(Dictated { id, ..Dictated::default() }));
+                    let fed = Arc::new(Mutex::new(Instant::now()));
+                    let stop = Arc::new(Notify::new());
+                    let (telling, listened) = (told.clone(), fed.clone());
+                    let task = tokio::spawn(write(
+                        id,
+                        Sent { heard: heard.clone() },
+                        stop.clone(),
+                        None::<fn() -> std::future::Ready<Result<(), String>>>,
+                        ask,
+                        move |dictated| *held(&telling) = dictated,
+                        move || held(&listened).elapsed() < FED_GONE,
+                        limits,
+                    ));
+                    going.insert(id, Feeding { heard, told, fed, stop, task });
+                    id
+                }
+            };
+            let feeding = going.get(&id).ok_or_else(over)?;
+            held(&feeding.heard).extend(pcm16(pcm));
+            *held(&feeding.fed) = Instant::now();
+            let ended = end || held(&feeding.told).done;
+            let feeding = if ended { going.remove(&id) } else { None };
+            match feeding {
+                Some(feeding) => (id, feeding.told, Some(feeding.stop), Some(feeding.task)),
+                None => (id, going[&id].told.clone(), None, None),
+            }
+        };
+        let (Some(stop), Some(task)) = (stop, task) else {
+            return Ok(held(&told).clone());
+        };
+        stop.notify_one();
+        let text = task.await.map_err(|_| over())?;
+        let told = held(&told).clone();
+        match told.error {
+            Some(why) => Err(why),
+            None => Ok(Dictated { id, text, loading: false, done: true, error: None }),
         }
     }
 }
@@ -720,5 +908,140 @@ mod tests {
         assert_eq!(events[0], Dictated { id: 9, text: String::new(), loading: true, done: false, error: None });
         assert_eq!(events[1], Dictated { id: 9, text: String::new(), loading: false, done: false, error: None });
         assert!(events.iter().all(|e| e.error.is_none()), "{events:?}");
+    }
+
+    /// 16-bit samples, as a phone sends them.
+    fn pcm(samples: &[f32]) -> Vec<u8> {
+        wav(samples)[44..].to_vec()
+    }
+
+    /// A WAV file of a phone of an older Umbratic, with a chunk before its sound as iOS writes one, at another rate.
+    #[tokio::test]
+    async fn a_long_recording_sent_whole_is_cut_into_pieces_the_model_takes() {
+        let mut long = tone(25.0, 0.3);
+        long.extend(tone(0.3, 0.002));
+        long.extend(tone(24.7, 0.3));
+        long.extend(tone(0.3, 0.002));
+        long.extend(tone(20.0, 0.3));
+        let mono = wav(&long);
+        // The same sound at 8 kHz in two channels, after a `FLLR` chunk.
+        let data: Vec<u8> = long
+            .iter()
+            .step_by(2)
+            .flat_map(|sample| {
+                let value = ((sample * f32::from(i16::MAX)) as i16).to_le_bytes();
+                [value, value].concat()
+            })
+            .collect();
+        let mut stereo = mono[..12].to_vec();
+        stereo.extend_from_slice(b"FLLR");
+        stereo.extend_from_slice(&6u32.to_le_bytes());
+        stereo.extend_from_slice(&[0; 6]);
+        stereo.extend_from_slice(b"fmt ");
+        stereo.extend_from_slice(&16u32.to_le_bytes());
+        stereo.extend_from_slice(&[1, 0, 2, 0]);
+        stereo.extend_from_slice(&8000u32.to_le_bytes());
+        stereo.extend_from_slice(&32000u32.to_le_bytes());
+        stereo.extend_from_slice(&[4, 0, 16, 0]);
+        stereo.extend_from_slice(b"data");
+        stereo.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        stereo.extend_from_slice(&data);
+        for file in [mono, stereo] {
+            let asked: Asked = Default::default();
+            let asking = asked.clone();
+            let ask = move |recording: Vec<u8>| {
+                let tenths = (recording.len() - 44) / 2 / TENTH;
+                held(&asking).push(tenths);
+                async move { Ok(format!("{tenths}.")) }
+            };
+            let text = transcribe_whole(&file, ask).await.unwrap();
+            let asked = held(&asked).clone();
+            // Every piece is one the model takes at once, cut in a pause, and together they are all of it.
+            assert_eq!(asked.len(), 3, "{asked:?}");
+            assert!(asked.iter().all(|&piece| piece * TENTH <= LONGEST), "{asked:?}");
+            assert!((250..254).contains(&asked[0]) && (500..504).contains(&(asked[0] + asked[1])), "{asked:?}");
+            assert!((asked.iter().sum::<usize>() as i64 - 703).abs() <= 2, "{asked:?}");
+            assert_eq!(text, asked.iter().map(|piece| format!("{piece}.")).collect::<Vec<_>>().join(" "));
+        }
+        assert_eq!(transcribe_whole(b"not a recording", |_| async { Ok(String::new()) }).await.unwrap_err(), "Recording could not be read.");
+    }
+
+    /// A recording that grew far past what the model takes while it was writing is cut in pieces it takes.
+    #[test]
+    fn a_recording_grown_long_is_cut_within_what_the_model_takes() {
+        let mut recording = tone(70.0, 0.3);
+        let mut pieces = Vec::new();
+        while let Some(piece) = cut(&mut recording) {
+            pieces.push(piece.len());
+        }
+        assert!(pieces.len() >= 2 && pieces.iter().all(|&piece| piece <= LONGEST), "{pieces:?}");
+        assert!(recording.len() <= LONGEST);
+    }
+
+    /// A phone sends its dictation in pieces as it records: each is answered with the words so far, a long one is
+    /// cut and goes on, and its last piece is answered with all of it. Another phone's goes on beside it.
+    #[tokio::test]
+    async fn a_phone_dictation_is_written_as_it_is_sent() {
+        let fed = Fed::default();
+        let asked: Asked = Default::default();
+        let quick = Limits { every: Duration::from_millis(5), deaf_after: LIMIT, limit: LIMIT };
+        let send = |id: Option<u64>, samples: Vec<f32>, end: bool| {
+            let asking = asked.clone();
+            let ask = move |recording: Vec<u8>| {
+                let tenths = (recording.len() - 44) / 2 / TENTH;
+                held(&asking).push(tenths);
+                async move { Ok(format!("{tenths} tenths.")) }
+            };
+            let bytes = pcm(&samples);
+            let fed = &fed;
+            async move { fed.feed_with(id, &bytes, end, ask, quick).await }
+        };
+        let first = send(None, tone(0.5, 0.2), false).await.unwrap();
+        let id = first.id;
+        assert!(!first.done);
+        let mut said = first.text;
+        for _ in 0..200 {
+            if !said.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            said = send(Some(id), Vec::new(), false).await.unwrap().text;
+        }
+        assert_eq!(said, "5 tenths.");
+        // Another phone's dictation has its own number and its own words.
+        let other = send(None, tone(0.3, 0.2), false).await.unwrap().id;
+        assert_ne!(other, id);
+        // Forty seconds more, sent in pieces as a phone does: never more than the model takes at once is asked.
+        for _ in 0..40 {
+            assert!(!send(Some(id), tone(1.0, 0.2), false).await.unwrap().done);
+        }
+        let all = send(Some(id), tone(0.5, 0.2), true).await.unwrap();
+        assert!(all.done && all.error.is_none());
+        assert!(held(&asked).iter().all(|&tenths| tenths * TENTH <= LONGEST), "{:?}", held(&asked));
+        let total: usize = all.text.split(" tenths.").filter_map(|part| part.trim().parse::<usize>().ok()).sum();
+        assert!((total as i64 - 410).abs() <= 2, "{}", all.text);
+        // It is over: more of it is refused, and the other goes on to its end.
+        assert!(send(Some(id), tone(0.5, 0.2), false).await.unwrap_err().contains("over"));
+        assert_eq!(send(Some(other), Vec::new(), true).await.unwrap().text, "3 tenths.");
+        assert_eq!(send(Some(id), vec![0.0], false).await.unwrap_err(), send(Some(999), Vec::new(), true).await.unwrap_err());
+        assert_eq!(fed.feed_with(None, &[1], false, |_| async { Ok(String::new()) }, quick).await.unwrap_err(), "Recording could not be read.");
+    }
+
+    /// A model that cannot write ends a phone's dictation, and the phone is told why with its next piece.
+    #[tokio::test]
+    async fn a_phone_is_told_why_its_dictation_ended() {
+        let fed = Fed::default();
+        let quick = Limits { every: Duration::from_millis(5), deaf_after: LIMIT, limit: LIMIT };
+        let ask = |_: Vec<u8>| async { Err::<String, _>("Dictation's model could not write what it heard.".to_owned()) };
+        let id = fed.feed_with(None, &pcm(&tone(0.5, 0.2)), false, ask, quick).await.unwrap().id;
+        let mut answer = Ok(Dictated::default());
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            answer = fed.feed_with(Some(id), &[], false, ask, quick).await;
+            if answer.is_err() {
+                break;
+            }
+        }
+        assert_eq!(answer.unwrap_err(), "Dictation's model could not write what it heard.");
     }
 }
