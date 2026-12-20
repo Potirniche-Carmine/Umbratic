@@ -22,10 +22,16 @@ export function createFollow(): FollowState {
   return {following: true, lastY: 0, viewHeight: 0, contentHeight: 0};
 }
 
-/** Resets follow state for a newly opened channel while keeping the mounted ScrollView's height. */
+/**
+ * Resets follow state for a newly opened channel while keeping the mounted ScrollView's height.
+ * Seeds `lastY` at the known end so switching between equal-height chats (where `scrollToEnd`
+ * fires no scroll event) still detects the first upward scroll.
+ */
 export function resetFollow(state: FollowState): void {
   state.following = true;
-  state.lastY = 0;
+  state.lastY = state.viewHeight > 0 && state.contentHeight > 0
+    ? Math.max(0, state.contentHeight - state.viewHeight)
+    : 0;
   state.contentHeight = 0;
 }
 
@@ -45,7 +51,7 @@ export function followOnScroll(state: FollowState, y: number, viewHeight: number
 
   if (y < effectiveLastY - UP_EPSILON && y < end - END_EPSILON) {
     state.following = false;
-  } else if (y >= end - BOTTOM_MARGIN) {
+  } else if (y > state.lastY + UP_EPSILON && y >= end - BOTTOM_MARGIN) {
     state.following = true;
   }
 

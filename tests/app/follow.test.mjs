@@ -71,9 +71,33 @@ test('resetFollow restores following for a new channel while preserving viewHeig
   pauseFollow(follow);
   resetFollow(follow);
   assert.equal(follow.following, true);
-  assert.equal(follow.lastY, 0);
+  assert.equal(follow.lastY, 1400);
   assert.equal(follow.contentHeight, 0);
   assert.equal(follow.viewHeight, 600);
+});
+
+test('duplicate scroll event at the same offset does not re-enable following', () => {
+  const follow = createFollow();
+  followOnScroll(follow, 1400, 600, 2000);
+  assert.equal(followOnScroll(follow, 1390, 600, 2000).following, false);
+  // RN Web repeats the exact same scroll event after scrolling stops.
+  assert.deepEqual(followOnScroll(follow, 1390, 600, 2000), {scrolled: false, following: false});
+  // Subpixel jitter at the same spot also leaves following paused.
+  assert.deepEqual(followOnScroll(follow, 1390.5, 600, 2000), {scrolled: false, following: false});
+  assert.equal(followOnContentSize(follow, 2200), false);
+  // Real movement back down near the end resumes following.
+  assert.deepEqual(followOnScroll(follow, 1580, 600, 2200), {scrolled: true, following: true});
+});
+
+test('switching between equal-height chats pauses on the first upward scroll', () => {
+  const follow = createFollow();
+  followOnScroll(follow, 1400, 600, 2000);
+  // Switch to another chat of the same height; scrollToEnd makes no move and fires no scroll event.
+  resetFollow(follow);
+  assert.equal(follow.following, true);
+  assert.equal(follow.lastY, 1400);
+  assert.equal(followOnScroll(follow, 1390, 600, 2000).following, false);
+  assert.equal(followOnContentSize(follow, 2200), false);
 });
 
 test('pauseFollow stops following for show earlier or unfolding work', () => {
