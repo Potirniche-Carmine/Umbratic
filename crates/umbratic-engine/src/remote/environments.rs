@@ -12,8 +12,7 @@ use zeroize::Zeroizing;
 use super::{b64, cut, direct, held, make_folder, ssh, unb64, write_private, Answer};
 use crate::model::{Environment, ProviderId};
 
-/// The most computers kept, and the longest a pairing may be, as JSON.
-const MOST: usize = 16;
+/// The longest a pairing may be, as JSON. As many computers are kept as the person adds.
 const LONGEST_PAIRING: usize = 8 * 1024;
 
 pub struct Environments {
@@ -52,9 +51,6 @@ impl Environments {
             "environments.add" if params.get("ssh").is_some_and(|given| !given.is_null()) => {
                 let given = params["ssh"].as_str().ok_or("That `ssh` value is not the right shape.")?;
                 let destination = ssh::destination(given).ok_or("Type the server as user@host, such as carmine@mini-pc.")?;
-                if changed.len() >= MOST {
-                    return Err(format!("At most {MOST} computers can be added."));
-                }
                 let mut id = [0u8; 16];
                 getrandom::fill(&mut id).expect("the system has no source of random numbers");
                 let identity = match params.get("identity").filter(|given| !given.is_null()) {
@@ -72,7 +68,6 @@ impl Environments {
                 environment.name = name(params.get("name"), &environment)?;
                 match changed.iter().position(|kept| kept.id == environment.id) {
                     Some(at) => changed[at] = environment,
-                    None if changed.len() >= MOST => return Err(format!("At most {MOST} computers can be added.")),
                     None => changed.push(environment),
                 }
             }
@@ -237,14 +232,13 @@ mod tests {
         );
         assert!(environments.call("environments.remove", &json!({})).is_err());
 
-        for id in 2..=MOST as u8 {
+        // As many computers as the person adds.
+        for id in 2..=40u8 {
             environments.call("environments.add", &json!({"name": "x", "pairing": stored(id, "https://relay.example.com")})).unwrap();
         }
-        let one_more = environments.call("environments.add", &json!({"name": "x", "pairing": stored(99, "https://relay.example.com")}));
-        assert_eq!(one_more, Err(format!("At most {MOST} computers can be added.")));
         // Replacing one is not adding one.
         assert!(environments.call("environments.add", &json!({"name": "y", "pairing": stored(1, "https://relay.example.com")})).is_ok());
-        assert_eq!(environments.list().len(), MOST);
+        assert_eq!(environments.list().len(), 40);
     }
 
     #[test]

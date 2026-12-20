@@ -1,6 +1,6 @@
-/** The phone's lists: channels, the models to DM and their chats, the computers paired with, the Board by column, the models to start a chat with, and its settings. */
+/** The phone's lists: channels, the models to DM and their chats, the computers paired with, the Board by column, and the models to start a chat with. */
 import React, {memo, useMemo, useState} from 'react';
-import {Alert, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from '../attention';
 import {Avatar} from '../Avatar';
 import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from '../boardColumns';
@@ -12,7 +12,7 @@ import type {RemoteState} from '../remote/client';
 import {clockTime} from '../tasks';
 import {agentModelName} from '../team';
 import {themed, useTheme} from '../theme';
-import {Bar, DotMark, GlyphButton, Heading, Row, WideButton} from './ui';
+import {Bar, DotMark, GlyphButton, Heading, Row} from './ui';
 
 const NO_CHANNELS: Channel[] = [];
 
@@ -161,33 +161,6 @@ export const NewChat = memo(function NewChat({providers, onPick}: {providers: Pr
   </View>;
 });
 
-/** The computer, how the phone reaches it, and Unpair. */
-export function PhoneSettings({computer, state, onUnpair}: {computer: string; state: RemoteState; onUnpair: () => void}) {
-  const styles = useStyles();
-  const rows: [string, string][] = [
-    ['Computer', computer],
-    ['Connection', stateWords(state, computer) ?? 'Connected'],
-  ];
-  if (state.computer?.version) rows.push(['Version', state.computer.version]);
-  return <View style={styles.screen}>
-    <Bar back title="Settings" />
-    <ScrollView contentContainerStyle={styles.list}>
-      <View style={styles.group}>
-        {rows.map(([label, value], index) => <View key={label} style={[styles.setting, index > 0 && styles.rule]}>
-          <Text style={[styles.name, styles.grow]}>{label}</Text>
-          <Text numberOfLines={1} style={styles.value}>{value}</Text>
-        </View>)}
-      </View>
-      <View style={styles.unpair}>
-        <WideButton plain danger label="Unpair" onPress={() => Alert.alert(`Unpair from ${computer}?`, undefined, [
-          {text: 'Cancel', style: 'cancel'},
-          {text: 'Unpair', style: 'destructive', onPress: onUnpair},
-        ])} />
-      </View>
-    </ScrollView>
-  </View>;
-}
-
 /** What the link's state says on screen, or null while it is up. */
 export function stateWords(state: RemoteState, computer: string): string | null {
   switch (state.kind) {
@@ -213,9 +186,4 @@ const useStyles = themed(colors => StyleSheet.create({
   strong: {fontWeight: '600'},
   meta: {fontSize: 13, color: colors.muted},
   fold: {minHeight: 44, marginTop: 12},
-  group: {marginTop: 24, marginHorizontal: 16, borderRadius: 12, backgroundColor: colors.panel, overflow: 'hidden'},
-  setting: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 10},
-  rule: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
-  value: {flexShrink: 1, fontSize: 17, color: colors.muted, textAlign: 'right'},
-  unpair: {marginTop: 32, marginHorizontal: 16},
 }));

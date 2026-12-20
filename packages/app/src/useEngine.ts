@@ -3,10 +3,10 @@ import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
-import {createNotifier} from './notify';
+import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -20,7 +20,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
-  dictationEngine: 'local', dictationDevice: null,
+  dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
 
 const MAX_MESSAGE_CACHE = 24;
@@ -232,12 +232,17 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && ((!a.team && !b.team) || (!!a.team && !!b.team && sameTeam(a.team, b.team)));
 }
 
+function sameNotifications(a: NotificationSettings, b: NotificationSettings): boolean {
+  return a === b || (a.questions === b.questions && a.tasks === b.tasks && a.automations === b.automations && a.sound === b.sound);
+}
+
 function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
     || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
-    || a.localInternet !== b.localInternet || a.dictationEngine !== b.dictationEngine || a.dictationDevice !== b.dictationDevice) {
+    || a.localInternet !== b.localInternet || a.dictationEngine !== b.dictationEngine || a.dictationDevice !== b.dictationDevice
+    || !sameNotifications(a.notifications, b.notifications)) {
     return false;
   }
   if (a.dmModels.length !== b.dmModels.length || a.dmModels.some((seat, i) => {
@@ -822,8 +827,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     let focused = true;
     const notices = createNotifier(
       notice => {
-        if (phone && !activeRef.current) return;
-        notify(notice);
+        const shown = noticeShown(notice.kind);
+        if (!shown || (phone && !activeRef.current)) return;
+        notify({title: notice.title, body: notice.body, channelId: notice.channelId, taskId: notice.taskId, sound: shown.sound});
       },
       id => focused && activeRef.current && id === openRef.current,
     );

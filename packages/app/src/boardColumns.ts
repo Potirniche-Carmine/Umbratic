@@ -69,7 +69,7 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
         needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
       } else if (!workers) {
         continue;
-      } else if (task.status === 'working' || task.status === 'paused') {
+      } else if (task.status === 'working' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
         done.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});

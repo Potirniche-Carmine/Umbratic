@@ -12,30 +12,43 @@ import {PortalHost} from '../Portal';
 import {latestDm, phoneDmModels} from '../dms';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
+import {onNotificationClick} from '../host';
+import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
+import {DEFAULT, effortKey} from '../team';
 import {useEngine} from '../useEngine';
 import type {StepsSource} from '../Work';
 import {ChatScreen, TaskScreen} from './ChatScreen';
 import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
   switchComputer, updateComputer} from './computers';
-import {BoardList, DmChats, Home, NewChat, PhoneSettings, stateWords} from './Lists';
-import {deviceName, forget, installSystemRandom, keep, readKept} from './native';
+import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
+import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
+import {parsePrefs, type PhonePrefs} from './prefs';
+import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
 import {WideButton} from './ui';
 
 let randomError: string | null = null;
 try { installSystemRandom(); } catch (cause) { randomError = cause instanceof Error ? cause.message : String(cause); }
 
+/** How long the link stays up after the app is left, so what finishes meanwhile is told: less than the half minute iOS
+ * gives an app that was left. */
+const LINGER_MS = 25_000;
+
 export default function Phone() {
-  return <ThemeProvider theme="system" syncNative={false}>
-    <PortalHost><Root /></PortalHost>
+  // The phone's own settings: the same for every computer, kept on the phone.
+  const [prefs, setPrefs] = useState<PhonePrefs>(() => parsePrefs(keptPrefs));
+  const changePrefs = useCallback((next: PhonePrefs) => { setPrefs(next); keepPrefs(JSON.stringify(next)); }, []);
+  useEffect(() => { chooseNotices(prefs.notices); }, [prefs.notices]);
+  return <ThemeProvider theme={prefs.theme} syncNative={false}>
+    <PortalHost><Root prefs={prefs} onPrefs={changePrefs} /></PortalHost>
   </ThemeProvider>;
 }
 
 type Kept = {kind: 'reading'} | {kind: 'locked'; message: string} | {kind: 'kept'; computers: Computers};
 
-function Root() {
+function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void}) {
   const {dark} = useTheme(); const styles = useStyles();
   const [kept, setKept] = useState<Kept>({kind: 'reading'});
   const [error, setError] = useState<string | null>(randomError);
@@ -118,6 +131,7 @@ function Root() {
   </View>;
   else if (!open) body = <Pair onLink={offer} error={error} />;
   else body = <Paired key={open.pairing.pairingId} computer={open} computers={kept.computers} error={error} onLink={offer}
+    prefs={prefs} onPrefs={onPrefs} onRename={() => rename(open.pairing.pairingId)}
     onSwitch={id => change(computers => switchComputer(computers, id))} onMenu={menu} onRemove={() => remove(open.pairing.pairingId)}
     onKept={pairing => change(computers => updateComputer(computers, pairing))}
     onRevoked={() => {
@@ -144,8 +158,9 @@ type Screen =
   | {kind: 'settings'};
 
 /** Everything while a computer is open: the link through the relay, and the screens over it. */
-function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onRemove, onKept, onRevoked}: {
+function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onRemove, onKept, onRevoked, prefs, onPrefs, onRename}: {
   computer: Computer; computers: Computers; error: string | null; onLink: (text: string, address?: string) => string | null;
+  prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void; onRename: () => void;
   onSwitch: (id: string) => void; onMenu: (id: string) => void; onRemove: () => void;
   onKept: (pairing: StoredPairing) => void; onRevoked: () => void;
 }) {
@@ -161,11 +176,32 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   useEffect(() => () => link.close(), [link]);
   const [state, setState] = useState<RemoteState>(link.state);
   useEffect(() => link.onState(setState), [link]);
+  // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
+  const notices = prefs.notices;
+  const linger = notices.questions || notices.tasks || notices.replies || notices.automations;
+  const lingerRef = useRef(linger);
+  lingerRef.current = linger;
   useEffect(() => {
+    let away = false;
     // `inactive` is Control Center or a system question over the app: the room is kept.
-    const listening = AppState.addEventListener('change', next => { if (next !== 'inactive') link.setActive(next === 'active'); });
-    return () => listening.remove();
+    const listening = AppState.addEventListener('change', next => {
+      if (next === 'inactive') return;
+      if (next === 'active') { away = false; endAwhile(); link.setActive(true); return; }
+      away = true;
+      if (!lingerRef.current) { link.setActive(false); return; }
+      const waited = new Promise<void>(resolve => setTimeout(resolve, LINGER_MS));
+      void Promise.race([keepAwhile(), waited]).then(() => {
+        if (away) link.setActive(false);
+        endAwhile();
+      });
+    });
+    return () => { listening.remove(); endAwhile(); };
   }, [link]);
+  // Asked once, the first time a computer is open with a notification wanted; iOS remembers the answer.
+  useEffect(() => {
+    if (!lingerRef.current) return;
+    noticeStatus().then(status => { if (status === 'undetermined') void askToNotify(); }, () => undefined);
+  }, []);
 
   const api = useEngine(useMemo(() => ({link}), [link]));
   const {snapshot, actions, settings} = api;
@@ -181,6 +217,18 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     setScreens(next);
   }, [actions]);
 
+  // A tap on a notification opens its chat, or its task, once the computer's channels are known.
+  const [tapped, setTapped] = useState<{channelId?: string; taskId?: string} | null>(null);
+  useEffect(() => onNotificationClick(setTapped), []);
+  useEffect(() => {
+    const channelId = tapped?.channelId;
+    if (!channelId || !snapshot) return;
+    setTapped(null);
+    if (!snapshot.channels.some(item => item.id === channelId)) return;
+    actions.open(channelId);
+    setScreens(tapped.taskId ? [{kind: 'chat'}, {kind: 'task', channelId, taskId: tapped.taskId}] : [{kind: 'chat'}]);
+  }, [tapped, snapshot, actions]);
+
   const computer = open.name ?? state.computer?.name ?? computerName(open);
   const words = stateWords(state, computer);
   const channels = snapshot?.channels;
@@ -194,16 +242,31 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     actions.open(card.kind === 'automation' ? card.automation.channelId : card.channel.id);
     push({kind: 'chat'});
   }, [actions, push]);
+  /** A model at the effort last chosen for it, as on the desktop. */
+  const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: settings.efforts[effortKey(seat)] ?? seat.effort}), [settings.efforts]);
   const startChat = useCallback((seat: Seat) => {
-    actions.openDm(seat);
+    actions.openDm(withEffort(seat));
     setScreens(current => [...current.filter(screen => screen.kind !== 'new'), {kind: 'chat'}]);
-  }, [actions]);
+  }, [actions, withEffort]);
   // A new chat in the folder of the model's latest one, as New chat does on the desktop.
   const newChatWith = useCallback((seat: Seat) => {
     const latest = latestDm(channels ?? [], seat);
-    if (latest) void actions.newChat(latest.id); else actions.openDm(seat);
+    if (latest) void actions.newChat(latest.id); else actions.openDm(withEffort(seat));
     push({kind: 'chat'});
-  }, [actions, channels, push]);
+  }, [actions, channels, push, withEffort]);
+  /** The open DM's effort and Fast; the effort is kept as where a new chat with its model starts. */
+  const setEffort = useCallback((change: {effort?: string; fast?: boolean}) => {
+    const dm = api.channel;
+    if (dm?.kind !== 'dm' || !dm.model) return;
+    actions.setEffort(dm.id, change);
+    if (change.effort && change.effort !== DEFAULT) actions.setSettings({efforts: {...settings.efforts, [effortKey(dm.model)]: change.effort}});
+  }, [actions, api.channel, settings.efforts]);
+  /** Another model for the open DM: a chat with it in the same folder, as on the desktop. */
+  const pickModel = useCallback((seat: Seat) => {
+    const dm = api.channel;
+    if (dm?.kind !== 'dm') return;
+    actions.openDm(withEffort(seat), dm.folder);
+  }, [actions, api.channel, withEffort]);
   const steps = useMemo<StepsSource>(() => ({
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
@@ -226,7 +289,10 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'new') return <NewChat providers={providers} onPick={startChat} />;
     if (screen.kind === 'dms') return <DmChats seat={screen.seat} channels={channels} providers={providers} onOpen={openChannel} onNew={() => newChatWith(screen.seat)} />;
     if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
-    if (screen.kind === 'settings') return <PhoneSettings computer={computer} state={state} onUnpair={() => { link.close(); onRemove(); }} />;
+    if (screen.kind === 'settings') {
+      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} connected={state.kind === 'ready'}
+        prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename} onUnpair={() => { link.close(); onRemove(); }} />;
+    }
     if (screen.kind === 'task') {
       const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
       const owner = channels?.find(item => item.id === screen.channelId);
@@ -244,6 +310,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
       onFeed={actions.feedDictation} loadGit={actions.gitState}
+      onPickModel={channel.kind === 'dm' ? pickModel : undefined} onEffort={channel.kind === 'dm' ? setEffort : undefined}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
 

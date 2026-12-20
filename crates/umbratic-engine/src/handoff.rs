@@ -3,11 +3,11 @@
 
 use crate::model::{Message, MessageKind, ANSWERS, USER};
 
-pub const MAX_HANDOFF_CHARS: usize = 6_000;
-const MAX_PRIOR_SUMMARY_CHARS: usize = 1_800;
-const MAX_DIFF_STAT_CHARS: usize = 1_200;
-const MAX_MESSAGE_EXCERPT_CHARS: usize = 700;
-const MAX_RECENT_MESSAGES: usize = 6;
+pub const MAX_HANDOFF_CHARS: usize = 4_000;
+const MAX_PRIOR_SUMMARY_CHARS: usize = 1_500;
+const MAX_DIFF_STAT_CHARS: usize = 1_000;
+const MAX_MESSAGE_EXCERPT_CHARS: usize = 600;
+const MAX_RECENT_MESSAGES: usize = 4;
 const MAX_CODE_FENCE_LINES: usize = 6;
 
 fn clip_head(text: &str, max_chars: usize) -> String {

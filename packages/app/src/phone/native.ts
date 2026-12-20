@@ -1,6 +1,6 @@
 /**
- * What the iPhone app adds to React Native (`native/ios/`, `native/shared/UMRandom.mm`): the system's random numbers, the Keychain, the QR scanner
- * and the photo picker. Nothing here exists on the desktop.
+ * What the iPhone app adds to React Native (`native/ios/`, `native/shared/UMRandom.mm`): the system's random numbers, the Keychain, the QR scanner,
+ * the photo picker, the microphone, notifications and the phone's own settings. Nothing here exists on the desktop.
  */
 import {NativeModules, requireNativeComponent, type ViewProps} from 'react-native';
 import type {ImageAttachment} from '../protocol';
@@ -15,6 +15,8 @@ type KeychainModule = {
   deviceName?: string;
 };
 type PhotosModule = {pick(limit: number): Promise<(ImageAttachment & {width: number; height: number})[]>};
+type PreferencesModule = {kept?: string; keep(value: string): void};
+type NotificationsModule = {status(): Promise<NoticeStatus>; ask(): Promise<NoticeStatus>; keepAwhile(): Promise<void>; endAwhile(): void};
 type AudioModule = {start(): Promise<boolean>; take(): Promise<string>; stop(): Promise<string>; cancel(): Promise<void>};
 
 const random = NativeModules.UmbraticRandom as RandomModule | undefined;
@@ -22,6 +24,8 @@ const keychain = NativeModules.UmbraticKeychain as KeychainModule | undefined;
 const photos = NativeModules.UmbraticPhotos as PhotosModule | undefined;
 const scanner = NativeModules.UmbraticScanner as {available?: boolean} | undefined;
 const audioRecorder = NativeModules.UmbraticAudio as AudioModule | undefined;
+const preferences = NativeModules.UmbraticPreferences as PreferencesModule | undefined;
+const notifications = NativeModules.UmbraticNotifications as NotificationsModule | undefined;
 
 /**
  * Hands the remote link the system's secure random numbers. Throws when the app was built without them: a phone with
@@ -91,4 +95,32 @@ export function stopRecording(): Promise<string> {
 
 export function cancelRecording(): Promise<void> {
   return audioRecorder ? audioRecorder.cancel() : Promise.resolve();
+}
+
+/** The phone's own settings as they were kept (`prefs.ts` reads them), read as the app starts. */
+export const keptPrefs = preferences?.kept ?? '';
+
+export function keepPrefs(text: string) {
+  preferences?.keep(text);
+}
+
+/** Whether the person let Umbratic notify: `undetermined` until they were asked. */
+export type NoticeStatus = 'allowed' | 'denied' | 'undetermined';
+
+export function noticeStatus(): Promise<NoticeStatus> {
+  return notifications ? notifications.status() : Promise.resolve('denied');
+}
+
+/** Asks once whether Umbratic may notify; iOS asks no more after. Gives the answer. */
+export function askToNotify(): Promise<NoticeStatus> {
+  return notifications ? notifications.ask() : Promise.resolve('denied');
+}
+
+/** Keeps the app running for the short while iOS gives one that was just left. Resolves when that is over. */
+export function keepAwhile(): Promise<void> {
+  return notifications ? notifications.keepAwhile() : Promise.resolve();
+}
+
+export function endAwhile() {
+  notifications?.endAwhile();
 }

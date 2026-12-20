@@ -6,12 +6,12 @@ import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './co
 import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {canOpenFolder, copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
+import {canOpenFolder, copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, linux, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, Provider, ProviderId, Seat, KeepAwake, Settings, Theme} from './protocol';
+import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, Seat, KeepAwake, Settings, Theme} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
@@ -36,6 +36,10 @@ const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
   working: 'Keeps the computer and its screen on while its agents work.',
   always: 'Keeps the computer and its screen on while Umbratic is open.',
 };
+/** The kinds of system notification, each with its switch in Settings › General. */
+const NOTICES: {id: Exclude<keyof NotificationSettings, 'sound'>; label: string}[] = [
+  {id: 'questions', label: 'Notify me of questions'}, {id: 'tasks', label: 'Notify me of tasks'}, {id: 'automations', label: 'Notify me of automations'},
+];
 /** Each browser's part of the Browser choice: room for the longest name, Microsoft Edge. */
 const BROWSER_SEGMENT = 108;
 
@@ -230,6 +234,16 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Local files to copy" />
             </View>} />
       </Group>
+      {desktop || linux ? <Group>
+        {NOTICES.map(({id, label}) => <Row key={id} label={label}>
+          <Switch label={label} value={settings.notifications[id]} onChange={on => onSet({notifications: {...settings.notifications, [id]: on}})} />
+        </Row>)}
+        <Row label="Notification sound" last>
+          <Switch label="Notification sound" value={settings.notifications.sound}
+            disabled={!NOTICES.some(({id}) => settings.notifications[id])}
+            onChange={sound => onSet({notifications: {...settings.notifications, sound}})} />
+        </Row>
+      </Group> : null}
     </>;
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;

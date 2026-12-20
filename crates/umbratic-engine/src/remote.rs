@@ -898,7 +898,7 @@ impl Remote {
             let secret = Zeroizing::new(phrase::derive_secret(&raw_secret));
             let derived_id = phrase::derive_pairing_id(&raw_secret);
             let claim = Zeroizing::new(noise::claim(&secret));
-            let (id, relay_expires) = own.create_pairing(&noise::claim_hash(&claim), Some(&derived_id))?;
+            let (id, relay_expires) = own.create_pairing(&noise::claim_hash(&claim), Some(&derived_id));
             let expires_at = relay_expires.min(now() + PAIRING_LASTS);
             let (tailnet, port) = {
                 let inner = held(&self.inner);

@@ -9,9 +9,12 @@ import {useBack} from './Stack';
 /** Room for a finger: Apple's 44 points. */
 export const TARGET = 44;
 
-/** A screen's bar: back (or what `left` holds), the title, and what `right` holds. */
-export function Bar({title, back, left, right, subtitle}: {title?: string; back?: boolean; left?: ReactNode; right?: ReactNode; subtitle?: string | null}) {
-  const styles = useStyles();
+/** A screen's bar: back (or what `left` holds), the title, and what `right` holds. With `onSubtitle` its second line
+ * is a button. */
+export function Bar({title, back, left, right, subtitle, onSubtitle, subtitleLabel}: {
+  title?: string; back?: boolean; left?: ReactNode; right?: ReactNode; subtitle?: string | null; onSubtitle?: () => void; subtitleLabel?: string;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
   const goBack = useBack();
   return <View style={styles.bar}>
     <View style={styles.side}>
@@ -19,7 +22,12 @@ export function Bar({title, back, left, right, subtitle}: {title?: string; back?
     </View>
     <View style={styles.middle} accessibilityRole="header">
       {title ? <Text numberOfLines={1} maxFontSizeMultiplier={1.4} style={styles.title}>{title}</Text> : null}
-      {subtitle ? <Text numberOfLines={1} maxFontSizeMultiplier={1.4} style={styles.subtitle}>{subtitle}</Text> : null}
+      {subtitle && onSubtitle ? <Pressable accessibilityRole="button" accessibilityLabel={subtitleLabel ?? subtitle} onPress={onSubtitle} hitSlop={8}
+        style={({pressed}) => [styles.subtitleButton, pressed && styles.pressed]}>
+        <Text numberOfLines={1} maxFontSizeMultiplier={1.4} style={styles.subtitle}>{subtitle}</Text>
+        <Icon name="chevronDown" size={12} color={colors.muted} />
+      </Pressable>
+        : subtitle ? <Text numberOfLines={1} maxFontSizeMultiplier={1.4} style={styles.subtitle}>{subtitle}</Text> : null}
     </View>
     <View style={[styles.side, styles.right]}>{right}</View>
   </View>;
@@ -79,6 +87,7 @@ const useStyles = themed(colors => StyleSheet.create({
   middle: {flex: 1, alignItems: 'center', justifyContent: 'center', minWidth: 0},
   title: {fontSize: 17, fontWeight: '600', color: colors.text},
   subtitle: {fontSize: 12, color: colors.muted, marginTop: 1},
+  subtitleButton: {flexDirection: 'row', alignItems: 'center', gap: 3, maxWidth: '100%'},
   glyph: {width: TARGET, height: TARGET, alignItems: 'center', justifyContent: 'center', borderRadius: TARGET / 2},
   pressed: {opacity: 0.55},
   disabled: {opacity: 0.35},

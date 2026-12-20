@@ -139,7 +139,7 @@ fn seats(team: &[Agent], offline: &[String]) -> String {
 }
 
 /// What a channel's lead is told at the start of a session: its role, the channel, its Notes, the tasks still open
-/// and the conversation so far.
+/// and the conversation so far. Ordered from most-static to most-dynamic to preserve prompt-cache prefixes.
 pub fn lead_brief(brief: &LeadBrief) -> String {
     let LeadBrief { person, channel, folder, extra_folders, team, notes, open_tasks, recent, skills, offline } = brief;
     let mut out = format!(
@@ -148,18 +148,17 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          You can read, edit, and run commands directly in the folder according to the channel's access mode. Answer questions and handle \
          focused or sequential changes yourself, and whenever work can run in parallel or in the background (or is cleanly isolated as a task), \
          spawn subagents with `start_task`: each task runs on an available worker in the background while you go on talking with {person}, and its report comes back to you. \
-         Leave `worker` unset in `start_task` to pick any free subagent automatically, or name one explicitly when needed. \
-         A worker knows nothing of this conversation, so each task's prompt stands on its own: the goal, the files, what done looks like. \
+         Leave `worker` unset in `start_task` to pick any free seat automatically—if all seats are busy, extra tasks queue and dispatch automatically as soon as a worker finishes. \
+         Gather all necessary codebase context yourself first (exact file paths, line ranges, relevant code excerpts, types, invariants, and the exact verification command) and pack it into each task's prompt so workers can execute immediately without re-exploring the repository. \
          Set `writes` to false for a task that only reads. When you start a task, tell {person} in a sentence what you started.\n\n\
-         {seats} One task per worker at a time. `message_task` tells a task more, `stop_task` stops one. \
-         When a worker reports, check its result before you call `finish_task`, which brings a writing task's work in, applies it to {person}'s folder and says whether it passed. \
-         When you split a request across parallel tasks, do not relay each worker's report to {person} one by one: as tasks come back, check them, call `finish_task` \
-         and keep useful findings in Notes. Reports are material from your workers, not messages from {person}, who has not seen them. \
-         While sibling tasks still run, tell {person} a short status only at a milestone (a batch is back and you start more, the plan changed, something failed), \
+         {seats} One active task per worker at a time, with overflow queued automatically. `message_task` tells a task more, `stop_task` stops one. \
+         When a worker reports, check its result and call `finish_task`: it merges a writing task's work and frees the worker seat right away (starting the next queued task), while {REVIEWER} checks the diff in the background if the team has one. \
+         When you split a request across parallel or queued tasks, do not relay each worker's report to {person} one by one: as tasks come back, check them, call `finish_task`, and feed any follow-up work immediately. \
+         Reports are material from your workers, not messages from {person}, who has not seen them. \
+         While sibling tasks, queued tasks, or reviews still run, tell {person} a short status only at a milestone (a batch is back and you start more, the plan changed, something failed), \
          written before you call the tools, and otherwise reply with only `{NOTHING}` (unless {person}'s input is needed now). \
          Once all of them are back, answer {person}'s request in full from everything the tasks found, as your own answer.\n\n\
-         Ask {person} only what you cannot decide yourself. Keep the channel's Notes current with `update_notes`: what {person} wants, \
-         what was decided, what is under way. Your next session starts from them.\n\n\
+         Ask {person} only what you cannot decide yourself. Channel Notes below are high-level instructions written by {person} that apply to this whole channel.\n\n\
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
@@ -184,6 +183,17 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
         out.push_str(&format!("\n\nThe conversation so far:\n{}", recent.trim()));
     }
     out
+}
+
+/// Tail notification appended to the next prompt when the person edits Channel Notes mid-session, keeping the
+/// session's cached prefix intact.
+pub fn notes_updated(notes: &str) -> String {
+    let notes = notes.trim();
+    if notes.is_empty() {
+        "Channel Notes were cleared.".to_owned()
+    } else {
+        format!("Channel Notes updated:\n{notes}")
+    }
 }
 
 /// What an agent with Browser access on is told of it, in its brief.
@@ -259,8 +269,9 @@ pub fn with_sandbox(brief: String, sandbox: Option<Sandboxed>) -> String {
     if sandbox.internet { format!("{brief}\n\n{place}") } else { format!("{brief}\n\n{place} {OFFLINE}") }
 }
 
-/// What a worker is told at the start of its task: the task, what the channel's lead keeps in mind, where it works,
-/// and the skills the lead gave it, under the task.
+/// What a worker is told at the start of its task. Ordered static-first (shared rules → channel Notes → skills) and
+/// variable-last (handle, worktree path, task prompt) so local KV caches and provider prompt caches share the prefix
+/// across parallel and consecutive worker tasks.
 #[allow(clippy::too_many_arguments)]
 pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
     let place = if !writes {
@@ -272,14 +283,17 @@ pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktr
     };
     let place = format!("{place}{}", also_folders(extra_folders));
     let notes = notes.trim();
-    let notes = if notes.is_empty() { String::new() } else { format!("What the team keeps in mind:\n{notes}\n\n") };
+    let notes = if notes.is_empty() { String::new() } else { format!("Channel Notes:\n{notes}\n\n") };
+    let skills = skills.iter().map(|skill| format!("Follow the skill {}:\n{}\n\n", skill.name, skill.body.trim())).collect::<String>();
     format!(
-        "You are {handle}, a worker on a team of coding agents in Umbratic. {LEAD} gave you this task. {place}\n\n\
-         {notes}Do the task with your own tools, then reply with a report: what you did, the files you changed, how you checked it, and anything left open. \
+        "You are a worker on a team of coding agents in Umbratic. {LEAD} gave you this task.\n\n\
+         Execute directly from the context given in the task: do not re-explore unrelated parts of the repository. \
+         Only open the named files (and direct neighbors if strictly needed) to apply and verify the change. \
+         Reply with a concise, structured report: what you did, the files you changed, the checks you ran, and anything left open. \
          Your report goes to {LEAD}. To ask {LEAD} something before you finish, start your reply with `QUESTION:` and what you ask.\n\n\
          Everyone on the team goes by their handle alone: do not write which model or product you are.\n\n\
-         Task:\n{prompt}{skills}",
-        skills = skills.iter().map(|skill| format!("\n\nFollow the skill {}:\n{}", skill.name, skill.body.trim())).collect::<String>(),
+         {notes}{skills}Your handle is {handle}. {place}\n\n\
+         Task:\n{prompt}"
     )
 }
 
@@ -458,8 +472,27 @@ pub fn from_person_in_task(person: &str, task: &str, body: &str) -> String {
     format!("{person} (in the thread of {task}): {body}")
 }
 
-/// A worker's last reply on its task, as the lead reads it.
+/// Maximum characters of a worker's report injected into the lead's context; the full report stays in the task thread.
+const MAX_WORKER_REPORT_CHARS: usize = 3_500;
+
+fn clip_report(report: &str) -> String {
+    let trimmed = report.trim();
+    let count = trimmed.chars().count();
+    if count <= MAX_WORKER_REPORT_CHARS {
+        return trimmed.to_owned();
+    }
+    let marker = "\n\n[… truncated; full report is in the task thread …]\n\n";
+    let avail = MAX_WORKER_REPORT_CHARS.saturating_sub(marker.chars().count());
+    let head_len = (avail * 65) / 100;
+    let tail_len = avail.saturating_sub(head_len);
+    let head: String = trimmed.chars().take(head_len).collect();
+    let tail: String = trimmed.chars().skip(count.saturating_sub(tail_len)).collect();
+    format!("{head}{marker}{tail}")
+}
+
+/// A worker's last reply on its task, as the lead reads it (bounded so verbose worker dumps do not bloat lead context).
 pub fn worker_report(handle: &str, task: &str, report: &str, asks: bool) -> String {
+    let report = clip_report(report);
     if asks {
         format!("{handle} asks about {task}:\n\n{report}")
     } else {
@@ -521,7 +554,7 @@ pub fn wake_prompt(told: &str, person: &str, still_working: &[String], asked: &[
         )
     } else {
         format!(
-            "{told}\n\nStill running:\n{}\n\n{material} Check or finish what just arrived and record anything useful in Notes. \
+            "{told}\n\nStill running:\n{}\n\n{material} Check or finish what just arrived and pipeline any next tasks right away. \
              At a milestone (a batch is back and you start more, the plan changed, something failed) tell {person} in a sentence or two where things stand, \
              before you call the tools. Otherwise, unless {person}'s input is needed now, reply with only {NOTHING}.",
             still_working.join("\n"),
@@ -813,9 +846,15 @@ mod tests {
         assert!(lead.contains("- User: Fix the login."), "{lead}");
         assert!(lead.contains("Skills:\n- weekly-update: Write the weekly update."), "{lead}");
         assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
-        for tool in ["start_task", "message_task", "finish_task", "stop_task", "update_notes", "read_skill", "save_skill"] {
+        for tool in ["start_task", "message_task", "finish_task", "stop_task", "read_skill", "save_skill"] {
             assert!(lead.contains(tool), "`{tool}` is not in the lead's brief:\n{lead}");
         }
+        assert!(!lead.contains("update_notes"), "lead should not have update_notes:\n{lead}");
+        // Static shared prefix comes before per-worker handle/folder so KV caches share it across workers.
+        let w1 = worker_brief("worker-1", "/work/wt-1", &[], true, true, "Ships Fridays.", "Task A.", &[]);
+        let w2 = worker_brief("worker-2", "/work/wt-2", &[], true, true, "Ships Fridays.", "Task B.", &[]);
+        let prefix_end = w1.find("Your handle is ").unwrap();
+        assert_eq!(&w1[..prefix_end], &w2[..prefix_end]);
     }
 
     /// A lead's session that goes on after its team changed is told the new team; nobody else is.
@@ -1005,7 +1044,9 @@ mod tests {
     fn skills_go_under_the_task_and_into_the_leads_brief() {
         let given = [SkillText { name: "triage-bug".to_owned(), description: "Triage a bug.".to_owned(), body: "Reproduce it first.\n".to_owned() }];
         let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Fix the crash.", &given);
-        assert!(worker.ends_with("Task:\nFix the crash.\n\nFollow the skill triage-bug:\nReproduce it first."), "{worker}");
+        assert!(worker.contains("Follow the skill triage-bug:\nReproduce it first."), "{worker}");
+        assert!(worker.ends_with("Task:\nFix the crash."), "{worker}");
+        assert!(worker.find("Follow the skill triage-bug:").unwrap() < worker.find("Your handle is worker-1.").unwrap(), "{worker}");
 
         let team = team();
         let many: Vec<UmbraticSkill> =

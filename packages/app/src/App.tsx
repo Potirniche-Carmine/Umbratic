@@ -50,6 +50,7 @@ import {ThemeProvider, themed, useTheme} from './theme';
 import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel';
 import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './team';
 import {TitleBar} from './TitleBar';
+import {chooseNotices} from './notify';
 import {updates, useUpdateNotice} from './updateHost';
 import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineApi, type EngineProps, type EnvironmentsApi} from './useEngine';
 import type {StepsSource} from './Work';
@@ -221,6 +222,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   // This computer's setting and its agents, whichever computer is on screen.
   const awake = staysAwake(localApi.settings.keepAwake, localApi.snapshot?.channels);
   useEffect(() => { setKeepAwake(awake); }, [awake]);
+  // This computer's notifications, whichever computer is on screen.
+  const notices = localApi.settings.notifications;
+  useEffect(() => { chooseNotices(notices); }, [notices]);
   const theme = localApi.snapshot ? localApi.settings.theme : (engine.theme ?? localApi.settings.theme);
 
   // Drop stale warmed IDs when an environment is removed.

@@ -463,11 +463,16 @@ static std::string Field(JSValueObject const& object, char const* name) {
 
 void UmbraticWindowModule::Notify(JSValueObject notice) noexcept {
   auto title = Field(notice, "title"), body = Field(notice, "body"), channelId = Field(notice, "channelId"), taskId = Field(notice, "taskId");
-  context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId)]() {
+  // Silent only when Settings › General › Notification sound is off.
+  auto sound = notice.find("sound");
+  bool silent = sound != notice.end() && sound->second.Type() == JSValueType::Boolean && !sound->second.AsBoolean();
+  context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId), silent]() {
     try {
       using namespace Windows::UI::Notifications;
       Windows::Data::Xml::Dom::XmlDocument xml;
-      xml.LoadXml(L"<toast><visual><binding template=\"ToastGeneric\"><text/><text/></binding></visual></toast>");
+      xml.LoadXml(silent
+        ? L"<toast><visual><binding template=\"ToastGeneric\"><text/><text/></binding></visual><audio silent=\"true\"/></toast>"
+        : L"<toast><visual><binding template=\"ToastGeneric\"><text/><text/></binding></visual></toast>");
       auto texts = xml.GetElementsByTagName(L"text");
       texts.Item(0).AppendChild(xml.CreateTextNode(to_hstring(title.empty() ? std::string("Umbratic") : title)));
       texts.Item(1).AppendChild(xml.CreateTextNode(to_hstring(body)));

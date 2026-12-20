@@ -821,6 +821,26 @@ impl BrowserSettings {
     }
 }
 
+/// Which system notifications the desktop shows, set in Settings › General › Notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotificationSettings {
+    /// What a lead or an agent asks the person.
+    pub questions: bool,
+    /// A task that waits on the person, is done or failed.
+    pub tasks: bool,
+    /// What an automation posts.
+    pub automations: bool,
+    /// Each notification plays the system's sound.
+    pub sound: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        NotificationSettings { questions: true, tasks: true, automations: true, sound: true }
+    }
+}
+
 /// What the person set in Settings. A field that was never stored has its value from `default`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -862,6 +882,8 @@ pub struct Settings {
     pub dictation_engine: DictationEngine,
     /// Selected microphone device name for local dictation, or None for the system default.
     pub dictation_device: Option<String>,
+    /// Which system notifications the desktop shows.
+    pub notifications: NotificationSettings,
 }
 
 /// How a local model runs, set in Settings › Local models. A change applies the next time it starts.
@@ -977,6 +999,7 @@ impl Default for Settings {
             local_models: BTreeMap::new(),
             dictation_engine: DictationEngine::default(),
             dictation_device: None,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -1133,7 +1156,7 @@ pub struct Message {
 pub enum TaskStatus {
     /// Its worker is at it, or has reported and the lead has not finished it yet.
     Working,
-    /// Its worker asked something, or merging its work hit conflicts.
+    /// Its worker asked something, merging its work hit conflicts, or the reviewer sent it back.
     Waiting,
     Done,
     /// Its worker's turn failed.
@@ -1141,6 +1164,10 @@ pub enum TaskStatus {
     Stopped,
     /// Its worker's CLI is at a usage limit and no other could take it on: it goes on by itself at `resumes_at`.
     Paused,
+    /// Waiting in the channel's queue until a worker seat frees up.
+    Queued,
+    /// Its work is merged and the reviewer is checking its diff in the background while its worker seat is free.
+    Reviewing,
 }
 
 /// Work the lead handed to one worker seat, with the thread it is talked over in.

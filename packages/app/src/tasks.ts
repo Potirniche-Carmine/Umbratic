@@ -56,7 +56,16 @@ export function taskThread(messages: Message[], taskId: string): Message[] {
   return out;
 }
 
-const WORDS: Record<TaskStatus, string> = {working: 'Working', waiting: 'Waiting', done: 'Done', failed: 'Failed', stopped: 'Stopped', paused: 'Paused'};
+const WORDS: Record<TaskStatus, string> = {
+  working: 'Working',
+  waiting: 'Waiting',
+  done: 'Done',
+  failed: 'Failed',
+  stopped: 'Stopped',
+  paused: 'Paused',
+  queued: 'Queued',
+  reviewing: 'Reviewing',
+};
 
 /** A task's status in one word, as its row and its thread say it. */
 export function statusWord(status: TaskStatus): string {

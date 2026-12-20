@@ -66,12 +66,21 @@ const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
 const ASK_LIMITS: Duration = Duration::from_secs(60);
 /// How often the reviewer checks one task: after the second check it is finished with what is still open.
 const REVIEW_ROUNDS: u32 = 2;
-/// How much of its context window a lead's session may fill before its next turn starts a fresh one, in percent.
+/// How much of its context window a lead's session may fill before its next turn starts a fresh one, in percent,
+/// when no tasks are open.
 const LEAD_CONTEXT_BUDGET: u64 = 50;
+/// Hard ceiling (in percent) that triggers a fresh lead session even while tasks are still open.
+const LEAD_CONTEXT_HARD_BUDGET: u64 = 75;
+/// Soft absolute token cap for very large context windows (e.g. 1M) when no tasks are open.
+const LEAD_CONTEXT_SOFT_CAP: u64 = 120_000;
+/// Idle time past which the provider's prompt cache has expired anyway, so a grown session can roll over cleanly.
+const LEAD_IDLE_ROLLOVER: Duration = Duration::from_secs(15 * 60);
+/// Minimum context tokens before an idle session rolls over on the next turn.
+const LEAD_IDLE_ROLLOVER_TOKENS: u64 = 30_000;
 /// The most a channel's Notes may hold, in characters.
 const MAX_NOTES: usize = 8_000;
-/// The longest prompt a task may be given, in characters.
-const MAX_TASK_PROMPT: usize = 20_000;
+/// The longest prompt a task may be given, in characters (sized for self-contained context packs).
+const MAX_TASK_PROMPT: usize = 40_000;
 /// The most of a task's request a pull request's description holds.
 const MAX_PR_BODY: usize = 4_000;
 /// How long a CLI at its usage limit waits when it does not say when the limit resets.
@@ -110,6 +119,7 @@ struct KeptContext {
     provider: ProviderId,
     model: String,
     usage: ContextUsage,
+    last_turn_at: Instant,
 }
 
 /// One serialized event broadcast to connected windows, with cheap metadata for per-socket filtering.
@@ -250,6 +260,11 @@ pub struct Engine {
     runs: Mutex<HashMap<String, Run>>,
     /// The worker of each task at work.
     workers: Mutex<HashMap<TaskKey, Worker>>,
+    /// Background reviewer turns running after a worker seat was released.
+    reviews: Mutex<HashMap<TaskKey, ActiveReview>>,
+    /// Channel Notes snapshot last seen by each channel's live lead session, so user edits append as a tail delta
+    /// without mutating the cached prompt prefix.
+    seen_notes: Mutex<HashMap<String, String>>,
     /// What the agents' CLIs ask the person before they go on, by channel, oldest first: who asks, by handle and by
     /// name, and the question.
     asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
@@ -484,6 +499,11 @@ struct Worker {
     cancel: Arc<Notify>,
 }
 
+struct ActiveReview {
+    task: JoinHandle<()>,
+    cancel: Arc<Notify>,
+}
+
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
 #[derive(Clone)]
 struct Context {
@@ -555,8 +575,14 @@ fn asking(agent: &str, asked: &providers::Asked) -> Asking {
     Asking { id: asked.id.clone(), agent: agent.to_owned(), tool: asked.tool.clone(), detail: asked.detail.clone(), questions: asked.questions.clone() }
 }
 
-/// Whether a task is still to be finished: it holds its worker's seat until then.
+/// Whether a task is still to be finished (running, waiting, paused, queued, or being reviewed).
 fn unfinished(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused | TaskStatus::Queued | TaskStatus::Reviewing)
+}
+
+/// Whether a task currently holds a worker seat. Queued tasks have not claimed a seat yet, and Reviewing tasks have
+/// already released their worker seat so the next queued task can start immediately.
+fn occupies_seat(status: TaskStatus) -> bool {
     matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused)
 }
 
@@ -735,6 +761,8 @@ impl Engine {
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
+            reviews: Mutex::default(),
+            seen_notes: Mutex::default(),
             asks: Mutex::default(),
             later: Mutex::default(),
             asked_since: Mutex::default(),
@@ -1257,7 +1285,9 @@ impl Engine {
                 provider: lead.provider,
                 model: lead.model.clone(),
                 usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
+                last_turn_at: Instant::now(),
             });
+            entry.last_turn_at = Instant::now();
             if entry.provider != lead.provider {
                 entry.provider = lead.provider;
                 entry.model = lead.model.clone();
@@ -1399,11 +1429,12 @@ impl Engine {
         }
     }
 
-    /// Whether anyone of a channel is at work: its lead, or a task's worker.
+    /// Whether anyone of a channel is at work: its lead, a task's worker, or a background review.
     fn busy(&self, id: &str) -> bool {
-        // Workers first: one that ends wakes the lead before it lets go of its seat, so the channel is never seen idle
+        // Workers and reviews first: one that ends wakes the lead before it lets go, so the channel is never seen idle
         // in between.
-        let working = held(&self.workers).keys().any(|(channel, _)| channel == id);
+        let working = held(&self.workers).keys().any(|(channel, _)| channel == id)
+            || held(&self.reviews).keys().any(|(channel, _)| channel == id);
         working || held(&self.runs).contains_key(id)
     }
 
@@ -1545,6 +1576,7 @@ impl Engine {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
+        active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
         let mut pending = self.pending();
         let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
@@ -1572,6 +1604,7 @@ impl Engine {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
+        active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
         let mut pending = self.pending();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -3681,12 +3714,17 @@ impl Engine {
             let keys: Vec<TaskKey> = workers.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
             keys.iter().filter_map(|key| workers.remove(key)).collect()
         };
+        let reviews: Vec<ActiveReview> = {
+            let mut reviews = held(&self.reviews);
+            let keys: Vec<TaskKey> = reviews.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
+            keys.iter().filter_map(|key| reviews.remove(key)).collect()
+        };
         let open: Vec<StoredTask> = self.store.tasks(channel_id).unwrap_or_default().into_iter().filter(|kept| unfinished(kept.task.status)).collect();
         let paused = self.store.channel(channel_id).is_ok_and(|stored| stored.paused_until.is_some());
         if paused {
             let _ = self.store.set_channel_paused(channel_id, None, &[], &[]);
         }
-        if run.is_none() && workers.is_empty() && open.is_empty() && !paused {
+        if run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
             return;
         }
         let lead_author = if say {
@@ -3708,6 +3746,11 @@ impl Engine {
             worker.cancel.notify_waiters();
             worker.task.abort();
             stopping.push(worker.task);
+        }
+        for review in reviews {
+            review.cancel.notify_waiters();
+            review.task.abort();
+            stopping.push(review.task);
         }
         // Their turns end as they are dropped: each CLI is stopped and its agent shown as idle. Bound the wait so
         // Stop can never hang the interface even if a subprocess takes a moment to unwind.
@@ -4024,8 +4067,10 @@ impl Engine {
         .await
     }
 
-    /// Starts the lead of a channel on a fresh session when its seat changed (another CLI or model) or its session
-    /// filled more of its context window than `LEAD_CONTEXT_BUDGET`. Its brief then tells it what it needs.
+    /// Starts the lead of a channel on a fresh session when its seat changed (another CLI or model), when its session
+    /// crossed its context budget, or when it resumes after sitting idle past the prompt-cache TTL with grown context.
+    /// Avoids resetting mid-wave while tasks are still open unless the hard budget is reached, so active prompt caches
+    /// and multi-worker plans stay intact.
     fn fresh_lead(&self, context: &Context) {
         let lead = &context.team[0];
         let id = &context.channel_id;
@@ -4033,16 +4078,29 @@ impl Engine {
         let Some(kept) = data.lead_sessions.get(id) else { return };
         let other_cli = kept.iter().any(|provider| provider != lead.provider.as_str());
         let other_model = self.store.session_info(id, LEAD, lead.provider).ok().flatten().is_some_and(|info| info.model != lead.model);
-        let full = held(&self.contexts)
-            .get(id)
-            .is_some_and(|kept| kept.provider == lead.provider && kept.usage.used * 100 > kept.usage.window.max(1) * LEAD_CONTEXT_BUDGET);
+        let has_open_tasks = self.store.tasks(id).unwrap_or_default().iter().any(|task| unfinished(task.task.status));
+        let full = held(&self.contexts).get(id).is_some_and(|kept| {
+            if kept.provider != lead.provider {
+                return false;
+            }
+            let window = kept.usage.window.max(1);
+            let used = kept.usage.used;
+            if has_open_tasks {
+                used * 100 > window * LEAD_CONTEXT_HARD_BUDGET
+            } else {
+                used * 100 > window * LEAD_CONTEXT_BUDGET
+                    || used > LEAD_CONTEXT_SOFT_CAP
+                    || (kept.last_turn_at.elapsed() >= LEAD_IDLE_ROLLOVER && used >= LEAD_IDLE_ROLLOVER_TOKENS)
+            }
+        });
         if !(other_cli || other_model || full) {
             return;
         }
         let _ = self.store.clear_session(id, LEAD);
         held(&self.handoffs).remove(id);
+        held(&self.seen_notes).remove(id);
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
-        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() });
+        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone(), last_turn_at: Instant::now() });
         self.emit_context(id, &usage);
     }
 
@@ -4052,6 +4110,7 @@ impl Engine {
         let id = &context.channel_id;
         let stored = self.store.channel(id).ok();
         let notes = stored.as_ref().map(|stored| stored.notes.clone()).unwrap_or_default();
+        held(&self.seen_notes).insert(id.clone(), notes.clone());
         let boundary = stored.as_ref().map_or(0, |stored| stored.session_boundary_seq);
         let newest = self.store.newest(id).unwrap_or(0);
         let messages = self.store.main_messages_between(id, boundary, newest, 24).unwrap_or_default();
@@ -4066,6 +4125,8 @@ impl Engine {
                 let status = match kept.task.status {
                     TaskStatus::Waiting => "waiting",
                     TaskStatus::Paused => "paused at a usage limit",
+                    TaskStatus::Queued => "queued",
+                    TaskStatus::Reviewing => "reviewing",
                     _ => "working",
                 };
                 format!("- {}: {}, {status}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle)
@@ -4225,8 +4286,15 @@ impl Engine {
                     .tasks(&context.channel_id)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|kept| kept.task.status == TaskStatus::Paused || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle)))
-                    .map(|kept| format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle))
+                    .filter(|kept| {
+                        matches!(kept.task.status, TaskStatus::Paused | TaskStatus::Queued | TaskStatus::Reviewing)
+                            || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle))
+                    })
+                    .map(|kept| match kept.task.status {
+                        TaskStatus::Queued => format!("- {}: queued", team::named_task(&kept.task.id, &kept.task.title)),
+                        TaskStatus::Reviewing => format!("- {}: reviewing", team::named_task(&kept.task.id, &kept.task.title)),
+                        _ => format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle),
+                    })
                     .collect();
                 let asked = if still_working.is_empty() { self.requested(&context.channel_id) } else { Vec::new() };
                 team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working, &asked)
@@ -4614,8 +4682,8 @@ impl Engine {
         (kept.worktree.as_ref().map_or_else(|| context.folder.clone(), PathBuf::from), context.access)
     }
 
-    /// The lead starts a task: it picks the worker, makes the task and its thread, and sets the worker going. It
-    /// returns as soon as the worker is at work.
+    /// The lead starts a task: picks a free worker seat immediately, or enqueues the task when all seats are busy
+    /// (with `worker` omitted) so it dispatches automatically as soon as any worker finishes.
     async fn start_task(
         self: &Arc<Self>,
         context: &Arc<Context>,
@@ -4633,7 +4701,7 @@ impl Engine {
         let length = prompt.chars().count();
         if length > MAX_TASK_PROMPT {
             return Err(format!(
-                "That prompt is {length} characters, and a task's prompt can be at most {MAX_TASK_PROMPT}: say what the worker needs and let it read the rest."
+                "That prompt is {length} characters, and a task's prompt can be at most {MAX_TASK_PROMPT}: keep the context pack focused on the files and lines needed."
             ));
         }
         let workers: Vec<&Agent> = context.team.iter().filter(|agent| agent.role == Role::Worker).collect();
@@ -4647,91 +4715,198 @@ impl Engine {
         let skill_names: Vec<String> = task_skills.iter().map(|skill| skill.name.clone()).collect();
         let tasks = self.store.tasks(&context.channel_id)?;
         let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
-        let busy = |handle: &str| open.iter().find(|kept| kept.task.handle == handle);
+        let seat_busy = |handle: &str| open.iter().find(|kept| kept.task.handle == handle && occupies_seat(kept.task.status));
         let named = |kept: &StoredTask| team::named_task(&kept.task.id, &kept.task.title);
-        let agent = match worker.map(|name| name.trim().trim_start_matches('@').to_ascii_lowercase()) {
+
+        let chosen = match worker.map(|name| name.trim().trim_start_matches('@').to_ascii_lowercase()) {
             Some(name) => {
                 let Some(agent) = workers.iter().find(|agent| agent.handle == name) else {
                     let handles: Vec<&str> = workers.iter().map(|agent| agent.handle.as_str()).collect();
                     return Err(format!("There is no {name} on this team. Its workers are {}.", handles.join(", ")));
                 };
-                if let Some(kept) = busy(&agent.handle) {
+                if let Some(kept) = seat_busy(&agent.handle) {
                     return Err(format!("{name} is busy with {}.", named(kept)));
                 }
-                *agent
+                Some(*agent)
             }
-            None => match workers.iter().find(|agent| busy(&agent.handle).is_none()) {
-                Some(agent) => *agent,
-                None => {
-                    let busy: Vec<String> = open.iter().map(|kept| format!("{} on {}", kept.task.handle, named(kept))).collect();
-                    return Err(format!("Every worker is busy: {}.", busy.join(", ")));
-                }
-            },
+            None => workers.iter().find(|agent| seat_busy(&agent.handle).is_none()).copied(),
         };
 
-        // A writing task works in a worktree of its own, from the channel's branch. Without git it works in the
-        // folder itself, alone.
-        let mut seat: Option<(PathBuf, String)> = None;
-        if writes {
-            match self.team_worktree(context, context.access).await? {
-                Some(wt) => {
-                    let dir = {
-                        let repo_lock = self.repo_lock(&wt.repo_root);
-                        let _repo = repo_lock.lock().await;
-                        worktrees::prepare_worker_worktree(
-                            self.paths(),
-                            &self.store,
-                            &self.data_dir,
-                            &wt.repo_root,
-                            &wt.rel_prefix,
-                            &context.channel_id,
-                            &agent.handle,
-                            &wt.branch,
-                            &context.copy_ignored,
-                        )
-                        .await?
-                    };
-                    let head = self.paths().git(&dir, &["rev-parse", "HEAD"]).await?;
-                    seat = Some((wt.seat_cwd(&dir), head.stdout.trim().to_owned()));
+        let root = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX)?;
+        let Some(agent) = chosen else {
+            // All worker seats are busy: enqueue automatically so the first worker to finish picks it up.
+            let queued_count = open.iter().filter(|kept| kept.task.status == TaskStatus::Queued).count();
+            let provisional = workers[queued_count % workers.len()];
+            let kept = self.store.add_queued_task(
+                &context.channel_id,
+                &provisional.handle,
+                &title,
+                writes,
+                prompt,
+                &Author::from(provisional),
+                root,
+                &skill_names,
+            )?;
+            if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
+                run.started.push(kept.task.id.clone());
+            }
+            self.task_changed(&context.channel_id, &kept.task.id);
+            return Ok(format!(
+                "Queued {} (all workers busy; it will start automatically as soon as a worker is free).",
+                named(&kept)
+            ));
+        };
+
+        // A writing task works in a worktree of its own, from the channel's branch. Without git, only one writing
+        // task modifies the folder at a time: queue overflow when `worker` is unset, or report when pinned.
+        let wt = if writes { self.team_worktree(context, context.access).await? } else { None };
+        if writes && wt.is_none() {
+            if let Some(existing) = open.iter().find(|kept| kept.task.writes && kept.task.status != TaskStatus::Queued) {
+                if worker.is_some() {
+                    return Err(format!(
+                        "{} is not a git repository, so one writing task works in it at a time, and {} is writing there now.",
+                        context.folder.display(),
+                        named(existing)
+                    ));
                 }
-                None => {
-                    if let Some(kept) = open.iter().find(|kept| kept.task.writes) {
-                        return Err(format!(
-                            "{} is not a git repository, so one writing task works in it at a time, and {} is writing there now.",
-                            context.folder.display(),
-                            named(kept)
-                        ));
-                    }
+                let kept = self.store.add_queued_task(
+                    &context.channel_id,
+                    &agent.handle,
+                    &title,
+                    writes,
+                    prompt,
+                    &Author::from(agent),
+                    root,
+                    &skill_names,
+                )?;
+                if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
+                    run.started.push(kept.task.id.clone());
                 }
+                self.task_changed(&context.channel_id, &kept.task.id);
+                return Ok(format!(
+                    "Queued {} (waiting for {} to finish writing in this non-git folder).",
+                    named(&kept),
+                    named(existing)
+                ));
             }
         }
 
-        let lead_author = context.team.first().map(Author::from);
-        let root = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX)?;
-        let mut kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
-        match &seat {
-            Some((cwd, base)) => {
-                let cwd = cwd.display().to_string();
-                self.store.set_task_worktree(&context.channel_id, &kept.task.id, Some(&cwd), Some(base))?;
-                (kept.worktree, kept.base) = (Some(cwd), Some(base.clone()));
-            }
-            None if writes => {
-                let baseline = worktrees::capture_direct_baseline(self.paths(), &context.folder).await;
-                held(&self.baselines).insert((context.channel_id.clone(), kept.task.id.clone()), baseline);
-            }
-            None => {}
-        }
+        let kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
         if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
             run.started.push(kept.task.id.clone());
         }
+        self.launch_task(context, kept.clone(), agent, wt, &task_skills).await?;
+        Ok(format!("Started {} on {}.", named(&kept), agent.handle))
+    }
+
+    /// Prepares a task's worktree (if writing), posts its prompt to the task thread, and starts its worker turn.
+    async fn launch_task(
+        self: &Arc<Self>,
+        context: &Arc<Context>,
+        mut kept: StoredTask,
+        agent: &Agent,
+        wt: Option<ActiveWorktree>,
+        task_skills: &[SkillText],
+    ) -> Answer<()> {
+        let mut has_worktree = false;
+        if kept.task.writes {
+            if let Some(wt) = wt {
+                let dir = {
+                    let repo_lock = self.repo_lock(&wt.repo_root);
+                    let _repo = repo_lock.lock().await;
+                    worktrees::prepare_worker_worktree(
+                        self.paths(),
+                        &self.store,
+                        &self.data_dir,
+                        &wt.repo_root,
+                        &wt.rel_prefix,
+                        &context.channel_id,
+                        &agent.handle,
+                        &wt.branch,
+                        &context.copy_ignored,
+                    )
+                    .await?
+                };
+                let head = self.paths().git(&dir, &["rev-parse", "HEAD"]).await?;
+                let cwd = wt.seat_cwd(&dir).display().to_string();
+                let base = head.stdout.trim().to_owned();
+                self.store.set_task_worktree(&context.channel_id, &kept.task.id, Some(&cwd), Some(&base))?;
+                (kept.worktree, kept.base) = (Some(cwd), Some(base));
+                has_worktree = true;
+            } else {
+                let baseline = worktrees::capture_direct_baseline(self.paths(), &context.folder).await;
+                held(&self.baselines).insert((context.channel_id.clone(), kept.task.id.clone()), baseline);
+            }
+        }
+        let lead_author = context.team.first().map(Author::from);
         self.task_changed(&context.channel_id, &kept.task.id);
-        self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, prompt, None, lead_author);
+        self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, &kept.task.request, None, lead_author);
 
         let (cwd, _) = self.task_place(context, &kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
-        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, seat.is_some(), writes, &notes, prompt, &task_skills);
+        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, has_worktree, kept.task.writes, &notes, &kept.task.request, task_skills);
         self.tell_worker(context.clone(), &kept, brief, Vec::new());
-        Ok(format!("Started {} on {}.", named(&kept), agent.handle))
+        Ok(())
+    }
+
+    /// Dispatches any queued tasks in `context.channel_id` onto newly freed worker seats, FIFO.
+    async fn dispatch_queued(self: &Arc<Self>, context: &Arc<Context>) {
+        let workers: Vec<Agent> = context.team.iter().filter(|agent| agent.role == Role::Worker).cloned().collect();
+        if workers.is_empty() {
+            return;
+        }
+        loop {
+            let Ok(tasks) = self.store.tasks(&context.channel_id) else { return };
+            let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
+            let Some(free_agent) = workers
+                .iter()
+                .find(|agent| !open.iter().any(|kept| kept.task.handle == agent.handle && occupies_seat(kept.task.status)))
+                .cloned()
+            else {
+                return;
+            };
+            let queued: Vec<&StoredTask> = open.iter().copied().filter(|kept| kept.task.status == TaskStatus::Queued).collect();
+            if queued.is_empty() {
+                return;
+            }
+            let has_active_direct_writer = open.iter().any(|kept| kept.task.writes && kept.task.status != TaskStatus::Queued);
+            let mut next_pick = None;
+            let mut cached_wt: Option<Option<ActiveWorktree>> = None;
+            for candidate in queued {
+                if candidate.task.writes {
+                    let wt = match &cached_wt {
+                        Some(wt) => wt.clone(),
+                        None => {
+                            let resolved = self.team_worktree(context, context.access).await.ok().flatten();
+                            cached_wt = Some(resolved.clone());
+                            resolved
+                        }
+                    };
+                    if wt.is_none() && has_active_direct_writer {
+                        continue;
+                    }
+                    next_pick = Some((candidate.clone(), wt));
+                    break;
+                } else {
+                    next_pick = Some((candidate.clone(), None));
+                    break;
+                }
+            }
+            let Some((mut picked, wt)) = next_pick else { return };
+            let author = Author::from(&free_agent);
+            if self.store.assign_task_worker(&context.channel_id, &picked.task.id, &free_agent.handle, &author).is_err() {
+                return;
+            }
+            picked.task.handle = free_agent.handle.clone();
+            picked.task.author = author;
+            picked.task.status = TaskStatus::Working;
+            let task_skills = self.task_skills(&picked.skills).unwrap_or_default();
+            if let Err(error) = self.launch_task(context, picked.clone(), &free_agent, wt, &task_skills).await {
+                self.say_in_task(&picked, &free_agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&free_agent)));
+                self.end_task(&picked, TaskStatus::Failed);
+                self.tell_lead(&context.channel_id, Item::plain(team::worker_failed(&free_agent.handle, &team::named_task(&picked.task.id, &picked.task.title), &context.person), Vec::new(), false, None));
+            }
+        }
     }
 
     /// Gives a task's worker what was written to it: in the turn after the one under way, or in a turn of its own
@@ -4834,6 +5009,7 @@ impl Engine {
                     }
                     self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&agent)));
                     self.end_task(&kept, TaskStatus::Failed);
+                    self.dispatch_queued(&context).await;
                     self.tell_lead(&channel_id, Item::plain(team::worker_failed(&agent.handle, &named, &context.person), Vec::new(), false, None));
                     return;
                 }
@@ -4926,12 +5102,19 @@ impl Engine {
         reply
     }
 
-    /// The lead finishes a task: a writing one's work comes into the channel's branch, the reviewer checks it if the
-    /// team has one, and the task is done unless the reviewer sends it back.
+    /// The lead finishes a task: merges a writing task's work into the channel's branch and frees its worker seat
+    /// immediately (auto-dispatching any queued task). If the team has a reviewer and there is a diff, review runs in
+    /// the background and notifies the lead when it completes; otherwise the task lands and completes immediately.
     async fn finish_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str) -> Answer<String> {
         let kept = self.task_to_go_on(&context.channel_id, task_id)?;
         let (channel_id, handle) = (&context.channel_id, &kept.task.handle);
         let named = team::named_task(&kept.task.id, &kept.task.title);
+        if kept.task.status == TaskStatus::Queued {
+            return Err(format!("{named} is still queued and has not started yet."));
+        }
+        if kept.task.status == TaskStatus::Reviewing {
+            return Err(format!("{named} is already being reviewed in the background."));
+        }
         if held(&self.workers).contains_key(&(channel_id.clone(), kept.task.id.clone())) {
             return Err(format!("{handle} is still working on {named}: finish it once it reports."));
         }
@@ -4991,54 +5174,31 @@ impl Engine {
             diff = None;
         }
 
-        let mut said = format!("{named} is done.");
-        if let (Some(reviewer), Some(diff)) = (context.team.iter().find(|agent| agent.role == Role::Reviewer), diff) {
+        if let (Some(reviewer), Some(diff)) = (context.team.iter().find(|agent| agent.role == Role::Reviewer).cloned(), diff) {
             let round = kept.reviews + 1;
             let _ = self.store.set_task_reviews(channel_id, &kept.task.id, round);
+            let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Reviewing);
+            self.task_changed(channel_id, &kept.task.id);
             let cwd = merged.as_ref().map_or_else(|| context.folder.clone(), ActiveWorktree::team_cwd);
-            let prompt = format!(
-                "{}\n\n{}",
-                team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders),
-                team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
-            );
-            // At a usage limit a reviewer on Auto is seated again and checks afresh.
-            let mut reviewer = reviewer.clone();
-            let reviewed = loop {
-                let turned = self.task_turn(context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]).await;
-                if let Err(error) = &turned {
-                    if reviewer.auto && self.hit_limit(reviewer.provider, error).is_some() {
-                        let now = self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.into_iter().find(|agent| agent.role == Role::Reviewer));
-                        let seat = now
-                            .filter(|now| now.provider != reviewer.provider && self.has_room(now.provider))
-                            .map(|now| Seat { provider: now.provider, model: now.model, effort: now.effort, fast: now.fast })
-                            .or_else(|| self.room_elsewhere(reviewer.provider));
-                        if let Some(seat) = seat {
-                            reviewer = on_seat(&reviewer, &seat);
-                            continue;
-                        }
-                    }
-                }
-                break turned;
-            };
-            let reviewer = &reviewer;
-            match reviewed {
-                Ok(review) => {
-                    let verdict = team::verdict(&review.text);
-                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(reviewer).at(review.speed)));
-                    if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
-                        return Ok(team::completion_rework_prompt(&review.text, handle, &named));
-                    }
-                    said = match verdict {
-                        Verdict::Pass => format!("PASS: {named} is done.\n\n{}", review.text),
-                        Verdict::Fail => format!("{named} is done after {round} checks, with what {REVIEWER} still found open:\n\n{}", review.text),
-                    };
-                }
-                Err(error) => {
-                    self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Error, &error, None, Some(Author::from(reviewer)));
-                    said = format!("{named} is done; {REVIEWER} could not check it.");
-                }
-            }
+            let key = (channel_id.clone(), kept.task.id.clone());
+            let cancel = Arc::new(Notify::new());
+            let review_task = tokio::spawn(self.clone().run_review(
+                context.clone(),
+                kept.clone(),
+                reviewer,
+                cwd,
+                diff,
+                direct,
+                round,
+                cancel.clone(),
+            ));
+            held(&self.reviews).insert(key, ActiveReview { task: review_task, cancel });
+            self.changed_channel(channel_id);
+            self.dispatch_queued(context).await;
+            return Ok(format!("Merged {named} and sent its diff to {REVIEWER} in the background. {handle} is free for the next task."));
         }
+
+        let mut said = format!("{named} is done.");
         let landed = if kept.task.writes {
             let fresh = self.store.task(channel_id, &kept.task.id)?.unwrap_or_else(|| kept.clone());
             self.land_task(channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await?
@@ -5061,7 +5221,137 @@ impl Engine {
             None => self.end_task(&kept, TaskStatus::Done),
         }
         self.changed_channel(channel_id);
+        self.dispatch_queued(context).await;
         Ok(said)
+    }
+
+    /// Runs a task's review in the background while its worker seat is already free for queued work. Lands the task
+    /// on PASS (or final check) and wakes the lead with a concise verdict.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_review(
+        self: Arc<Self>,
+        context: Arc<Context>,
+        kept: StoredTask,
+        mut reviewer: Agent,
+        cwd: PathBuf,
+        diff: worktrees::DiffReport,
+        direct: Option<worktrees::DiffReport>,
+        round: u32,
+        cancel: Arc<Notify>,
+    ) {
+        let channel_id = context.channel_id.clone();
+        let key = (channel_id.clone(), kept.task.id.clone());
+        let handle = kept.task.handle.clone();
+        let named = team::named_task(&kept.task.id, &kept.task.title);
+
+        struct ReviewGuard<'a> {
+            engine: &'a Engine,
+            key: &'a TaskKey,
+            cancel: &'a Arc<Notify>,
+        }
+        impl Drop for ReviewGuard<'_> {
+            fn drop(&mut self) {
+                let removed = {
+                    let mut reviews = held(&self.engine.reviews);
+                    if reviews.get(self.key).is_some_and(|entry| Arc::ptr_eq(&entry.cancel, self.cancel)) {
+                        reviews.remove(self.key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    self.engine.changed_channel(&self.key.0);
+                }
+            }
+        }
+        let _guard = ReviewGuard { engine: &self, key: &key, cancel: &cancel };
+
+        let prompt = format!(
+            "{}\n\n{}",
+            team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders),
+            team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
+        );
+        // At a usage limit a reviewer on Auto is seated again and checks afresh.
+        let reviewed = loop {
+            let turned = tokio::select! {
+                biased;
+                _ = cancel.notified() => return,
+                turned = self.task_turn(&context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]) => turned,
+            };
+            if let Err(error) = &turned {
+                if reviewer.auto && self.hit_limit(reviewer.provider, error).is_some() {
+                    let now = self.store.channel(&channel_id).ok().and_then(|stored| self.team_now(&stored).agents.into_iter().find(|agent| agent.role == Role::Reviewer));
+                    let seat = now
+                        .filter(|now| now.provider != reviewer.provider && self.has_room(now.provider))
+                        .map(|now| Seat { provider: now.provider, model: now.model, effort: now.effort, fast: now.fast })
+                        .or_else(|| self.room_elsewhere(reviewer.provider));
+                    if let Some(seat) = seat {
+                        reviewer = on_seat(&reviewer, &seat);
+                        continue;
+                    }
+                }
+            }
+            break turned;
+        };
+
+        let mut said = match reviewed {
+            Ok(review) => {
+                let verdict = team::verdict(&review.text);
+                self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(&reviewer).at(review.speed)));
+                if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
+                    let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
+                    self.task_changed(&channel_id, &kept.task.id);
+                    self.dispatch_queued(&context).await;
+                    self.tell_lead(&channel_id, Item::plain(team::completion_rework_prompt(&review.text, &handle, &named), Vec::new(), false, None));
+                    return;
+                }
+                match verdict {
+                    // Keep the lead's context lean on PASS: full review prose stays in the task thread.
+                    Verdict::Pass => format!("PASS: {named} is done."),
+                    Verdict::Fail => format!("{named} is done after {round} checks, with what {REVIEWER} still found open:\n\n{}", review.text),
+                }
+            }
+            Err(error) => {
+                self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Error, &error, None, Some(Author::from(&reviewer)));
+                format!("{named} is done; {REVIEWER} could not check it.")
+            }
+        };
+
+        let landed = if kept.task.writes {
+            let fresh = self.store.task(&channel_id, &kept.task.id).ok().flatten().unwrap_or_else(|| kept.clone());
+            match self.land_task(&channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await {
+                Ok(landed) => landed,
+                Err(error) => {
+                    let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
+                    self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &error, None, context.team.first().map(Author::from));
+                    said.push_str(&format!("\n\n{error}"));
+                    self.task_changed(&channel_id, &kept.task.id);
+                    self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match &landed {
+            Some(landing) if landing.status == TaskLandingStatus::Blocked => {
+                let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
+                let reason = landing.error.clone().unwrap_or_default();
+                self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &reason, None, context.team.first().map(Author::from));
+                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
+            }
+            Some(landing) => {
+                self.end_task(&kept, TaskStatus::Done);
+                if let Some(commit) = &landing.commit {
+                    said.push_str(&format!("\n\n{}", team::applied(&landing.branch, commit)));
+                }
+            }
+            None => self.end_task(&kept, TaskStatus::Done),
+        }
+        self.changed_channel(&channel_id);
+        self.dispatch_queued(&context).await;
+        self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
     }
 
     /// Lands a finished writing task's changes on the branch the person's folder is on, as one commit, and keeps where
@@ -5272,14 +5562,21 @@ impl Engine {
         worktrees::commit_diff(self.paths(), &root, &commit).await
     }
 
-    /// Stops a task and its worker.
+    /// Stops a task and its worker (or active background review).
     async fn stop_task(&self, channel_id: &str, task_id: &str) -> Answer<StoredTask> {
         let kept = self.task_to_go_on(channel_id, task_id)?;
-        let worker = held(&self.workers).remove(&(channel_id.to_owned(), kept.task.id.clone()));
+        let key = (channel_id.to_owned(), kept.task.id.clone());
+        let worker = held(&self.workers).remove(&key);
         if let Some(worker) = worker {
             worker.cancel.notify_waiters();
             worker.task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(3), worker.task).await;
+        }
+        let review = held(&self.reviews).remove(&key);
+        if let Some(review) = review {
+            review.cancel.notify_waiters();
+            review.task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), review.task).await;
         }
         self.end_task(&kept, TaskStatus::Stopped);
         self.changed_channel(channel_id);
@@ -5287,14 +5584,50 @@ impl Engine {
     }
 
     /// The lead writes to a task's worker.
-    fn message_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str, body: &str) -> Answer<String> {
+    async fn message_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str, body: &str) -> Answer<String> {
         let body = body.trim();
         if body.is_empty() {
             return Err("There is nothing to send.".to_owned());
         }
         let kept = self.task_to_go_on(&context.channel_id, task_id)?;
-        self.say_in_task(&kept, LEAD, &kept.task.handle, MessageKind::Message, body, None, context.team.first().map(Author::from));
+        let named = team::named_task(&kept.task.id, &kept.task.title);
+        if kept.task.status == TaskStatus::Queued {
+            return Err(format!("{named} is still queued and has not started yet."));
+        }
+        if kept.task.status == TaskStatus::Reviewing {
+            return Err(format!("{named} is currently being reviewed: wait for the review to finish."));
+        }
         let handle = &kept.task.handle;
+        if kept.task.writes && kept.worktree.is_some() {
+            let tasks = self.store.tasks(&context.channel_id)?;
+            if let Some(other) = tasks.iter().find(|t| t.task.id != kept.task.id && t.task.handle == *handle && occupies_seat(t.task.status)) {
+                return Err(format!(
+                    "{handle} is currently busy with {}: wait for it to finish or start a new task on a free worker.",
+                    team::named_task(&other.task.id, &other.task.title)
+                ));
+            }
+            // Only re-sync the seat worktree if a previous `finish_task` already merged & cleaned it (reviewer rework).
+            // Never reset while the worker has uncommitted in-progress edits (e.g., answering a mid-task `QUESTION:`).
+            if kept.reviews > 0 {
+                if let Some(wt) = self.team_worktree(context, context.access).await? {
+                    let repo_lock = self.repo_lock(&wt.repo_root);
+                    let _repo = repo_lock.lock().await;
+                    let _ = worktrees::prepare_worker_worktree(
+                        self.paths(),
+                        &self.store,
+                        &self.data_dir,
+                        &wt.repo_root,
+                        &wt.rel_prefix,
+                        &context.channel_id,
+                        handle,
+                        &wt.branch,
+                        &context.copy_ignored,
+                    )
+                    .await?;
+                }
+            }
+        }
+        self.say_in_task(&kept, LEAD, handle, MessageKind::Message, body, None, context.team.first().map(Author::from));
         Ok(if self.tell_worker(context.clone(), &kept, team::task_message(LEAD, body), Vec::new()) {
             format!("{handle} is mid-turn: it reads this when its turn ends.")
         } else {
@@ -5332,6 +5665,7 @@ impl Engine {
                 provider: lead.provider,
                 model: lead.model.clone(),
                 usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
+                last_turn_at: Instant::now(),
             });
             if entry.usage.compacting {
                 return Err("The lead session is already compacting.".to_owned());
@@ -5407,6 +5741,7 @@ impl Engine {
                 provider: lead.provider,
                 model: lead.model.clone(),
                 usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session },
+                last_turn_at: Instant::now(),
             });
             entry.usage.compacting = false;
             entry.usage.has_session = has_session;
@@ -5443,8 +5778,9 @@ impl Engine {
         self.store.clear_sessions(id)?;
         self.store.set_session_boundary(id, self.store.newest(id)?)?;
         held(&self.handoffs).remove(id);
+        held(&self.seen_notes).remove(id);
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
-        held(&self.contexts).insert(id.to_owned(), KeptContext { provider: lead.provider, model: lead.model, usage: usage.clone() });
+        held(&self.contexts).insert(id.to_owned(), KeptContext { provider: lead.provider, model: lead.model, usage: usage.clone(), last_turn_at: Instant::now() });
         self.emit_context(id, &usage);
         self.single_channel(id)
     }
@@ -5502,7 +5838,31 @@ impl Engine {
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
         let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
         let retell = !unbriefed && !roster.is_empty() && told.as_deref() != Some(roster.as_str());
-        let retold = (retell && !command).then(|| format!("{roster}\n\n{prompt}"));
+        // If the person edited Channel Notes while this lead session was already running, append a concise tail delta
+        // on this turn so the lead sees the update immediately without mutating the cached prefix.
+        let notes_delta = if !context.direct && session.is_some() && !unbriefed && !command {
+            let current_notes = self.store.channel(&context.channel_id).ok().map(|stored| stored.notes).unwrap_or_default();
+            let mut seen = held(&self.seen_notes);
+            match seen.get(&context.channel_id) {
+                Some(prev) if prev == &current_notes => None,
+                Some(_) => {
+                    seen.insert(context.channel_id.clone(), current_notes.clone());
+                    Some(team::notes_updated(&current_notes))
+                }
+                None => {
+                    seen.insert(context.channel_id.clone(), current_notes);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let retold = match (retell && !command, notes_delta.as_deref()) {
+            (true, Some(delta)) => Some(format!("{roster}\n\n{prompt}\n\n{delta}")),
+            (true, None) => Some(format!("{roster}\n\n{prompt}")),
+            (false, Some(delta)) => Some(format!("{prompt}\n\n{delta}")),
+            (false, None) => None,
+        };
         let retold = retold.as_deref();
         let heard_roster = if retell && command { told.unwrap_or_default() } else { roster };
         let (effort, fast) = self.takes(agent);
@@ -5690,6 +6050,7 @@ impl Engine {
                 provider: agent.provider,
                 model: agent.model.clone(),
                 usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
+                last_turn_at: Instant::now(),
             });
             if !entry.usage.has_session {
                 entry.usage.has_session = true;
@@ -6025,12 +6386,13 @@ impl Engine {
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
             Asked::AddServer { ssh, name, key, .. } => self.agent_adds_server(&ssh, name.as_deref(), key.as_deref()).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
-            Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
+            Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body).await,
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
             Asked::StopTask { task, .. } => {
-                self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)))
+                let res = self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)));
+                self.dispatch_queued(&context).await;
+                res
             }
-            Asked::UpdateNotes { notes, .. } => self.set_notes(&context.channel_id, &notes).map(|()| "Notes updated.".to_owned()),
             Asked::ReadSkill { name, .. } => skills::get(&self.skills_folder(), &name).map(|skill| skill.body),
             Asked::SaveSkill { name, description, body, .. } => self.lead_saves_skill(&context, &name, &description, &body),
             Asked::Schedule { title, prompt, schedule, skills, .. } => self.lead_schedules(&context, &title, &prompt, schedule, &skills),
@@ -8521,7 +8883,7 @@ mod tests {
         let kept = || engine.store.session(&id, LEAD, lead.provider).unwrap().is_some();
         let used = |used: u64| {
             let usage = ContextUsage { used, window: 1000, cached: 0, compacting: false, has_session: true };
-            held(&engine.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage });
+            held(&engine.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage, last_turn_at: Instant::now() });
         };
         engine.store.set_session(&id, LEAD, lead.provider, Some("s1"), &lead.model, "").unwrap();
         used(500);
@@ -8537,7 +8899,29 @@ mod tests {
         engine.fresh_lead(&context);
         assert!(!kept());
 
+        // While tasks are open, hitting 51% does not wipe the active wave's session (protects prompt cache & plan);
+        // only the hard budget (75%) forces a mid-wave reset.
         engine.store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &Author::from(&lead), 0, &[]).unwrap();
+        engine.store.set_session(&id, LEAD, lead.provider, Some("s3"), &lead.model, "").unwrap();
+        used(600);
+        engine.fresh_lead(&context);
+        assert!(kept());
+        used(751);
+        engine.fresh_lead(&context);
+        assert!(!kept());
+
+        // When no tasks are open, an idle session past the cache TTL with >= 30K tokens rolls over cleanly.
+        engine.store.set_task_status(&id, "1", crate::model::TaskStatus::Done).unwrap();
+        engine.store.set_session(&id, LEAD, lead.provider, Some("s4"), &lead.model, "").unwrap();
+        let idle_usage = ContextUsage { used: 35_000, window: 1_000_000, cached: 0, compacting: false, has_session: true };
+        held(&engine.contexts).insert(
+            id.clone(),
+            KeptContext { provider: lead.provider, model: lead.model.clone(), usage: idle_usage, last_turn_at: Instant::now() - Duration::from_secs(16 * 60) },
+        );
+        engine.fresh_lead(&context);
+        assert!(!kept());
+
+        engine.store.set_task_status(&id, "1", crate::model::TaskStatus::Working).unwrap();
         let brief = engine.lead_brief(&context, &project);
         assert!(brief.contains("Open tasks:\n- task 1 'Fix login': worker-1, working"), "{brief}");
     }
@@ -8781,7 +9165,8 @@ mod tests {
         let kept = engine.store.task(&id, "1").unwrap().unwrap();
         assert_eq!(kept.skills, ["triage-bug"]);
         let brief = engine.task_handoff(&context, &kept).await;
-        assert!(brief.contains("Task:\nFix it.\n\nFollow the skill triage-bug:\nReproduce it first."), "{brief}");
+        assert!(brief.contains("Follow the skill triage-bug:\nReproduce it first."), "{brief}");
+        assert!(brief.contains("Task:\nFix it."), "{brief}");
         engine.stop(&id, false).await;
     }
 

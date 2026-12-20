@@ -600,7 +600,12 @@ export type Settings = {
   dictationEngine: DictationEngine;
   /** Preferred microphone input device name for local dictation, or null for system default. */
   dictationDevice: string | null;
+  /** Which system notifications this computer's window shows: set in Settings › General › Notifications. */
+  notifications: NotificationSettings;
 };
+
+/** Which system notifications the desktop shows, and whether they play the system's sound. */
+export type NotificationSettings = {questions: boolean; tasks: boolean; automations: boolean; sound: boolean};
 
 /** How a local model runs, set in Settings › Local models. A change applies the next time it starts. */
 export type LocalModelSettings = {
@@ -759,9 +764,10 @@ export type Message = {
 };
 
 /** Where a task of a channel stands. `working` lasts until the lead finishes it, after its worker reported; `waiting`
- * is a worker's question, a merge that hit conflicts, or changes git would not apply; `failed` is a worker's turn that failed;
- * `paused` waits for a usage limit to reset and goes on by itself at `resumesAt`. */
-export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped' | 'paused';
+ * is a worker's question, a merge that hit conflicts, reviewer rework, or changes git would not apply; `failed` is a
+ * worker's turn that failed; `paused` waits for a usage limit to reset and goes on by itself at `resumesAt`; `queued`
+ * waits for a free worker seat; `reviewing` runs the reviewer in the background after freeing the worker seat. */
+export type TaskStatus = 'working' | 'waiting' | 'done' | 'failed' | 'stopped' | 'paused' | 'queued' | 'reviewing';
 
 /** Work a channel's lead handed to one worker seat, with the thread it is talked over in. */
 export type Task = {

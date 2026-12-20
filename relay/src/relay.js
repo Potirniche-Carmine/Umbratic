@@ -52,7 +52,6 @@ const VERSION = "1";
 /** The relay's limits (docs/remote.md "Limits"): constants, the same on every relay. */
 const LIMITS = Object.freeze({
   maxFrameBytes: 65536,
-  maxPhones: 3,
   dailyFrames: 1_600_000,
   fastFrames: 800_000,
   fastEveryMs: 250,
@@ -494,7 +493,6 @@ export class Relay extends DurableObject {
     const now = this.now();
     this.request(now);
     const all = this.pairings();
-    if (all.filter(([, p]) => p.owner === owner && p.phoneKey !== null).length >= LIMITS.maxPhones) return tooManyPhones();
     const waiting = all.filter(([, p]) => p.phoneKey === null).sort((a, b) => a[1].createdAt - b[1].createdAt);
     for (const [id] of waiting.slice(0, Math.max(0, waiting.length - MAX_UNCLAIMED + 1))) this.remove(id, all);
     const [randLen, markLen] = short ? [SHORT_ID_RANDOM, SHORT_ID_MARK] : [ID_RANDOM, ID_MARK];
@@ -561,8 +559,6 @@ export class Relay extends DurableObject {
     if (pairing.phoneKey === phoneKey) return { status: 200, body: {} };
     if (pairing.phoneKey !== null) return refusal(409, "taken", "Another phone already used this pairing code.");
     if (now >= pairing.expiresAt) return refusal(410, "expired", "This pairing code has expired. Show a new code on your computer.");
-    const phones = this.pairings().filter(([, p]) => p.owner === pairing.owner && p.phoneKey !== null).length;
-    if (phones >= LIMITS.maxPhones) return tooManyPhones();
     this.ctx.storage.kv.put(`pairing:${id}`, { ...pairing, phoneKey, phoneName: name, pairedAt: now });
     return { status: 200, body: {} };
   }
@@ -1024,9 +1020,6 @@ function refusal(status, code, message) {
   return { status, body: { error: { code, message } } };
 }
 
-function tooManyPhones() {
-  return refusal(409, "too_many_phones", `A computer can have at most ${LIMITS.maxPhones} phones. Remove one to pair another.`);
-}
 
 /** @param {Uint8Array} raw */
 function importMarkKey(raw) {
