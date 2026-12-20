@@ -40,6 +40,7 @@ import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPair
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
+import {queuedMessagePreview} from './schedules';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import type {ServerUpdater} from './UpdateSettings';
 import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
@@ -1126,24 +1127,18 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   }, [actions, channelId]);
   const editQueued = useCallback((messageId: string) => {
     if (!channelId) return;
+    const msg = messages.find(item => item.id === messageId);
+    if (msg?.kind === 'automation') return;
     void actions.cancelQueued(channelId, messageId).then(body => {
       if (typeof body === 'string') composer.current?.putDraft(body);
     });
-  }, [actions, channelId]);
+  }, [actions, channelId, messages]);
   const pendingComposer = useMemo(() => {
     if (!channel?.queued.length) return {queued: undefined};
     const byId = new Map<string, Message>();
     for (const msg of messages) byId.set(msg.id, msg);
-    const previewOf = (id: string): PendingMessageItem => {
-      const msg = byId.get(id);
-      if (!msg) return {id, preview: ''};
-      const line = msg.body.replace(/\s+/g, ' ').trim();
-      if (line) return {id, preview: line};
-      const count = msg.images?.length ?? 0;
-      return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
-    };
     return {
-      queued: channel.queued.map(previewOf),
+      queued: channel.queued.map((id): PendingMessageItem => queuedMessagePreview(id, byId.get(id))),
     };
   }, [channel?.queued, messages]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);

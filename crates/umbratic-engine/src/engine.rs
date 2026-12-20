@@ -730,10 +730,20 @@ fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<Stri
     (!answered.is_empty()).then(|| json!({"questions": answered}).to_string())
 }
 
+/// Whether an option label offers the channel's team, allowing suffixes like `"Team (recommended)"` or `"Team — default"`.
+fn is_team_option(label: &str) -> bool {
+    let lower = label.trim().to_lowercase();
+    lower == "team" || lower.strip_prefix("team").is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))
+}
+
 /// Whether a question's choices or answer name a coding agent or model label (such as the question asked after
-/// `schedule_models`). Used to keep those answers out of future agent handoffs while still showing them to the person.
+/// `schedule_models`). Used to keep those answers out of future agent handoffs and peer reads while still showing
+/// them to the person.
 fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, providers: &[Provider]) -> bool {
-    let offers_team = question.options.iter().any(|opt| opt.label.trim().eq_ignore_ascii_case("team"));
+    let offers_team = question.options.iter().any(|opt| is_team_option(&opt.label));
+    if !offers_team {
+        return false;
+    }
     let names_provider_or_model = |text: &str| {
         let lower = text.trim().to_lowercase();
         if lower.is_empty() {
@@ -746,13 +756,13 @@ fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, 
                 || lower.split(|c: char| !c.is_alphanumeric()).any(|word| word == id)
                 || provider.models.iter().any(|model| {
                     let label = model.label.trim().to_lowercase();
+                    let model_id = model.id.trim().to_lowercase();
                     (!label.is_empty() && lower.contains(&label))
-                        || lower == model.id.trim().to_lowercase()
+                        || (!model_id.is_empty() && model_id != "default" && lower.contains(&model_id))
                 })
         })
     };
-    (offers_team && question.options.iter().any(|opt| names_provider_or_model(&opt.label)))
-        || (offers_team && names_provider_or_model(answer))
+    question.options.iter().any(|opt| names_provider_or_model(&opt.label)) || names_provider_or_model(answer)
 }
 
 fn answer<T: Serialize>(value: T) -> Answer {
@@ -4660,6 +4670,7 @@ impl Engine {
                 dm_params["fast"] = json!(true);
             }
             let dm = self.open_dm(&dm_params)?;
+            automation.last_channel_id = Some(dm.id.clone());
             match self.task_skills(&automation.skills) {
                 Err(error) => {
                     let run_id = random_id(8);
@@ -4686,6 +4697,7 @@ impl Engine {
                 }
             }
         } else {
+            automation.last_channel_id = None;
             let prompt_text = match &fallback_note {
                 Some(note) => format!("{note}\n\n{}", automation.prompt),
                 None => automation.prompt.clone(),
@@ -4849,6 +4861,7 @@ impl Engine {
             schedule,
             skills,
             model,
+            last_channel_id: None,
             next_run,
             last_run: None,
             paused: false,
@@ -6848,12 +6861,13 @@ impl Engine {
                     .map(|(msgs, _)| {
                         msgs.into_iter()
                             .filter(|m| m.main)
+                            .filter_map(|m| handoff::agent_visible_body(&m).map(|body| (m.from, body)))
                             .rev()
                             .take(2)
                             .collect::<Vec<_>>()
                             .into_iter()
                             .rev()
-                            .map(|m| json!({"from": m.from, "body": providers::clip(&m.body, 240)}))
+                            .map(|(from, body)| json!({"from": from, "body": providers::clip(&body, 240)}))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -6886,12 +6900,13 @@ impl Engine {
         let messages: Vec<Value> = raw
             .into_iter()
             .filter(|m| m.main)
+            .filter_map(|m| handoff::agent_visible_body(&m).map(|body| (m.seq, m.from, body)))
             .rev()
             .take(take)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .map(|m| json!({"seq": m.seq, "from": m.from, "body": providers::clip(&m.body, 2000)}))
+            .map(|(seq, from, body)| json!({"seq": seq, "from": from, "body": providers::clip(&body, 2000)}))
             .collect();
         let payload = json!({
             "id": target.id,
@@ -10121,6 +10136,155 @@ mod tests {
         // One the model does not take is refused, naming those it does.
         assert_eq!(seat(None, Some("ultra")), Err("Claude Fable 5.2 takes the efforts low, medium, high, xhigh, max, not `ultra`.".to_owned()));
         assert!(seat(Some("claude-haiku-5-5"), Some("low")).is_err());
+    }
+
+    #[tokio::test]
+    async fn model_choice_with_team_recommended_is_private_in_handoff_and_peer_reads() {
+        use crate::handoff;
+        use crate::model::{AskOption, AskQuestion, Model, Provider, USER};
+        use crate::store::Draft;
+        use std::collections::HashMap;
+        let scratch = tempfile::tempdir().unwrap();
+        let engine = Engine::start(scratch.path(), false).unwrap();
+        let providers = vec![Provider {
+            id: ProviderId::Claude,
+            name: "Claude".to_owned(),
+            agent: "Claude Code".to_owned(),
+            cli: "claude".to_owned(),
+            installed: true,
+            version: Some("1.0".to_owned()),
+            newer: None,
+            signed_in: true,
+            free_only: false,
+            was_connected: true,
+            models: vec![Model {
+                id: "haiku".to_owned(),
+                label: "Haiku".to_owned(),
+                efforts: Vec::new(),
+                context_window: None,
+                fast: false,
+                default: false,
+                local: false,
+            }],
+            install: String::new(),
+            sign_in: String::new(),
+            can_sign_in: true,
+            can_sign_out: true,
+            account: None,
+            plan_link: None,
+            busy: None,
+            link: None,
+            needs_code: false,
+            sign_in_code: None,
+            error: None,
+            limits: Vec::new(),
+            tells_limits: false,
+            goal: None,
+            limited_until: None,
+        }];
+        let questions = vec![
+            AskQuestion {
+                question: "Which should run it?".to_owned(),
+                header: "Runner".to_owned(),
+                options: vec![
+                    AskOption { label: "Team (recommended)".to_owned(), description: String::new() },
+                    AskOption { label: "Haiku".to_owned(), description: String::new() },
+                ],
+                multi_select: false,
+            },
+            AskQuestion {
+                question: "How often?".to_owned(),
+                header: "Cadence".to_owned(),
+                options: vec![
+                    AskOption { label: "Daily".to_owned(), description: String::new() },
+                    AskOption { label: "Weekly".to_owned(), description: String::new() },
+                ],
+                multi_select: false,
+            },
+        ];
+        let mut answers = HashMap::new();
+        answers.insert("Which should run it?".to_owned(), "Haiku".to_owned());
+        answers.insert("How often?".to_owned(), "Daily".to_owned());
+        let line = super::answered_line(&questions, &answers, &providers).expect("answered_line");
+        let parsed: Value = serde_json::from_str(&line).unwrap();
+        let arr = parsed["questions"].as_array().unwrap();
+        assert_eq!(arr[0]["private"].as_bool(), Some(true), "Team (recommended) prompt must be detected as private: {line}");
+        assert!(arr[1].get("private").is_none(), "unrelated question must stay public: {line}");
+
+        let folder = scratch.path().join("proj");
+        std::fs::create_dir_all(&folder).unwrap();
+        let ch_a = engine.call("channels.create", &json!({"name": "alpha", "folder": folder.to_string_lossy()})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let ch_b = engine.call("channels.create", &json!({"name": "beta", "folder": folder.to_string_lossy()})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let run_id = "r1";
+        let _ = engine
+            .store
+            .post(Draft {
+                channel_id: &ch_a,
+                run_id,
+                from: ANSWERS,
+                to: vec![LEAD.to_owned()],
+                kind: MessageKind::Message,
+                main: true,
+                body: &line,
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        let _ = engine
+            .store
+            .post(Draft {
+                channel_id: &ch_a,
+                run_id,
+                from: AUTOMATION,
+                to: vec![USER.to_owned()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "GPT Missing isn't signed in, so the team ran this.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        let _ = engine
+            .store
+            .post(Draft {
+                channel_id: &ch_a,
+                run_id,
+                from: USER,
+                to: vec![LEAD.to_owned()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "Check the logs.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+
+        let messages = engine.store.messages(&ch_a).unwrap();
+        let handoff = handoff::build_bounded_handoff(None, &messages, None);
+        assert!(handoff.contains("How often? Daily"), "public answer missing from handoff:\n{handoff}");
+        for forbidden in ["haiku", "claude", "gpt missing", "isn't signed in", "which should run it"] {
+            assert!(!handoff.to_lowercase().contains(forbidden), "`{forbidden}` leaked into handoff:\n{handoff}");
+        }
+
+        let stored_b = engine.store.channel(&ch_b).unwrap();
+        let settings = engine.settings().unwrap();
+        let ctx_b = engine.context(stored_b, folder.clone(), &settings, "r2".to_owned());
+        let peer_read = engine.bridge_read_peer(&ctx_b, &ch_a, Some(10)).unwrap().to_lowercase();
+        assert!(peer_read.contains("daily"), "public answer missing from peer read:\n{peer_read}");
+        assert!(peer_read.contains("check the logs."), "regular message missing from peer read:\n{peer_read}");
+        for forbidden in ["haiku", "gpt missing", "isn't signed in", "which should run it"] {
+            assert!(!peer_read.contains(forbidden), "`{forbidden}` leaked into peer read:\n{peer_read}");
+        }
+        let peer_list = engine.bridge_list_peers(&ctx_b).unwrap().to_lowercase();
+        for forbidden in ["haiku", "gpt missing", "isn't signed in", "which should run it"] {
+            assert!(!peer_list.contains(forbidden), "`{forbidden}` leaked into peer list:\n{peer_list}");
+        }
     }
 
 }

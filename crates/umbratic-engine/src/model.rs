@@ -445,6 +445,8 @@ pub struct Automation {
     pub skills: Vec<String>,
     /// The single model that runs this automation; `None` runs it through the channel's team (lead + workers).
     pub model: Option<Seat>,
+    /// The DM channel id where this automation last ran; `None` when it last ran with the team or has not run yet.
+    pub last_channel_id: Option<String>,
     /// When it runs next, in milliseconds since 1970.
     pub next_run: i64,
     pub last_run: Option<i64>,

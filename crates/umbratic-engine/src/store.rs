@@ -235,6 +235,10 @@ const MIGRATIONS: &[Migration] = &[
         // v31: optional single-model runner for automations (null = channel's team).
         tx.execute_batch("alter table automations add column model text;")
     },
+    |tx| {
+        // v32: the DM channel id an automation last ran in (null = team channel or never ran).
+        tx.execute_batch("alter table automations add column last_channel_id text;")
+    },
 ];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
@@ -3506,9 +3510,9 @@ impl Store {
     // ---- Automations
 
     const AUTOMATIONS_ALL: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at from automations order by created_at, rowid";
+        "select id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at from automations order by created_at, rowid";
     const AUTOMATION_ONE: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at from automations where id = ?1";
+        "select id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at from automations where id = ?1";
 
     fn automation_row(row: &Row) -> rusqlite::Result<Automation> {
         let schedule = col_str(row, 4)?;
@@ -3523,10 +3527,11 @@ impl Store {
                 .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
             skills: serde_json::from_str(skills).unwrap_or_default(),
             model: model.and_then(|json| serde_json::from_str(&json).ok()),
-            next_run: row.get(7)?,
-            last_run: row.get(8)?,
-            paused: row.get(9)?,
-            created_at: row.get(10)?,
+            last_channel_id: row.get(7)?,
+            next_run: row.get(8)?,
+            last_run: row.get(9)?,
+            paused: row.get(10)?,
+            created_at: row.get(11)?,
         })
     }
 
@@ -3551,10 +3556,11 @@ impl Store {
         let model = automation.model.as_ref().map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
         self.lock()
             .prepare_cached(
-                "insert into automations (id, channel_id, title, prompt, schedule, skills, model, next_run, last_run, paused, created_at)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                "insert into automations (id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  on conflict (id) do update set title = excluded.title, prompt = excluded.prompt, schedule = excluded.schedule,
-                   skills = excluded.skills, model = excluded.model, next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
+                   skills = excluded.skills, model = excluded.model, last_channel_id = excluded.last_channel_id,
+                   next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
             )
             .map_err(failed)?
             .execute(params![
@@ -3565,6 +3571,7 @@ impl Store {
                 schedule,
                 skills,
                 model,
+                automation.last_channel_id,
                 automation.next_run,
                 automation.last_run,
                 automation.paused,

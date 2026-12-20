@@ -721,6 +721,8 @@ export type Automation = {
   skills: string[];
   /** The single model that runs this automation; null/undefined runs it through the channel's team. */
   model?: Seat | null;
+  /** The DM channel id where this automation last ran; null/undefined when it last ran with the team or never ran. */
+  lastChannelId?: string | null;
   /** When it runs next, in milliseconds since 1970. */
   nextRun: number;
   lastRun: number | null;

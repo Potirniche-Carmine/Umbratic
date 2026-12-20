@@ -88,6 +88,36 @@ fn collapse_long_code_fences(text: &str) -> String {
     out.join("\n")
 }
 
+/// Whether a message is a person-facing automation fallback notice that must never reach agents.
+pub fn is_agent_hidden(msg: &Message) -> bool {
+    msg.from == AUTOMATION && msg.kind == MessageKind::Message && msg.author.is_none()
+}
+
+/// Filters private question answers (such as choosing which model runs an automation) out of an `ANSWERS` body.
+/// Returns `None` when no public answers remain.
+pub fn public_answers_json(body: &str) -> Option<String> {
+    let answered: serde_json::Value = serde_json::from_str(body).ok()?;
+    let public: Vec<serde_json::Value> = answered["questions"]
+        .as_array()?
+        .iter()
+        .filter(|item| item["private"].as_bool() != Some(true))
+        .cloned()
+        .collect();
+    (!public.is_empty()).then(|| serde_json::json!({"questions": public}).to_string())
+}
+
+/// The body of a message as another agent may read it (e.g. via peer tools), or `None` when the message is hidden
+/// from agents (automation fallback notices, or `ANSWERS` containing only private answers).
+pub fn agent_visible_body(msg: &Message) -> Option<String> {
+    if is_agent_hidden(msg) {
+        return None;
+    }
+    if msg.from == ANSWERS {
+        return public_answers_json(&msg.body);
+    }
+    Some(msg.body.clone())
+}
+
 fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Vec<String> {
     if messages.is_empty() {
         return Vec::new();
@@ -122,13 +152,12 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
                 return Some(format!("- Scheduled '{}'", made["title"].as_str().unwrap_or_default()));
             }
             if msg.from == ANSWERS {
-                let answered: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();
+                let public = public_answers_json(&msg.body)?;
+                let answered: serde_json::Value = serde_json::from_str(&public).unwrap_or_default();
                 let each: Vec<String> = answered["questions"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    // Answers marked private (e.g. choosing which model runs an automation) never reach agents.
-                    .filter(|item| item["private"].as_bool() != Some(true))
                     .map(|item| format!("{} {}", item["question"].as_str().unwrap_or_default(), item["answer"].as_str().unwrap_or_default()))
                     .collect();
                 return (!each.is_empty()).then(|| format!("- User answered: {}", clip_head_tail(&each.join(" "), MAX_MESSAGE_EXCERPT_CHARS)));
@@ -139,7 +168,7 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
                 return Some(format!("- Automation '{}': {prompt}", ran["title"].as_str().unwrap_or_default()));
             }
             // Person-facing fallback notices from automations (e.g. which model wasn't signed in) never reach agents.
-            if msg.from == AUTOMATION && msg.kind == MessageKind::Message && msg.author.is_none() {
+            if is_agent_hidden(msg) {
                 return None;
             }
             let collapsed = collapse_long_code_fences(&msg.body);
@@ -262,5 +291,32 @@ mod tests {
         for forbidden in ["claude", "haiku", "gpt-5", "which should run it"] {
             assert!(!handoff.to_lowercase().contains(forbidden), "`{forbidden}` leaked into handoff:\n{handoff}");
         }
+    }
+
+    #[test]
+    fn agent_visible_body_hides_fallback_notices_and_private_answers() {
+        let mut notice = msg(1, AUTOMATION, "GPT Missing isn't signed in, so the team ran this.");
+        notice.author = None;
+        notice.kind = MessageKind::Message;
+        assert_eq!(agent_visible_body(&notice), None);
+
+        let only_private = msg(
+            2,
+            ANSWERS,
+            r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#,
+        );
+        assert_eq!(agent_visible_body(&only_private), None);
+
+        let mixed = msg(
+            3,
+            ANSWERS,
+            r#"{"questions":[{"question":"Which should run it?","answer":"Haiku","private":true},{"question":"How often?","answer":"Daily"}]}"#,
+        );
+        let visible = agent_visible_body(&mixed).expect("public answer should remain");
+        assert!(visible.contains("Daily"));
+        assert!(!visible.to_lowercase().contains("haiku"));
+
+        let regular = msg(4, USER, "Ship it.");
+        assert_eq!(agent_visible_body(&regular).as_deref(), Some("Ship it."));
     }
 }
