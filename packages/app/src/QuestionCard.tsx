@@ -90,7 +90,7 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
         })}
       </View>
       <StepArrows current={current} total={questions.length} onStep={show} />
-    </View> : question.header ? <View style={[styles.tabs, styles.clearsX]}>
+    </View> : question.header ? <View style={[styles.heading, styles.clearsX]}>
       <View style={[styles.pill, {backgroundColor: colors.tag}]}>
         <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: colors.tagText}]}>{question.header}</Text>
       </View>
@@ -347,6 +347,8 @@ const useStyles = themed(colors => StyleSheet.create({
   inlineCard: {flex: 0, marginHorizontal: 0, marginTop: 8, width: '100%', maxWidth: 640},
   navBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   tabs: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2},
+  // One question's label on a line of its own, as tall as the label: `tabs` grows along a row, not down a card.
+  heading: {flexDirection: 'row', paddingHorizontal: 2},
   stepper: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
   arrowBtn: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   arrowDisabled: {opacity: 0.32},
