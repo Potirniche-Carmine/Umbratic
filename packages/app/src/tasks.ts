@@ -9,11 +9,14 @@ function byNumber(a: Task, b: Task): number {
 /**
  * Which message of the main chat each task's row hangs under, by message id: the lead's message whose `seq` is the
  * task's `rootSeq`; failing that, the newest lead message at or before it; failing that (the lead has said nothing
- * yet), the newest message of the chat. `main` is the main chat, oldest first.
+ * yet, or that message is not loaded), the newest message of the chat. `main` is the main chat, oldest first. Only a
+ * task still under way, or one whose changes wait on the person, has a row: once the lead is done with it, it has none.
  */
-export function placeTasks(main: Message[], tasks: Task[]): Record<string, Task[]> {
+export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
-  if (!tasks.length || !main.length) return out;
+  if (!all.length || !main.length) return out;
+  const tasks = all.filter(task => taskOpen(task) || taskNeedsYou(task));
+  if (!tasks.length) return out;
   const leads: Message[] = [];
   for (let i = 0; i < main.length; i++) {
     if (main[i].from === 'lead') leads.push(main[i]);

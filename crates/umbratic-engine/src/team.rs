@@ -10,17 +10,29 @@ use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
 
-/// What a lead's reply says to the person: all of it but any trailing lines of only `NOTHING`, which are not shown.
-pub fn spoken(reply: &str) -> &str {
-    let mut reply = reply.trim();
-    loop {
-        let (before, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
-        if last.trim().trim_matches(['*', '`', '_', '.']) == NOTHING {
-            reply = before.trim_end();
-        } else {
-            return reply;
+/// What a lead's reply says to the person: all of it but its lines of only `NOTHING` (outside code blocks), which are
+/// not shown, wherever in the reply they fall.
+pub fn spoken(reply: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in reply.trim().lines() {
+        let bare = line.trim();
+        if bare.starts_with("```") || bare.starts_with("~~~") {
+            fenced = !fenced;
         }
+        if !fenced && bare.trim_matches(['*', '`', '_', '.']) == NOTHING {
+            continue;
+        }
+        // One blank line between paragraphs, even where a `NOTHING` stood between two.
+        if bare.is_empty() && !fenced && out.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
     }
+    while out.last().is_some_and(|last| last.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 /// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
@@ -999,7 +1011,7 @@ mod tests {
         assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
     }
 
-    /// A lead's `NOTHING` is never shown, alone or as trailing lines of what it wrote.
+    /// A lead's `NOTHING` is never shown, alone or as lines anywhere in what it wrote.
     #[test]
     fn nothing_is_not_spoken() {
         assert_eq!(spoken(" NOTHING\n"), "");
@@ -1009,6 +1021,9 @@ mod tests {
         assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
         assert_eq!(spoken("Nothing failed."), "Nothing failed.");
         assert_eq!(spoken("I found NOTHING wrong."), "I found NOTHING wrong.");
+        assert_eq!(spoken("Running.\n\nNOTHING\n\nStill running.\n\nNOTHING\n\nDone."), "Running.\n\nStill running.\n\nDone.");
+        assert_eq!(spoken("NOTHING\n\nDone."), "Done.");
+        assert_eq!(spoken("Run:\n\n```\nNOTHING\n```"), "Run:\n\n```\nNOTHING\n```");
     }
 
     /// Once the last task is back, the lead is told what the person asked, to answer it from what the tasks found; while

@@ -21,6 +21,11 @@ test('a task hangs under the lead message it names, else the newest lead message
   assert.deepEqual(placeTasks(main, []), {});
   // Tasks under one message are in the order they were started, by number.
   assert.deepEqual(placeTasks(main, [task('10', {rootSeq: 7}), task('9', {rootSeq: 7})]).m7.map(item => item.id), ['9', '10']);
+  // Once the lead is done with a task it has no row, unless its changes wait on the person.
+  const over = placeTasks(main, [task('1', {rootSeq: 2, status: 'done'}), task('2', {rootSeq: 2, status: 'stopped'}),
+    task('3', {rootSeq: 7, status: 'stopped', landing: {status: 'blocked'}}), task('4', {rootSeq: 7, status: 'queued'})]);
+  assert.deepEqual(Object.fromEntries(Object.entries(over).map(([id, list]) => [id, list.map(item => item.id)])), {m7: ['3', '4']});
+  assert.deepEqual(placeTasks(main, [task('1', {status: 'done'})]), {});
 });
 
 test("a task's thread is its messages, oldest first", () => {

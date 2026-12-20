@@ -4523,11 +4523,11 @@ impl Engine {
                         let _ = self.snapshot_team(&context).await;
                     }
                     // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
-                    let spoken = if context.direct { reply.trim() } else { team::spoken(&reply) };
+                    let spoken = if context.direct { reply.trim().to_owned() } else { team::spoken(&reply) };
                     let said = if spoken.is_empty() {
                         None
                     } else {
-                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, spoken, None, false, speed)
+                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &spoken, None, false, speed)
                     };
                     let started = held(&self.runs)
                         .get_mut(&context.channel_id)
@@ -6351,7 +6351,7 @@ impl Engine {
                     if answer.is_empty() {
                         return;
                     }
-                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, answer, None, true) {
+                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
                         after.store(message.seq, Ordering::Relaxed);
                     }
                 }
