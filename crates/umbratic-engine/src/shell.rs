@@ -285,13 +285,12 @@ pub fn cap_tail(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc as std_mpsc;
 
     #[tokio::test]
     async fn run_write_and_exit() {
         let dir = tempfile::tempdir().unwrap();
         let shells = Shells::default();
-        let (tx, rx) = std_mpsc::channel::<Value>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let id = shells
             .run(dir.path(), "read x; echo got:$x", Some("sh"), move |val| {
                 let _ = tx.send(val);
@@ -304,15 +303,19 @@ mod tests {
         let mut exit = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(val) = rx.recv_timeout(Duration::from_millis(50)) {
-                assert_eq!(val["id"].as_str(), Some(id.as_str()));
-                if let Some(chunk) = val["output"].as_str() {
-                    output.push_str(chunk);
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(val)) => {
+                    assert_eq!(val["id"].as_str(), Some(id.as_str()));
+                    if let Some(chunk) = val["output"].as_str() {
+                        output.push_str(chunk);
+                    }
+                    if val.get("exit").is_some() {
+                        exit = val["exit"].as_i64();
+                        break;
+                    }
                 }
-                if val.get("exit").is_some() {
-                    exit = val["exit"].as_i64();
-                    break;
-                }
+                Ok(None) => break,
+                Err(_) => continue,
             }
         }
         assert!(output.contains("got:hello"), "unexpected output: {output:?}");
@@ -323,7 +326,7 @@ mod tests {
     async fn stop_terminates_running_shell() {
         let dir = tempfile::tempdir().unwrap();
         let shells = Shells::default();
-        let (tx, rx) = std_mpsc::channel::<Value>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let id = shells
             .run(dir.path(), "sleep 30", Some("sh"), move |val| {
                 let _ = tx.send(val);
@@ -336,11 +339,15 @@ mod tests {
         let mut got_exit = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(val) = rx.recv_timeout(Duration::from_millis(50)) {
-                if val.get("exit").is_some() {
-                    got_exit = true;
-                    break;
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(val)) => {
+                    if val.get("exit").is_some() {
+                        got_exit = true;
+                        break;
+                    }
                 }
+                Ok(None) => break,
+                Err(_) => continue,
             }
         }
         assert!(got_exit, "expected exit event after stop");

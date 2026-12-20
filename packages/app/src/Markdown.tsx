@@ -1,9 +1,10 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
-import {Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import React, {createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans, type Colors} from './colors';
 import {copyText, cursorStyle, hoverProps, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
-import {codeRuns, columnWeights, opaqueOver, parseBlocks, type Block, type ListItem} from './markdownBlocks';
+import {codeRuns, columnWeights, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, type Block, type ListItem} from './markdownBlocks';
+import type {ShellEvent} from './protocol';
 import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
@@ -14,6 +15,23 @@ import {themed, useTheme} from './theme';
  * opens what it did. Written here rather than taken from a library so it stays small and draws the same on every host.
  */
 export {parseBlocks};
+
+/** Provided near desktop chat so shell-like code blocks can run commands on the chat's computer. */
+export type ShellRunner = {
+  channelId: string;
+  run: (channelId: string, command: string, lang?: string) => Promise<{id: string}>;
+  write: (id: string, text: string) => Promise<null>;
+  stop: (id: string) => Promise<null>;
+  onShell: (heard: (event: ShellEvent) => void) => () => void;
+};
+
+export const ShellRunnerContext = createContext<ShellRunner | null>(null);
+
+const MAX_SHELL_OUTPUT = 200_000;
+
+function trimOutput(text: string): string {
+  return text.length > MAX_SHELL_OUTPUT ? text.slice(text.length - MAX_SHELL_OUTPUT) : text;
+}
 
 const HAS_INLINE = /[`*_[@<&~\\]|:\/\//;
 // 1 escape, 2 code, 3 bold italic, 4 bold, 5 struck, 6 *italic*, 7 _italic_, 8 link or image, 9 address, 10 @handle,
@@ -296,10 +314,10 @@ const tokenStyleFor = (kind: TokenKind, styles: ReturnType<typeof useStyles>): T
   }
 };
 
-const CodeLines = memo(function CodeLines({text, highlighted, styles}: {
-  text: string; highlighted: Token[][] | null; styles: ReturnType<typeof useStyles>;
+const CodeLines = memo(function CodeLines({text, highlighted, styles, innerStyle}: {
+  text: string; highlighted: Token[][] | null; styles: ReturnType<typeof useStyles>; innerStyle?: StyleProp<any>;
 }) {
-  return <View style={styles.codeInner}>
+  return <View style={innerStyle ?? styles.codeInner}>
     {highlighted
       ? <Text selectable {...noFocusRing} style={styles.codeText}>
         {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
@@ -311,19 +329,43 @@ const CodeLines = memo(function CodeLines({text, highlighted, styles}: {
   </View>;
 });
 
+type RunState = {
+  status: 'idle' | 'running' | 'done';
+  output: string;
+  exit: number | null;
+  error: string | null;
+};
+
+const IDLE_RUN: RunState = {status: 'idle', output: '', exit: null, error: null};
+
 /**
  * Fenced code block rendered without a nested ScrollView so vertical wheel scrolling over code always scrolls the
  * enclosing chat or sidebar cleanly on macOS, Windows, and web. Long lines wrap and can be copied with one click.
+ * When `ShellRunnerContext` is present and the language is shell-like (or unset), a Run button runs the command
+ * inside Umbratic with a live output panel underneath.
  */
 const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = false}: {text: string; lang?: string; marginTop: number; streaming?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
+  const runner = useContext(ShellRunnerContext);
+  const canRun = !!runner && !streaming && isRunnableLang(lang);
   const [hovered, setHovered] = useState(false);
   const [copyHovered, setCopyHovered] = useState(false);
+  const [runHovered, setRunHovered] = useState(false);
+  const [stopHovered, setStopHovered] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [runState, setRunState] = useState<RunState>(IDLE_RUN);
+  const [inputText, setInputText] = useState('');
+  const activeIdRef = useRef<string | null>(null);
+  const unsubRef = useRef<(() => void) | null>(null);
+  const outScrollRef = useRef<ScrollView | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hover = useMemo(() => hoverProps(next => { if (!next || !isScrolling()) setHovered(next); }), []);
-  useHoverCursor('pointer', copyHovered);
-  useEffect(() => () => { if (timer.current !== undefined) clearTimeout(timer.current); }, []);
+  useHoverCursor('pointer', copyHovered || runHovered || stopHovered);
+  useEffect(() => () => {
+    if (timer.current !== undefined) clearTimeout(timer.current);
+    unsubRef.current?.();
+    unsubRef.current = null;
+  }, []);
   const detected = useMemo(() => detectLanguage(lang), [lang]);
   const highlighted = useMemo(() => (streaming || detected === 'plain' ? null : tokenizeCode(text, detected)), [text, detected, streaming]);
   const onCopy = useCallback(() => {
@@ -332,18 +374,136 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
     if (timer.current !== undefined) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 1600);
   }, [text]);
+
+  const stopListening = useCallback(() => {
+    unsubRef.current?.();
+    unsubRef.current = null;
+  }, []);
+
+  const onRun = useCallback(() => {
+    if (!runner) return;
+    const prevId = activeIdRef.current;
+    if (prevId) runner.stop(prevId).catch(() => undefined);
+    stopListening();
+    activeIdRef.current = null;
+    setInputText('');
+    setRunState({status: 'running', output: '', exit: null, error: null});
+
+    const command = prepareShellCommand(text, lang);
+    const pending: ShellEvent[] = [];
+    let resolvedId: string | null = null;
+
+    const handleEvent = (event: ShellEvent) => {
+      if (event.output) {
+        setRunState(prev => ({...prev, output: trimOutput(prev.output + event.output)}));
+      }
+      if (event.exit !== undefined) {
+        activeIdRef.current = null;
+        stopListening();
+        setRunState(prev => ({...prev, status: 'done', exit: event.exit ?? null}));
+      }
+    };
+
+    unsubRef.current = runner.onShell(event => {
+      if (resolvedId === null) {
+        pending.push(event);
+        return;
+      }
+      if (event.id !== resolvedId) return;
+      handleEvent(event);
+    });
+
+    runner.run(runner.channelId, command, lang).then(res => {
+      resolvedId = res.id;
+      activeIdRef.current = res.id;
+      const queued = pending.splice(0, pending.length);
+      for (const event of queued) {
+        if (event.id === resolvedId) handleEvent(event);
+      }
+    }, err => {
+      activeIdRef.current = null;
+      stopListening();
+      const message = err instanceof Error ? err.message : String(err);
+      setRunState({status: 'done', output: '', exit: null, error: message});
+    });
+  }, [runner, text, lang, stopListening]);
+
+  const onStop = useCallback(() => {
+    if (!runner || !activeIdRef.current) return;
+    runner.stop(activeIdRef.current).catch(() => undefined);
+  }, [runner]);
+
+  const onSubmitInput = useCallback(() => {
+    if (!runner || !activeIdRef.current) return;
+    const toSend = `${inputText}\n`;
+    setInputText('');
+    runner.write(activeIdRef.current, toSend).catch(() => undefined);
+  }, [runner, inputText]);
+
+  const buttonsVisible = hovered || copyHovered || runHovered || copied || runState.status === 'running';
+  const runLabel = runState.status === 'done' ? 'Run again' : 'Run';
+
+  const actionButtons = <View style={styles.codeActions}>
+    {canRun ? <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={runLabel}
+      onPress={runState.status === 'running' ? onStop : onRun} hitSlop={4}
+      onHoverIn={() => setRunHovered(true)} onHoverOut={() => setRunHovered(false)}
+      style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), buttonsVisible && styles.copyBtnVisible,
+        runHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      <Icon name={runState.status === 'running' ? 'close' : 'play'} color={colors.muted} size={11} />
+      <Text selectable={false} style={styles.copyText}>{runState.status === 'running' ? 'Stop' : runLabel}</Text>
+    </Pressable> : null}
+    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
+      onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
+      style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), buttonsVisible && styles.copyBtnVisible,
+        copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+      <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
+      <Text selectable={false} style={[styles.copyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
+    </Pressable>
+  </View>;
+
+  const hasLang = !!lang;
+  const noLangPadRight = canRun ? (runState.status === 'done' ? 142 : 114) : 68;
+
   return <View {...hover} style={[styles.codeBlock, {marginTop}]}>
-    <View style={styles.codeBar}>
-      <Text selectable={false} style={styles.codeLang}>{lang ?? ''}</Text>
-      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
-        onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
-        style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), (hovered || copyHovered || copied) && styles.copyBtnVisible,
-          copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
-        <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
-        <Text selectable={false} style={[styles.copyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
-      </Pressable>
-    </View>
-    <CodeLines text={text} highlighted={highlighted} styles={styles} />
+    {hasLang
+      ? <>
+        <View style={styles.codeBar}>
+          <Text selectable={false} style={styles.codeLang}>{lang}</Text>
+          {actionButtons}
+        </View>
+        <CodeLines text={text} highlighted={highlighted} styles={styles} />
+      </>
+      : <View style={styles.codeNoLangWrap}>
+        <CodeLines text={text} highlighted={highlighted} styles={styles} innerStyle={[styles.codeInnerNoLang, {paddingRight: noLangPadRight}]} />
+        <View style={styles.codeActionsFloat}>{actionButtons}</View>
+      </View>}
+    {runState.status !== 'idle' ? <View style={styles.shellPanel}>
+      {runState.output.length > 0 || runState.error ? <ScrollView ref={outScrollRef} style={styles.shellScroll} contentContainerStyle={styles.shellScrollInner}
+        onContentSizeChange={() => outScrollRef.current?.scrollToEnd({animated: false})}>
+        {runState.output.length > 0 ? <Text selectable {...noFocusRing} style={styles.shellOutput}>{runState.output}</Text> : null}
+        {runState.error ? <Text selectable {...noFocusRing} style={styles.shellError}>{runState.error}</Text> : null}
+      </ScrollView> : null}
+      <View style={styles.shellFooter}>
+        {runState.status === 'running'
+          ? <>
+            <TextInput value={inputText} onChangeText={setInputText} onSubmitEditing={onSubmitInput}
+              placeholder="Type input..." placeholderTextColor={colors.faint} returnKeyType="send" blurOnSubmit={false}
+              autoCapitalize="none" autoCorrect={false} style={[styles.shellInput, noFocusRing]} />
+            <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Stop command" onPress={onStop} hitSlop={4}
+              onHoverIn={() => setStopHovered(true)} onHoverOut={() => setStopHovered(false)}
+              style={({pressed}) => [styles.shellStopBtn, cursorStyle('pointer'), stopHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
+              <Text selectable={false} style={styles.copyText}>Stop</Text>
+            </Pressable>
+          </>
+          : runState.error
+            ? null
+            : runState.exit === 0
+              ? <Icon name="check" color={colors.muted} size={12} />
+              : runState.exit !== null
+                ? <Text selectable={false} style={styles.shellExitError}>{`Exit ${runState.exit}`}</Text>
+                : <Text selectable={false} style={styles.shellExitMuted}>Stopped</Text>}
+      </View>
+    </View> : null}
   </View>;
 });
 
@@ -590,11 +750,25 @@ const useStyles = themed(colors => StyleSheet.create({
   codeBlock: {backgroundColor: colors.code, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden'},
   codeBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 12, paddingRight: 6, paddingTop: 5, paddingBottom: 2},
   codeLang: {fontSize: 11, fontWeight: '500', color: colors.muted, textTransform: 'lowercase'},
+  codeActions: {flexDirection: 'row', alignItems: 'center', gap: 2},
+  codeNoLangWrap: {position: 'relative'},
+  codeActionsFloat: {position: 'absolute', top: 8, right: 6},
   copyBtn: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 7, height: 22, borderRadius: 6, opacity: 0.65},
   copyBtnVisible: {opacity: 1},
   copyText: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   codeInner: {paddingHorizontal: 12, paddingTop: 2, paddingBottom: 10},
+  codeInnerNoLang: {paddingHorizontal: 12, paddingVertical: 10},
   codeText: {fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text},
+  shellPanel: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+  shellScroll: {maxHeight: 240},
+  shellScrollInner: {paddingHorizontal: 12, paddingVertical: 8},
+  shellOutput: {fontFamily: mono, fontSize: 12.5, lineHeight: 18, color: colors.text},
+  shellError: {fontFamily: mono, fontSize: 12.5, lineHeight: 18, color: colors.danger},
+  shellFooter: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+  shellInput: {flex: 1, fontFamily: mono, fontSize: 12.5, color: colors.text, paddingVertical: 2, minWidth: 0},
+  shellStopBtn: {paddingHorizontal: 8, height: 22, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
+  shellExitError: {fontSize: 11.5, fontWeight: '500', color: colors.danger},
+  shellExitMuted: {fontSize: 11.5, fontWeight: '500', color: colors.muted},
   // A list sits a step smaller than the paragraph that leads into it, as in the design.
   listText: {fontSize: 14.5, lineHeight: 21, color: colors.text},
   list: {gap: 4, minWidth: 0, maxWidth: 860},

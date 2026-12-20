@@ -5,6 +5,7 @@
 - When you open another computer under **Environments**, such as one with no microphone, the microphone in the message box and in question cards now dictates with this computer's microphone, with **Cohere Transcribe** or your system's dictation, and writes into that computer's chat.
 - On the iPhone, the microphone in the message box shows only when your computer has **Cohere Transcribe** turned on. Otherwise type, or use the microphone on the iPhone keyboard. Update Umbratic on your computer as well.
 - A task under a message in the chat now shows just the worker, what it does, its replies and where it stands. Its model is in the sidebar, and **View**, **Undo**, **Push** and **Open PR** are in the task's thread.
+- Commands in a reply have **Run** beside **Copy**: click it to run the command on that computer, see its output under it, type into it, and **Stop** it. Code blocks also look tidier.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 
