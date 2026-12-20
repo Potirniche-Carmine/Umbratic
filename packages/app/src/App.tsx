@@ -1,7 +1,7 @@
 import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
-import {nextWaiting, sidebarOrder} from './attention';
+import {nextWaiting, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
@@ -218,6 +218,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   // Always keep This Mac / This PC mounted so returning to it is instant.
   const localApi = useEngine(engine, !activeTarget);
   const here = localApi.snapshot ? localApi.settings : null;
+  // This computer's setting and its agents, whichever computer is on screen.
+  const awake = staysAwake(localApi.settings.keepAwake, localApi.snapshot?.channels);
+  useEffect(() => { setKeepAwake(awake); }, [awake]);
   const theme = localApi.snapshot ? localApi.settings.theme : (engine.theme ?? localApi.settings.theme);
 
   // Drop stale warmed IDs when an environment is removed.
@@ -662,7 +665,6 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   }, [channelId]);
   useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
   useEffect(() => { updates.setAutomatic(hasSnapshot && settings.checkUpdates); }, [hasSnapshot, settings.checkUpdates]);
-  useEffect(() => { if (!away) setKeepAwake(settings.keepAwake); }, [away, settings.keepAwake]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
   const providers = snapshot?.providers;

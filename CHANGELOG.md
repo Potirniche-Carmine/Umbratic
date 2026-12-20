@@ -11,6 +11,7 @@
 - The iPhone app now looks more like the desktop: under **Direct Messages** it lists your models as the sidebar does, and tapping one shows every chat you've had with it, by folder, with older ones under **Archived** and **+** for a new chat. Your channels are listed above them as before.
 - The iPhone app can be paired with more than one computer, such as your Mac and your Windows PC. Tap **+** beside **Environments** at the bottom of the list to pair another with its QR code or phrase, tap a computer to switch to it, and touch and hold one to **Rename…** or **Remove…** it. A phone already paired keeps its computer.
 - The first time you open a server, Umbratic installs on it each coding agent you're signed in to on this computer, then shows **Connect at least one** for that server, where **Sign in** gives you the agent's own sign-in link and code to open on this computer. Your sign-ins are never copied to the server. An agent you remove from the server later is not installed again; one you sign in to here later is installed there the next time you open it.
+- **Settings › General › Keep computer awake** now offers **Off**, **While working** and **Always**. **While working** keeps your computer and its screen on only while agents on it are at work, and lets it sleep as usual once they're done; **Always** keeps it on while Umbratic is open, as the switch did. If you had the switch on, it is set to **Always**.
 
 ## [0.3.8](docs/releases/0.3.8.md)
 

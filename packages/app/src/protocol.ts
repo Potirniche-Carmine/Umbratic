@@ -493,6 +493,8 @@ export type Channel = {
 };
 
 export type Theme = 'system' | 'light' | 'dark';
+/** When the computer and its screen stay on: never, while agents on this computer work, or while Umbratic is open. */
+export type KeepAwake = 'off' | 'working' | 'always';
 
 /** A browser the Playwright MCP server drives. Chromium is Chrome's headless shell, which Umbratic downloads once the
  * person agrees; Google Chrome and Microsoft Edge are used when installed. */
@@ -574,8 +576,8 @@ export type Settings = {
   panelWidth: number | null;
   /** Saved width of the sidebar, 200 to 400; null uses the default. */
   sidebarWidth: number | null;
-  /** Keep the computer and its screen on while Umbratic is open. */
-  keepAwake: boolean;
+  /** When to keep the computer and its screen on. */
+  keepAwake: KeepAwake;
   /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
   boardWorkers: boolean;
   /** How far back the Board's Done goes, in hours: 12, 24 or 168. */

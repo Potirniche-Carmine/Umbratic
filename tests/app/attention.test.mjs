@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dot, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, summary} from '../../packages/app/src/attention.ts';
+import {dot, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, staysAwake, summary} from '../../packages/app/src/attention.ts';
 import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
 const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
@@ -140,4 +140,15 @@ test('an archived chat raises no dot on the Board, and is left out of the sideba
   assert.deepEqual(sidebarOrder(list).map(item => item.id), ['c', 'kept']);
   assert.deepEqual(jumpList(list, 'away').map(item => item.id), []);
   assert.equal(nextWaiting(sidebarOrder(list), null, 1), null);
+});
+
+test('the computer stays awake always, or while working only as long as an agent on it works', () => {
+  const idle = [channel('a'), channel('b')];
+  const busy = [channel('a'), channel('b', {working: true})];
+  assert.equal(staysAwake('off', busy), false);
+  assert.equal(staysAwake('always', idle), true);
+  assert.equal(staysAwake('always', undefined), true);
+  assert.equal(staysAwake('working', busy), true);
+  assert.equal(staysAwake('working', idle), false);
+  assert.equal(staysAwake('working', undefined), false);
 });
