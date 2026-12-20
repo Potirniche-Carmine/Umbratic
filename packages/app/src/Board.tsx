@@ -8,7 +8,7 @@ import {Pulse, TaskStatusMark} from './Chat';
 import {Logo} from './Connect';
 import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {ConfirmDialog} from './Dialog';
-import {folderName} from './dms';
+import {automationTargetChannel, folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
@@ -101,9 +101,9 @@ export type AutomationActions = {
 };
 
 /** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
- * what can be done with it; a click opens its channel. */
-const AutomationCard = memo(function AutomationCard({automation, channel, providers, now, onOpen, onMenu}: {
-  automation: Automation; channel: Channel; providers: Provider[]; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
+ * what can be done with it; a click opens its DM (when it runs with one model and that DM exists) or its channel. */
+const AutomationCard = memo(function AutomationCard({automation, channel, targetId, providers, now, onOpen, onMenu}: {
+  automation: Automation; channel: Channel; targetId: string; providers: Provider[]; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -116,7 +116,7 @@ const AutomationCard = memo(function AutomationCard({automation, channel, provid
     ? `${scheduleWords(automation.schedule)} · ${automationRunnerLabel(automation.model, providers)}`
     : scheduleWords(automation.schedule);
   return <View ref={ref} collapsable={false} {...hover}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(channel.id)} {...secondaryProps(menuAt)}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(targetId)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
@@ -147,8 +147,8 @@ function LaneDot({id, busy, paused}: {id: BoardColumnId; busy: boolean; paused?:
 }
 
 /** One column of the Board: a lane with its dot, title and count over its cards, or an empty slot. */
-const Lane = memo(function Lane({column, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onMenu}: {
-  column: BoardColumn; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+const Lane = memo(function Lane({column, channels, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onMenu}: {
+  column: BoardColumn; channels: Channel[]; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   stacked: boolean; onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
   onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
@@ -166,7 +166,7 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
         if (!channel) return null;
         if (card.kind === 'chat') return <ChatCard key={card.key} card={card} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
         return card.kind === 'automation'
-          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} providers={providers} now={now} onOpen={onOpen} onMenu={onMenu} />
+          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} targetId={automationTargetChannel(card.automation, channels)} providers={providers} now={now} onOpen={onOpen} onMenu={onMenu} />
           : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
             onOpen={onOpen} onOpenTask={onOpenTask} />;
       }) : <View style={styles.nothing}><Text selectable={false} style={styles.nothingText}>Nothing here</Text></View>}
@@ -226,7 +226,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
         <Segmented label="Show done from the last" value={hours} options={DONE_HOURS} onChange={onHours} style={styles.hours} />
       </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
-        {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
+        {columns.map(column => <Lane key={column.id} column={column} channels={channels} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
           paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={automationActions ? onMenu : undefined} />)}
       </View>
     </View>

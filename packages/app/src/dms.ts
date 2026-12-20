@@ -1,5 +1,5 @@
 import {dot, type Dot} from './attention';
-import type {Channel, Provider, Seat} from './protocol';
+import type {Automation, Channel, Provider, Seat} from './protocol';
 
 /** The models the sidebar lists under Direct Messages: those kept in Settings, or else each signed-in CLI's default. */
 export function dmModels(kept: Seat[], providers: Provider[]): Seat[] {
@@ -23,6 +23,21 @@ export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'mod
     if (chatsWith(channel, seat) && !channel.archived && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
   }
   return latest;
+}
+
+/** The channel an automation opens when clicked on the Board: its matching DM (same seat and folder, not archived)
+ * when it runs with one model and that DM exists, or otherwise the automation's own channel. */
+export function automationTargetChannel(automation: Pick<Automation, 'channelId' | 'model'>, channels: Channel[]): string {
+  if (!automation.model) return automation.channelId;
+  const home = channels.find(channel => channel.id === automation.channelId);
+  const folder = home?.folder ?? null;
+  let best: Channel | null = null;
+  for (const channel of channels) {
+    if (chatsWith(channel, automation.model) && channel.folder === folder && !channel.archived) {
+      if (!best || lastAt(channel) > lastAt(best)) best = channel;
+    }
+  }
+  return best ? best.id : automation.channelId;
 }
 
 /** The dot of a model's row: that of its most recent chat with one that is not archived, by when each was last at. */
