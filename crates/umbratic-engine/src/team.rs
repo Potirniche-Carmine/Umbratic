@@ -10,14 +10,16 @@ use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
 
-/// What a lead's reply says to the person: all of it but a last line of only `NOTHING`, which is not shown.
+/// What a lead's reply says to the person: all of it but any trailing lines of only `NOTHING`, which are not shown.
 pub fn spoken(reply: &str) -> &str {
-    let reply = reply.trim();
-    let (before, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
-    if last.trim().trim_matches(['*', '`', '_', '.']) == NOTHING {
-        before.trim_end()
-    } else {
-        reply
+    let mut reply = reply.trim();
+    loop {
+        let (before, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
+        if last.trim().trim_matches(['*', '`', '_', '.']) == NOTHING {
+            reply = before.trim_end();
+        } else {
+            return reply;
+        }
     }
 }
 
@@ -990,12 +992,14 @@ mod tests {
         assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
     }
 
-    /// A lead's `NOTHING` is never shown, alone or as the last line of what it wrote.
+    /// A lead's `NOTHING` is never shown, alone or as trailing lines of what it wrote.
     #[test]
     fn nothing_is_not_spoken() {
         assert_eq!(spoken(" NOTHING\n"), "");
         assert_eq!(spoken("**NOTHING.**"), "");
+        assert_eq!(spoken("NOTHING\n\nNOTHING"), "");
         assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
+        assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
         assert_eq!(spoken("Nothing failed."), "Nothing failed.");
         assert_eq!(spoken("I found NOTHING wrong."), "I found NOTHING wrong.");
     }

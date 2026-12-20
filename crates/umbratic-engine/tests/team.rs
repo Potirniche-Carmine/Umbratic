@@ -24,6 +24,7 @@ tool() {
   printf '%s %s\n' "$1" "$said" >> "$UMBRATIC_STAND_IN/tools"
 }
 status=
+first_reply=
 case "$prompt" in
   *'Verify a finished task against its request.'*)
     case "$(cat part_one.txt 2>/dev/null)" in
@@ -60,6 +61,8 @@ case "$prompt" in
     tool start_task '{"title":"Map part A","prompt":"Map part A.","writes":false}'
     tool start_task '{"title":"Map part B","prompt":"Map part B.","writes":false}'
     status='Splitting this in two: part A and part B.'; reply=NOTHING ;;
+  *'(in #general): Quiet then real'*) first_reply=NOTHING; reply='@You All done.' ;;
+  *'(in #general): Quiet twice'*) first_reply=NOTHING; reply=NOTHING ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
     printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about|could not go on with) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard"
@@ -275,6 +278,11 @@ printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"ty
 printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_0","type":"tool_result","content":"1\\texport {}"}]}}\n'
 printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}\n'
 printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok. 3 passed","is_error":false}]}}\n'
+if [ -n "$first_reply" ]; then
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$first_reply"
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$first_reply" "$session"
+  printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+fi
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
 "#;
@@ -1348,6 +1356,21 @@ async fn whole_run() {
         let mapped = self::task(&engine, &channel, id).await;
         assert_eq!((&mapped["status"], &mapped["rootSeq"]), (&json!("done"), &status["seq"]), "{mapped}");
     }
+
+    // A live Claude lead turn that emits `result` "NOTHING" and reads on to emit real text hides the `NOTHING`
+    // and shows only the real reply; two `NOTHING` results in one turn post nothing at all.
+    let messages = request(&engine, &channel, "Quiet then real").await;
+    let asked = messages.iter().rposition(|message| message["body"] == "Quiet then real").unwrap();
+    let lead_said: Vec<&str> =
+        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    assert_eq!(lead_said, ["@You All done."]);
+
+    let messages = request(&engine, &channel, "Quiet twice").await;
+    let asked = messages.iter().rposition(|message| message["body"] == "Quiet twice").unwrap();
+    let lead_said: Vec<&str> =
+        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    assert!(lead_said.is_empty(), "{lead_said:?}");
+    assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
 
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test, and
     // OpenCode's, which Umbratic makes before a sandboxed turn on a Mac: OpenCode would make them, and may not in its

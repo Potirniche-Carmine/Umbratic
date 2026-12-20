@@ -942,6 +942,12 @@ export type Methods = {
   'dictation.stop': {params: {id: number}; result: {text: string}};
   /** Lists microphone input devices on this computer for local dictation. */
   'dictation.devices': {params: {}; result: DictationDevice[]};
+  /** Runs a shell command from a code block in a channel's folder; output and exit arrive as `shell` events. */
+  'shell.run': {params: {channelId: string; command: string; lang?: string}; result: {id: string}};
+  /** Writes text to the stdin of a running shell command. */
+  'shell.write': {params: {id: string; text: string}; result: null};
+  /** Stops a running shell command and its process group. */
+  'shell.stop': {params: {id: string}; result: null};
   /** Transcribes a base64-encoded WAV recording using the local dictation model, cut where it is quiet into pieces
    * the model takes at once. A phone of an older Umbratic sends its recording whole this way. */
   'dictation.transcribe': {params: {audio: string}; result: {text: string}};
@@ -1166,6 +1172,8 @@ export type Events = {
   browsers: BrowserSession[];
   /** One live JPEG frame from the browser session this window is watching via `browser.watch`. */
   browserframe: BrowserFrame;
+  /** Live output chunk or exit status from a command started via `shell.run`. */
+  shell: ShellEvent;
   /** Ephemeral live streaming response text from an agent while it writes (empty string clears it). */
   stream: {channelId: string; handle: string; text: string};
   /** Remote control's whole state, whenever it changes. To the windows on this computer only. */
@@ -1183,6 +1191,8 @@ export type Events = {
 
 /** A step of updating Umbratic, as Settings › Updates takes it. */
 export type UpdateStep = 'check' | 'prepare' | 'restart' | 'open';
+
+export type ShellEvent = {id: string; output?: string; exit?: number | null};
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
 export type Response = {id: number; ok: true; result: unknown} | {id: number; ok: false; error: string};

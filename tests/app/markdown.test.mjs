@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codeRuns, columnWeights, opaqueOver, parseBlocks, tableCells} from '../../packages/app/src/markdownBlocks.ts';
+import {codeRuns, columnWeights, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, tableCells} from '../../packages/app/src/markdownBlocks.ts';
 
 test('a pipe table becomes a table block with its header, alignments and cells', () => {
   const blocks = parseBlocks([
@@ -121,4 +121,17 @@ test('a ground that shows through is given as the solid colour it looks on the w
   assert.equal(opaqueOver('#f4f4f1', '#ffffff'), '#f4f4f1');
   assert.equal(opaqueOver('#000000ff', '#ffffff'), '#000000');
   assert.equal(opaqueOver('rgba(0,0,0,0.1)', '#ffffff'), 'rgba(0,0,0,0.1)');
+});
+
+test('runnable code blocks accept shell languages and no language, and console strips leading prompts', () => {
+  for (const lang of [undefined, '', '  ', 'bash', 'SH', 'shell', 'zsh', 'console', 'terminal', 'powershell', 'ps1', 'pwsh', 'cmd', 'bat']) {
+    assert.equal(isRunnableLang(lang), true, `expected ${String(lang)} to be runnable`);
+  }
+  for (const lang of ['js', 'ts', 'typescript', 'python', 'rust', 'json', 'yaml', 'diff', 'text', 'md']) {
+    assert.equal(isRunnableLang(lang), false, `expected ${lang} not to be runnable`);
+  }
+  assert.equal(prepareShellCommand('$ echo hi\n$ ls -la\nplain', 'console'), 'echo hi\nls -la\nplain');
+  assert.equal(prepareShellCommand('  $ wrangler login', 'CONSOLE'), 'wrangler login');
+  assert.equal(prepareShellCommand('$ echo hi', 'bash'), '$ echo hi');
+  assert.equal(prepareShellCommand('echo hi'), 'echo hi');
 });
