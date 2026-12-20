@@ -4,7 +4,8 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -112,6 +113,7 @@ pub fn run() {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 Saved::write(&data, &window);
                 window.set_visible(false);
+                keep_awake(false);
                 engine.stop();
                 let _ = std::fs::remove_file(&door);
                 *control_flow = ControlFlow::Exit;
@@ -139,9 +141,39 @@ fn open_outside(target: &str) {
     let _ = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
 }
 
-/// A request of the interface: `{"open": "<folder>"}` or `{"notify": {"title": …, "body": …, "sound": …}}`.
+/// The lock that keeps the computer and its screen awake while it is held (Settings › General › Keep computer awake).
+static AWAKE: Mutex<Option<Child>> = Mutex::new(None);
+
+/// Takes or lets go of systemd's lock on idling and sleeping. What holds it reads a pipe from this process until it
+/// closes, so the lock goes when it is let go of, and with Umbratic even when it does not quit cleanly.
+fn keep_awake(awake: bool) {
+    let mut held = AWAKE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !awake {
+        if let Some(mut lock) = held.take() {
+            drop(lock.stdin.take());
+            let _ = lock.wait();
+        }
+        return;
+    }
+    if held.as_mut().is_some_and(|lock| matches!(lock.try_wait(), Ok(None))) {
+        return;
+    }
+    *held = Command::new("systemd-inhibit")
+        .args(["--what=idle:sleep", "--who=Umbratic", "--why=Keep computer awake", "--mode=block", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+}
+
+/// A request of the interface: `{"open": "<folder>"}`, `{"notify": {"title": …, "body": …, "sound": …}}` or
+/// `{"keepAwake": true}`.
 fn asked(body: &str) {
     let Ok(asked) = serde_json::from_str::<Value>(body) else { return };
+    if let Some(awake) = asked.get("keepAwake").and_then(Value::as_bool) {
+        keep_awake(awake);
+    }
     if let Some(folder) = asked.get("open").and_then(Value::as_str) {
         open_outside(folder);
     }

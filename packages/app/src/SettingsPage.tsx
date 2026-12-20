@@ -167,7 +167,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
         {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
-        {desktop ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
+        {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
           <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
             if (keepAwake === 'off' && lidAwake) {
