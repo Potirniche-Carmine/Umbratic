@@ -127,9 +127,11 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
                     .as_array()
                     .into_iter()
                     .flatten()
+                    // Answers marked private (e.g. choosing which model runs an automation) never reach agents.
+                    .filter(|item| item["private"].as_bool() != Some(true))
                     .map(|item| format!("{} {}", item["question"].as_str().unwrap_or_default(), item["answer"].as_str().unwrap_or_default()))
                     .collect();
-                return Some(format!("- User answered: {}", clip_head_tail(&each.join(" "), MAX_MESSAGE_EXCERPT_CHARS)));
+                return (!each.is_empty()).then(|| format!("- User answered: {}", clip_head_tail(&each.join(" "), MAX_MESSAGE_EXCERPT_CHARS)));
             }
             if msg.kind == MessageKind::Automation {
                 let ran: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();
@@ -238,6 +240,26 @@ mod tests {
         assert!(handoff.contains("Check the build"));
         assert!(handoff.contains("The build passed."));
         for forbidden in ["gpt", "codex", "claude", "isn't signed in", "so the team ran this"] {
+            assert!(!handoff.to_lowercase().contains(forbidden), "`{forbidden}` leaked into handoff:\n{handoff}");
+        }
+    }
+
+    #[test]
+    fn bounded_handoff_skips_private_answers_and_keeps_regular_answers() {
+        let private_answer = msg(
+            2,
+            ANSWERS,
+            r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#,
+        );
+        let mixed_answer = msg(
+            3,
+            ANSWERS,
+            r#"{"questions":[{"question":"Which should run it?","answer":"GPT-5","private":true},{"question":"How often?","answer":"Daily at 9am"}]}"#,
+        );
+        let messages = vec![msg(1, USER, "Schedule a digest"), private_answer, mixed_answer, msg(4, "lead", "Done.")];
+        let handoff = build_bounded_handoff(None, &messages, None);
+        assert!(handoff.contains("How often? Daily at 9am"), "regular answer missing:\n{handoff}");
+        for forbidden in ["claude", "haiku", "gpt-5", "which should run it"] {
             assert!(!handoff.to_lowercase().contains(forbidden), "`{forbidden}` leaked into handoff:\n{handoff}");
         }
     }

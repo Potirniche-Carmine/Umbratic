@@ -315,13 +315,6 @@ pub struct Engine {
     clock: Clock,
     /// Wakes the task that runs the automations when they change.
     automations_changed: Arc<Notify>,
-    /// Single-model automation runs in progress, keyed by channel id. Kept out of `self.runs` so team automations,
-    /// worker reports, and user messages never queue into a model automation's turn.
-    automation_runs: Mutex<HashMap<String, ActiveAutomation>>,
-    /// Single-model automations waiting for their channel's active run (lead or earlier model run) to end.
-    waiting_automations: Mutex<HashMap<String, Vec<(Automation, bool)>>>,
-    /// Items that arrived for a channel's lead while a single-model automation was running, started when it ends.
-    waiting_lead: Mutex<HashMap<String, Vec<Item>>>,
     /// One look at the automations at a time, so a run that is due fires once.
     firing: Mutex<()>,
     /// The models that run on this computer (`local.rs`).
@@ -516,13 +509,6 @@ struct ActiveReview {
     cancel: Arc<Notify>,
 }
 
-/// A single-model automation run in progress, kept out of `self.runs` so nothing queues into it.
-struct ActiveAutomation {
-    id: String,
-    task: JoinHandle<()>,
-    cancel: Arc<Notify>,
-}
-
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
 #[derive(Clone)]
 struct Context {
@@ -536,8 +522,6 @@ struct Context {
     team: Vec<Agent>,
     /// A DM: its one agent works alone, and spawns subagents over the MCP bridge.
     direct: bool,
-    /// A single-model automation run: one fresh turn in the channel's folder with no bridge or session reuse.
-    automation: bool,
     access: Access,
     browser: BrowserSettings,
     /// The command that starts the browser agents use, or None when it is not ready: no CLI gets browser access then.
@@ -725,16 +709,48 @@ fn chat_title(title: &str) -> Option<String> {
 }
 
 /// The quiet line that keeps the person's answers to an agent's questions in the chat (`ANSWERS`): each question
-/// with what they chose or wrote for it, in the order asked. None when no question has an answer.
-fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<String, String>) -> Option<String> {
+/// with what they chose or wrote for it, in the order asked. Questions whose choices match signed-in model labels
+/// (e.g. `schedule_models` prompts) are marked `private: true` so handoffs never leak model names back to agents.
+/// None when no question has an answer.
+fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<String, String>, providers: &[Provider]) -> Option<String> {
     let answered: Vec<Value> = questions
         .iter()
         .filter_map(|question| {
             let answer = answers.get(&question.question).map(|answer| answer.trim()).filter(|answer| !answer.is_empty())?;
-            Some(json!({"question": question.question, "answer": answer}))
+            let private = is_model_choice_question(question, answer, providers);
+            let mut item = json!({"question": question.question, "answer": answer});
+            if private {
+                item["private"] = Value::Bool(true);
+            }
+            Some(item)
         })
         .collect();
     (!answered.is_empty()).then(|| json!({"questions": answered}).to_string())
+}
+
+/// Whether a question's choices or answer name a coding agent or model label (such as the question asked after
+/// `schedule_models`). Used to keep those answers out of future agent handoffs while still showing them to the person.
+fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, providers: &[Provider]) -> bool {
+    let offers_team = question.options.iter().any(|opt| opt.label.trim().eq_ignore_ascii_case("team"));
+    let names_provider_or_model = |text: &str| {
+        let lower = text.trim().to_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        providers.iter().any(|provider| {
+            let agent = provider.agent.to_lowercase();
+            let id = provider.id.as_str().to_lowercase();
+            (!agent.is_empty() && lower.contains(&agent))
+                || lower.split(|c: char| !c.is_alphanumeric()).any(|word| word == id)
+                || provider.models.iter().any(|model| {
+                    let label = model.label.trim().to_lowercase();
+                    (!label.is_empty() && lower.contains(&label))
+                        || lower == model.id.trim().to_lowercase()
+                })
+        })
+    };
+    (offers_team && question.options.iter().any(|opt| names_provider_or_model(&opt.label)))
+        || (offers_team && names_provider_or_model(answer))
 }
 
 fn answer<T: Serialize>(value: T) -> Answer {
@@ -808,9 +824,6 @@ impl Engine {
             repo_locks: Mutex::default(),
             clock,
             automations_changed: Arc::new(Notify::new()),
-            automation_runs: Mutex::default(),
-            waiting_automations: Mutex::default(),
-            waiting_lead: Mutex::default(),
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
@@ -1468,7 +1481,7 @@ impl Engine {
         // in between.
         let working = held(&self.workers).keys().any(|(channel, _)| channel == id)
             || held(&self.reviews).keys().any(|(channel, _)| channel == id);
-        working || held(&self.runs).contains_key(id) || held(&self.automation_runs).contains_key(id)
+        working || held(&self.runs).contains_key(id)
     }
 
     fn pending_of(run: &Run) -> Pending {
@@ -1534,7 +1547,7 @@ impl Engine {
             asked
         };
         let Some((handle, _, asked)) = asked else { return };
-        let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers));
+        let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers, &held(&self.providers)));
         if asked.answer(allow, answers) {
             if let Some(body) = answered {
                 let run_id = held(&self.runs).get(channel_id).map_or_else(|| random_id(8), |run| run.id.clone());
@@ -3752,108 +3765,11 @@ impl Engine {
         runs.insert(channel_id, run);
     }
 
-    /// Starts a single-model automation run in its own slot (`self.automation_runs`), keeping it out of `self.runs`
-    /// so team automations and worker reports never queue into it. Runs through `self.turn_in` so steps are recorded,
-    /// `Heard::Said` answers are posted, the channel shows as working, and **Stop**/**Clear** cancel it.
-    fn start_automation_run(
-        self: &Arc<Self>,
-        stored: StoredChannel,
-        folder: PathBuf,
-        settings: &Settings,
-        run_id: String,
-        agent: Agent,
-        prompt: String,
-    ) {
-        let channel_id = stored.id.clone();
-        let base = self.context(stored, folder, settings, run_id.clone());
-        let context = Arc::new(Context { direct: true, automation: true, want_worktrees: false, team: vec![agent], ..(*base).clone() });
-        let cancel = Arc::new(Notify::new());
-        let task = tokio::spawn(self.clone().run_single_automation(context, prompt, cancel.clone()));
-        held(&self.automation_runs).insert(channel_id, ActiveAutomation { id: run_id, task, cancel });
-    }
-
-    async fn run_single_automation(self: Arc<Self>, context: Arc<Context>, prompt: String, cancel: Arc<Notify>) {
-        struct AutomationGuard {
-            engine: Arc<Engine>,
-            channel_id: String,
-            run_id: String,
-        }
-        impl Drop for AutomationGuard {
-            fn drop(&mut self) {
-                let removed = {
-                    let mut active = held(&self.engine.automation_runs);
-                    if active.get(&self.channel_id).is_some_and(|run| run.id == self.run_id) {
-                        active.remove(&self.channel_id)
-                    } else {
-                        None
-                    }
-                };
-                if removed.is_some() {
-                    self.engine.changed_channel(&self.channel_id);
-                    self.engine.dispatch_after_channel_idle(&self.channel_id);
-                }
-            }
-        }
-        let _guard = AutomationGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
-        let lead = context.team[0].clone();
-        let turned = tokio::select! {
-            biased;
-            _ = cancel.notified() => return,
-            turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &[]) => turned,
-        };
-        match turned {
-            Ok((reply, speed)) => {
-                let spoken = reply.trim();
-                if !spoken.is_empty() {
-                    self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, spoken, None, false, speed);
-                }
-            }
-            Err(error) => {
-                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-            }
-        }
-    }
-
-    /// Once a channel is idle (neither a lead run nor a single-model automation is active), starts any lead items
-    /// that arrived during a model run first, or otherwise the next waiting single-model automation.
-    fn dispatch_after_channel_idle(self: &Arc<Self>, channel_id: &str) {
-        if held(&self.runs).contains_key(channel_id) || held(&self.automation_runs).contains_key(channel_id) {
-            return;
-        }
-        let lead_items = held(&self.waiting_lead).remove(channel_id).unwrap_or_default();
-        if !lead_items.is_empty() {
-            let mut runs = held(&self.runs);
-            if !runs.contains_key(channel_id) {
-                if let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) {
-                    let folder = self.folder_of(&stored);
-                    self.start_run(&mut runs, stored, folder, &settings, random_id(8), lead_items);
-                    drop(runs);
-                    self.changed_channel(channel_id);
-                    return;
-                }
-            }
-        }
-        let next = {
-            let mut waiting = held(&self.waiting_automations);
-            waiting.get_mut(channel_id).and_then(|queue| if queue.is_empty() { None } else { Some(queue.remove(0)) })
-        };
-        if let Some((automation, scheduled)) = next {
-            let id = automation.id.clone();
-            if let Err(error) = self.run_automation(automation, scheduled) {
-                crate::log_warn!("engine", "queued automation {id} could not run: {error}");
-            }
-        }
-    }
-
     /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
     fn tell_lead(self: &Arc<Self>, channel_id: &str, item: Item) {
         let mut runs = held(&self.runs);
         if let Some(run) = runs.get_mut(channel_id) {
             run.waiting.push(item);
-            return;
-        }
-        if held(&self.automation_runs).contains_key(channel_id) {
-            held(&self.waiting_lead).entry(channel_id.to_owned()).or_default().push(item);
             return;
         }
         let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) else { return };
@@ -3877,7 +3793,6 @@ impl Engine {
         let Team { agents: team, access } = self.team_now(&stored);
         Arc::new(Context {
             direct: stored.kind == ChannelKind::Dm,
-            automation: false,
             want_worktrees: Self::isolated(&stored),
             channel_id: stored.id,
             run_id,
@@ -3900,9 +3815,6 @@ impl Engine {
     /// Stops a channel's lead and every task of it. `say` leaves a line in the chat where the work was cut off.
     async fn stop(&self, channel_id: &str, say: bool) {
         let run = held(&self.runs).remove(channel_id);
-        let automation_run = held(&self.automation_runs).remove(channel_id);
-        held(&self.waiting_automations).remove(channel_id);
-        held(&self.waiting_lead).remove(channel_id);
         let workers: Vec<Worker> = {
             let mut workers = held(&self.workers);
             let keys: Vec<TaskKey> = workers.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
@@ -3918,7 +3830,7 @@ impl Engine {
         if paused {
             let _ = self.store.set_channel_paused(channel_id, None, &[], &[]);
         }
-        if run.is_none() && automation_run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
+        if run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
             return;
         }
         let lead_author = if say {
@@ -3931,19 +3843,10 @@ impl Engine {
         if let Some(run) = &run {
             run.cancel.notify_waiters();
         }
-        let run_id = run
-            .as_ref()
-            .map(|run| run.id.clone())
-            .or_else(|| automation_run.as_ref().map(|run| run.id.clone()))
-            .unwrap_or_else(|| random_id(8));
+        let run_id = run.as_ref().map(|run| run.id.clone()).unwrap_or_else(|| random_id(8));
         if let Some(run) = run {
             run.task.abort();
             stopping.push(run.task);
-        }
-        if let Some(automation_run) = automation_run {
-            automation_run.cancel.notify_waiters();
-            automation_run.task.abort();
-            stopping.push(automation_run.task);
         }
         for worker in workers {
             worker.cancel.notify_waiters();
@@ -4403,7 +4306,7 @@ impl Engine {
         let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
 
         // A channel lead works directly in the channel's folder (without forcing a separate team worktree), while DMs keep their isolated worktree when enabled.
-        let context = if context.direct && !context.automation && context.want_worktrees {
+        let context = if context.direct && context.want_worktrees {
             match self.team_worktree(&context, context.access).await {
                 Ok(Some(wt)) => Arc::new(Context { team_cwd: wt.team_cwd(), worktree: Some(wt), ..(*context).clone() }),
                 Ok(None) => context,
@@ -4420,32 +4323,27 @@ impl Engine {
 
         let grant_peer_chain: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let bridge_guard: Option<BridgeGrantGuard>;
-        let mut context = if context.automation {
-            bridge_guard = None;
-            context
-        } else {
-            match self.ensure_bridge_listener().await {
-                Ok(port) => {
-                    let token = crate::link::fresh_token();
-                    let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
-                    held(&self.bridge_grants).insert(
-                        token.clone(),
-                        BridgeGrant {
-                            context: next.clone(),
-                            cancel: cancel.clone(),
-                            subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                            peer_chain: grant_peer_chain.clone(),
-                        },
-                    );
-                    bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
-                    next
-                }
-                Err(error) => {
-                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(&context.channel_id);
-                    self.changed();
-                    return;
-                }
+        let mut context = match self.ensure_bridge_listener().await {
+            Ok(port) => {
+                let token = crate::link::fresh_token();
+                let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
+                held(&self.bridge_grants).insert(
+                    token.clone(),
+                    BridgeGrant {
+                        context: next.clone(),
+                        cancel: cancel.clone(),
+                        subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        peer_chain: grant_peer_chain.clone(),
+                    },
+                );
+                bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
+                next
+            }
+            Err(error) => {
+                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                let _ = self.finish(&context.channel_id);
+                self.changed();
+                return;
             }
         };
 
@@ -4561,7 +4459,7 @@ impl Engine {
                     for tx in peer_waiters.drain(..) {
                         let _ = tx.send(Ok(reply.clone()));
                     }
-                    if context.direct && !context.automation {
+                    if context.direct {
                         let _ = self.snapshot_team(&context).await;
                     }
                     // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
@@ -4601,7 +4499,6 @@ impl Engine {
             }
             items = self.finish(&context.channel_id);
             if items.is_empty() {
-                self.dispatch_after_channel_idle(&context.channel_id);
                 return self.changed_channel(&context.channel_id);
             }
             self.changed_channel(&context.channel_id);
@@ -4682,10 +4579,12 @@ impl Engine {
         }
     }
 
-    /// Runs an automation: when `model` is set and its CLI is available, runs a single agent turn with that model
-    /// (no lead, no workers) in the channel's folder and posts its reply; otherwise sends the prompt to the channel's
-    /// lead as the person's would. Run on its schedule, its next run is the first after now, so runs it missed come to
-    /// one; a one-time one is gone once it ran. Run by the person, its schedule stays as it is.
+    /// Runs an automation: when `model` is set and its CLI is available, opens or reuses the DM with that seat in
+    /// the channel's folder and sends the automation's prompt there using the normal DM run path (trigger message,
+    /// queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt to the channel's lead as the
+    /// person's would (posting a quiet notice in the channel if falling back from an unavailable model). Run on its
+    /// schedule, its next run is the first after now, so runs it missed come to one; a one-time one is gone once it
+    /// ran. Run by the person, its schedule stays as it is.
     fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
         let stored = self.store.channel(&automation.channel_id)?;
         let now = (self.clock)();
@@ -4715,11 +4614,23 @@ impl Engine {
         }
         let body = body_json.to_string();
         if let Some(seat) = automation.model.clone().filter(|_| fallback_note.is_none()) {
-            let run_id = random_id(8);
+            let mut dm_params = json!({
+                "provider": seat.provider,
+                "model": seat.model,
+                "folder": stored.folder,
+            });
+            if !seat.effort.is_empty() {
+                dm_params["effort"] = json!(seat.effort);
+            }
+            if seat.fast {
+                dm_params["fast"] = json!(true);
+            }
+            let dm = self.open_dm(&dm_params)?;
             match self.task_skills(&automation.skills) {
                 Err(error) => {
+                    let run_id = random_id(8);
                     if let Ok(message) = self.store.post(Draft {
-                        channel_id: &automation.channel_id,
+                        channel_id: &dm.id,
                         run_id: &run_id,
                         from: AUTOMATION,
                         to: vec![USER.to_owned()],
@@ -4732,57 +4643,12 @@ impl Engine {
                         thread: None,
                     }) {
                         self.emit("message", &message);
-                        self.changed_channel(&automation.channel_id);
+                        self.changed_channel(&dm.id);
                     }
                 }
                 Ok(skills) => {
-                    let busy = held(&self.runs).contains_key(&stored.id) || held(&self.automation_runs).contains_key(&stored.id);
-                    if busy {
-                        let mut waiting = held(&self.waiting_automations);
-                        let queue = waiting.entry(stored.id.clone()).or_default();
-                        if !queue.iter().any(|(queued, _)| queued.id == automation.id) {
-                            queue.push((automation, scheduled));
-                        }
-                        return Ok(());
-                    }
-                    let settings = self.settings()?;
-                    let folder = self.folder_of(&stored);
-                    if stored.folder.is_none() {
-                        std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-                    }
-                    let message = self.store.post(Draft {
-                        channel_id: &automation.channel_id,
-                        run_id: &run_id,
-                        from: AUTOMATION,
-                        to: vec![LEAD.to_owned()],
-                        kind: MessageKind::Automation,
-                        main: true,
-                        body: &body,
-                        images: Vec::new(),
-                        verdict: None,
-                        author: None,
-                        thread: None,
-                    })?;
-                    let model_name = held(&self.providers)
-                        .iter()
-                        .find(|provider| provider.id == seat.provider)
-                        .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model))
-                        .map(|model| model.label.clone())
-                        .unwrap_or_else(|| seat.model.clone());
-                    let agent = Agent {
-                        handle: LEAD.to_owned(),
-                        name: model_name,
-                        role: Role::Lead,
-                        provider: seat.provider,
-                        model: seat.model.clone(),
-                        effort: seat.effort.clone(),
-                        fast: seat.fast,
-                        auto: false,
-                    };
                     let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
-                    self.start_automation_run(stored, folder, &settings, run_id, agent, prompt);
-                    self.emit("message", &message);
-                    self.changed_channel(&automation.channel_id);
+                    self.send_automation_to_dm(&dm.id, &automation.title, &body, &prompt)?;
                 }
             }
         } else {
@@ -4826,9 +4692,6 @@ impl Engine {
             });
             match runs.get_mut(&stored.id) {
                 Some(run) => run.waiting.push(item),
-                None if held(&self.automation_runs).contains_key(&stored.id) => {
-                    held(&self.waiting_lead).entry(stored.id.clone()).or_default().push(item);
-                }
                 // A lead paused at a usage limit reads it when it goes on.
                 None if stored.paused_until.is_some() => {
                     let mut waiting = stored.paused_items.clone();
@@ -4864,6 +4727,73 @@ impl Engine {
             }
         }
         self.automations_changed();
+        Ok(())
+    }
+
+    /// Sends a single-model automation trigger and prompt into a DM using the normal DM run path: unarchives if
+    /// archived, names a new chat after the automation, posts a `MessageKind::Automation` trigger, and either queues
+    /// behind an active run or starts a new run.
+    fn send_automation_to_dm(self: &Arc<Self>, dm_id: &str, title: &str, trigger_body: &str, prompt_text: &str) -> Answer<()> {
+        let stored = self.store.channel(dm_id)?;
+        let settings = self.settings()?;
+        if stored.archived {
+            self.store.set_archived(std::slice::from_ref(&stored.id), false)?;
+            self.changed_channel(dm_id);
+        }
+        if self.store.newest(dm_id)? == 0 {
+            let name = if stored.name == NEW_CHAT { chat_name(title) } else { None };
+            self.store.begin_chat(dm_id, name.as_deref())?;
+        }
+        let folder = self.folder_of(&stored);
+        if stored.folder.is_none() {
+            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+        }
+        let mut runs = held(&self.runs);
+        let message = match runs.get_mut(dm_id) {
+            Some(run) => {
+                let message = self.store.post(Draft {
+                    channel_id: dm_id,
+                    run_id: &run.id,
+                    from: AUTOMATION,
+                    to: vec![LEAD.to_owned()],
+                    kind: MessageKind::Automation,
+                    main: true,
+                    body: trigger_body,
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })?;
+                run.waiting.push(Item::plain(prompt_text.to_owned(), Vec::new(), true, Some(message.id.clone())));
+                message
+            }
+            None => {
+                let run_id = random_id(8);
+                let message = self.store.post(Draft {
+                    channel_id: dm_id,
+                    run_id: &run_id,
+                    from: AUTOMATION,
+                    to: vec![LEAD.to_owned()],
+                    kind: MessageKind::Automation,
+                    main: true,
+                    body: trigger_body,
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })?;
+                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
+                if stored.paused_until.is_some() {
+                    self.store.set_channel_paused(dm_id, None, &[], &[])?;
+                }
+                items.push(Item::plain(prompt_text.to_owned(), Vec::new(), true, None));
+                self.start_run(&mut runs, stored, folder, &settings, run_id, items);
+                message
+            }
+        };
+        drop(runs);
+        self.emit("message", &message);
+        self.changed_channel(dm_id);
         Ok(())
     }
 
@@ -6191,27 +6121,23 @@ impl Engine {
         // The lead's CLI may read what the person writes while this turn runs.
         let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
-        let (session, told) = if context.automation {
-            (None, None)
-        } else {
-            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told))
-        };
+        let (session, told) = self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
         let (session, told) = match session {
             Some(session) if !self.kept(agent, &session) => (None, None),
             session => (session, told),
         };
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
-        let pending_handoff = if session.is_none() && !context.automation { held(&self.handoffs).remove(&context.channel_id) } else { None };
+        let pending_handoff = if session.is_none() { held(&self.handoffs).remove(&context.channel_id) } else { None };
         // A prompt that opens with a command of the CLI's (`/goal …`) keeps it first, where the CLI takes it: what would
         // go before it is told apart, added to the CLI's system prompt, by a CLI that takes that.
-        let command = !context.automation && team::is_command(prompt) && providers::takes_system(agent.provider);
+        let command = team::is_command(prompt) && providers::takes_system(agent.provider);
         let handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}"));
         let with_handoff = handoff.as_deref().filter(|_| !command).map(|handoff| format!("{handoff}\n\n{prompt}"));
         let prompt = with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
         // as it was. A command goes on its own, and the team is told with the next prompt.
         let access = context.access;
-        let roster = if context.automation { String::new() } else { roster_of(agent, &context.team, context.direct, access, context.internet) };
+        let roster = roster_of(agent, &context.team, context.direct, access, context.internet);
         // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
         let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
@@ -6306,9 +6232,7 @@ impl Engine {
             let early_roster = if command && (attempt_fresh || unbriefed) { team::UNBRIEFED } else { heard_roster_ref };
             // A session that has yet to read its brief gets it: beside a command, and before anything else.
             let owed = attempt_fresh || unbriefed;
-            let (prompt, system) = if context.automation {
-                (prompt, None)
-            } else if owed && command {
+            let (prompt, system) = if owed && command {
                 built_brief = build_brief();
                 (prompt, Some(built_brief.as_str()))
             } else if owed {
@@ -6337,7 +6261,7 @@ impl Engine {
                 system,
                 // A DM reads as its CLI does in its own app: each answer where it was given.
                 apart: context.direct,
-                asks: !context.automation,
+                asks: true,
                 sandbox: Some(self.bounds(context)),
             };
             let heard = |heard| match heard {
@@ -6351,9 +6275,7 @@ impl Engine {
                     self.limits(agent.provider, limits, false);
                 }
                 Heard::Usage(usage) => {
-                    if !context.automation {
-                        self.record_lead_usage(&context.channel_id, agent, usage);
-                    }
+                    self.record_lead_usage(&context.channel_id, agent, usage);
                 }
                 Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
                 // An answer told while the turn goes on, or what the agent told the person as it handed out work.
@@ -6369,9 +6291,7 @@ impl Engine {
                 Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
                 Heard::Session(sid) => {
-                    if !context.automation
-                        && self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok()
-                    {
+                    if self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok() {
                         *held(saved_session_ref) = Some((sid, early_roster.to_owned()));
                         self.mark_has_session(&context.channel_id, agent);
                         self.resumes(context, true);
@@ -6415,17 +6335,15 @@ impl Engine {
                 return Err(error);
             }
         };
-        if !context.automation {
-            let already_saved = match reply.session.as_deref() {
-                Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
-                None => false,
-            };
-            if !already_saved {
-                self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
-            }
-            if reply.session.is_some() {
-                self.mark_has_session(&context.channel_id, agent);
-            }
+        let already_saved = match reply.session.as_deref() {
+            Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
+            None => false,
+        };
+        if !already_saved {
+            self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
+        }
+        if reply.session.is_some() {
+            self.mark_has_session(&context.channel_id, agent);
         }
         // For a channel lead whose live CLI emitted multiple `result` events in one turn,
         // filter `NOTHING` out of each answer before joining them so a quiet answer never leaks.

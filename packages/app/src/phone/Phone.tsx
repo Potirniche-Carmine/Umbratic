@@ -9,7 +9,7 @@ import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
-import {latestDm, phoneDmModels} from '../dms';
+import {automationTargetChannel, latestDm, phoneDmModels} from '../dms';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {onNotificationClick} from '../host';
@@ -268,9 +268,9 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   const openChannel = useCallback((target: Channel) => { actions.open(target.id); push({kind: 'chat'}); }, [actions, push]);
   const openCard = useCallback((card: BoardCard) => {
     if (card.kind === 'task') { actions.open(card.task.channelId); push({kind: 'chat'}); push({kind: 'task', channelId: card.task.channelId, taskId: card.task.id}); return; }
-    actions.open(card.kind === 'automation' ? card.automation.channelId : card.channel.id);
+    actions.open(card.kind === 'automation' ? automationTargetChannel(card.automation, channels ?? []) : card.channel.id);
     push({kind: 'chat'});
-  }, [actions, push]);
+  }, [actions, channels, push]);
   /** A model at the effort last chosen for it, as on the desktop. */
   const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: settings.efforts[effortKey(seat)] ?? seat.effort}), [settings.efforts]);
   const startChat = useCallback((seat: Seat) => {
