@@ -1260,8 +1260,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
     /** Lists microphone input devices available on this computer. */
     dictationDevices(): Promise<DictationDevice[]> { return call('dictation.devices', {}); },
-    /** Transcribes a base64 WAV recording via the paired computer's local dictation model. */
-    transcribeDictation(audio: string): Promise<string> { return call('dictation.transcribe', {audio}).then(said => said.text); },
+    /** Sends the next piece of a phone's dictation to the paired computer's dictation model, and gives the words so far. */
+    feedDictation(id: number | null, audio: string, end: boolean): Promise<Dictated> { return call('dictation.feed', {id, audio, end}); },
     /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
      * something is wrong, is said in the window too. Returns what stops it. */
     onDictation(heard: (dictated: Dictated) => void): () => void {

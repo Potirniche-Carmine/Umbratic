@@ -303,6 +303,8 @@ pub struct Engine {
     local: Arc<crate::local::Local>,
     /// The dictation that is going, written by a model on this computer (`dictation.rs`).
     dictation: crate::dictation::Dictation,
+    /// The dictations phones record and send as they go, written by the same model.
+    fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
     /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
@@ -759,6 +761,7 @@ impl Engine {
             firing: Mutex::new(()),
             local: crate::local::Local::new(data.join("local"), crate::local::offered()),
             dictation: crate::dictation::Dictation::default(),
+            fed: crate::dictation::Fed::default(),
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
@@ -2245,8 +2248,23 @@ impl Engine {
                 if wav.len() > 16 * 1024 * 1024 {
                     return Err("Recording is too long to transcribe.".to_owned());
                 }
-                let text = self.local.transcribe(&wav).await?;
+                let local = self.local.clone();
+                let text = crate::dictation::transcribe_whole(&wav, move |piece| {
+                    let local = local.clone();
+                    async move { local.transcribe(&piece).await }
+                })
+                .await?;
                 Ok(json!({"text": text}))
+            }
+            "dictation.feed" => {
+                let id: Option<u64> = given(params, "id")?;
+                let audio: String = given(params, "audio")?;
+                if audio.len() > 4 * 1024 * 1024 {
+                    return Err("Recording is too long to send at once.".to_owned());
+                }
+                let pcm = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
+                let end = params["end"].as_bool().unwrap_or(false);
+                answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
             }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
@@ -7615,6 +7633,17 @@ mod tests {
             resumes: false,
             interrupt_when_ready: false,
         }
+    }
+
+    /// A phone's dictation is refused plainly when the model is not here, or its pieces are not sound.
+    #[tokio::test]
+    async fn a_phone_dictation_needs_the_model() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let refused = engine.call("dictation.feed", &json!({"audio": "AAAA"})).await.unwrap_err();
+        assert!(refused.contains("Turn it on in Settings"), "{refused}");
+        assert_eq!(engine.call("dictation.feed", &json!({"id": 3, "audio": "*"})).await.unwrap_err(), "Recording could not be decoded.");
+        assert!(engine.call("dictation.feed", &json!({"id": 3, "audio": "AAAAAA=="})).await.unwrap_err().contains("over"));
     }
 
     #[tokio::test]

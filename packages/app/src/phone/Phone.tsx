@@ -184,7 +184,7 @@ function Paired({pairing, onKept, onUnpair}: {pairing: StoredPairing; onKept: (p
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
-      onTranscribe={audio => actions.transcribeDictation(audio)}
+      onFeed={actions.feedDictation}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
 
