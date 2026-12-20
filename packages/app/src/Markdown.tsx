@@ -344,10 +344,10 @@ const IDLE_RUN: RunState = {status: 'idle', output: '', exit: null, error: null}
  * When `ShellRunnerContext` is present and the language is shell-like (or unset), a Run button runs the command
  * inside Umbratic with a live output panel underneath.
  */
-const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = false}: {text: string; lang?: string; marginTop: number; streaming?: boolean}) {
+const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = false, hideRun = false}: {text: string; lang?: string; marginTop: number; streaming?: boolean; hideRun?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const runner = useContext(ShellRunnerContext);
-  const canRun = !!runner && !streaming && isRunnableLang(lang);
+  const canRun = !!runner && !streaming && !hideRun && isRunnableLang(lang);
   const [hovered, setHovered] = useState(false);
   const [copyHovered, setCopyHovered] = useState(false);
   const [runHovered, setRunHovered] = useState(false);
@@ -710,7 +710,8 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
         return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
       if (section.type === 'code') {
-        return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap} streaming={streaming && sectionIndex === sections.length - 1} />;
+        return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap}
+          streaming={streaming && sectionIndex === sections.length - 1} hideRun={streaming} />;
       }
       if (section.type === 'table') {
         // A table's head row has the code's gray ground, which the code in it is laid over.

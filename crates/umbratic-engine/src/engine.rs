@@ -1228,6 +1228,10 @@ impl Engine {
         Ok(list)
     }
 
+    fn shell_event(&self, payload: &Value) {
+        self.emit("shell", payload);
+    }
+
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
         self.emit("browsers", &list);
     }
@@ -2307,11 +2311,16 @@ impl Engine {
                 let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
                 let command: String = given(params, "command")?;
                 let lang = params["lang"].as_str();
-                let cwd = self.folder_of(&stored);
+                let folder = self.folder_of(&stored);
+                let cwd = if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
+                    worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await.unwrap_or(folder)
+                } else {
+                    folder
+                };
                 let told = Arc::downgrade(self);
                 let id = self.shells.run(&cwd, &command, lang, move |payload| {
                     if let Some(engine) = told.upgrade() {
-                        engine.emit("shell", &payload);
+                        engine.shell_event(&payload);
                     }
                 })?;
                 Ok(json!({"id": id}))
