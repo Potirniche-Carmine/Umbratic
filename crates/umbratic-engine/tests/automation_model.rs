@@ -2,8 +2,9 @@
 //! - an automation pinned to a signed-in model runs exactly one turn of that CLI (no lead or worker turns),
 //!   and its reply is posted with that model's attribution (`from: "lead"` + `author` with provider & model);
 //! - a missing skill posts an error in the channel and does not run the CLI;
-//! - an unavailable model falls back to the team and posts a quiet notice in the channel;
-//! - `schedule_models` returns Team first followed by signed-in model choices without leaking names into the brief.
+//! - an unavailable model falls back to the team with a name-free lead prompt and posts a quiet notice in the channel;
+//! - a model automation arriving while the channel is busy waits until idle and advances its schedule only once;
+//! - a team automation arriving during a model run goes to the lead afterwards, not to the model run.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -46,20 +47,31 @@ if [ -n "$(echo "$*" | grep -- '--input-format')" ]; then
 else
   prompt=$(cat)
 fi
-printf '%s\n---\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+printf '%s\n===END===\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 session="claude-$$"
 case "$prompt" in
   *'(in #general): Set up automations'*)
     tool schedule_models '{}'
     tool schedule '{"title":"Weekly digest","prompt":"Summarize what shipped.","schedule":{"kind":"daily","time":"09:00"},"model":{"provider":"claude","model":"haiku"}}'
     tool schedule '{"title":"Fallback check","prompt":"Run with the team instead.","schedule":{"kind":"daily","time":"10:00"},"model":{"provider":"codex","model":"gpt-missing"}}'
-    reply="Scheduled both." ;;
+    tool schedule '{"title":"Team followup","prompt":"Team handles this.","schedule":{"kind":"daily","time":"11:00"}}'
+    reply="Scheduled all." ;;
+  *'(in #general): Slow lead turn'*)
+    : > "$UMBRATIC_STAND_IN/lead_started"
+    while [ ! -e "$UMBRATIC_STAND_IN/release_lead" ]; do sleep 0.02; done
+    reply="Slow lead done." ;;
   *'(in #general): Add bad skill automation'*)
     tool save_skill '{"name":"temp-skill","description":"Temporary","body":"Do the temp steps."}'
-    tool schedule '{"title":"Bad skill run","prompt":"Try with a missing skill.","schedule":{"kind":"daily","time":"11:00"},"skills":["temp-skill"],"model":{"provider":"claude","model":"haiku"}}'
+    tool schedule '{"title":"Bad skill run","prompt":"Try with a missing skill.","schedule":{"kind":"daily","time":"12:00"},"skills":["temp-skill"],"model":{"provider":"claude","model":"haiku"}}'
     reply="Scheduled bad skill." ;;
-  *"Automation 'Weekly digest'"*) reply="Single-model weekly digest ready." ;;
+  *"Automation 'Weekly digest'"*)
+    if [ -e "$UMBRATIC_STAND_IN/hold_model" ]; then
+      : > "$UMBRATIC_STAND_IN/model_started"
+      while [ ! -e "$UMBRATIC_STAND_IN/release_model" ]; do sleep 0.02; done
+    fi
+    reply="Single-model weekly digest ready." ;;
   *"Automation 'Fallback check'"*) reply="Team fallback ran this." ;;
+  *"Automation 'Team followup'"*) reply="Lead handled team followup." ;;
   *) reply="Lead handled it." ;;
 esac
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
@@ -87,7 +99,7 @@ async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
 }
 
 async fn wait_idle(engine: &Arc<Engine>, channel: &str) -> Vec<Value> {
-    for _ in 0..250 {
+    for _ in 0..300 {
         let snap = ask(engine, "snapshot", json!({})).await;
         let working = snap["channels"]
             .as_array()
@@ -105,8 +117,18 @@ async fn wait_idle(engine: &Arc<Engine>, channel: &str) -> Vec<Value> {
     panic!("channel {channel} stayed working");
 }
 
+async fn wait_file(path: &Path) {
+    for _ in 0..250 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
 #[tokio::test]
-async fn single_model_automation_missing_skill_and_fallback_notice() {
+async fn single_model_automation_lifecycle_anonymity_and_queueing() {
     let scratch = tempfile::tempdir().unwrap();
     let bin = scratch.path().join("bin");
     let state = scratch.path().join("xdg-state/opencode");
@@ -149,11 +171,11 @@ async fn single_model_automation_missing_skill_and_fallback_notice() {
         .unwrap()
         .to_owned();
 
-    // Have the lead call `schedule_models` and create two automations.
+    // Have the lead call `schedule_models` and create three automations.
     ask(&engine, "send", json!({"channelId": channel, "body": "Set up automations"})).await;
     for _ in 0..250 {
         let msgs = wait_idle(&engine, &channel).await;
-        if msgs.iter().any(|m| m["body"] == "Scheduled both.") {
+        if msgs.iter().any(|m| m["body"] == "Scheduled all.") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -166,6 +188,7 @@ async fn single_model_automation_missing_skill_and_fallback_notice() {
     let autos = autos.as_array().unwrap();
     let weekly_id = autos.iter().find(|a| a["title"] == "Weekly digest").unwrap()["id"].as_str().unwrap().to_owned();
     let fallback_id = autos.iter().find(|a| a["title"] == "Fallback check").unwrap()["id"].as_str().unwrap().to_owned();
+    let team_id = autos.iter().find(|a| a["title"] == "Team followup").unwrap()["id"].as_str().unwrap().to_owned();
 
     // Clear recorded CLI calls before running the single-model automation.
     std::fs::remove_file(state.join("calls")).unwrap();
@@ -192,7 +215,9 @@ async fn single_model_automation_missing_skill_and_fallback_notice() {
     assert_eq!(reply["author"]["provider"], "claude");
     assert_eq!(reply["author"]["model"], "haiku");
 
-    // 2. Fallback notice: unavailable model falls back to the team and posts a quiet notice line in the channel.
+    // 2. Fallback notice: unavailable model falls back to the team, posts a quiet notice line in the channel,
+    //    and gives the lead a name-free fallback note.
+    let _ = std::fs::remove_file(state.join("prompts"));
     ask(&engine, "automations.run", json!({"id": fallback_id})).await;
     let mut msgs = Vec::new();
     for _ in 0..250 {
@@ -209,7 +234,83 @@ async fn single_model_automation_missing_skill_and_fallback_notice() {
     let notice_body = notice["body"].as_str().unwrap_or("");
     assert!(notice_body.contains("isn't signed in") && notice_body.contains("so the team ran this."), "unexpected notice: {notice_body}");
 
-    // 3. Missing skill refuses to run and posts an error in the channel without invoking any CLI.
+    let fallback_prompt = std::fs::read_to_string(state.join("prompts")).unwrap_or_default().to_lowercase();
+    assert!(
+        fallback_prompt.contains("the model chosen for this automation isn't available, so the team runs it."),
+        "missing name-free fallback note:\n{fallback_prompt}"
+    );
+    for forbidden in ["claude", "codex", "antigravity", "agy", "grok", "gpt", "haiku", "missing", "anthropic", "openai"] {
+        assert!(!fallback_prompt.contains(forbidden), "`{forbidden}` leaked into fallback prompt:\n{fallback_prompt}");
+    }
+
+    // 3. Busy channel: a model automation arriving while the lead is busy waits until the lead ends, then runs.
+    let weekly_before = ask(&engine, "automations.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == weekly_id)
+        .unwrap()["nextRun"]
+        .as_i64()
+        .unwrap();
+    ask(&engine, "send", json!({"channelId": channel, "body": "Slow lead turn"})).await;
+    wait_file(&state.join("lead_started")).await;
+    let replies_before = ask(&engine, "channels.open", json!({"id": channel}))
+        .await["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["body"] == "Single-model weekly digest ready.")
+        .count();
+    ask(&engine, "automations.run", json!({"id": weekly_id})).await;
+    // While the lead is still busy, the model automation must NOT have run yet or changed its schedule.
+    let weekly_during = ask(&engine, "automations.list", json!({}))
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == weekly_id)
+        .unwrap()["nextRun"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(weekly_during, weekly_before, "schedule must not advance while waiting on busy channel");
+    std::fs::write(state.join("release_lead"), "go").unwrap();
+    let mut replies_after = replies_before;
+    for _ in 0..300 {
+        let msgs = wait_idle(&engine, &channel).await;
+        replies_after = msgs.iter().filter(|m| m["body"] == "Single-model weekly digest ready.").count();
+        if replies_after == replies_before + 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(replies_after, replies_before + 1, "queued model automation should run once after lead finishes");
+
+    // 4. Isolation: a team automation arriving during a model automation run goes to the lead afterwards,
+    //    never into the model automation's turn.
+    std::fs::write(state.join("hold_model"), "1").unwrap();
+    let _ = std::fs::remove_file(state.join("calls"));
+    let _ = std::fs::remove_file(state.join("prompts"));
+    ask(&engine, "automations.run", json!({"id": weekly_id})).await;
+    wait_file(&state.join("model_started")).await;
+    ask(&engine, "automations.run", json!({"id": team_id})).await;
+    std::fs::write(state.join("release_model"), "go").unwrap();
+    let mut msgs = Vec::new();
+    for _ in 0..300 {
+        msgs = wait_idle(&engine, &channel).await;
+        if msgs.iter().any(|m| m["body"] == "Lead handled team followup.") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(msgs.iter().any(|m| m["body"] == "Lead handled team followup."), "team automation should run on the lead after model run finishes");
+    let calls_during_isolation = std::fs::read_to_string(state.join("calls")).unwrap_or_default();
+    let call_lines: Vec<&str> = calls_during_isolation.lines().collect();
+    assert_eq!(call_lines.len(), 2, "expected 1 model call then 1 lead call, got:\n{calls_during_isolation}");
+    assert!(call_lines[0].contains("--model haiku"), "first call must be the model automation: {}", call_lines[0]);
+    assert!(!call_lines[1].contains("--model haiku"), "second call must be the lead handling the team automation: {}", call_lines[1]);
+
+    // 5. Missing skill refuses to run and posts an error in the channel without invoking any CLI.
     ask(&engine, "send", json!({"channelId": channel, "body": "Add bad skill automation"})).await;
     for _ in 0..250 {
         let msgs = wait_idle(&engine, &channel).await;
@@ -220,7 +321,6 @@ async fn single_model_automation_missing_skill_and_fallback_notice() {
     }
     let autos = ask(&engine, "automations.list", json!({})).await;
     let bad_id = autos.as_array().unwrap().iter().find(|a| a["title"] == "Bad skill run").unwrap()["id"].as_str().unwrap().to_owned();
-    // Delete the skill file after scheduling so it is missing when the automation runs.
     let skill_path = data.join("skills/temp-skill.md");
     std::fs::remove_file(&skill_path).unwrap();
     let _ = std::fs::remove_file(state.join("calls"));

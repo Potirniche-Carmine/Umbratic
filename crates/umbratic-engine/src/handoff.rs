@@ -1,7 +1,7 @@
 //! The conversation so far, bounded: what a channel's lead reads at the start of a fresh session, and what a
 //! compaction by handoff carries over. Pure: no subprocesses or network calls happen here.
 
-use crate::model::{Message, MessageKind, ANSWERS, USER};
+use crate::model::{Message, MessageKind, ANSWERS, AUTOMATION, USER};
 
 pub const MAX_HANDOFF_CHARS: usize = 4_000;
 const MAX_PRIOR_SUMMARY_CHARS: usize = 1_500;
@@ -136,6 +136,10 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
                 let prompt = clip_head_tail(ran["prompt"].as_str().unwrap_or_default(), MAX_MESSAGE_EXCERPT_CHARS);
                 return Some(format!("- Automation '{}': {prompt}", ran["title"].as_str().unwrap_or_default()));
             }
+            // Person-facing fallback notices from automations (e.g. which model wasn't signed in) never reach agents.
+            if msg.from == AUTOMATION && msg.kind == MessageKind::Message && msg.author.is_none() {
+                return None;
+            }
             let collapsed = collapse_long_code_fences(&msg.body);
             let excerpt = clip_head_tail(&collapsed, MAX_MESSAGE_EXCERPT_CHARS);
             if excerpt.is_empty() {
@@ -218,5 +222,23 @@ mod tests {
         assert!(handoff.chars().count() <= MAX_HANDOFF_CHARS);
         assert!(handoff.contains("[code omitted]"));
         assert!(handoff.contains("First goal: refactor database"));
+    }
+
+    #[test]
+    fn bounded_handoff_skips_automation_fallback_notice() {
+        let mut notice = msg(2, AUTOMATION, "GPT Missing isn't signed in, so the team ran this.");
+        notice.author = None;
+        notice.kind = MessageKind::Message;
+        let messages = vec![
+            msg(1, USER, "Check the build"),
+            notice,
+            msg(3, "lead", "The build passed."),
+        ];
+        let handoff = build_bounded_handoff(None, &messages, None);
+        assert!(handoff.contains("Check the build"));
+        assert!(handoff.contains("The build passed."));
+        for forbidden in ["gpt", "codex", "claude", "isn't signed in", "so the team ran this"] {
+            assert!(!handoff.to_lowercase().contains(forbidden), "`{forbidden}` leaked into handoff:\n{handoff}");
+        }
     }
 }
