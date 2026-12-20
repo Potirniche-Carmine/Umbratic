@@ -53,7 +53,7 @@ impl Environments {
                 let pairing = pairing(&params["pairing"])?;
                 let id = pairing["pairingId"].as_str().expect("checked").to_owned();
                 let name = name(params.get("name"), &pairing)?;
-                let environment = Environment { id, name, pairing };
+                let environment = Environment { id, name, pairing, disconnected: false };
                 match changed.iter().position(|kept| kept.id == environment.id) {
                     Some(at) => changed[at] = environment,
                     None if changed.len() >= MOST => return Err(format!("At most {MOST} computers can be added.")),
@@ -72,6 +72,9 @@ impl Environments {
                 }
                 if let Some(given) = params.get("name").filter(|given| !given.is_null()) {
                     kept.name = name(Some(given), &kept.pairing)?;
+                }
+                if let Some(given) = params.get("disconnected").filter(|given| !given.is_null()) {
+                    kept.disconnected = given.as_bool().ok_or("That `disconnected` value is not the right shape.")?;
                 }
             }
             "environments.remove" => {
@@ -155,7 +158,7 @@ mod tests {
         assert!(!data.path().join("remote").exists(), "nothing is made until one is added");
 
         let list = environments.call("environments.add", &json!({"name": "  Mini PC  ", "pairing": stored(7, "https://relay.example.com")})).unwrap();
-        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com") }]);
+        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), disconnected: false }]);
         let list = environments.call("environments.add", &json!({"name": "", "pairing": stored(8, "http://100.64.1.2:8787")})).unwrap();
         assert_eq!(list[1].name, "100.64.1.2");
         assert_eq!(ids(&list), [b64(&[7; 16]), b64(&[8; 16])]);
@@ -171,6 +174,16 @@ mod tests {
         assert_eq!((updated[1].name.as_str(), &updated[1].pairing["claimed"]), ("Desk", &json!(false)));
         let renamed = environments.call("environments.update", &json!({"id": b64(&[8; 16]), "name": "Den"})).unwrap();
         assert_eq!((renamed[1].name.as_str(), &renamed[1].pairing["claimed"]), ("Den", &json!(false)));
+
+        // Disconnected until connected again; a rename leaves that be.
+        let off = environments.call("environments.update", &json!({"id": b64(&[8; 16]), "disconnected": true})).unwrap();
+        assert!(off[1].disconnected && !off[0].disconnected);
+        assert!(environments.call("environments.update", &json!({"id": b64(&[8; 16]), "name": "Den 2"})).unwrap()[1].disconnected);
+        assert!(environments.call("environments.update", &json!({"id": b64(&[8; 16]), "disconnected": "yes"})).is_err());
+        assert!(Environments::new(data.path()).list()[1].disconnected, "kept across a restart");
+        let on = environments.call("environments.update", &json!({"id": b64(&[8; 16]), "name": "Den", "disconnected": false})).unwrap();
+        assert!(!on[1].disconnected);
+        assert!(serde_json::to_value(&on[1]).unwrap().get("disconnected").is_none(), "a connected one is kept as before");
 
         let left = environments.call("environments.remove", &json!({"id": b64(&[7; 16])})).unwrap();
         assert_eq!(ids(&left), [b64(&[8; 16])]);

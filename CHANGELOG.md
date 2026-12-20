@@ -2,6 +2,7 @@
 
 ## [0.3.8](docs/releases/0.3.8.md)
 
+- Right-click a computer under **Environments** (or click its **⋯**) and choose **Disconnect** to stop it sending anything to this one. It stays disconnected, even after a restart, until you click it or choose **Connect**.
 - Switching between **This Mac** (**This PC** on Windows) and your other computers under **Environments** now eases the new screen in with a short fade instead of swapping it at once. With Reduce Motion turned on, it stays instant.
 - A question an agent asks with a short label above it (such as **Ship 0.3.8**) no longer draws the label on top of the question's first line.
 - The iPhone app and the Mac app can now reach a computer over Tailscale. iOS 17 and macOS 14 block an app's plain connections to IP addresses, so pairing with a phrase showed **Can't reach** even when Safari could open the address.

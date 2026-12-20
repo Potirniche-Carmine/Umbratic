@@ -175,11 +175,12 @@ function Frame({children}: {children: React.ReactNode}) {
 }
 
 /** The computers the window can show, as the screens use them: the list, live presence status per id, the one open
- * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename, and remove. */
+ * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename,
+ * disconnect from or connect to again, and remove. */
 type Switcher = {
   list: Environment[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
   add: (pairing: Pairing, name: string) => Promise<string | null>; resolveHost: (host: string) => Promise<string | null>;
-  rename: (id: string, name: string) => void; remove: (id: string) => void;
+  rename: (id: string, name: string) => void; connect: (id: string, on: boolean) => void; remove: (id: string) => void;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag, and Go on. */
@@ -194,7 +195,8 @@ function failure(cause: unknown): string {
 
 /**
  * Keeps this computer's engine always mounted and warms paired Tailscale environments in the background (plus any
- * Relay environment once opened in this session) so switching environments is instant with zero loading flash.
+ * Relay environment once opened in this session) so switching environments is instant with zero loading flash. One the
+ * person disconnected from has no link at all until it is opened or connected again.
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
@@ -227,17 +229,27 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     if (openId && !valid.has(openId)) setOpenId(null);
   }, [environments, openId]);
 
+  const connect = useCallback((id: string, on: boolean) => {
+    if (on) setWarmedIds(prev => (prev.includes(id) ? prev : [...prev, id]));
+    else {
+      setWarmedIds(prev => prev.filter(item => item !== id));
+      setOpenId(open => (open === id ? null : open));
+    }
+    if (environments.find(item => item.id === id)?.disconnected !== !on) updateEnvironment(id, {disconnected: !on}).catch(() => undefined);
+  }, [environments, updateEnvironment]);
+
   const openEnvironment = useCallback((id: string | null) => {
-    if (id) setWarmedIds(prev => (prev.includes(id) ? prev : [...prev, id]));
+    if (id) connect(id, true);
     setOpenId(id);
-  }, []);
+  }, [connect]);
 
   const warmTargets = useMemo(() => {
     if (!hasSettings || randomError) return [];
     const openedSet = new Set(warmedIds);
     const out: {environment: Environment; pairing: StoredPairing}[] = [];
     for (const item of environments) {
-      if (!isTailscaleEnvironment(item) && !openedSet.has(item.id) && item.id !== openId) continue;
+      // The open one has a link while its being connected again is still on its way to the engine.
+      if (item.id !== openId && (item.disconnected || (!isTailscaleEnvironment(item) && !openedSet.has(item.id)))) continue;
       const parsed = readPairing(item.pairing);
       if (parsed) out.push({environment: item, pairing: parsed});
     }
@@ -284,8 +296,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     list: environments, presence, open: activeTarget?.id ?? null, onOpen: openEnvironment, add,
     resolveHost: resolveEnvironmentHost,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
+    connect,
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-  }), [environments, presence, activeTarget?.id, openEnvironment, add, resolveEnvironmentHost, updateEnvironment, removeEnvironment]);
+  }), [environments, presence, activeTarget?.id, openEnvironment, add, resolveEnvironmentHost, updateEnvironment, connect, removeEnvironment]);
 
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
@@ -1071,11 +1084,12 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
     here: thisComputer({macos, windows}),
-    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id]})),
+    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id], disconnected: !!item.disconnected})),
     open: environments.open,
     onOpen: id => { if (id !== environments.open) environments.onOpen(id); },
     onAdd: () => setDialog({kind: 'addEnvironment'}),
     onRename: item => setDialog({kind: 'renameEnvironment', environment: item}),
+    onConnect: (item, on) => environments.connect(item.id, on),
     onRemove: item => setDialog({kind: 'removeEnvironment', environment: item}),
   } : undefined), [environments]);
 

@@ -368,16 +368,18 @@ restricted `Role::Phone` allowlist and can never elevate on reconnect.
 
 Paired Tailscale environments stay connected in the background for instant switching and presence status in the sidebar;
 relay environments connect when first opened and stay warm in that session so idle relays do not consume frames.
+**Disconnect** in an environment's sidebar menu closes its link and keeps it closed, across restarts too, until the
+person opens it or chooses **Connect**.
 
 With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
 person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
 every change sends as the event `environments`, the whole list:
 
 ```ts
-type Environment = {id: string; name: string; pairing: unknown};
+type Environment = {id: string; name: string; pairing: unknown; disconnected?: boolean};
 ```
 
-`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
+`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?, disconnected?}`,
 `environments.remove {id}`, `environments.resolve {host}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
