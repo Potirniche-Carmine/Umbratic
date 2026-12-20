@@ -361,6 +361,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     <Screens
       envKey={activeTarget?.id ?? 'local'}
       api={shownApi}
+      homeApi={localApi}
       hasSettings={activeTarget ? fullControl : hasSettings}
       environments={hasSettings ? switcher : undefined}
       elsewhere={elsewhere}
@@ -493,8 +494,8 @@ function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name, auto: false};
 }
 
-function Screens({envKey, api, hasSettings, environments, elsewhere}: {
-  envKey: string; api: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
+function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
+  envKey: string; api: ReturnType<typeof useEngine>; homeApi: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
   /** Another computer is on screen: full control or phone-only according to `elsewhere.fullControl` (`environments.ts`). */
   elsewhere?: Elsewhere;
 }) {
@@ -733,6 +734,9 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   // Whether the model that takes dictation is on this computer: the message box's mic then writes with it.
   const [dictationModel, setDictationModel] = useState(false);
   const connected = !!snapshot;
+  const homeActions = homeApi.actions;
+  const homeConnected = !!homeApi.snapshot;
+  const homeSettings = homeApi.settings;
   useEffect(() => {
     if (!connected || away) return;
     let heard = false;
@@ -741,19 +745,27 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
     actions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
   }, [actions, connected, away]);
+  useEffect(() => {
+    if (!away || !homeConnected) return;
+    let heard = false;
+    const stands = (local: LocalModels) => setDictationModel(local.dictation.state === 'ready');
+    const off = homeActions.onLocal(local => { heard = true; stands(local); });
+    homeActions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
+    return off;
+  }, [away, homeActions, homeConnected]);
   const dictationControls = useMemo(() => ({
-    engine: settings.dictationEngine,
-    device: settings.dictationDevice,
+    engine: homeSettings.dictationEngine,
+    device: homeSettings.dictationDevice,
     localReady: dictationModel,
-    onEngine: (dictationEngine: DictationEngine) => actions.setSettings({dictationEngine}),
-    onDevice: (dictationDevice: string | null) => actions.setSettings({dictationDevice}),
-    loadDevices: actions.dictationDevices,
-  }), [settings.dictationEngine, settings.dictationDevice, dictationModel, actions]);
+    onEngine: (dictationEngine: DictationEngine) => homeActions.setSettings({dictationEngine}),
+    onDevice: (dictationDevice: string | null) => homeActions.setSettings({dictationDevice}),
+    loadDevices: homeActions.dictationDevices,
+  }), [homeSettings.dictationEngine, homeSettings.dictationDevice, dictationModel, homeActions]);
   const speech = useMemo(
-    () => (dictationModel && settings.dictationEngine === 'local'
-      ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation}
+    () => (dictationModel && homeSettings.dictationEngine === 'local'
+      ? {start: homeActions.startDictation, stop: homeActions.stopDictation, listen: homeActions.onDictation}
       : undefined),
-    [actions, dictationModel, settings.dictationEngine],
+    [homeActions, dictationModel, homeSettings.dictationEngine],
   );
   const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
@@ -1025,10 +1037,10 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   // A question to the person in its own words takes that place too, as a card of its options.
   const askRow = useMemo(() => {
     if (!asking || !channelId) return null;
-    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={away ? undefined : speech}
+    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={speech}
       onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
     return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
-  }, [asking, channelId, actions, away, speech]);
+  }, [asking, channelId, actions, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const cancelQueued = useCallback((messageId: string) => {
@@ -1288,7 +1300,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={composerAbove} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
+          above={composerAbove} speech={speech} dictation={dictationControls}
           onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
