@@ -254,6 +254,128 @@ esac
   f.assertData();
 });
 
+test('--server treats an engine without engine.version as possibly working in automatic mode, and replaces it with --replace', {skip: !supported}, t => {
+  const f = fixture(t);
+  const makeEngine = version => `#!/bin/bash
+printf '%s\\n' "${version}" > "$UMBRATIC_HOME/engine.version"
+echo "{\\"url\\":\\"ws://127.0.0.1:4$$/ws\\",\\"key\\":\\"$UMBRATIC_ENGINE_KEY\\",\\"home\\":\\"$UMBRATIC_HOME\\",\\"version\\":\\"${version}\\"}"
+exec -a "$0" sleep 30
+`;
+  const v38 = f.archive('0.3.8', {'umbratic-engine': makeEngine('0.3.8')});
+  const v39 = f.archive('0.3.9', {'umbratic-engine': makeEngine('0.3.9')});
+  const api38 = join(f.root, 'release-0.3.8.json');
+  const api39 = join(f.root, 'release-0.3.9.json');
+  writeFileSync(api38, JSON.stringify({tag_name: 'v0.3.8', assets: [{name: 'Umbratic-linux-x64.tar.gz', digest: `sha256:${v38.sha256}`}]}));
+  writeFileSync(api39, JSON.stringify({tag_name: 'v0.3.9', assets: [{name: 'Umbratic-linux-x64.tar.gz', digest: `sha256:${v39.sha256}`}]}));
+  f.write(join(f.bin, 'curl'), `#!/bin/bash
+out=""; url="\${@: -1}"
+while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done
+case "$url" in
+  https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/v0.3.8) cat "${api38}" ;;
+  https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.8/Umbratic-linux-x64.tar.gz) cp "${v38.file}" "$out" ;;
+  https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/v0.3.9) cat "${api39}" ;;
+  https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.9/Umbratic-linux-x64.tar.gz) cp "${v39.file}" "$out" ;;
+  *) exit 22 ;;
+esac
+`, true);
+  const home = join(f.root, 'xdg-old');
+  const data = join(home, 'umbratic-server');
+  const serve = (version, ...extra) => f.run(['--server', version, ...extra], {XDG_DATA_HOME: home});
+  t.after(() => { try { process.kill(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), 'SIGKILL'); } catch {} });
+
+  // Start an older engine and simulate one that predates engine.version / engine.working.
+  const first = serve('v0.3.8');
+  assert.equal(first.status, 0, first.stderr);
+  const oldPid = Number(readFileSync(join(data, 'engine.pid'), 'utf8'));
+  rmSync(join(data, 'engine.version'), {force: true});
+  rmSync(join(data, 'engine.working'), {force: true});
+
+  // Automatic mode keeps the old engine running and reports its version from engine.json.
+  const keepOld = serve('v0.3.9');
+  assert.equal(keepOld.status, 0, keepOld.stderr);
+  assert.equal(JSON.parse(keepOld.stdout.trim()).version, '0.3.8');
+  assert.equal(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), oldPid);
+  assert.equal(readFileSync(join(f.app, '.version'), 'utf8').trim(), 'v0.3.8');
+  assert.equal(alive(oldPid), true);
+
+  // If engine.json also omits "version", automatic mode reports "unknown".
+  const oldJson = JSON.parse(readFileSync(join(data, 'engine.json'), 'utf8'));
+  delete oldJson.version;
+  writeFileSync(join(data, 'engine.json'), JSON.stringify(oldJson) + '\n');
+  const keepUnknown = serve('v0.3.9');
+  assert.equal(keepUnknown.status, 0, keepUnknown.stderr);
+  assert.equal(JSON.parse(keepUnknown.stdout.trim()).version, 'unknown');
+  assert.equal(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), oldPid);
+  assert.equal(alive(oldPid), true);
+
+  // Forced --replace replaces the old engine with v0.3.9.
+  const replaced = serve('v0.3.9', '--replace');
+  assert.equal(replaced.status, 0, replaced.stderr);
+  assert.equal(JSON.parse(replaced.stdout.trim()).version, '0.3.9');
+  const newPid = Number(readFileSync(join(data, 'engine.pid'), 'utf8'));
+  assert.notEqual(newPid, oldPid);
+  assert.equal(waitDead(oldPid), true);
+  assert.equal(readFileSync(join(f.app, '.version'), 'utf8').trim(), 'v0.3.9');
+  assert.equal(readFileSync(join(data, 'engine.version'), 'utf8').trim(), '0.3.9');
+});
+
+test('--server re-checks engine.working after downloading and leaves an active engine running', {skip: !supported}, t => {
+  const f = fixture(t);
+  const makeEngine = version => `#!/bin/bash
+printf '%s\\n' "${version}" > "$UMBRATIC_HOME/engine.version"
+echo "{\\"url\\":\\"ws://127.0.0.1:4$$/ws\\",\\"key\\":\\"$UMBRATIC_ENGINE_KEY\\",\\"home\\":\\"$UMBRATIC_HOME\\",\\"version\\":\\"${version}\\"}"
+exec -a "$0" sleep 30
+`;
+  const v38 = f.archive('0.3.8', {'umbratic-engine': makeEngine('0.3.8')});
+  const v39 = f.archive('0.3.9', {'umbratic-engine': makeEngine('0.3.9')});
+  const api38 = join(f.root, 'release-0.3.8.json');
+  const api39 = join(f.root, 'release-0.3.9.json');
+  const home = join(f.root, 'xdg-race');
+  const data = join(home, 'umbratic-server');
+  const hook = join(f.root, 'mark-working-on-download');
+  writeFileSync(api38, JSON.stringify({tag_name: 'v0.3.8', assets: [{name: 'Umbratic-linux-x64.tar.gz', digest: `sha256:${v38.sha256}`}]}));
+  writeFileSync(api39, JSON.stringify({tag_name: 'v0.3.9', assets: [{name: 'Umbratic-linux-x64.tar.gz', digest: `sha256:${v39.sha256}`}]}));
+  f.write(join(f.bin, 'curl'), `#!/bin/bash
+out=""; url="\${@: -1}"
+while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done
+case "$url" in
+  https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/v0.3.8) cat "${api38}" ;;
+  https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.8/Umbratic-linux-x64.tar.gz) cp "${v38.file}" "$out" ;;
+  https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/v0.3.9) cat "${api39}" ;;
+  https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.9/Umbratic-linux-x64.tar.gz)
+    if [[ -e "${hook}" ]]; then printf 'working\\n' > "${join(data, 'engine.working')}"; fi
+    cp "${v39.file}" "$out" ;;
+  *) exit 22 ;;
+esac
+`, true);
+  const serve = (version, ...extra) => f.run(['--server', version, ...extra], {XDG_DATA_HOME: home});
+  t.after(() => { try { process.kill(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), 'SIGKILL'); } catch {} });
+
+  const first = serve('v0.3.8');
+  assert.equal(first.status, 0, first.stderr);
+  const firstPid = Number(readFileSync(join(data, 'engine.pid'), 'utf8'));
+  assert.equal(existsSync(join(data, 'engine.working')), false);
+
+  // Trigger engine.working creation during the v0.3.9 download.
+  writeFileSync(hook, '1\n');
+  const raced = serve('v0.3.9');
+  assert.equal(raced.status, 0, raced.stderr);
+  assert.equal(JSON.parse(raced.stdout.trim()).version, '0.3.8');
+  assert.equal(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), firstPid);
+  assert.equal(alive(firstPid), true);
+  assert.equal(readFileSync(join(f.app, '.version'), 'utf8').trim(), 'v0.3.9', 'new files are installed for next time');
+  assert.match(raced.stderr, /became active during download/);
+
+  // Explicit --replace restarts the engine immediately.
+  const replaced = serve('v0.3.9', '--replace');
+  assert.equal(replaced.status, 0, replaced.stderr);
+  assert.equal(JSON.parse(replaced.stdout.trim()).version, '0.3.9');
+  const secondPid = Number(readFileSync(join(data, 'engine.pid'), 'utf8'));
+  assert.notEqual(secondPid, firstPid);
+  assert.equal(waitDead(firstPid), true);
+  assert.equal(readFileSync(join(data, 'engine.version'), 'utf8').trim(), '0.3.9');
+});
+
 function alive(pid) {
   try { process.kill(pid, 0); } catch { return false; }
   const stat = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], {encoding: 'utf8'}).stdout.trim();

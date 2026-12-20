@@ -14,8 +14,9 @@
 # `--server vX.Y.Z [--replace]` is how Umbratic on another computer uses this one over SSH (docs/remote.md, Servers
 # over SSH): it installs that version when it is not the one here, without menu entries, starts its engine in the
 # background unless it is running, with its own data in ~/.local/share/umbratic-server, and prints the engine's address,
-# key and version as the last line. Without `--replace`, a running engine of another version is replaced only when idle
-# (no `engine.working` marker); with `--replace`, it is always replaced. The engine keeps running after SSH disconnects.
+# key and version as the last line. Without `--replace`, a running engine of another version is replaced only when it
+# reports its version (`engine.version`) and is idle (no `engine.working` marker, re-checked after downloading); with
+# `--replace`, it is always replaced. The engine keeps running after SSH disconnects.
 set -euo pipefail
 
 repository=Potirniche-Carmine/Umbratic
@@ -183,8 +184,12 @@ serve() {
   if (( running )) && [[ "$running_ver" != "$wanted_ver" ]]; then
     need_restart=1
   fi
-  if (( running && (need_install || need_restart) )) && [[ -z "$replace" && -e "$working_file" ]]; then
-    echo "Umbratic ${running_ver:-running} has active agents; keeping it running until idle or Update is chosen." >&2
+  if (( running && (need_install || need_restart) )) && [[ -z "$replace" && ( -e "$working_file" || -z "$running_ver" ) ]]; then
+    if [[ -z "$running_ver" ]]; then
+      echo "Umbratic running engine does not report its version or activity; keeping it running until Update is chosen." >&2
+    else
+      echo "Umbratic $running_ver has active agents; keeping it running until idle or Update is chosen." >&2
+    fi
   else
     if (( need_install )); then
       # Install before stopping one that runs: a download that fails leaves it running.
@@ -192,9 +197,14 @@ serve() {
       if (( running )); then need_restart=1; fi
     fi
     if (( running && need_restart )); then
-      kill "$(cat "$pids")"
-      for _ in $(seq 50); do engine_running "$pids" || break; sleep 0.2; done
-      if engine_running "$pids"; then running=1; else running=0; fi
+      # Re-check right before stopping in case agents started during the download.
+      if [[ -z "$replace" && -e "$working_file" ]]; then
+        echo "Umbratic ${running_ver:-running} became active during download; keeping it running until idle or Update is chosen." >&2
+      else
+        kill "$(cat "$pids")"
+        for _ in $(seq 50); do engine_running "$pids" || break; sleep 0.2; done
+        if engine_running "$pids"; then running=1; else running=0; fi
+      fi
     fi
   fi
   if (( ! running )) || [[ ! -s "$address" ]]; then
@@ -217,8 +227,16 @@ serve() {
   fi
   local line
   line="$(head -n 1 "$address")"
-  if [[ "$running_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$line" != *'"version"'* && "$line" == *'}' ]]; then
-    line="${line%\}},\"version\":\"$running_ver\"}"
+  if [[ "$line" != *'"version"'* && "$line" == *'}' ]]; then
+    local reported_ver=""
+    if [[ "$running_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      reported_ver="$running_ver"
+    elif (( running )) && [[ -z "$running_ver" ]]; then
+      reported_ver="unknown"
+    fi
+    if [[ -n "$reported_ver" ]]; then
+      line="${line%\}},\"version\":\"$reported_ver\"}"
+    fi
   fi
   printf '%s\n' "$line"
 }

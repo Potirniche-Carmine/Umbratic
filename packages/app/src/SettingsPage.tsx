@@ -16,13 +16,12 @@ import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {RemoteSettings, type RemoteActions} from './RemoteSettings';
-import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
+import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections, type SettingsSection} from './settings';
+export type {SettingsSection};
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {RemoteUpdateSettings, ServerUpdateSettings, UpdateSettings, type RemoteUpdater, type ServerUpdater} from './UpdateSettings';
-
-export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
   {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
@@ -303,9 +302,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   }
 
-  const visibleSections = awayName
-    ? SECTION_LABELS.filter(item => item.id === 'general' || item.id === 'dms' || item.id === 'connections' || (item.id === 'local' && !!local) || (item.id === 'updates' && (!!awayUpdates || !!serverUpdates)))
-    : SECTION_LABELS;
+  const visibleIds = settingsSections({awayName, hasLocal: !!local, hasRemote: !!remote, hasUpdates: !!awayUpdates || !!serverUpdates});
+  const visibleSections = SECTION_LABELS.filter(item => visibleIds.includes(item.id));
   return <View style={styles.page}>
     <View style={styles.nav}>
       <Hoverable accessibilityRole="button" accessibilityLabel="Close Settings" onPress={onClose}

@@ -1439,7 +1439,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
-            remote={away ? undefined : remoteControl}
+            remote={away && !awayServer ? undefined : remoteControl}
             awayName={away ? elsewhere?.name : undefined}
             awayUpdates={awayUpdates}
             serverUpdates={away && awayServer ? elsewhere?.serverUpdate : undefined}
