@@ -18,6 +18,7 @@
 - Connecting to another computer under **Environments** shows it connecting, and losing the connection keeps your screen with **Reconnecting…** instead of going blank, on the desktop and the iPhone.
 - Changing a channel's reviewer or workers takes effect for the next review or task, even while the lead is working, and Antigravity can finish a review that calls a tool after writing its answer.
 - **Commit and push**, **Create PR** and **Merge and push** over the message box now send a plain request, such as "Merge this work into `main` and push it.", instead of naming the team's own working branch.
+- Pictures you put in a message now show in the chat when you're working on another computer under **Environments**, including a server you reach over SSH, and on the iPhone. Before, they showed only in the message box.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 

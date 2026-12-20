@@ -809,7 +809,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
 
   useEffect(() => {
     if (!engine || !active) return;
-    readKeptPicturesWith(path => engine.call('images.read', {path}));
+    // Another computer's pictures are on its disk, not this one's: they come through its engine.
+    readKeptPicturesWith(path => engine.call('images.read', {path}), engine !== remote);
     clearLiveContexts();
     return () => { readKeptPicturesWith(null); };
   }, [engine, active]);
