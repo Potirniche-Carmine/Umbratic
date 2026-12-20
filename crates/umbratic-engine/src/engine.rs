@@ -325,6 +325,8 @@ pub struct Engine {
     fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
+    /// Shell commands started from code blocks in chat (`shell.rs`).
+    shells: crate::shell::Shells,
     /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
     remote: Arc<crate::remote::Remote>,
     /// The other computers this one reaches through remote control (`remote/environments.rs`).
@@ -795,6 +797,7 @@ impl Engine {
             dictation: crate::dictation::Dictation::default(),
             fed: crate::dictation::Fed::default(),
             browsers: crate::browser::Browsers::default(),
+            shells: crate::shell::Shells::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
             servers: crate::remote::ssh::Servers::new(events.clone()),
@@ -876,6 +879,7 @@ impl Engine {
             cvar.notify_all();
         }
         self.browsers.shutdown();
+        self.shells.shutdown();
         self.store.close_cleanly();
     }
 
@@ -2296,6 +2300,30 @@ impl Engine {
             }
             "dictation.stop" => Ok(json!({"text": self.dictation.stop(Some(given(params, "id")?)).await})),
             "dictation.devices" => answer(crate::dictation::devices()),
+            "shell.run" => {
+                let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
+                let command: String = given(params, "command")?;
+                let lang = params["lang"].as_str();
+                let cwd = self.folder_of(&stored);
+                let told = Arc::downgrade(self);
+                let id = self.shells.run(&cwd, &command, lang, move |payload| {
+                    if let Some(engine) = told.upgrade() {
+                        engine.emit("shell", &payload);
+                    }
+                })?;
+                Ok(json!({"id": id}))
+            }
+            "shell.write" => {
+                let id: String = given(params, "id")?;
+                let text: String = given(params, "text")?;
+                self.shells.write(&id, &text)?;
+                Ok(Value::Null)
+            }
+            "shell.stop" => {
+                let id: String = given(params, "id")?;
+                self.shells.stop(&id);
+                Ok(Value::Null)
+            }
             "dictation.transcribe" => {
                 let audio: String = given(params, "audio")?;
                 if audio.len() > 22 * 1024 * 1024 {

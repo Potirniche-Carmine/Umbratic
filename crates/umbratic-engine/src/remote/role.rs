@@ -374,7 +374,7 @@ mod tests {
     fn a_phone_hears_only_its_events() {
         // As the engine writes them: the event's name first.
         let line = |name: &str, data: Value| format!(r#"{{"event":"{name}","data":{data}}}"#);
-        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "remote", "somethingNew"] {
+        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "shell", "remote", "somethingNew"] {
             assert!(event(&line(name, json!({}))).is_none(), "{name}");
         }
         assert!(event(&line("settings", json!({"userName": "Ada"}))).is_some());
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "automations.run"] {
+        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
@@ -430,7 +430,7 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop"] {
             assert!(computer_allowed(ok), "{ok}");
         }
         for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
