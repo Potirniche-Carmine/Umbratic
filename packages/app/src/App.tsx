@@ -19,7 +19,7 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, remoteWords, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
 import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
@@ -96,8 +96,8 @@ function Centered({children, detail, action, onPress}: {children: string; detail
   </View>;
 }
 
-/** Shown while the window waits for the local engine's first snapshot: a clean arc spinner with no text clutter. */
-function LoadingSpinner({label}: {label: string}) {
+/** Shown while the window waits for an engine's first snapshot: a clean arc spinner, optionally naming the computer. */
+function LoadingSpinner({label, text}: {label: string; text?: string}) {
   const {colors} = useTheme(); const styles = useStyles();
   const opacity = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -106,7 +106,7 @@ function LoadingSpinner({label}: {label: string}) {
     return () => fade.stop();
   }, [opacity]);
   return <View style={styles.centered} accessibilityRole="progressbar" accessibilityLabel={label}>
-    <Animated.View style={{opacity}}>
+    <Animated.View style={[styles.spinnerWrap, {opacity}]}>
       <Spin active style={styles.spinner}>
         <Svg width={SPINNER_SIZE} height={SPINNER_SIZE}>
           <Circle cx={SPINNER_SIZE / 2} cy={SPINNER_SIZE / 2} r={SPINNER_RADIUS} stroke={colors.hairline} strokeWidth={SPINNER_STROKE} fill="none" />
@@ -114,6 +114,7 @@ function LoadingSpinner({label}: {label: string}) {
             fill="none" strokeLinecap="round" strokeDasharray={`${SPINNER_AROUND * 0.28} ${SPINNER_AROUND}`} />
         </Svg>
       </Spin>
+      {text ? <Text style={styles.quiet}>{text}</Text> : null}
     </Animated.View>
   </View>;
 }
@@ -192,7 +193,7 @@ type Switcher = {
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag,
  * and Go on (for a server over SSH, also Try again once it could not be reached, and its update action). */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number; serverUpdate?: ServerUpdater};
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number; serverUpdate?: ServerUpdater; pending?: boolean};
 
 /** State reported upward by each mounted `<WarmEnvironment />` so switching back to a connected environment is instantaneous. */
 type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number; serverUpdate?: ServerUpdater};
@@ -317,9 +318,10 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     for (const item of environments) {
       const entry = warmEntries[item.id];
       if (entry) out[item.id] = environmentPresence(entry.state);
+      else if (warmedIds.includes(item.id)) out[item.id] = 'connecting';
     }
     return out;
-  }, [environments, warmEntries]);
+  }, [environments, warmedIds, warmEntries]);
 
   const localVersion = localApi.snapshot?.version ?? '';
   const outdated = useMemo<Record<string, boolean | undefined>>(() => {
@@ -343,12 +345,24 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   }), [environments, warmedIds, presence, outdated, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
 
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
+  const activePending = !!activeTarget && !activeWarm;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
+  const noopResume = useCallback(() => undefined, []);
   const elsewhere = useMemo<Elsewhere | undefined>(
-    () => (activeTarget && activeWarm
-      ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume, server: !!activeTarget.ssh, setup: activeWarm.setup, serverUpdate: activeWarm.serverUpdate}
+    () => (activeTarget
+      ? {
+          state: activeWarm?.state ?? {kind: 'connecting'},
+          name: activeTarget.name,
+          here,
+          fullControl,
+          resume: activeWarm?.resume ?? noopResume,
+          server: !!activeTarget.ssh,
+          setup: activeWarm?.setup,
+          serverUpdate: activeWarm?.serverUpdate,
+          pending: activePending,
+        }
       : undefined),
-    [activeTarget, activeWarm, here, fullControl],
+    [activeTarget, activeWarm, activePending, here, fullControl, noopResume],
   );
   const shownApi = activeTarget && activeWarm ? activeWarm.api : localApi;
   const mine = localApi.snapshot?.looked ? localApi.snapshot.providers : undefined;
@@ -422,7 +436,10 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
   const api = useEngine(useMemo(() => ({link}), [link]), active);
-  const resume = useCallback(() => link.resume(), [link]);
+  const resume = useCallback(() => {
+    if (link.state.kind === 'paused' || link.state.kind === 'replaced') link.resume();
+    else link.wake();
+  }, [link]);
   useEffect(() => {
     onReportRef.current(id, {api, state, resume});
   }, [id, api, state, resume]);
@@ -467,7 +484,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active);
   const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
-    if (why) return {kind: 'failed', message: `${why} · Click to try again`};
+    if (why) return {kind: 'failed', message: why};
     if (link && status === 'open') return {kind: 'ready', computer: {name: environment.name, version: serverVersion, role: 'computer'}};
     return {kind: 'connecting'};
   }, [why, link, status, environment.name, serverVersion]);
@@ -552,9 +569,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
-    status, snapshot, home: homeChosen, channel,
+    status, snapshot: rawSnapshot, home: homeChosen, channel,
     messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
   } = api;
+  const snapshot = elsewhere?.pending ? null : rawSnapshot;
   const away = !!elsewhere;
   const fullControl = !!elsewhere?.fullControl;
   const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
@@ -819,9 +837,24 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
   // Another computer's link while it is not up, said once: over its last snapshot in the title bar, in the window before one.
-  const remoteNotice = elsewhere ? remoteWords(elsewhere.state, elsewhere.name) : null;
-  const resumable = elsewhere?.state.kind === 'paused' || elsewhere?.state.kind === 'replaced' || (!!elsewhere?.server && elsewhere.state.kind === 'failed');
-  const notice = elsewhere ? (snapshot ? remoteNotice : null)
+  const disconnectedNow = elsewhere ? elsewhere.state.kind !== 'ready' : status === 'reconnecting';
+  const [retryElapsed, setRetryElapsed] = useState(false);
+  useEffect(() => {
+    if (!disconnectedNow) { setRetryElapsed(false); return; }
+    setRetryElapsed(false);
+    const timer = setTimeout(() => setRetryElapsed(true), RECONNECT_RETRY_MS);
+    return () => clearTimeout(timer);
+  }, [disconnectedNow, envKey]);
+  const connectionView = elsewhere ? desktopConnectionView(elsewhere.state, elsewhere.name, !!snapshot, {server: elsewhere.server, retryElapsed}) : null;
+  const dimmed = connectionView?.kind === 'ready' ? connectionView.dimmed : (!elsewhere && !!snapshot && status === 'reconnecting');
+  const composerDisconnected = connectionView?.kind === 'ready' ? connectionView.composerReason : (!elsewhere && status === 'reconnecting' ? 'Reconnecting…' : null);
+  const canRetryNotice = connectionView?.kind === 'ready' && connectionView.retry;
+  const notice = connectionView
+    ? (connectionView.kind === 'ready' && connectionView.notice
+        ? (connectionView.retry && connectionView.retryLabel && elsewhere?.state.kind !== 'paused' && elsewhere?.state.kind !== 'replaced'
+            ? `${connectionView.notice} · ${connectionView.retryLabel}`
+            : connectionView.notice)
+        : null)
     : status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
@@ -1292,11 +1325,17 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   } : undefined), [environments]);
 
   let body: React.ReactNode;
-  if (!snapshot && elsewhere && remoteNotice && (elsewhere.state.kind !== 'connecting' || elsewhere.state.unreachable)) {
-    const gone = elsewhere.state.kind === 'unpaired' || elsewhere.state.kind === 'failed';
+  if (connectionView && connectionView.kind === 'error') {
     const open = environments?.list.find(item => item.id === environments.open);
-    body = <Centered onPress={resumable ? elsewhere.resume : undefined}
-      action={gone && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}>{remoteNotice}</Centered>;
+    const actionsRow = (connectionView.retryLabel && elsewhere) || (connectionView.canRemove && open)
+      ? <View style={styles.actionRow}>
+          {connectionView.retryLabel && elsewhere ? <Button label={connectionView.retryLabel} onPress={elsewhere.resume} /> : null}
+          {connectionView.canRemove && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}
+        </View>
+      : null;
+    body = <Centered action={actionsRow}>{connectionView.message}</Centered>;
+  } else if (connectionView && connectionView.kind === 'connecting') {
+    body = <LoadingSpinner label={connectionView.label} text={connectionView.label} />;
   } else if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
   else if (connect) {
     body = <Connect providers={snapshot.providers} computer={away ? elsewhere?.name : undefined} {...providerActions} onContinue={() => setConnecting(false)} />;
@@ -1348,7 +1387,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={composerAbove} speech={speech} dictation={dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
+          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} disconnected={composerDisconnected} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
@@ -1368,7 +1407,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const navShown = !!snapshot && !connect && !unlooked;
 
   return <View style={styles.root}>
-    <TitleBar crumbs={crumbs} notice={notice} onNotice={resumable && elsewhere ? elsewhere.resume : undefined}
+    <TitleBar crumbs={crumbs} notice={notice} onNotice={canRetryNotice && elsewhere ? elsewhere.resume : undefined}
       sidebarOpen={sidebarOpen}
       onToggleSidebar={navShown && !settingsAt ? onToggleSidebar : undefined}
       canBack={canBack} canForward={canForward}
@@ -1387,7 +1426,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
         environments={sidebarEnvironments} arriving={listsArriving} />}
-      <Animated.View style={[styles.main, arrivingStyle]}>{body}</Animated.View>
+      <Animated.View style={[styles.main, arrivingStyle, dimmed && styles.dimmed]}>{body}</Animated.View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
           accessibilityElementsHidden={!settingsOpen}
@@ -1472,7 +1511,10 @@ const useStyles = themed(colors => StyleSheet.create({
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8},
   // Why the engine did not start, in the host's words: small, and no wider than a paragraph.
   detail: {maxWidth: 520, fontSize: 12, lineHeight: 17, color: colors.muted, textAlign: 'center'},
+  spinnerWrap: {alignItems: 'center', gap: 12},
   spinner: {width: SPINNER_SIZE, height: SPINNER_SIZE, alignItems: 'center', justifyContent: 'center'},
+  dimmed: {opacity: 0.72},
+  actionRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
   errorRow: {height: 0, zIndex: 1},
   errorPlace: {position: 'absolute', left: 16, right: 16, bottom: 8, alignItems: 'center'},

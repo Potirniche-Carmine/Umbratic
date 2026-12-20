@@ -4,11 +4,12 @@
  * the remote link. One computer is open at a time; the others wait under Environments.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActionSheetIOS, ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
+import {ActionSheetIOS, ActivityIndicator, Alert, Animated, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
+import {EASE_OUT, useReducedMotion} from '../motion';
 import {automationTargetChannel, latestDm, phoneDmModels} from '../dms';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
@@ -24,7 +25,7 @@ import {addComputer, type Computer, computerName, type Computers, openComputer, 
 import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
-import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel} from './pairingStatus';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
 import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
@@ -259,7 +260,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   }, [tapped, snapshot, actions]);
 
   const computer = open.name ?? state.computer?.name ?? computerName(open);
-  const words = stateWords(state, computer);
+  const words = stateWords(state, computer, !!snapshot);
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
@@ -317,9 +318,10 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     elapsed: waitElapsed,
   });
   if (waitLabel) {
+    const label = waitLabel === 'Pairing…' ? 'Pairing…' : phoneConnectingLabel(firstPairingRef.current, computer);
     return <View style={styles.center}>
       <ActivityIndicator size="large" />
-      <Text style={styles.why}>{waitLabel}</Text>
+      <Text style={styles.why}>{label}</Text>
     </View>;
   }
 
@@ -360,18 +362,53 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})}
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
-  const waiting = state.kind === 'paused' || state.kind === 'replaced';
-  // Until the first snapshot arrives, the banner says it is still connecting (or why it is not).
-  const bannerText = words ?? (!snapshot ? api.error ?? 'Connecting…' : null);
-  const connecting = (!snapshot && !api.error) || (!!words && state.kind === 'connecting');
+  const banner = phoneConnectionBanner(state, words, !!snapshot, api.error);
   return <View style={styles.fill}>
-    {bannerText ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
-      style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
-      {connecting ? <ActivityIndicator size="small" /> : null}
-      <Text accessibilityRole="alert" style={styles.bannerText}>{bannerText}</Text>
-    </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
+    <ConnectionBanner banner={banner} onResume={() => link.resume()} />
   </View>;
+}
+
+/** Animated status banner overlaid at the top so the screen underneath never jumps. */
+function ConnectionBanner({banner, onResume}: {banner: PhoneBanner | null; onResume: () => void}) {
+  const styles = useStyles();
+  const reduce = useReducedMotion();
+  const shown = useRef(new Animated.Value(banner ? 1 : 0)).current;
+  const [rendered, setRendered] = useState<PhoneBanner | null>(banner);
+
+  useEffect(() => {
+    if (banner) {
+      setRendered(banner);
+      const enter = Animated.timing(shown, {
+        toValue: 1,
+        duration: reduce ? 120 : 180,
+        easing: EASE_OUT,
+        useNativeDriver: true,
+      });
+      enter.start();
+      return () => enter.stop();
+    }
+    const exit = Animated.timing(shown, {
+      toValue: 0,
+      duration: reduce ? 100 : 160,
+      easing: EASE_OUT,
+      useNativeDriver: true,
+    });
+    exit.start(({finished}) => {
+      if (finished) setRendered(null);
+    });
+    return () => exit.stop();
+  }, [banner, reduce, shown]);
+
+  if (!rendered) return null;
+  const translateY = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [-8, 0]});
+  return <Animated.View pointerEvents={banner ? 'auto' : 'none'} style={[styles.bannerOverlay, {opacity: shown, transform: [{translateY}]}]}>
+    <Pressable accessibilityRole={rendered.tappable ? 'button' : undefined} disabled={!rendered.tappable} onPress={onResume}
+      style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
+      {rendered.spinning ? <ActivityIndicator size="small" /> : null}
+      <Text accessibilityRole="alert" style={styles.bannerText}>{rendered.text}</Text>
+    </Pressable>
+  </Animated.View>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -381,6 +418,7 @@ const useStyles = themed(colors => StyleSheet.create({
   padded: {paddingHorizontal: 24, alignItems: 'stretch'},
   why: {fontSize: 15, color: colors.secondary, textAlign: 'center'},
   big: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center'},
+  bannerOverlay: {position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10},
   banner: {minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
   bannerText: {fontSize: 14, color: colors.secondary, textAlign: 'center'},
   pressed: {opacity: 0.6},

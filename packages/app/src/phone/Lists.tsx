@@ -162,10 +162,10 @@ export const NewChat = memo(function NewChat({providers, onPick}: {providers: Pr
 });
 
 /** What the link's state says on screen, or null while it is up. */
-export function stateWords(state: RemoteState, computer: string): string | null {
+export function stateWords(state: RemoteState, computer: string, reconnecting = false): string | null {
   switch (state.kind) {
     case 'ready': return null;
-    case 'connecting': return state.unreachable ? `Can't reach ${computer}` : 'Connecting…';
+    case 'connecting': return state.unreachable ? `Can't reach ${computer}` : reconnecting ? 'Reconnecting…' : 'Connecting…';
     case 'offline': return `${computer} is offline`;
     case 'paused': return 'Paused · Touch to go on';
     case 'replaced': return 'Opened elsewhere · Touch to go on';

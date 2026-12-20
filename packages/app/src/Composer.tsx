@@ -104,6 +104,8 @@ export type ComposerProps = {
   /** Another computer's chat: no files or folder of its to pick, its Access stays as it is, and only pictures held in
    * the message itself (pasted, as `data:` URLs) go to it. */
   remote?: boolean;
+  /** Disables sending while the connection is down, showing this reason in the placeholder. */
+  disconnected?: string | null;
 };
 
 const EMPTY_IMAGES: (ImageAttachment & {id: number})[] = [];
@@ -469,7 +471,7 @@ function DictationMenu({anchor, controls, devices, onClose}: {
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
   queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, disconnected,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -967,6 +969,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   /** `opposite`: sent the other way than Queue messages says, while the team works. */
   const send = (opposite = false) => {
+    if (disconnected) return;
     const body = normalizeMarkdownLists(draftRef.current.replace(/\r\n?/g, '\n')).trim();
     const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
     if (!body && attached.length === 0) return;
@@ -1283,7 +1286,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       )}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
-          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
+          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : disconnected ? disconnected : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
@@ -1369,10 +1372,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             </View>
           ) : null}
         </View>
-        <Tip text={sendTip}>
+        <Tip text={disconnected || sendTip}>
           <Hoverable accessibilityRole="button" accessibilityLabel={working ? (isDirect ? `Send to ${leadName}` : 'Send to lead') : 'Send'}
-            accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={() => send()}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
+            accessibilityState={{disabled: empty || !!disconnected}} disabled={empty || !!disconnected} hitSlop={6} onPress={() => send()}
+            style={({hovered, pressed}) => [styles.send, (empty || !!disconnected) && styles.sendDisabled, hovered && !empty && !disconnected && {opacity: 0.88}, pressed && !empty && !disconnected && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
             </CircleFill>

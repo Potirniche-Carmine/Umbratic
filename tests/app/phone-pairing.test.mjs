@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel} from '../../packages/app/src/phone/pairingStatus.ts';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner} from '../../packages/app/src/phone/pairingStatus.ts';
 
 test('isFirstPairing is true until claimed and secret is cleared', () => {
   assert.equal(isFirstPairing({claimed: false, secret: 'abc'}), true);
@@ -36,4 +36,29 @@ test('pairingWaitLabel clears once a snapshot arrives or the link needs its own 
   assert.equal(pairingWaitLabel(true, {kind: 'limited'}, false), null);
   assert.equal(pairingWaitLabel(true, {kind: 'unpaired'}, false), null);
   assert.equal(pairingWaitLabel(true, {kind: 'failed', message: 'Expired'}, false), null);
+});
+
+test('phoneConnectingLabel names the computer when switching', () => {
+  assert.equal(phoneConnectingLabel(true, 'mini-pc'), 'Pairing…');
+  assert.equal(phoneConnectingLabel(false, 'mini-pc'), 'Connecting to mini-pc…');
+  assert.equal(phoneConnectingLabel(false, '  '), 'Connecting…');
+});
+
+test('phoneConnectionBanner reports spinning and tappable states', () => {
+  assert.equal(phoneConnectionBanner({kind: 'ready'}, null, true, null), null);
+  assert.deepEqual(phoneConnectionBanner({kind: 'connecting'}, 'Reconnecting…', true, null), {
+    text: 'Reconnecting…', spinning: true, tappable: false,
+  });
+  assert.deepEqual(phoneConnectionBanner({kind: 'connecting', unreachable: true}, "Can't reach mini-pc", true, null), {
+    text: "Can't reach mini-pc", spinning: false, tappable: false,
+  });
+  assert.deepEqual(phoneConnectionBanner({kind: 'paused'}, 'Paused · Touch to go on', true, null), {
+    text: 'Paused · Touch to go on', spinning: false, tappable: true,
+  });
+  assert.deepEqual(phoneConnectionBanner({kind: 'connecting'}, null, false, 'Timed out'), {
+    text: 'Timed out', spinning: false, tappable: false,
+  });
+  assert.deepEqual(phoneConnectionBanner({kind: 'connecting'}, null, false, null), {
+    text: 'Connecting…', spinning: true, tappable: false,
+  });
 });

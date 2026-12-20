@@ -24,3 +24,34 @@ export function pairingWaitLabel(
   }
   return null;
 }
+
+/** What the phone's top status banner shows, or null when the link is up. */
+export type PhoneBanner = {
+  text: string;
+  /** True while connecting/reconnecting (shows a small spinner beside the text). */
+  spinning: boolean;
+  /** True when the banner is tappable to resume (paused or replaced). */
+  tappable: boolean;
+};
+
+/** The quiet centered label shown before the first snapshot arrives when pairing or switching computers. */
+export function phoneConnectingLabel(firstPairing: boolean, computer: string): string {
+  if (firstPairing) return 'Pairing…';
+  const name = computer.trim();
+  return name ? `Connecting to ${name}…` : 'Connecting…';
+}
+
+/** What the phone's banner says for the current link state, snapshot presence, and error. */
+export function phoneConnectionBanner(
+  state: RemoteState,
+  words: string | null,
+  hasSnapshot: boolean,
+  apiError: string | null,
+): PhoneBanner | null {
+  const text = words ?? (!hasSnapshot ? apiError ?? 'Connecting…' : null);
+  if (!text) return null;
+  const tappable = state.kind === 'paused' || state.kind === 'replaced';
+  const spinning = (!hasSnapshot && !apiError && state.kind === 'connecting' && !state.unreachable)
+    || (!!words && state.kind === 'connecting' && !state.unreachable);
+  return {text, spinning, tappable};
+}

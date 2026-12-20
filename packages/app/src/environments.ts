@@ -81,6 +81,70 @@ export function viewSettings(remote: Settings, here: Partial<Settings>): Setting
   return merged;
 }
 
+/** How long to wait while disconnected before offering a manual Try again action. */
+export const RECONNECT_RETRY_MS = 30_000;
+
+/** What the desktop window shows for another computer given its link state, snapshot presence, and retry timer. */
+export type DesktopConnectionView =
+  | {kind: 'ready'; dimmed: boolean; notice: string | null; retry: boolean; retryLabel: string | null; composerReason: string | null}
+  | {kind: 'connecting'; label: string}
+  | {kind: 'error'; message: string; retryLabel: string | null; canRemove: boolean};
+
+/**
+ * Decides what the desktop window shows for another computer from its link state, whether a snapshot has arrived yet,
+ * and whether a disconnect has lasted long enough to offer Try again.
+ */
+export function desktopConnectionView(
+  state: RemoteState | undefined,
+  computer: string,
+  hasSnapshot: boolean,
+  options: {server?: boolean; retryElapsed?: boolean} = {},
+): DesktopConnectionView {
+  const effective: RemoteState = state ?? {kind: 'connecting'};
+  if (!hasSnapshot) {
+    if (effective.kind === 'unpaired' || effective.kind === 'failed') {
+      return {
+        kind: 'error',
+        message: remoteWords(effective, computer) ?? 'Could not connect',
+        retryLabel: options.server && effective.kind === 'failed' ? 'Try again' : null,
+        canRemove: true,
+      };
+    }
+    if (effective.kind === 'paused' || effective.kind === 'replaced') {
+      return {
+        kind: 'error',
+        message: remoteWords(effective, computer) ?? 'Paused',
+        retryLabel: 'Go on',
+        canRemove: false,
+      };
+    }
+    if (effective.kind === 'offline' || effective.kind === 'limited' || (effective.kind === 'connecting' && effective.unreachable)) {
+      return {
+        kind: 'error',
+        message: remoteWords(effective, computer) ?? `Can't reach ${computer}`,
+        retryLabel: options.retryElapsed ? 'Try again' : null,
+        canRemove: false,
+      };
+    }
+    return {
+      kind: 'connecting',
+      label: computer.trim() ? `Connecting to ${computer.trim()}…` : 'Connecting…',
+    };
+  }
+
+  if (effective.kind === 'ready') {
+    return {kind: 'ready', dimmed: false, notice: null, retry: false, retryLabel: null, composerReason: null};
+  }
+  const reconnecting = effective.kind === 'connecting' && !effective.unreachable;
+  const notice = reconnecting ? 'Reconnecting…' : remoteWords(effective, computer);
+  const held = effective.kind === 'paused' || effective.kind === 'replaced';
+  const serverFailed = !!options.server && effective.kind === 'failed';
+  const retry = held || serverFailed || (!!options.retryElapsed && (effective.kind === 'connecting' || effective.kind === 'offline'));
+  const retryLabel = held ? 'Go on' : retry ? 'Try again' : null;
+  const composerReason = reconnecting ? 'Reconnecting…' : notice;
+  return {kind: 'ready', dimmed: true, notice, retry, retryLabel, composerReason};
+}
+
 /** What the window says of the link to another computer, or null while it is up. */
 export function remoteWords(state: RemoteState, computer: string): string | null {
   switch (state.kind) {
