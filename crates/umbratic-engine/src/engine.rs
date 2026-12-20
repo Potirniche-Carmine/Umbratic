@@ -2791,7 +2791,8 @@ impl Engine {
 
     async fn look_for_providers(&self, paths: &Paths) {
         let changes = held(&self.jobs).changes.clone();
-        let found = join_all(ProviderId::ALL.map(|id| providers::detect(id, paths))).await;
+        // Each on the heap: five of these futures side by side are more than a worker thread's stack holds in a debug build.
+        let found = join_all(ProviderId::ALL.map(|id| Box::pin(providers::detect(id, paths)))).await;
         let jobs = held(&self.jobs);
         let newest = held(&self.newest);
         let mut known = held(&self.providers);

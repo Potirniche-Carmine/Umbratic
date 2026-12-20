@@ -42,6 +42,16 @@ export const windows = Platform.OS === 'windows';
 export const desktop = macos || windows;
 export const web = Platform.OS === 'web';
 
+/** The Linux app (`apps/linux`) shows the browser build in a window of its own and takes a few requests through the
+ * `window.ipc` its web view adds. */
+const linuxHost = web ? (globalThis as {ipc?: {postMessage?(message: string): void}}).ipc : undefined;
+export const linux = typeof linuxHost?.postMessage === 'function';
+function askLinux(request: object) {
+  linuxHost?.postMessage?.(JSON.stringify(request));
+}
+/** Whether a folder of this computer can be shown in the system's file manager. */
+export const canOpenFolder = desktop || linux;
+
 /**
  * Hands remote control the host's secure random numbers (`UmbraticRandom`), or the browser's in the preview. Null when
  * there is a source; otherwise why this build cannot pair.
@@ -281,10 +291,11 @@ export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
 }
 
-/** Shows a folder of this computer in File Explorer or the Finder. */
+/** Shows a folder of this computer in File Explorer, the Finder, or the file manager on Linux. */
 export function openFolder(path: string) {
   if (windows) window_?.openFolder?.(path);
   else if (macos) openLink(fileUri(path));
+  else if (linux) askLinux({open: path});
 }
 
 /** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */
@@ -588,9 +599,11 @@ export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
 /** A system notification, and the channel or task a click on it opens. */
 export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string};
 
-/** Shows a system notification (Notification Center on a Mac, a toast on Windows). Nothing in a browser. */
+/** Shows a system notification (Notification Center on a Mac, a toast on Windows, the notification daemon on Linux).
+ * Nothing in a browser. */
 export function notify(notice: SystemNotice) {
   if (desktop) window_?.notify?.(notice);
+  else if (linux) askLinux({notify: {title: notice.title, body: notice.body}});
 }
 
 /** Calls `open` with the channel or task of each notification the person clicks. Returns what stops it. */

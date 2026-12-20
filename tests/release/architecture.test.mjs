@@ -102,6 +102,9 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     'apps/windows/Umbratic/Updater/update-core.psm1',
     'apps/windows/Umbratic/Updater/update-helper.ps1',
     'scripts/release/local-release.mjs',
+    'scripts/release/aur.mjs',
+    'scripts/install-linux.sh',
+    'packaging/aur/umbratic-bin/PKGBUILD',
     'scripts/windows/setup.iss',
   ]);
   try {
@@ -113,6 +116,8 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     writeFileSync(cargoPath, readFileSync(cargoPath, 'utf8') + '\nreqwest = "0.12"\n');
     const updatesPath = join(dir, 'packages/app/src/updates.ts');
     writeFileSync(updatesPath, readFileSync(updatesPath, 'utf8').replace('Potirniche-Carmine/Umbratic', 'Potirniche-Carmine/umbratic-releases'));
+    const installPath = join(dir, 'scripts/install-linux.sh');
+    writeFileSync(installPath, readFileSync(installPath, 'utf8').replaceAll('Potirniche-Carmine/Umbratic', 'someone-else/Umbratic'));
 
     const worktreesPath = join(dir, 'crates/umbratic-engine/src/worktrees.rs');
     writeFileSync(
@@ -126,6 +131,7 @@ test('engine and host invariants catch non-loopback bind, HTTP crates, CLI leaka
     assert.ok(errors.some(msg => msg.includes('127.0.0.1')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('reqwest')), errors.join('\n'));
     assert.ok(errors.some(msg => msg.includes('Potirniche-Carmine/umbratic-releases')), errors.join('\n'));
+    assert.ok(errors.some(msg => msg === 'scripts/install-linux.sh must reference Potirniche-Carmine/Umbratic.'), errors.join('\n'));
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

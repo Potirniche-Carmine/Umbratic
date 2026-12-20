@@ -4,7 +4,7 @@ import {CircleDot} from './Avatar';
 import {RefreshButton} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, Dialog} from './Dialog';
-import {copyText, desktop, macos, openFolder} from './host';
+import {canOpenFolder, copyText, macos, openFolder} from './host';
 import {asksFirst, contextLabel, deleteAsksFirst, deleteConfirm, downloadConfirm, engineRow, kvLabel, localRow, needsWords, sizeLabel, verdict, type LocalVerdict} from './localModels';
 import type {LocalModel, LocalModels, LocalModelSettings, LocalSupport} from './protocol';
 import {themed, useTheme} from './theme';
@@ -119,7 +119,7 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
       <View style={[styles.setting, !macos && styles.last]}>
         <View style={styles.settingTop}>
           <Text style={styles.label}>Models folder</Text>
-          {desktop ? <Button label="Open folder" icon="folder" onPress={() => openFolder(local.folder)} /> : null}
+          {canOpenFolder ? <Button label="Open folder" icon="folder" onPress={() => openFolder(local.folder)} /> : null}
         </View>
         <View style={styles.below}><CommandBox command={local.folder} onCopy={() => copyText(local.folder)} label="the models folder's path" /></View>
       </View>

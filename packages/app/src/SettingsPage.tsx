@@ -6,7 +6,7 @@ import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './co
 import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
-import {copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
+import {canOpenFolder, copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
@@ -265,11 +265,11 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       <Group>
         <Row label="Data" last={!readLogs}
           below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>}>
-          {desktop ? <Button label="Open folder" icon="folder" onPress={() => openFolder(dataPath)} /> : null}
+          {canOpenFolder ? <Button label="Open folder" icon="folder" onPress={() => openFolder(dataPath)} /> : null}
         </Row>
         {readLogs ? <Row label="Logs" last>
           <Button label={logsCopied ? 'Copied' : 'Copy'} icon={logsCopied ? 'check' : 'copy'} onPress={() => { void readLogs().then(logs => { copyText(logs.text); setLogsCopied(true); }, () => undefined); }} />
-          {desktop ? <Button label="Open folder" icon="folder" onPress={() => { void readLogs().then(logs => openFolder(logs.path), () => undefined); }} /> : null}
+          {canOpenFolder ? <Button label="Open folder" icon="folder" onPress={() => { void readLogs().then(logs => openFolder(logs.path), () => undefined); }} /> : null}
         </Row> : null}
       </Group>
     </>;

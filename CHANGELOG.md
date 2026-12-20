@@ -2,6 +2,7 @@
 
 ## [0.3.8](docs/releases/0.3.8.md)
 
+- Umbratic now runs on Linux (x86_64 and ARM64), made for Omarchy and Arch. Install it with `yay -S umbratic-bin`, or on any distribution with `curl -fsSL https://raw.githubusercontent.com/Potirniche-Carmine/Umbratic/main/scripts/install-linux.sh | bash`. Update with `yay -Syu` or by running the install command again.
 - The pairing phrase in **Settings › Remote › Pair a device** now stays good for 24 hours (up from five minutes), so you can type it on your other device whenever you get to it. While Umbratic stays open, an unused phrase is replaced by a new one every 24 hours; restarting Umbratic also makes a new one.
 
 ## [0.3.7](docs/releases/0.3.7.md)

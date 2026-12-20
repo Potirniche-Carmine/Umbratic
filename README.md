@@ -15,13 +15,21 @@ Talk in a channel: the lead answers, hands the work to workers, a reviewer check
 - **Board and automations.** The **Board** (`⌘⇧H`) shows every task across channels under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
 - **Always on.** Closing the window keeps Umbratic running in the menu bar on macOS or the notification area on Windows, with system notifications when something needs you and **Launch at login** in **Settings › General**: made for a Mac or a mini PC that runs all day.
 - **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
-- **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. **Send feedback** sends only what you write, when you click **Send**, encrypted on your computer so only Umbratic's maintainer can read it ([`feedback/`](feedback/README.md)). Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own on Cloudflare or a server of yours ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows) in a WAL-mode SQLite database that is copied to `backups/` before every schema upgrade (a file that cannot be read is moved there too, and Umbratic starts afresh), with automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
+- **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. **Send feedback** sends only what you write, when you click **Send**, encrypted on your computer so only Umbratic's maintainer can read it ([`feedback/`](feedback/README.md)). Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own on Cloudflare or a server of yours ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows, `~/.local/share/umbratic` on Linux) in a WAL-mode SQLite database that is copied to `backups/` before every schema upgrade (a file that cannot be read is moved there too, and Umbratic starts afresh), with automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
 The Docs, at [umbratic.ai/docs](https://umbratic.ai/docs/), cover every part of it, page by page.
 
 ## Install
 
 Download the latest release for macOS (Apple Silicon / Intel) or Windows (x64 / ARM64) from [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases). Umbratic checks for updates automatically (when opened and every ten hours) and updates itself in-app.
+
+On Linux (x86_64 / aarch64), install it on Omarchy or Arch from the AUR with `yay -S umbratic-bin`, and on any distribution with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Potirniche-Carmine/Umbratic/main/scripts/install-linux.sh | bash
+```
+
+`yay -Syu`, or the same command again, updates it; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
 
 You need at least one of the five CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
@@ -35,7 +43,7 @@ You need at least one of the five CLIs installed and signed in. Umbratic detects
 
 ## Build and test
 
-Requires Rust (version in `rust-toolchain.toml`) and Node 20 or later; Xcode for macOS, Visual Studio for Windows.
+Requires Rust (version in `rust-toolchain.toml`) and Node 20 or later; Xcode for macOS, Visual Studio for Windows, WebKitGTK 4.1 and GTK 3 development files for Linux.
 
 ```sh
 npm install
@@ -60,9 +68,15 @@ npm run build:windows                                                    # build
 npm run install:windows                                                  # build, install and launch
 ```
 
+On Linux:
+
+```sh
+bash scripts/build-linux.sh   # dist/packages/Umbratic-linux-<arch>.tar.gz for this computer's CPU
+```
+
 ### Releasing
 
-Pushing a version tag on `main` builds, signs and notarizes Umbratic for macOS and Windows on GitHub, puts all eight files on the release and publishes it (one-time setup: the top of [`.github/workflows/release.yml`](.github/workflows/release.yml)).
+Pushing a version tag on `main` builds, signs and notarizes Umbratic for macOS and Windows and builds it for Linux on GitHub, puts all ten files on the release and publishes it (one-time setup: the top of [`.github/workflows/release.yml`](.github/workflows/release.yml)).
 
 ```sh
 npm run version:prepare -- 0.2.1   # then write docs/releases/0.2.1.md and CHANGELOG.md, commit, and push main
@@ -70,7 +84,17 @@ git tag v0.2.1
 git push origin v0.2.1
 ```
 
-The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac and the Windows PC still releases without GitHub's runners.
+The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflows/release.yml) publishes the release on [Releases](https://github.com/Potirniche-Carmine/Umbratic/releases) when it finishes; a run that fails leaves a draft or nothing, never a release missing files. **Run workflow** on that page makes an unsigned trial build instead. `npm run release -- VERSION` on the Mac, the Windows PC and a Linux PC of each CPU type still releases without GitHub's runners.
+
+Once the release is published, update the AUR package [umbratic-bin](https://aur.archlinux.org/packages/umbratic-bin). The first time, create an account on [aur.archlinux.org](https://aur.archlinux.org/register), add your SSH public key under **My Account**, and run `git clone ssh://aur@aur.archlinux.org/umbratic-bin.git ~/aur/umbratic-bin` (an empty repository until the first push creates the package). Then, for each release:
+
+```sh
+node scripts/release/aur.mjs 0.2.1   # the release's version and the digests GitHub reports for its Linux archives
+cp packaging/aur/umbratic-bin/PKGBUILD packaging/aur/umbratic-bin/.SRCINFO ~/aur/umbratic-bin/
+git -C ~/aur/umbratic-bin add PKGBUILD .SRCINFO && git -C ~/aur/umbratic-bin commit -m "0.2.1" && git -C ~/aur/umbratic-bin push origin HEAD:master
+```
+
+Commit the rewritten `packaging/aur/umbratic-bin` on `main` too.
 
 ### Logs
 
@@ -85,6 +109,7 @@ The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two f
 - `packages/app` — React Native interface shared across desktop hosts and browser preview
 - `macos` and `native` — macOS desktop host and in-app updater
 - `apps/windows` — Windows desktop host and in-app updater
+- `apps/linux` — Linux desktop host; `scripts/install-linux.sh` and `packaging/aur` install it
 - `apps/web` — dev-only browser preview
 
 ## Later

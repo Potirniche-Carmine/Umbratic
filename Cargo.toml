@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/umbratic-engine"]
+members = ["crates/umbratic-engine", "apps/linux"]
 resolver = "2"
 
 [workspace.package]

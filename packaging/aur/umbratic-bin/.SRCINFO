@@ -1,0 +1,23 @@
+pkgbase = umbratic-bin
+	pkgdesc = A chat workspace for coding agent CLIs such as Claude Code, Codex and Grok Build
+	pkgver = 0.3.8
+	pkgrel = 1
+	url = https://github.com/Potirniche-Carmine/Umbratic
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = alsa-lib
+	depends = gcc-libs
+	depends = glibc
+	provides = umbratic
+	conflicts = umbratic
+	options = !strip
+	options = !debug
+	source_x86_64 = umbratic-0.3.8-x86_64.tar.gz::https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.8/Umbratic-linux-x64.tar.gz
+	sha256sums_x86_64 = 0000000000000000000000000000000000000000000000000000000000000000
+	source_aarch64 = umbratic-0.3.8-aarch64.tar.gz::https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.8/Umbratic-linux-arm64.tar.gz
+	sha256sums_aarch64 = 0000000000000000000000000000000000000000000000000000000000000000
+
+pkgname = umbratic-bin

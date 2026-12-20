@@ -1,7 +1,9 @@
-# Builds, signs and checks Umbratic for macOS and Windows (arm64 and x64 each), then puts all 8 files on the
-# release of the pushed tag and publishes it as the latest (README.md, "Releasing"). Run it by
-# hand ("Run workflow") for an unsigned trial build: its packages stay in the run's artifacts. Every push to main
-# makes such a trial build too, which keeps the build caches current: a tag's run can only use caches saved on main.
+# Builds, signs and checks Umbratic for macOS, Windows and Linux (arm64 and x64 each), then puts all 10 files on
+# the release of the pushed tag and publishes it as the latest (README.md, "Releasing"). Linux archives are not
+# signed: scripts/install-linux.sh and the AUR package check them against the SHA-256 digest GitHub reports for
+# each release file. Run it by hand ("Run workflow") for an unsigned trial build: its packages stay in the run's
+# artifacts. Every push to main makes such a trial build too, which keeps the build caches current: a tag's run can
+# only use caches saved on main.
 #
 # Windows builds and signs in separate jobs. The build jobs run npm, cargo and the repository's build scripts with
 # only read access and no way to sign in to Azure. Only on a pushed tag, the signing jobs (in the "release"
@@ -325,9 +327,76 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    # Nothing to sign: no environment, no OIDC token, read access only.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-linux-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libasound2-dev
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install
+      - name: Build
+        env:
+          UMBRATIC_RELEASE: '1'
+        run: bash scripts/build-linux.sh
+      - name: Check the archive and install it
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          archive="dist/packages/Umbratic-linux-$ARCH.tar.gz"
+          contents="$(tar -tzf "$archive")"
+          for path in umbratic/umbratic umbratic/umbratic-engine umbratic/web/ umbratic/umbratic.desktop umbratic/umbratic.png umbratic/LICENSE; do
+            grep -qxF "$path" <<< "$contents" || { echo "::error::$archive has no $path."; exit 1; }
+          done
+          [[ -z "$(grep -v '^umbratic/' <<< "$contents")" ]] || { echo "::error::$archive holds files outside umbratic/."; exit 1; }
+          (cd dist/packages && sha256sum "Umbratic-linux-$ARCH.tar.gz" > "Umbratic-linux-$ARCH.tar.gz.sha256")
+          UMBRATIC_INSTALL_URL="file://$PWD/$archive" UMBRATIC_INSTALL_SHA256="$(cut -d' ' -f1 "$archive.sha256")" \
+            UMBRATIC_INSTALL_PREFIX="$RUNNER_TEMP/install" bash scripts/install-linux.sh
+          test -x "$RUNNER_TEMP/install/lib/umbratic/umbratic-engine"
+          test "$(readlink -f "$RUNNER_TEMP/install/bin/umbratic")" = "$(readlink -f "$RUNNER_TEMP/install/lib/umbratic/umbratic")"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux-${{ matrix.arch }}
+          path: dist/packages/Umbratic-linux-${{ matrix.arch }}.*
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish the release
-    needs: [macos, windows, windows-sign]
+    needs: [macos, windows, windows-sign, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -345,7 +414,7 @@ jobs:
           pattern: packages-*
           merge-multiple: true
           path: dist/packages
-      - name: Upload all 8 files and publish the release
+      - name: Upload all 10 files and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: npm run release -- "${GITHUB_REF_NAME#v}" --prebuilt --publish

@@ -16,10 +16,10 @@ const sourceMarker = /<!-- umbratic-source: ([a-f0-9]{40}) -->/;
 
 export const help = `Usage: npm run release -- VERSION [--arch arm64|x64] [--skip-build] [--rebuild] [--no-upload] [--unsigned] [--prebuilt] [--publish]
 
-Builds Umbratic for both CPU types of this computer's system (macOS or Windows), checks each
-package, and adds the installers and update archives to the draft release vVERSION in
-${distributionRepository}. Run it on the Mac and on the Windows PC, in either order, from the
-same commit. The draft stays private until you pass --publish. Pushing the tag vVERSION does all
+Builds Umbratic for both CPU types of this computer's system (macOS or Windows; on Linux, for this
+computer's CPU type only), checks each package, and adds the installers and update archives to the
+draft release vVERSION in ${distributionRepository}. Run it on the Mac, on the Windows PC and on a
+Linux PC of each CPU type, in any order, from the same commit. The draft stays private until you pass --publish. Pushing the tag vVERSION does all
 of this on GitHub instead (.github/workflows/release.yml; see "Releasing" in README.md).
 
 VERSION must be the app's current version. Change it first with: npm run version:prepare -- VERSION
@@ -29,7 +29,7 @@ with the commit pushed, and with the release notes in docs/releases/VERSION.md.
 --skip-build  upload the packages this command already built for this version and commit
 --rebuild     rebuild packages even if they were already built for this version and commit
 --no-upload   build and check the packages without contacting GitHub
---unsigned    build development packages without signing or notarization
+--unsigned    build development packages without signing or notarization (Linux packages are never signed)
 --prebuilt    build nothing: upload all ${releaseAssetNames.length} files already in dist/packages, built elsewhere
               (the release workflow's last step)
 --publish     make the draft public once all ${releaseAssetNames.length} files are present
@@ -64,9 +64,15 @@ export function parseArgs(args) {
   return options;
 }
 
-export function localTargets(platform, architecture) {
-  const system = {darwin: 'macos', win32: 'windows'}[platform];
-  assert.ok(system, 'Umbratic releases are built on macOS or Windows.');
+// A Linux PC builds for its own CPU type only (scripts/build-linux.sh does not cross-compile).
+export function localTargets(platform, architecture, machine = process.arch) {
+  const system = {darwin: 'macos', win32: 'windows', linux: 'linux'}[platform];
+  assert.ok(system, 'Umbratic releases are built on macOS, Windows or Linux.');
+  if (system === 'linux') {
+    assert.ok(architectures.includes(machine), `Linux packages are built for arm64 or x64, not ${machine}.`);
+    assert.ok(!architecture || architecture === machine, `This Linux PC builds ${machine} packages only. Build ${architecture} on a ${architecture} Linux PC.`);
+    return [`linux-${machine}`];
+  }
   return (architecture ? [architecture] : architectures).map(value => `${system}-${value}`);
 }
 
@@ -165,7 +171,7 @@ export async function release(options, dependencies = {}) {
   const root = dependencies.root ?? repositoryRoot, run = dependencies.run ?? execute, log = dependencies.log ?? console.log;
   const runAsync = dependencies.runAsync ?? (dependencies.run ? async (...args) => dependencies.run(...args) : executeAsync);
   const platform = dependencies.platform ?? process.platform;
-  const targets = options.prebuilt ? releaseTargets : localTargets(platform, options.architecture);
+  const targets = options.prebuilt ? releaseTargets : localTargets(platform, options.architecture, dependencies.machine);
   const current = checkVersion(root), tag = `v${options.version}`;
   assert.equal(options.version, current, `The app is at version ${current}. To change it, run: npm run version:prepare -- ${options.version}`);
   const notesFile = join(root, `docs/releases/${options.version}.md`);
@@ -196,7 +202,7 @@ export async function release(options, dependencies = {}) {
   // Fail on a published version or a mismatched draft before spending time on the build.
   let existing = options.noUpload ? null : draft();
 
-  const mac = platform === 'darwin', signed = !options.unsigned;
+  const mac = platform === 'darwin', linux = platform === 'linux', signed = !options.unsigned && !linux;
   const stamp = target => join(root, '.build/release-stamps', `${target}.json`);
   const identity = JSON.stringify({version: options.version, commit, signed});
   const toBuild = [];
@@ -213,7 +219,7 @@ export async function release(options, dependencies = {}) {
   const signing = signed && toBuild.length
     ? (mac ? macSigning(run, dependencies.env ?? process.env) : windowsSigning(run, root))
     : unsignedEnvironment;
-  if (!signed && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
+  if (!signed && !linux && options.publish) log(mac ? 'These Mac packages are not signed; macOS will refuse to open them on other Macs.'
     : 'These Windows packages are not signed; Windows will warn people who download them.');
   const staging = join(root, '.build', `release-${options.version}-${Date.now()}`);
   mkdirSync(staging, {recursive: true});
@@ -247,6 +253,16 @@ export async function release(options, dependencies = {}) {
       if (buildError) throw buildError;
       const failed = settled.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
+    } else if (linux) {
+      for (const target of toBuild) {
+        log(`Building ${target}…`);
+        await runAsync('bash', ['scripts/build-linux.sh'], {cwd: root, env: {UMBRATIC_RELEASE: '1'}});
+        // The checksum beside the archive, as scripts/package-macos.sh writes one.
+        const archive = join(packageDirectory(root, target), packageNames(target)[0]);
+        if (existsSync(archive)) writeFileSync(`${archive}.sha256`, `${createHash('sha256').update(readFileSync(archive)).digest('hex')}  ${packageNames(target)[0]}\n`);
+        mkdirSync(join(root, '.build/release-stamps'), {recursive: true});
+        writeFileSync(stamp(target), identity);
+      }
     } else {
       for (const [index, target] of toBuild.entries()) {
         log(`Building ${target}…`);
@@ -281,7 +297,7 @@ export async function release(options, dependencies = {}) {
     const present = new Set(existing.assets.map(asset => asset.name));
     const missing = releaseAssetNames.filter(name => !present.has(name));
     if (options.publish) {
-      assert.deepEqual(missing, [], `Not published: the draft still needs ${missing.join(', ')}. Run this command on the other computer first.`);
+      assert.deepEqual(missing, [], `Not published: the draft still needs ${missing.join(', ')}. Run this command on the other computers first.`);
       assert.deepEqual([...present].sort(), [...releaseAssetNames].sort(), 'Not published: the draft contains unexpected files. Review it on GitHub.');
       gh(['release', 'edit', tag, '--draft=false', '--latest']);
       const url = `https://github.com/${distributionRepository}/releases/tag/${tag}`;

@@ -468,6 +468,9 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     'apps/windows/Umbratic/Updater/update-core.psm1',
     'apps/windows/Umbratic/Updater/update-helper.ps1',
     'scripts/release/local-release.mjs',
+    'scripts/release/aur.mjs',
+    'scripts/install-linux.sh',
+    'packaging/aur/umbratic-bin/PKGBUILD',
     'scripts/windows/setup.iss',
   ];
   for (const rel of [...releaseFiles, 'packages/app/src/SettingsPage.tsx']) {

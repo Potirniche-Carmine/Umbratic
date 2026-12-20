@@ -10,6 +10,7 @@ const files = [
   'package-lock.json',
   'Cargo.lock',
   'crates/umbratic-engine/Cargo.toml',
+  'apps/linux/Cargo.toml',
   'macos/Umbratic-macOS/Info.plist',
   'ios/Umbratic-iOS/Info.plist',
   'apps/windows/Umbratic/UmbraticVersion.h',
@@ -47,7 +48,7 @@ test('version preparation updates every identity and preserves dependency versio
     for (const [path, pkg] of Object.entries(originalLock.packages)) {
       if (path) assert.deepEqual(lock.packages[path], pkg);
     }
-    const withoutEngineVersion = value => value.replace(/(name = "umbratic-engine"\r?\nversion = ")[^"]+/, '$1VERSION');
+    const withoutEngineVersion = value => value.replace(/(name = "umbratic-(?:engine|linux)"\r?\nversion = ")[^"]+/g, '$1VERSION');
     assert.equal(withoutEngineVersion(readFileSync(join(root, 'Cargo.lock'), 'utf8')), withoutEngineVersion(originalCargo));
   }
 });
