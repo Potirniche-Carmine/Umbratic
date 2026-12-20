@@ -221,7 +221,7 @@ export function parseTsProtocol(source) {
 }
 
 /** Parses RPC method match arms and broadcast event names from `engine.rs` and `server.rs`. */
-export function parseRustRpcAndEvents(engineSource, serverSource) {
+export function parseRustRpcAndEvents(engineSource, serverSource, sshSource) {
   const callStart = engineSource.indexOf('pub async fn call(');
   if (callStart < 0) throw new Error('Could not locate `pub async fn call(` in engine.rs');
   const slice = engineSource.slice(callStart);
@@ -257,6 +257,8 @@ export function parseRustRpcAndEvents(engineSource, serverSource) {
 
   const events = new Set();
   for (const m of engineSource.matchAll(/\bself\.emit(?:_tagged)?\(\s*"([a-z]+)"/g)) events.add(m[1]);
+  // remote/ssh.rs sends its questions on the engine's own events, as `serverprompt`.
+  for (const m of (sshSource ?? '').matchAll(/BroadcastEvent \{ name: "([a-z]+)"/g)) events.add(m[1]);
   return {methods: [...methods].sort(), events: [...events].sort()};
 }
 
@@ -276,6 +278,7 @@ export function checkContractParity(root = repositoryRoot) {
   const rpc = parseRustRpcAndEvents(
     read(root, 'crates/umbratic-engine/src/engine.rs'),
     read(root, 'crates/umbratic-engine/src/server.rs'),
+    read(root, 'crates/umbratic-engine/src/remote/ssh.rs'),
   );
 
   for (const [name, rustFields] of rust.structs) {

@@ -396,10 +396,11 @@ in a snapshot.
 A server needs no pairing: the person's own SSH signs in and encrypts (`crates/umbratic-engine/src/remote/ssh.rs`).
 **Add environment › SSH** keeps `user@host` (or `user@host:port`, or a name from `~/.ssh/config`) as the environment's
 `ssh`, with a random 16-byte id and no pairing; with no name, it is the host. Nothing that `ssh` could read as an option
-is kept.
+is kept. **Private key**, when filled in, is kept as `identity`: a full path (or `~/…`) to a file that is there, given to
+`ssh` as `-i <path> -o IdentitiesOnly=yes`. Without it, `ssh` signs in as it would in a terminal: `~/.ssh/config`, the
+agent, the usual keys.
 
-`environments.connect {id}` runs, through the person's `ssh` with `BatchMode=yes` (no password is asked for) and
-`StrictHostKeyChecking=accept-new`, `bash -s -- --server v<this engine's version>` there, with
+`environments.connect {id}` runs, through the person's `ssh`, `bash -s -- --server v<this engine's version>` there, with
 `scripts/install-linux.sh`, built into the engine, on its standard input. On the server, the script:
 
 - installs that version in `~/.local/lib/umbratic` when another one, or none, is there (no sudo, no menu entry), and
@@ -416,6 +417,16 @@ reopens it on the same port, waiting from 1 up to 30 seconds between tries; the 
 engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
 engine (`$ORIGIN/lib`), so a server without sound runs it.
 
-Agents add one with the `umbratic_add_server {ssh, name?}` tool, which a DM's agent and a channel's lead both have: it
+What `ssh` would ask in a terminal (a password, a key's passphrase, whether to trust a host key it has not seen) it
+asks the window, as T3 Code and Zed do: `SSH_ASKPASS` is this engine, with `SSH_ASKPASS_REQUIRE=force` and
+`UMBRATIC_SSH_ASK=<port>:<word>:<run>`. Run that way, the engine sends the question to a door on `127.0.0.1` that only
+answers that word, and prints the answer. The engine sends the window `serverprompt {id, environment, name, prompt,
+kind, again}` (`kind` is `confirm` for a yes/no question, else `secret`), and the window answers with
+`environments.answer {id, answer}` (`null` is **Cancel**), or gets `serverprompt {id, closed: true}`. Answers stay in
+this engine's memory for that environment, so a reconnect asks again only when one was wrong (the same question twice in
+one run, shown with `again`); they are never written down, and Disconnect or removing the environment forgets them.
+**Cancel** ends that connect: later questions in it are not shown. A changed host key is refused by `ssh` itself.
+
+Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
 keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is
 ready or why it is not.

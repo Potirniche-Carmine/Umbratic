@@ -53,7 +53,7 @@ const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
 const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send"];
 /// Events that stay on the host computer alone.
-const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "dictation"];
+const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation"];
 
 /// Whether a phone may call `method` at all.
 pub fn allowed(method: &str) -> bool {

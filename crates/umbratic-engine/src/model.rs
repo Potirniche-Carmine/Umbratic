@@ -1384,6 +1384,9 @@ pub struct Environment {
     pub pairing: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
+    /// For a server over SSH, the private key file the person chose, offered alone; none for their SSH's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.

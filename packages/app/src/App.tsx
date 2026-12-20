@@ -7,6 +7,7 @@ import {Chat} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
 import {AskRow} from './AskRow';
 import {AddEnvironmentDialog} from './AddEnvironment';
+import {ServerPromptDialog} from './ServerPrompt';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
@@ -180,7 +181,7 @@ function Frame({children}: {children: React.ReactNode}) {
  * disconnect from or connect to again, and remove. */
 type Switcher = {
   list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
-  add: (pairing: Pairing, name: string) => Promise<string | null>; addServer: (ssh: string, name: string) => Promise<string | null>;
+  add: (pairing: Pairing, name: string) => Promise<string | null>; addServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
   resolveHost: (host: string) => Promise<string | null>;
   rename: (id: string, name: string) => void; connect: (id: string, on: boolean) => void; remove: (id: string) => void;
 };
@@ -203,7 +204,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost} = useEnvironments(hasSettings ? engine : undefined);
+  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // The environments connected in this session, by id: none at launch.
   const [warmedIds, setWarmedIds] = useState<string[]>([]);
@@ -286,9 +287,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     }
   }, [addEnvironment]);
 
-  const addServerEnvironment = useCallback(async (ssh: string, name: string): Promise<string | null> => {
+  const addServerEnvironment = useCallback(async (ssh: string, name: string, identity: string): Promise<string | null> => {
     try {
-      const list = await addServer(name.trim(), ssh);
+      const list = await addServer(name.trim(), ssh, identity.trim());
       const made = list[list.length - 1];
       if (made) {
         setWarmedIds(prev => (prev.includes(made.id) ? prev : [...prev, made.id]));
@@ -351,6 +352,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       environments={hasSettings ? switcher : undefined}
       elsewhere={elsewhere}
     />
+    {questions[0] ? <ServerPromptDialog key={questions[0].id} question={questions[0]} onAnswer={answer => answerQuestion(questions[0].id, answer)} /> : null}
   </Frame></ThemeProvider>;
 }
 

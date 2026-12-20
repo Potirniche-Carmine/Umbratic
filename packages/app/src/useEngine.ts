@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme} from './protocol';
 import {sameSeat, teamPreview} from './team';
 
 /** Where the engine listens, the launch key, and the saved theme as the host read them from the engine's first line. */
@@ -1395,8 +1395,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
  * computer's engine: it stays while the window shows another computer. Every answer is the whole list.
  */
 export function useEnvironments(props: EngineProps | undefined) {
-  const engine = useMemo(() => (props ? new Engine(props.url, props.key, {events: ['environments']}) : null), [props?.url, props?.key]);
+  const engine = useMemo(() => (props ? new Engine(props.url, props.key, {events: ['environments', 'serverprompt']}) : null), [props?.url, props?.key]);
   const [environments, setEnvironments] = useState<Environment[]>([]);
+  /** What `ssh` asks while it reaches a server, first asked first. */
+  const [questions, setQuestions] = useState<ServerQuestion[]>([]);
   useEffect(() => {
     if (!engine) return;
     const refresh = () => { engine.call('environments.list', {}).then(setEnvironments, () => undefined); };
@@ -1404,6 +1406,9 @@ export function useEnvironments(props: EngineProps | undefined) {
       engine.onStatus(next => { if (next === 'open') refresh(); }),
       engine.onBehind(refresh),
       engine.on('environments', setEnvironments),
+      engine.on('serverprompt', asked => setQuestions(now => ('closed' in asked
+        ? now.filter(item => item.id !== asked.id)
+        : [...now.filter(item => item.id !== asked.id), asked]))),
     ];
     return () => { offs.forEach(off => off()); engine.close(); };
   }, [engine]);
@@ -1413,8 +1418,13 @@ export function useEnvironments(props: EngineProps | undefined) {
     return {
       /** Keeps a pairing with another computer; one with the same id is replaced. */
       addEnvironment: (name: string, pairing: unknown) => call('environments.add', {name, pairing}),
-      /** Keeps a server reached over SSH as `user@host`. */
-      addServer: (name: string, ssh: string) => call('environments.add', {name, ssh}),
+      /** Keeps a server reached over SSH as `user@host`, signing in with the private key file given, if one is. */
+      addServer: (name: string, ssh: string, identity: string) => call('environments.add', {name, ssh, ...(identity ? {identity} : {})}),
+      /** Answers a question `ssh` asked: what was typed, `yes` to trust a server, or null for Cancel. */
+      answerQuestion: (id: string, answer: string | null) => {
+        setQuestions(now => now.filter(item => item.id !== id));
+        engine?.call('environments.answer', {id, answer}).catch(() => undefined);
+      },
       /** Sets up a server over SSH and opens the tunnel to it: its engine's address and key. */
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */
@@ -1427,7 +1437,7 @@ export function useEnvironments(props: EngineProps | undefined) {
       resolveEnvironmentHost: (host: string) => (engine ? engine.call('environments.resolve', {host}).then(result => result.ip, () => null) : Promise.resolve<string | null>(null)),
     };
   }, [engine]);
-  return {environments, ...actions};
+  return {environments, questions, ...actions};
 }
 
 export type EnvironmentsApi = ReturnType<typeof useEnvironments>;

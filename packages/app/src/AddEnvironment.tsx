@@ -13,8 +13,9 @@ type Props = {
   /** Pairs with the computer named by the 16-word phrase or link, keeps it under the name given (or its address when
    * none is) and opens it: why it could not, or null. */
   onAdd: (pairing: Pairing, name: string) => Promise<string | null>;
-  /** Keeps a server reached over SSH as `user@host` under the name given (or its host) and opens it: why not, or null. */
-  onAddServer: (ssh: string, name: string) => Promise<string | null>;
+  /** Keeps a server reached over SSH as `user@host` under the name given (or its host), signing in with the private
+   * key file given (or the person's SSH's own), and opens it: why not, or null. */
+  onAddServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4. */
   resolveHost: (host: string) => Promise<string | null>;
   onClose: () => void;
@@ -31,6 +32,7 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
   const {colors} = useTheme();
   const [way, setWay] = useState<'phrase' | 'ssh'>('phrase');
   const [server, setServer] = useState('');
+  const [identity, setIdentity] = useState('');
   const [value, setValue] = useState('');
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
@@ -60,7 +62,7 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
     if (busy || !server.trim()) return;
     setError(null);
     setBusy(true);
-    const why = await onAddServer(server.trim(), name.trim());
+    const why = await onAddServer(server.trim(), name.trim(), identity.trim());
     if (!live.current) return;
     if (!why) { onClose(); return; }
     setBusy(false);
@@ -120,6 +122,10 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
     {ssh ? <SingleLineInput autoFocus autoCapitalize="none" autoCorrect={false} keyboardType="url" value={server} maxLength={255}
       onChangeText={text => { setServer(text); setError(null); }}
       placeholder="user@server" accessibilityLabel="SSH address"
+      onSubmitEditing={() => { void add(); }} /> : null}
+    {ssh ? <SingleLineInput autoCapitalize="none" autoCorrect={false} value={identity} maxLength={1024}
+      onChangeText={text => { setIdentity(text); setError(null); }}
+      placeholder="Private key (optional), such as ~/.ssh/id_ed25519" accessibilityLabel="Private key"
       onSubmitEditing={() => { void add(); }} /> : <>
     <Pressable focusable={false} tabIndex={-1} onPress={() => inputRef.current?.focus()}
       onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}

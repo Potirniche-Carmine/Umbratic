@@ -718,6 +718,7 @@ impl Engine {
             provider.sign_in_code = None;
             provider.error = None;
         }
+        let events = broadcast::channel(4096).0;
         let engine = Arc::new(Engine {
             data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
@@ -728,7 +729,7 @@ impl Engine {
             providers: Mutex::new(cached_providers),
             connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
-            events: broadcast::channel(4096).0,
+            events: events.clone(),
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
@@ -761,7 +762,7 @@ impl Engine {
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
-            servers: crate::remote::ssh::Servers::default(),
+            servers: crate::remote::ssh::Servers::new(events.clone()),
             step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
             pending_steps: AtomicUsize::new(0),
             streams: Mutex::default(),
@@ -2076,9 +2077,14 @@ impl Engine {
             // A server over SSH: set up and reached through a tunnel for the window here, or its tunnel closed.
             "environments.connect" => {
                 let id: String = given(params, "id")?;
-                let server = self.environments.list().into_iter().find(|kept| kept.id == id).and_then(|kept| kept.ssh);
-                let destination = server.ok_or("That computer is not a server over SSH.")?;
-                return answer(self.servers.open(&id, &destination).await?);
+                let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
+                return answer(self.servers.open(&environment).await?);
+            }
+            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel.
+            "environments.answer" => {
+                let id: String = given(params, "id")?;
+                let said = params.get("answer").and_then(Value::as_str).map(str::to_owned);
+                return answer(json!({"waiting": self.servers.answer(&id, said)}));
             }
             "environments.disconnect" => {
                 self.servers.close(&given::<String>(params, "id")?);
@@ -5997,7 +6003,7 @@ impl Engine {
             Asked::ListPeers { .. } => self.bridge_list_peers(&context),
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
-            Asked::AddServer { ssh, name, .. } => self.agent_adds_server(&ssh, name.as_deref()).await,
+            Asked::AddServer { ssh, name, key, .. } => self.agent_adds_server(&ssh, name.as_deref(), key.as_deref()).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -6085,17 +6091,17 @@ impl Engine {
 
     /// `umbratic_add_server`: keeps the server under Environments (the same one again if it is there) and sets it up,
     /// so the person finds it ready when they open it. The tunnel this opens stays for the window to use.
-    async fn agent_adds_server(&self, given: &str, name: Option<&str>) -> Answer<String> {
+    async fn agent_adds_server(&self, given: &str, name: Option<&str>, key: Option<&str>) -> Answer<String> {
         let destination = crate::remote::ssh::destination(given).ok_or("Give the server as user@host, such as carmine@mini-pc.")?;
         let kept = self.environments.list().into_iter().find(|kept| kept.ssh.as_deref() == Some(destination.as_str()));
         let environment = match kept {
             Some(kept) => kept,
             None => {
-                let list = self.environments_changed_list("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default()}))?;
+                let list = self.environments_changed_list("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default(), "identity": key}))?;
                 list.into_iter().last().ok_or("The server could not be kept.")?
             }
         };
-        self.servers.open(&environment.id, &destination).await.map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
+        self.servers.open(&environment).await.map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
         Ok(format!("{} is ready: Umbratic {} runs there. The person can open it under Environments in the sidebar.", environment.name, env!("CARGO_PKG_VERSION")))
     }
 

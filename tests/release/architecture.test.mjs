@@ -33,6 +33,7 @@ test('contract parity catches drift between model.rs, protocol.ts, and engine.rs
     'crates/umbratic-engine/src/model.rs',
     'crates/umbratic-engine/src/engine.rs',
     'crates/umbratic-engine/src/server.rs',
+    'crates/umbratic-engine/src/remote/ssh.rs',
     'packages/app/src/protocol.ts',
   ]);
   try {

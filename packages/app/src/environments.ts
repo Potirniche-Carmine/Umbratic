@@ -54,7 +54,7 @@ export const REMOTE_METHODS: readonly (keyof Methods)[] = [
 export const LOCAL_ONLY_METHODS: readonly (keyof Methods)[] = [
   'remote.get', 'remote.set', 'remote.tailscale', 'remote.relay', 'remote.forget', 'remote.pair', 'remote.revoke',
   'environments.list', 'environments.add', 'environments.update', 'environments.remove', 'environments.resolve',
-  'environments.connect', 'environments.disconnect',
+  'environments.connect', 'environments.disconnect', 'environments.answer',
   'dictation.start', 'dictation.stop', 'dictation.devices', 'feedback.send',
 ];
 

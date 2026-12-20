@@ -57,14 +57,18 @@ impl Environments {
                 }
                 let mut id = [0u8; 16];
                 getrandom::fill(&mut id).expect("the system has no source of random numbers");
-                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination) };
+                let identity = match params.get("identity").filter(|given| !given.is_null()) {
+                    Some(given) => ssh::identity(given.as_str().ok_or("That `identity` value is not the right shape.")?)?,
+                    None => None,
+                };
+                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination), identity };
                 environment.name = name(params.get("name"), &environment)?;
                 changed.push(environment);
             }
             "environments.add" => {
                 let pairing = pairing(&params["pairing"])?;
                 let id = pairing["pairingId"].as_str().expect("checked").to_owned();
-                let mut environment = Environment { id, name: String::new(), pairing, ssh: None };
+                let mut environment = Environment { id, name: String::new(), pairing, ssh: None, identity: None };
                 environment.name = name(params.get("name"), &environment)?;
                 match changed.iter().position(|kept| kept.id == environment.id) {
                     Some(at) => changed[at] = environment,
@@ -170,7 +174,7 @@ mod tests {
         assert!(!data.path().join("remote").exists(), "nothing is made until one is added");
 
         let list = environments.call("environments.add", &json!({"name": "  Mini PC  ", "pairing": stored(7, "https://relay.example.com")})).unwrap();
-        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None }]);
+        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None, identity: None }]);
         let list = environments.call("environments.add", &json!({"name": "", "pairing": stored(8, "http://100.64.1.2:8787")})).unwrap();
         assert_eq!(list[1].name, "100.64.1.2");
         assert_eq!(ids(&list), [b64(&[7; 16]), b64(&[8; 16])]);
@@ -248,6 +252,12 @@ mod tests {
         assert_eq!(renamed[0].name, "mini-pc");
         assert!(environments.call("environments.add", &json!({"ssh": "-oProxyCommand=x"})).is_err());
         assert!(environments.call("environments.add", &json!({"ssh": 3})).is_err());
+        let key = data.path().join("id_test");
+        std::fs::write(&key, "key").unwrap();
+        let keyed = environments.call("environments.add", &json!({"ssh": "me@box", "identity": key.to_str()})).unwrap();
+        assert_eq!(keyed[2].identity.as_deref(), key.to_str());
+        assert!(environments.call("environments.add", &json!({"ssh": "me@box", "identity": "/nowhere/id"})).is_err());
+        environments.call("environments.remove", &json!({"id": keyed[2].id})).unwrap();
         // A server keeps no pairing, and its file says where it is.
         let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.path().join("remote/environments.json")).unwrap()).unwrap();
         assert_eq!((&kept[0]["ssh"], &kept[0]["pairing"]), (&json!("carmine@mini-pc"), &Value::Null));

@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
 use umbratic_engine::logging::{self, Level};
-use umbratic_engine::{ask, mcp, providers, server};
+use umbratic_engine::{ask, mcp, providers, remote, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
 /// Debug builds default to `Umbratic-Dev` so development and testing never touch the live database.
@@ -203,6 +203,11 @@ fn main() -> ExitCode {
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console_if_interactive();
     // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
+    // `ssh`'s SSH_ASKPASS, for a server over SSH (`remote/ssh.rs`): it gives the question as the one argument.
+    if let Some(told) = std::env::var(remote::ssh::ASK_ENV).ok().filter(|told| !told.is_empty()) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
+        return ExitCode::from(runtime.block_on(remote::ssh::run_askpass(&told)));
+    }
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--ask") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
