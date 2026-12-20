@@ -6,6 +6,7 @@
 - **Add environment › SSH** has a **Port** field beside `user@server`, and **Choose…** beside **Private key** to pick your key from your `.ssh` folder.
 - When a server asks for a password or your key's passphrase, **Remember password** (or **Remember passphrase**) keeps it in your computer's password store (the Keychain on a Mac, Credential Manager on Windows), so Umbratic signs in by itself next time, even after **Disconnect** or a restart. A remembered password that stops working is forgotten and you are asked again, and removing the server forgets it. One-time codes are never remembered.
 - Switching between computers under **Environments** is softer: the channels and direct messages ease in with the rest of the window, a computer still connecting eases its screen in once it arrives, and **Environments** now sits at the bottom of the sidebar, so the row you clicked stays where it is.
+- The first time you open a server, Umbratic installs on it each coding agent you're signed in to on this computer, then shows **Connect at least one** for that server, where **Sign in** gives you the agent's own sign-in link and code to open on this computer. Your sign-ins are never copied to the server. An agent you remove from the server later is not installed again; one you sign in to here later is installed there the next time you open it.
 
 ## [0.3.8](docs/releases/0.3.8.md)
 

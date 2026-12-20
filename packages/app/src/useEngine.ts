@@ -1432,8 +1432,8 @@ export function useEnvironments(props: EngineProps | undefined) {
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */
       disconnectServer: (id: string) => { engine?.call('environments.disconnect', {id}).catch(() => undefined); },
-      /** Renames an environment, or keeps what its link changed of its pairing. */
-      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown}) => call('environments.update', {id, ...change}),
+      /** Renames an environment, keeps what its link changed of its pairing, or the CLIs set up on a server. */
+      updateEnvironment: (id: string, change: {name?: string; pairing?: unknown; clis?: ProviderId[]}) => call('environments.update', {id, ...change}),
       /** Forgets an environment and its pairing. */
       removeEnvironment: (id: string) => call('environments.remove', {id}),
       /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */

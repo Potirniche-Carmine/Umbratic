@@ -18,7 +18,7 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, deviceName, environmentPresence, namedAfter, remoteWords, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, remoteWords, serverSetup, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
 import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
@@ -188,10 +188,10 @@ type Switcher = {
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag,
  * and Go on (for a server over SSH, also Try again once it could not be reached). */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean};
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number};
 
 /** State reported upward by each mounted `<WarmEnvironment />` so switching back to a connected environment is instantaneous. */
-type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void};
+type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -269,7 +269,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
         return rest;
       }
       const existing = prev[id];
-      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume) return prev;
+      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume && existing.setup === entry.setup) return prev;
       return {...prev, [id]: entry};
     });
   }, []);
@@ -322,10 +322,13 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
   const elsewhere = useMemo<Elsewhere | undefined>(
-    () => (activeTarget && activeWarm ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume, server: !!activeTarget.ssh} : undefined),
+    () => (activeTarget && activeWarm
+      ? {state: activeWarm.state, name: activeTarget.name, here, fullControl, resume: activeWarm.resume, server: !!activeTarget.ssh, setup: activeWarm.setup}
+      : undefined),
     [activeTarget, activeWarm, here, fullControl],
   );
   const shownApi = activeTarget && activeWarm ? activeWarm.api : localApi;
+  const mine = localApi.snapshot?.looked ? localApi.snapshot.providers : undefined;
 
   return <ThemeProvider theme={theme} syncNative={!!localApi.snapshot || !!engine.theme}><Frame>
     {warmTargets.map(({environment, pairing}) => <WarmEnvironment
@@ -342,8 +345,10 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       key={environment.id}
       environment={environment}
       active={activeTarget?.id === environment.id}
+      mine={mine}
       connect={connectServer}
       disconnect={disconnectServer}
+      update={updateEnvironment}
       onReport={onWarmReport}
     />)}
     <Screens
@@ -400,9 +405,12 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
 
 /** Headless link to a server over SSH: has this computer's engine set it up and open the tunnel, then talks to the
  * server's engine through it as to this computer's own. Closing it closes the tunnel; the server's agents go on. */
-function ServerEnvironment({environment, active, connect, disconnect, onReport}: {
+function ServerEnvironment({environment, active, mine, connect, disconnect, update, onReport}: {
   environment: Environment; active: boolean;
+  /** The CLIs on this computer, once its engine has looked. */
+  mine: Provider[] | undefined;
   connect: EnvironmentsApi['connectServer']; disconnect: EnvironmentsApi['disconnectServer'];
+  update: EnvironmentsApi['updateEnvironment'];
   onReport: (id: string, entry: WarmEntry | null) => void;
 }) {
   const id = environment.id;
@@ -429,9 +437,27 @@ function ServerEnvironment({environment, active, connect, disconnect, onReport}:
     return {kind: 'connecting'};
   }, [why, link, status, environment.name]);
   const resume = useCallback(() => setAttempt(count => count + 1), []);
+  // Once both engines have looked: installs there the CLIs signed in here that were never set up there, and keeps
+  // which are, in this computer's record of the server. How many times it started installs, so the window shows them.
+  const [setup, setSetup] = useState(0);
+  const asked = useRef(new Set<ProviderId>());
+  const theirs = api.snapshot?.looked ? api.snapshot.providers : undefined;
+  const clis = environment.clis;
+  const installProvider = api.actions.install;
   useEffect(() => {
-    onReportRef.current(id, {api, state, resume});
-  }, [id, api, state, resume]);
+    if (!mine || !theirs) return;
+    const plan = serverSetup(mine, theirs, clis);
+    const install = plan.install.filter(provider => !asked.current.has(provider));
+    for (const provider of install) {
+      asked.current.add(provider);
+      installProvider(provider);
+    }
+    if (install.length) setSetup(count => count + 1);
+    if (plan.done.length !== (clis?.length ?? 0)) update(id, {clis: plan.done}).catch(() => undefined);
+  }, [mine, theirs, clis, installProvider, update, id]);
+  useEffect(() => {
+    onReportRef.current(id, {api, state, resume, setup});
+  }, [id, api, state, resume, setup]);
   return null;
 }
 
@@ -521,6 +547,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
     setPanelView(ROSTER_VIEW);
     setNav({entries: [], index: -1});
     setViewed({});
+    setConnecting(false);
   }, [envKey]);
   const composer = useRef<ComposerHandle>(null);
   const update = useUpdateNotice();
@@ -613,8 +640,17 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   const unlooked = !!snapshot && !snapshot.looked && !snapshot.providers.length;
   // With no CLI signed in the Connect screen shows at once. Having shown for what the engine found when it looked,
   // it stays until Continue.
-  useEffect(() => { if (!away && snapshot?.looked && !signedIn) setConnecting(true); }, [away, snapshot?.looked, signedIn]);
-  const connect = !away && (connecting || (!!snapshot && !unlooked && !signedIn));
+  // On a server, the CLIs this computer set up there are signed in the same way, and it shows when it installs them.
+  const mayConnect = !away || (fullControl && !!elsewhere?.server);
+  useEffect(() => { if (mayConnect && snapshot?.looked && !signedIn) setConnecting(true); }, [mayConnect, snapshot?.looked, signedIn]);
+  const setup = elsewhere?.setup ?? 0;
+  const setupShown = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!setup || setupShown.current[envKey] === setup) return;
+    setupShown.current[envKey] = setup;
+    setConnecting(true);
+  }, [envKey, setup]);
+  const connect = mayConnect && (connecting || (!!snapshot && !unlooked && !signedIn));
   const channelId = channel?.id ?? null;
   // A channel opens on its members, or on the task a Board card was opened for.
   const taskToOpen = useRef<string | null>(null);
