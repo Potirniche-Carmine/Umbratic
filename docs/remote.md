@@ -322,7 +322,7 @@ computer forgets its keys on the phone; the computer lists that phone until it i
 The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from
 another device." and has no effect.
 
-Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `steps`,
+Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `channels.git`, `steps`,
 `steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
 `images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`.
 

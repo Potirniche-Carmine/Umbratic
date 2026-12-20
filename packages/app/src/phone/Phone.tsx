@@ -243,7 +243,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
-      onFeed={actions.feedDictation}
+      onFeed={actions.feedDictation} loadGit={actions.gitState}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
 
