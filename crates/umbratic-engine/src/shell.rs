@@ -118,9 +118,10 @@ impl Drop for JobObject {
 }
 
 #[cfg(windows)]
+/// Terminates and closes the job while holding its lock, so a concurrent cleanup that finds it gone knows it is over.
 fn terminate_and_close_job(job: &JobHandle) {
-    let taken = job.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let Some(job) = taken {
+    let mut held = job.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(job) = held.take() {
         job.terminate();
         drop(job);
     }
@@ -328,19 +329,18 @@ impl Shells {
 
     /// Kills all running shell commands immediately on engine shutdown.
     pub fn shutdown(&self) {
-        let entries: Vec<Running> = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.running.drain().map(|(_, entry)| entry).collect()
-        };
-        for entry in entries {
+        // Each run's processes end before it is unregistered: what is still listed is still to be killed.
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        for entry in state.running.values_mut() {
             #[cfg(unix)]
             terminate_process_group(entry.pid, true);
             #[cfg(windows)]
             terminate_and_close_job(&entry.job);
-            if let Some(tx) = entry.kill {
+            if let Some(tx) = entry.kill.take() {
                 let _ = tx.send(());
             }
         }
+        state.running.clear();
     }
 }
 
