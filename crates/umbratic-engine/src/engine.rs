@@ -522,6 +522,8 @@ struct Context {
     team: Vec<Agent>,
     /// A DM: its one agent works alone, and spawns subagents over the MCP bridge.
     direct: bool,
+    /// A single-model automation run: one fresh turn in the channel's folder with no bridge or session reuse.
+    automation: bool,
     access: Access,
     browser: BrowserSettings,
     /// The command that starts the browser agents use, or None when it is not ready: no CLI gets browser access then.
@@ -3728,6 +3730,40 @@ impl Engine {
         runs.insert(channel_id, run);
     }
 
+    /// Starts a single-model automation run through the same lifecycle as a lead/DM turn, registered in `runs`
+    /// so **Stop** and **Clear** cancel it, steps are recorded, and mid-turn answers are posted.
+    #[allow(clippy::too_many_arguments)]
+    fn start_automation_run(
+        self: &Arc<Self>,
+        runs: &mut HashMap<String, Run>,
+        stored: StoredChannel,
+        folder: PathBuf,
+        settings: &Settings,
+        run_id: String,
+        agent: Agent,
+        items: Vec<Item>,
+    ) {
+        let channel_id = stored.id.clone();
+        let base = self.context(stored, folder, settings, run_id.clone());
+        let context = Arc::new(Context { direct: true, automation: true, want_worktrees: false, team: vec![agent], ..(*base).clone() });
+        let (cancel, interrupt) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let task = tokio::spawn(self.clone().run(context, items, cancel.clone(), interrupt.clone()));
+        let run = Run {
+            id: run_id,
+            task,
+            waiting: Vec::new(),
+            live: None,
+            asked: HashMap::new(),
+            started: Vec::new(),
+            read: Vec::new(),
+            cancel,
+            interrupt,
+            resumes: false,
+            interrupt_when_ready: false,
+        };
+        runs.insert(channel_id, run);
+    }
+
     /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
     fn tell_lead(self: &Arc<Self>, channel_id: &str, item: Item) {
         let mut runs = held(&self.runs);
@@ -3756,6 +3792,7 @@ impl Engine {
         let Team { agents: team, access } = self.team_now(&stored);
         Arc::new(Context {
             direct: stored.kind == ChannelKind::Dm,
+            automation: false,
             want_worktrees: Self::isolated(&stored),
             channel_id: stored.id,
             run_id,
@@ -4201,7 +4238,7 @@ impl Engine {
                 format!("- {}: {}, {status}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle)
             })
             .collect();
-        let brief = team::lead_brief(&team::LeadBrief {
+        team::lead_brief(&team::LeadBrief {
             person: &context.person,
             channel: &context.channel_name,
             folder: &cwd.display().to_string(),
@@ -4212,16 +4249,7 @@ impl Engine {
             recent: &recent,
             skills: &skills::list(&self.skills_folder()),
             offline: &offline(&context.team, context.access, context.internet),
-        });
-        let models: Vec<String> = held(&self.providers)
-            .iter()
-            .filter(|provider| provider.installed && provider.signed_in && !provider.models.is_empty())
-            .map(|provider| {
-                let ids = provider.models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>().join(", ");
-                format!("- {}: {ids}", provider.id.as_str())
-            })
-            .collect();
-        team::with_schedule_models(brief, &models)
+        })
     }
 
     /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
@@ -4278,7 +4306,7 @@ impl Engine {
         let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
 
         // A channel lead works directly in the channel's folder (without forcing a separate team worktree), while DMs keep their isolated worktree when enabled.
-        let context = if context.direct && context.want_worktrees {
+        let context = if context.direct && !context.automation && context.want_worktrees {
             match self.team_worktree(&context, context.access).await {
                 Ok(Some(wt)) => Arc::new(Context { team_cwd: wt.team_cwd(), worktree: Some(wt), ..(*context).clone() }),
                 Ok(None) => context,
@@ -4294,28 +4322,33 @@ impl Engine {
         };
 
         let grant_peer_chain: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let bridge_guard: BridgeGrantGuard;
-        let mut context = match self.ensure_bridge_listener().await {
-            Ok(port) => {
-                let token = crate::link::fresh_token();
-                let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
-                held(&self.bridge_grants).insert(
-                    token.clone(),
-                    BridgeGrant {
-                        context: next.clone(),
-                        cancel: cancel.clone(),
-                        subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        peer_chain: grant_peer_chain.clone(),
-                    },
-                );
-                bridge_guard = BridgeGrantGuard { engine: self.clone(), token };
-                next
-            }
-            Err(error) => {
-                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                let _ = self.finish(&context.channel_id);
-                self.changed();
-                return;
+        let bridge_guard: Option<BridgeGrantGuard>;
+        let mut context = if context.automation {
+            bridge_guard = None;
+            context
+        } else {
+            match self.ensure_bridge_listener().await {
+                Ok(port) => {
+                    let token = crate::link::fresh_token();
+                    let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
+                    held(&self.bridge_grants).insert(
+                        token.clone(),
+                        BridgeGrant {
+                            context: next.clone(),
+                            cancel: cancel.clone(),
+                            subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                            peer_chain: grant_peer_chain.clone(),
+                        },
+                    );
+                    bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
+                    next
+                }
+                Err(error) => {
+                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
+                    let _ = self.finish(&context.channel_id);
+                    self.changed();
+                    return;
+                }
             }
         };
 
@@ -4413,8 +4446,10 @@ impl Engine {
                     let team = self.store.channel(&context.channel_id).ok().map(|stored| self.team_now(&stored).agents);
                     if let Some(team) = team.filter(|team| team[0].provider != lead.provider && self.has_room(team[0].provider)) {
                         context = Arc::new(Context { team, ..(*context).clone() });
-                        if let Some(grant) = held(&self.bridge_grants).get_mut(&bridge_guard.token) {
-                            grant.context = context.clone();
+                        if let Some(guard) = bridge_guard.as_ref() {
+                            if let Some(grant) = held(&self.bridge_grants).get_mut(&guard.token) {
+                                grant.context = context.clone();
+                            }
                         }
                         continue;
                     }
@@ -4429,7 +4464,7 @@ impl Engine {
                     for tx in peer_waiters.drain(..) {
                         let _ = tx.send(Ok(reply.clone()));
                     }
-                    if context.direct {
+                    if context.direct && !context.automation {
                         let _ = self.snapshot_team(&context).await;
                     }
                     // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
@@ -4556,17 +4591,25 @@ impl Engine {
     fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
         let stored = self.store.channel(&automation.channel_id)?;
         let now = (self.clock)();
-        let fallback_note = match &automation.model {
+        let (fallback_note, notice_line) = match &automation.model {
             Some(seat) => {
                 let providers = held(&self.providers);
-                let available = providers.is_empty() || providers.iter().any(|provider| provider.id == seat.provider && provider.installed && provider.signed_in);
+                let provider = providers.iter().find(|provider| provider.id == seat.provider);
+                let available = providers.is_empty() || provider.is_some_and(|provider| provider.installed && provider.signed_in);
                 if available {
-                    None
+                    (None, None)
                 } else {
-                    Some(format!("(Note: {} {} is not signed in or installed, so this ran with the team.)", seat.provider.as_str(), seat.model))
+                    let label = provider
+                        .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model).map(|model| model.label.as_str()))
+                        .unwrap_or(&seat.model);
+                    let reason = if provider.is_some_and(|provider| !provider.installed) { "isn't installed" } else { "isn't signed in" };
+                    (
+                        Some(format!("(Note: {} {} is not signed in or installed, so this ran with the team.)", seat.provider.as_str(), seat.model)),
+                        Some(format!("{label} {reason}, so the team ran this.")),
+                    )
                 }
             }
-            None => None,
+            None => (None, None),
         };
         let mut body_json = json!({"id": automation.id, "title": automation.title, "prompt": automation.prompt, "skills": automation.skills});
         if let Some(seat) = &automation.model {
@@ -4575,26 +4618,90 @@ impl Engine {
         let body = body_json.to_string();
         if let Some(seat) = automation.model.clone().filter(|_| fallback_note.is_none()) {
             let run_id = random_id(8);
-            let message = self.store.post(Draft {
-                channel_id: &automation.channel_id,
-                run_id: &run_id,
-                from: AUTOMATION,
-                to: vec![seat.model.clone()],
-                kind: MessageKind::Automation,
-                main: true,
-                body: &body,
-                images: Vec::new(),
-                verdict: None,
-                author: None,
-                thread: None,
-            })?;
-            self.emit("message", &message);
-            self.changed_channel(&automation.channel_id);
-            let engine = self.clone();
-            let auto_for_task = automation.clone();
-            tokio::spawn(async move {
-                engine.run_automation_model(stored, auto_for_task, seat, run_id).await;
-            });
+            match self.task_skills(&automation.skills) {
+                Err(error) => {
+                    if let Ok(message) = self.store.post(Draft {
+                        channel_id: &automation.channel_id,
+                        run_id: &run_id,
+                        from: AUTOMATION,
+                        to: vec![USER.to_owned()],
+                        kind: MessageKind::Error,
+                        main: true,
+                        body: &error,
+                        images: Vec::new(),
+                        verdict: None,
+                        author: None,
+                        thread: None,
+                    }) {
+                        self.emit("message", &message);
+                        self.changed_channel(&automation.channel_id);
+                    }
+                }
+                Ok(skills) => {
+                    let mut runs = held(&self.runs);
+                    if runs.contains_key(&stored.id) {
+                        drop(runs);
+                        let busy = format!("Could not run '{}': this channel is already busy.", automation.title);
+                        if let Ok(message) = self.store.post(Draft {
+                            channel_id: &automation.channel_id,
+                            run_id: &run_id,
+                            from: AUTOMATION,
+                            to: vec![USER.to_owned()],
+                            kind: MessageKind::Error,
+                            main: true,
+                            body: &busy,
+                            images: Vec::new(),
+                            verdict: None,
+                            author: None,
+                            thread: None,
+                        }) {
+                            self.emit("message", &message);
+                            self.changed_channel(&automation.channel_id);
+                        }
+                    } else {
+                        let settings = self.settings()?;
+                        let folder = self.folder_of(&stored);
+                        if stored.folder.is_none() {
+                            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+                        }
+                        let message = self.store.post(Draft {
+                            channel_id: &automation.channel_id,
+                            run_id: &run_id,
+                            from: AUTOMATION,
+                            to: vec![LEAD.to_owned()],
+                            kind: MessageKind::Automation,
+                            main: true,
+                            body: &body,
+                            images: Vec::new(),
+                            verdict: None,
+                            author: None,
+                            thread: None,
+                        })?;
+                        let model_name = held(&self.providers)
+                            .iter()
+                            .find(|provider| provider.id == seat.provider)
+                            .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model))
+                            .map(|model| model.label.clone())
+                            .unwrap_or_else(|| seat.model.clone());
+                        let agent = Agent {
+                            handle: LEAD.to_owned(),
+                            name: model_name,
+                            role: Role::Lead,
+                            provider: seat.provider,
+                            model: seat.model.clone(),
+                            effort: seat.effort.clone(),
+                            fast: seat.fast,
+                            auto: false,
+                        };
+                        let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
+                        let item = Item::plain(prompt, Vec::new(), true, None);
+                        self.start_automation_run(&mut runs, stored, folder, &settings, run_id, agent, vec![item]);
+                        drop(runs);
+                        self.emit("message", &message);
+                        self.changed_channel(&automation.channel_id);
+                    }
+                }
+            }
         } else {
             let prompt_text = match &fallback_note {
                 Some(note) => format!("{note}\n\n{}", automation.prompt),
@@ -4617,6 +4724,23 @@ impl Engine {
                 author: None,
                 thread: None,
             })?;
+            let notice = notice_line.and_then(|text| {
+                self.store
+                    .post(Draft {
+                        channel_id: &automation.channel_id,
+                        run_id: &run_id,
+                        from: AUTOMATION,
+                        to: vec![USER.to_owned()],
+                        kind: MessageKind::Message,
+                        main: true,
+                        body: &text,
+                        images: Vec::new(),
+                        verdict: None,
+                        author: None,
+                        thread: None,
+                    })
+                    .ok()
+            });
             match runs.get_mut(&stored.id) {
                 Some(run) => run.waiting.push(item),
                 // A lead paused at a usage limit reads it when it goes on.
@@ -4636,6 +4760,9 @@ impl Engine {
             }
             drop(runs);
             self.emit("message", &message);
+            if let Some(notice) = notice {
+                self.emit("message", &notice);
+            }
             self.changed_channel(&automation.channel_id);
         }
 
@@ -4652,112 +4779,6 @@ impl Engine {
         }
         self.automations_changed();
         Ok(())
-    }
-
-    /// Runs one turn of a single-model automation in the channel's folder, posting its reply (or error) to the channel.
-    async fn run_automation_model(self: &Arc<Self>, stored: StoredChannel, automation: Automation, seat: Seat, run_id: String) {
-        let folder = self.folder_of(&stored);
-        if stored.folder.is_none() {
-            if let Err(error) = std::fs::create_dir_all(&folder) {
-                let text = format!("Could not make a scratch folder: {error}.");
-                if let Ok(msg) = self.store.post(Draft {
-                    channel_id: &automation.channel_id,
-                    run_id: &run_id,
-                    from: AUTOMATION,
-                    to: vec![USER.to_owned()],
-                    kind: MessageKind::Error,
-                    main: true,
-                    body: &text,
-                    images: Vec::new(),
-                    verdict: None,
-                    author: None,
-                    thread: None,
-                }) {
-                    self.emit("message", &msg);
-                    self.changed_channel(&automation.channel_id);
-                }
-                return;
-            }
-        }
-        let settings = match self.settings() {
-            Ok(settings) => settings,
-            Err(error) => {
-                crate::log_warn!("engine", "automation {} settings failed: {error}", automation.id);
-                return;
-            }
-        };
-        let skills: Vec<SkillText> = self.task_skills(&automation.skills).unwrap_or_default();
-        let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
-        let access = self.team_now(&stored).access;
-        let agent = Agent {
-            handle: format!("automation-{}", automation.id),
-            name: seat.model.clone(),
-            role: Role::Lead,
-            provider: seat.provider,
-            model: seat.model.clone(),
-            effort: seat.effort.clone(),
-            fast: seat.fast,
-            auto: false,
-        };
-        let (effort, fast) = self.takes(&agent);
-        let bounds = crate::sandbox::Bounds { data: &self.data_dir, internet: settings.local_internet };
-        let turn = Turn {
-            provider: agent.provider,
-            model: &agent.model,
-            effort,
-            fast,
-            access,
-            folder: &folder,
-            extra_folders: &stored.extra_folders,
-            session: None,
-            prompt: &prompt,
-            images: &[],
-            browser: None,
-            browser_mcp_config: None,
-            bridge: None,
-            live: None,
-            teammates: false,
-            system: None,
-            apart: true,
-            asks: false,
-            sandbox: Some(bounds),
-        };
-        let result = providers::run(self.paths(), turn, |_| {}).await;
-        let mut author = Author {
-            name: seat.model.clone(),
-            role: Role::Lead,
-            provider: seat.provider,
-            model: seat.model.clone(),
-            effort: (effort != DEFAULT).then(|| effort.to_owned()),
-            speed: None,
-        };
-        let (kind, body) = match result {
-            Ok(reply) => {
-                author.speed = reply.speed;
-                let text = reply.text.trim().to_owned();
-                if text.is_empty() {
-                    return;
-                }
-                (MessageKind::Message, text)
-            }
-            Err(error) => (MessageKind::Error, error),
-        };
-        if let Ok(message) = self.store.post(Draft {
-            channel_id: &automation.channel_id,
-            run_id: &run_id,
-            from: AUTOMATION,
-            to: vec![USER.to_owned()],
-            kind,
-            main: true,
-            body: &body,
-            images: Vec::new(),
-            verdict: None,
-            author: Some(author),
-            thread: None,
-        }) {
-            self.emit("message", &message);
-            self.changed_channel(&automation.channel_id);
-        }
     }
 
     /// Keeps a new automation of a channel, its next run worked out from now.
@@ -4845,6 +4866,18 @@ impl Engine {
         let lines: Vec<String> =
             self.store.automations()?.iter().filter(|kept| kept.channel_id == context.channel_id).map(|kept| format!("- {}", automations::line(kept))).collect();
         Ok(if lines.is_empty() { "This channel has no automations.".to_owned() } else { lines.join("\n") })
+    }
+
+    /// The choices for who can run a scheduled automation: Team first, then each signed-in model's label and the
+    /// `provider`/`model` values to pass as `schedule`'s `model`.
+    fn lead_schedule_models(&self) -> Answer<String> {
+        let mut lines = vec!["- Team (omit `model`)".to_owned()];
+        for provider in held(&self.providers).iter().filter(|provider| provider.installed && provider.signed_in) {
+            for model in &provider.models {
+                lines.push(format!("- {} (provider: {}, model: {})", model.label, provider.id.as_str(), model.id));
+            }
+        }
+        Ok(lines.join("\n"))
     }
 
     // ---- Tasks
@@ -6051,24 +6084,27 @@ impl Engine {
         // The lead's CLI may read what the person writes while this turn runs.
         let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
-        let (session, told) =
-            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        let (session, told) = if context.automation {
+            (None, None)
+        } else {
+            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told))
+        };
         let (session, told) = match session {
             Some(session) if !self.kept(agent, &session) => (None, None),
             session => (session, told),
         };
         // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
-        let pending_handoff = if session.is_none() { held(&self.handoffs).remove(&context.channel_id) } else { None };
+        let pending_handoff = if session.is_none() && !context.automation { held(&self.handoffs).remove(&context.channel_id) } else { None };
         // A prompt that opens with a command of the CLI's (`/goal …`) keeps it first, where the CLI takes it: what would
         // go before it is told apart, added to the CLI's system prompt, by a CLI that takes that.
-        let command = team::is_command(prompt) && providers::takes_system(agent.provider);
+        let command = !context.automation && team::is_command(prompt) && providers::takes_system(agent.provider);
         let handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}"));
         let with_handoff = handoff.as_deref().filter(|_| !command).map(|handoff| format!("{handoff}\n\n{prompt}"));
         let prompt = with_handoff.as_deref().unwrap_or(prompt);
         // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
         // as it was. A command goes on its own, and the team is told with the next prompt.
         let access = context.access;
-        let roster = roster_of(agent, &context.team, context.direct, access, context.internet);
+        let roster = if context.automation { String::new() } else { roster_of(agent, &context.team, context.direct, access, context.internet) };
         // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
         let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
@@ -6163,7 +6199,9 @@ impl Engine {
             let early_roster = if command && (attempt_fresh || unbriefed) { team::UNBRIEFED } else { heard_roster_ref };
             // A session that has yet to read its brief gets it: beside a command, and before anything else.
             let owed = attempt_fresh || unbriefed;
-            let (prompt, system) = if owed && command {
+            let (prompt, system) = if context.automation {
+                (prompt, None)
+            } else if owed && command {
                 built_brief = build_brief();
                 (prompt, Some(built_brief.as_str()))
             } else if owed {
@@ -6192,7 +6230,7 @@ impl Engine {
                 system,
                 // A DM reads as its CLI does in its own app: each answer where it was given.
                 apart: context.direct,
-                asks: true,
+                asks: !context.automation,
                 sandbox: Some(self.bounds(context)),
             };
             let heard = |heard| match heard {
@@ -6205,7 +6243,11 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(usage) => self.record_lead_usage(&context.channel_id, agent, usage),
+                Heard::Usage(usage) => {
+                    if !context.automation {
+                        self.record_lead_usage(&context.channel_id, agent, usage);
+                    }
+                }
                 Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
                 // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
@@ -6220,7 +6262,9 @@ impl Engine {
                 Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
                 Heard::Session(sid) => {
-                    if self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok() {
+                    if !context.automation
+                        && self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok()
+                    {
                         *held(saved_session_ref) = Some((sid, early_roster.to_owned()));
                         self.mark_has_session(&context.channel_id, agent);
                         self.resumes(context, true);
@@ -6264,15 +6308,17 @@ impl Engine {
                 return Err(error);
             }
         };
-        let already_saved = match reply.session.as_deref() {
-            Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
-            None => false,
-        };
-        if !already_saved {
-            self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
-        }
-        if reply.session.is_some() {
-            self.mark_has_session(&context.channel_id, agent);
+        if !context.automation {
+            let already_saved = match reply.session.as_deref() {
+                Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
+                None => false,
+            };
+            if !already_saved {
+                self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
+            }
+            if reply.session.is_some() {
+                self.mark_has_session(&context.channel_id, agent);
+            }
         }
         // For a channel lead whose live CLI emitted multiple `result` events in one turn,
         // filter `NOTHING` out of each answer before joining them so a quiet answer never leaks.
@@ -6640,6 +6686,7 @@ impl Engine {
             Asked::Schedule { title, prompt, schedule, skills, model, .. } => self.lead_schedules(&context, &title, &prompt, schedule, &skills, model),
             Asked::Unschedule { id, .. } => self.lead_unschedules(&context, &id),
             Asked::ListSchedules { .. } => self.lead_lists_schedules(&context),
+            Asked::ScheduleModels { .. } => self.lead_schedule_models(),
         };
         match done {
             Ok(text) => crate::mcp::BridgeResponse { ok: true, text },

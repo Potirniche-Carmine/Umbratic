@@ -11,7 +11,7 @@
 - The **Board** no longer shows how many lines a task changed.
 - A worker's question for the lead no longer shows as **Needs you**.
 - Coming back to a chat no longer makes the message box jump as it grows back to fit your unsent message.
-- Choose who runs an automation: **Runs with** in **Edit automation** picks **Team** or one model from your signed-in coding agents. When you ask the lead for an automation, it asks you which.
+- Choose who runs an automation: **Runs with** in **Edit automation** picks **Team** or one model from your signed-in coding agents. When you ask the lead for an automation, it asks you which. If that agent isn't signed in or installed, the team runs it instead and a note appears in the channel.
 - The chat follows new replies to the bottom again, and stops following once you scroll up to read.
 - A server you reach over SSH under **Environments** now shows its version in **Settings › Updates**, with **Update** if it differs from this computer's (asking first if a team is working), and updates to your version when it connects or reconnects.
 

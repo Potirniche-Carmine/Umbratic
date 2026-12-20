@@ -164,7 +164,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`. \
-         Before calling `schedule`, ask {person} which model should run it using your question tool: offer \"The team\" (lead + workers) and the signed-in CLIs' models, with the recommended option first. Omit `model` when they pick the team.\n\n\
+         Before calling `schedule`, call `schedule_models` and ask {person} which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team.\n\n\
          {PEER_COMMS}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team, offline),
@@ -474,14 +474,6 @@ pub fn from_automation(title: &str, channel: &str, prompt: &str, skills: &[Strin
 pub fn automation_model_prompt(title: &str, channel: &str, prompt: &str, skills: &[SkillText]) -> String {
     let skills = skills.iter().map(|skill| format!("\n\nFollow the skill {}:\n{}", skill.name, skill.body.trim())).collect::<String>();
     format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
-}
-
-/// Adds the signed-in CLI models available for `schedule`'s `model` field to a lead's brief.
-pub fn with_schedule_models(mut brief: String, models: &[String]) -> String {
-    if !models.is_empty() {
-        brief.push_str(&format!("\n\nSigned-in models for `schedule` (use as {{\"provider\": ..., \"model\": ...}}):\n{}", models.join("\n")));
-    }
-    brief
 }
 
 /// What the person writes in a task's thread, as the lead reads it: its worker reads it too.

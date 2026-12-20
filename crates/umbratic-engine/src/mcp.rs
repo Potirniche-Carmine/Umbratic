@@ -121,6 +121,9 @@ pub enum BridgeRequest {
     ListSchedules {
         token: String,
     },
+    ScheduleModels {
+        token: String,
+    },
     ListPeers {
         token: String,
     },
@@ -152,7 +155,7 @@ pub enum BridgeRequest {
 impl BridgeRequest {
     pub fn token(&self) -> &str {
         match self {
-            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } | BridgeRequest::ListPeers { token } => token,
+            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } | BridgeRequest::ScheduleModels { token } | BridgeRequest::ListPeers { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::NameChat { token, .. }
             | BridgeRequest::StartTask { token, .. }
@@ -677,7 +680,7 @@ fn lead_tools() -> Value {
         },
         {
             "name": "schedule",
-            "description": "Schedule recurring work in this channel. Times are local to this computer. Before calling `schedule`, ask the person which model should run it using your question tool, offering \"The team\" (lead + workers) and the signed-in CLIs' models listed in your brief, recommended option first. Omit `model` when they choose the team. Returns its id and next run.",
+            "description": "Schedule recurring work in this channel. Times are local to this computer. Before calling `schedule`, call `schedule_models` and ask the person which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team. Returns its id and next run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -690,10 +693,10 @@ fn lead_tools() -> Value {
                     "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills its task follows." },
                     "model": {
                         "type": "object",
-                        "description": "Optional single model to run instead of the channel's team: {\"provider\":\"claude\",\"model\":\"<model-id>\",\"effort\":\"<optional>\"}. Omit to run with the channel's team.",
+                        "description": "Optional single model from `schedule_models` to run instead of the channel's team: {\"provider\": ..., \"model\": ..., \"effort\": ...}. Omit to run with Team.",
                         "properties": {
-                            "provider": { "type": "string", "description": "Signed-in CLI provider id (e.g. claude, codex, antigravity, grok)." },
-                            "model": { "type": "string", "description": "Model id from that CLI's signed-in models list." },
+                            "provider": { "type": "string", "description": "Provider id from `schedule_models`." },
+                            "model": { "type": "string", "description": "Model id from `schedule_models`." },
                             "effort": { "type": "string", "description": "Optional reasoning effort supported by that model." }
                         },
                         "required": ["provider", "model"]
@@ -702,6 +705,11 @@ fn lead_tools() -> Value {
                 "required": ["title", "prompt", "schedule"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "schedule_models",
+            "description": "List the choices for who can run a scheduled automation: Team first, then each signed-in model's label and the provider/model values to pass as `schedule`'s `model`. Call this only when the person asks for an automation.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "unschedule",
@@ -777,6 +785,7 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
         },
         "unschedule" => BridgeRequest::Unschedule { token, id: needs("id")? },
         "list_schedules" => BridgeRequest::ListSchedules { token },
+        "schedule_models" => BridgeRequest::ScheduleModels { token },
         other => return Err(format!("Unknown Umbratic tool `{other}`.")),
     })
 }
@@ -1246,6 +1255,7 @@ mod tests {
                 "read_skill",
                 "save_skill",
                 "schedule",
+                "schedule_models",
                 "unschedule",
                 "list_schedules",
                 "umbratic_list_peers",
