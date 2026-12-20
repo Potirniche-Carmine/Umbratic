@@ -2335,29 +2335,6 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
-    /// Whether a channel has any task actively running, queued, or being reviewed (not waiting or paused).
-    pub fn channel_has_active_task(&self, channel_id: &str) -> Result<bool> {
-        let db = self.read_lock();
-        let mut query = db
-            .prepare_cached("select 1 from tasks where channel_id = ?1 and status in (0, 6, 7) limit 1")
-            .map_err(failed)?;
-        Ok(query.exists([channel_id]).map_err(failed)?)
-    }
-
-    /// Every channel that has a task actively running, queued, or being reviewed (not waiting or paused).
-    pub fn active_task_channels(&self) -> Result<HashSet<String>> {
-        let db = self.read_lock();
-        let mut query = db
-            .prepare_cached("select distinct channel_id from tasks where status in (0, 6, 7)")
-            .map_err(failed)?;
-        let mut rows = query.query([]).map_err(failed)?;
-        let mut out = HashSet::new();
-        while let Some(row) = rows.next().map_err(failed)? {
-            out.insert(row.get(0).map_err(failed)?);
-        }
-        Ok(out)
-    }
-
     /// Whether a channel has any task paused at a usage limit.
     pub fn channel_has_paused_task(&self, channel_id: &str) -> Result<bool> {
         let db = self.read_lock();
@@ -5143,7 +5120,7 @@ mod tests {
     }
 
     #[test]
-    fn active_task_channels_tracks_working_queued_and_reviewing_tasks_only() {
+    fn paused_task_channels_track_paused_tasks_only() {
         let data = tempfile::tempdir().unwrap();
         let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
         let a = store.add_channel(ChannelKind::Channel, "a", None, None, true).unwrap();
@@ -5151,31 +5128,20 @@ mod tests {
         let c = store.add_channel(ChannelKind::Channel, "c", None, None, true).unwrap();
         let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
 
-        // Channel a: waiting task (whether on lead or blocked landing) does not keep the channel working.
+        // Channel a: a task waiting on the lead is not paused.
         let t_a = store.add_task(&a.id, "worker-1", "Ask lead", true, "Need choice", &author, 1, &[]).unwrap();
         store.set_task_status(&a.id, &t_a.task.id, TaskStatus::Waiting).unwrap();
-        assert!(!store.channel_has_active_task(&a.id).unwrap());
 
-        // Channel b: paused task at a usage limit is not working.
+        // Channel b: a task paused at a usage limit.
         let t_b = store.add_task(&b.id, "worker-1", "Paused task", true, "Wait", &author, 1, &[]).unwrap();
         store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Paused).unwrap();
-        assert!(!store.channel_has_active_task(&b.id).unwrap());
 
-        // Channel c: done -> not active; working/queued/reviewing -> active.
+        // Channel c: working, queued, reviewing and done are not paused.
         let t_c = store.add_task(&c.id, "worker-1", "Done", false, "Read", &author, 1, &[]).unwrap();
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Done).unwrap();
-        assert!(!store.channel_has_active_task(&c.id).unwrap());
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Working).unwrap();
-        assert!(store.channel_has_active_task(&c.id).unwrap());
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Queued).unwrap();
-        assert!(store.channel_has_active_task(&c.id).unwrap());
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Reviewing).unwrap();
-        assert!(store.channel_has_active_task(&c.id).unwrap());
-
-        let active = store.active_task_channels().unwrap();
-        assert!(!active.contains(&a.id));
-        assert!(!active.contains(&b.id));
-        assert!(active.contains(&c.id));
 
         assert!(!store.channel_has_paused_task(&a.id).unwrap());
         assert!(store.channel_has_paused_task(&b.id).unwrap());

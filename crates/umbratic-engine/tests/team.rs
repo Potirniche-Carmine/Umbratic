@@ -1025,7 +1025,7 @@ async fn whole_run() {
             statuses.push(event["data"]["status"].clone());
         }
     }
-    assert_eq!(statuses, ["working", "waiting", "working", "done"]);
+    assert_eq!(statuses, ["working", "waiting", "working", "waiting", "done"]);
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
     assert!(told.contains("lead wrote to you about your task:\n\nUse JSON for part five."), "{told}");
 
