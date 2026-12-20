@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.7](docs/releases/0.3.7.md)
+
+- Pairing over Tailscale works again. Closing **Pair a device** with **Done** no longer cancels the pairing phrase: it stays good for five minutes or until a device uses it, and opening **Pair a device** again shows the same phrase.
+- A phone or computer that can't pair now says why instead of showing **Connecting…** forever: **Can't reach** and the computer's name when it can't get through, **No longer paired** when the computer no longer has its pairing, and a message to make a new phrase when the phrase has expired or was already used.
+
 ## [0.3.6](docs/releases/0.3.6.md)
 
 - Adding an environment no longer freezes Umbratic. In 0.3.5, once a computer was added under **Environments**, the window stopped responding, and it froze again at every launch after that.

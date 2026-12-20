@@ -147,4 +147,16 @@ async fn a_device_pairs_with_the_phrase_after_the_dialog_was_closed() {
     // Claiming the used phrase again with another key is refused; the app shows that as made too long ago or used.
     let other = json!({"claim": b64(&noise::claim(&secret)), "publicKey": b64(&random32()), "name": "Someone"});
     assert_eq!(http(&own, &format!("/api/pairings/{pairing_id}/claim"), &other).await, 409);
+
+    // A device that keeps a pairing this computer no longer has is told it is no longer paired (4403), not left to
+    // take a 404 for the computer being out of reach.
+    let (mut stale, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/v1/rooms/{}?role=phone", b64(&[9; 16]))).await.unwrap();
+    let closed = loop {
+        match stale.next().await {
+            Some(Ok(Message::Close(frame))) => break frame.map(|frame| u16::from(frame.code)),
+            Some(Ok(_)) => continue,
+            _ => break None,
+        }
+    };
+    assert_eq!(closed, Some(4403));
 }
