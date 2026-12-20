@@ -445,6 +445,16 @@ reopens it on the same port, waiting from 1 up to 30 seconds between tries; the 
 engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
 engine (`$ORIGIN/lib`), so a server without sound runs it.
 
+The agents of a server run there, so its CLIs are installed and signed in there. Once both engines have looked for
+their CLIs, the window (`ServerEnvironment` in `App.tsx`, `serverSetup` in `environments.ts`) installs on the server,
+with its engine's `providers.install`, each CLI signed in on this computer that the environment's `clis` does not name
+and the server does not have, and adds every such CLI to `clis` (`environments.update {id, clis}`), installed there or
+found there. `clis` is this computer's record of the server, so a CLI the person removes there is not installed again,
+and one they sign in to here later is installed there the next time. A CLI busy there waits. When it starts an install,
+the window shows the server's **Connect at least one**, as it does for a server with no CLI signed in: the installs show
+there, and **Sign in** runs the CLI's own sign-in on the server (`providers.signIn`), its link and code shown here and
+a pasted code sent with `providers.submitCode`. No token or credential goes from one computer to the other.
+
 What `ssh` would ask in a terminal (a password, a key's passphrase, whether to trust a host key it has not seen) it
 asks the window, as T3 Code and Zed do: `SSH_ASKPASS` is this engine, with `SSH_ASKPASS_REQUIRE=force` and
 `UMBRATIC_SSH_ASK=<port>:<word>:<run>`. Run that way, the engine sends the question to a door on `127.0.0.1` that only

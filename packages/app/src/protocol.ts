@@ -638,8 +638,9 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
-/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH. */
-export type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string};
+/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH, with
+ * `clis`, the CLIs this computer has set up there once (`serverSetup` in `environments.ts`). */
+export type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string; clis?: ProviderId[]};
 
 /** A question `ssh` asks while it reaches a server (`serverprompt`): something to type unseen, or whether to trust a
  * server seen for the first time. `again` when the same try asks it again: the last answer did not work. */
@@ -1102,7 +1103,7 @@ export type Methods = {
    * `ssh` in place of a pairing, a server over SSH, with an id of its own and, with no name, its host. */
   'environments.add': {params: {name: string; pairing?: unknown; ssh?: string; identity?: string}; result: Environment[]};
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
-  'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
+  'environments.update': {params: {id: string; name?: string; pairing?: unknown; clis?: ProviderId[]}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};

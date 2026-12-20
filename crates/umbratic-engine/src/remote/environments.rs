@@ -10,7 +10,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::{b64, cut, direct, held, make_folder, ssh, unb64, write_private, Answer};
-use crate::model::Environment;
+use crate::model::{Environment, ProviderId};
 
 /// The most computers kept, and the longest a pairing may be, as JSON.
 const MOST: usize = 16;
@@ -61,14 +61,14 @@ impl Environments {
                     Some(given) => ssh::identity(given.as_str().ok_or("That `identity` value is not the right shape.")?)?,
                     None => None,
                 };
-                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination), identity };
+                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination), identity, clis: Vec::new() };
                 environment.name = name(params.get("name"), &environment)?;
                 changed.push(environment);
             }
             "environments.add" => {
                 let pairing = pairing(&params["pairing"])?;
                 let id = pairing["pairingId"].as_str().expect("checked").to_owned();
-                let mut environment = Environment { id, name: String::new(), pairing, ssh: None, identity: None };
+                let mut environment = Environment { id, name: String::new(), pairing, ssh: None, identity: None, clis: Vec::new() };
                 environment.name = name(params.get("name"), &environment)?;
                 match changed.iter().position(|kept| kept.id == environment.id) {
                     Some(at) => changed[at] = environment,
@@ -88,6 +88,15 @@ impl Environments {
                 }
                 if let Some(given) = params.get("name").filter(|given| !given.is_null()) {
                     kept.name = name(Some(given), kept)?;
+                }
+                if let Some(given) = params.get("clis").filter(|given| !given.is_null()) {
+                    let given: Vec<ProviderId> = serde_json::from_value(given.clone()).map_err(|_| "That `clis` value is not the right shape.")?;
+                    kept.clis.clear();
+                    for id in given {
+                        if !kept.clis.contains(&id) {
+                            kept.clis.push(id);
+                        }
+                    }
                 }
             }
             "environments.remove" => {
@@ -174,7 +183,7 @@ mod tests {
         assert!(!data.path().join("remote").exists(), "nothing is made until one is added");
 
         let list = environments.call("environments.add", &json!({"name": "  Mini PC  ", "pairing": stored(7, "https://relay.example.com")})).unwrap();
-        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None, identity: None }]);
+        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None, identity: None, clis: Vec::new() }]);
         let list = environments.call("environments.add", &json!({"name": "", "pairing": stored(8, "http://100.64.1.2:8787")})).unwrap();
         assert_eq!(list[1].name, "100.64.1.2");
         assert_eq!(ids(&list), [b64(&[7; 16]), b64(&[8; 16])]);
@@ -262,6 +271,24 @@ mod tests {
         let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.path().join("remote/environments.json")).unwrap()).unwrap();
         assert_eq!((&kept[0]["ssh"], &kept[0]["pairing"]), (&json!("carmine@mini-pc"), &Value::Null));
         assert_eq!(Environments::new(data.path()).list(), renamed);
+    }
+
+    #[test]
+    fn a_server_remembers_the_clis_set_up_there() {
+        let data = tempfile::tempdir().unwrap();
+        let environments = Environments::new(data.path());
+        let list = environments.call("environments.add", &json!({"name": "", "ssh": "carmine@mini-pc"})).unwrap();
+        let id = list[0].id.clone();
+        assert!(list[0].clis.is_empty());
+        assert!(!std::fs::read_to_string(data.path().join("remote/environments.json")).unwrap().contains("clis"), "none kept, none written");
+        let list = environments.call("environments.update", &json!({"id": id, "clis": ["claude", "codex", "claude"]})).unwrap();
+        assert_eq!(list[0].clis, [ProviderId::Claude, ProviderId::Codex]);
+        // A rename keeps them; a name or CLI it does not know is refused, and nothing changes.
+        let list = environments.call("environments.update", &json!({"id": id, "name": "Pi"})).unwrap();
+        assert_eq!((list[0].name.as_str(), list[0].clis.as_slice()), ("Pi", [ProviderId::Claude, ProviderId::Codex].as_slice()));
+        assert_eq!(environments.call("environments.update", &json!({"id": id, "clis": ["nope"]})), Err("That `clis` value is not the right shape.".to_owned()));
+        assert_eq!(environments.call("environments.update", &json!({"id": id, "clis": "claude"})), Err("That `clis` value is not the right shape.".to_owned()));
+        assert_eq!(Environments::new(data.path()).list(), list);
     }
 
     #[test]

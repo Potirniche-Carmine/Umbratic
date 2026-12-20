@@ -1387,6 +1387,11 @@ pub struct Environment {
     /// For a server over SSH, the private key file the person chose, offered alone; none for their SSH's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// For a server over SSH, the CLIs signed in on this computer that this computer has already set up there once
+    /// (installed, or found installed): the window installs each of the others there when it opens it, and never one
+    /// of these again, so one the person removed on the server stays removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clis: Vec<ProviderId>,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.
