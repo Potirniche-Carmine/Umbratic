@@ -4,13 +4,14 @@ import {Logo} from '../Connect';
 import {parsePhrase} from '../remote/phrase';
 import {themed, useTheme} from '../theme';
 import {canScan, ScannerView} from './native';
-import {GlyphButton, WideButton} from './ui';
+import {Bar, GlyphButton, WideButton} from './ui';
 
 /**
- * The first screen while the phone is paired with no computer: scan the QR code the computer shows, or enter its
- * 16-word pairing phrase (or paste a pairing link). `onLink` asks before pairing; returns an error message or null.
+ * The first screen while the phone is paired with no computer, and with `back` Add environment's: scan the QR code the
+ * computer shows, or enter its 16-word pairing phrase (or paste a pairing link). `onLink` asks before pairing; returns
+ * an error message or null.
  */
-export function Pair({onLink, error}: {onLink: (text: string, address?: string) => string | null; error?: string | null}) {
+export function Pair({onLink, error, back}: {onLink: (text: string, address?: string) => string | null; error?: string | null; back?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [mode, setMode] = useState<'start' | 'scan' | 'phrase'>('start');
   const [text, setText] = useState('');
@@ -57,7 +58,7 @@ export function Pair({onLink, error}: {onLink: (text: string, address?: string) 
     </View>;
   }
 
-  return <View style={styles.root}>
+  const page = <View style={styles.root}>
     <View style={styles.middle}>
       <Logo style={styles.logo} />
       {mode === 'phrase'
@@ -89,10 +90,16 @@ export function Pair({onLink, error}: {onLink: (text: string, address?: string) 
         </>}
     </View>
   </View>;
+  if (!back) return page;
+  return <View style={styles.screen}>
+    <Bar back title="Add environment" />
+    {page}
+  </View>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg, paddingHorizontal: 24, paddingBottom: 16},
+  screen: {flex: 1, backgroundColor: colors.bg},
   middle: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20},
   logo: {width: 56, height: 70},
   paste: {alignSelf: 'stretch', gap: 10},

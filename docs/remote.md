@@ -299,6 +299,17 @@ Until it is told a pace, the computer holds nothing.
 A session always begins with no events; they start with its first request, and the phone asks for all it shows again, as
 the interface does after any reconnect. The engine sends `behind` when it dropped events.
 
+## The phone app
+
+A phone may be paired with several computers, each with a pairing of its own (its own device keys and pairing id), and
+shows one at a time: the open one's channels, the models to DM (those of the computer's Direct Messages, then any other
+model a chat is with) and, for each model, every chat with it by folder, archived ones folded away. Under
+**Environments** it lists the computers, adds one by the same pairing flow, switches to one by closing the open link and
+joining the other's room, and renames or removes one; only the open one is linked. The Keychain holds them all as one
+entry, `{"v": 2, "open": <pairing id>, "list": [{"pairing": <the pairing>, "name"?: <the name the person gave it>}]}`
+(`packages/app/src/phone/computers.ts`); a single pairing as kept before reads as that one computer, open. Removing a
+computer forgets its keys on the phone; the computer lists that phone until it is revoked there.
+
 ## What a phone may do
 
 The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from

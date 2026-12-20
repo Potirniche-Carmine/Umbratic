@@ -6,6 +6,8 @@
 - **Add environment › SSH** has a **Port** field beside `user@server`, and **Choose…** beside **Private key** to pick your key from your `.ssh` folder.
 - When a server asks for a password or your key's passphrase, **Remember password** (or **Remember passphrase**) keeps it in your computer's password store (the Keychain on a Mac, Credential Manager on Windows), so Umbratic signs in by itself next time, even after **Disconnect** or a restart. A remembered password that stops working is forgotten and you are asked again, and removing the server forgets it. One-time codes are never remembered.
 - Switching between computers under **Environments** is softer: the channels and direct messages ease in with the rest of the window, a computer still connecting eases its screen in once it arrives, and **Environments** now sits at the bottom of the sidebar, so the row you clicked stays where it is.
+- The iPhone app now looks more like the desktop: under **Direct Messages** it lists your models as the sidebar does, and tapping one shows every chat you've had with it, by folder, with older ones under **Archived** and **+** for a new chat. Your channels are listed above them as before.
+- The iPhone app can be paired with more than one computer, such as your Mac and your Windows PC. Tap **+** beside **Environments** at the bottom of the list to pair another with its QR code or phrase, tap a computer to switch to it, and touch and hold one to **Rename…** or **Remove…** it. A phone already paired keeps its computer.
 
 ## [0.3.8](docs/releases/0.3.8.md)
 
