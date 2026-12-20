@@ -4,6 +4,7 @@
 
 - When you open another computer under **Environments**, such as one with no microphone, the microphone in the message box and in question cards now dictates with this computer's microphone, with **Cohere Transcribe** or your system's dictation, and writes into that computer's chat.
 - On the iPhone, the microphone in the message box shows only when your computer has **Cohere Transcribe** turned on. Otherwise type, or use the microphone on the iPhone keyboard. Update Umbratic on your computer as well.
+- On the iPhone, after you scan a computer's code and tap **Pair**, a spinner shows while it connects, instead of the app seeming stuck.
 
 ## [0.3.10](docs/releases/0.3.10.md)
 
