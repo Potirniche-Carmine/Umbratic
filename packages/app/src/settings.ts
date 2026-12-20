@@ -1,5 +1,24 @@
 import type {Browser, BrowserSettings, BrowserState, ProviderId} from './protocol';
 
+export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
+
+const ALL_SECTIONS: readonly SettingsSection[] = ['general', 'dms', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'];
+
+/** Which Settings sections show: all for this computer; for another computer, Remote only when wired (SSH servers). */
+export function settingsSections({awayName, hasLocal, hasRemote, hasUpdates}: {
+  awayName?: string; hasLocal: boolean; hasRemote: boolean; hasUpdates: boolean;
+}): SettingsSection[] {
+  if (!awayName) return [...ALL_SECTIONS];
+  return ALL_SECTIONS.filter(id =>
+    id === 'general' ||
+    id === 'dms' ||
+    id === 'connections' ||
+    (id === 'local' && hasLocal) ||
+    (id === 'remote' && hasRemote) ||
+    (id === 'updates' && hasUpdates),
+  );
+}
+
 const CLIS: ProviderId[] = ['claude', 'codex', 'antigravity', 'grok', 'opencode'];
 
 export function parseCopyIgnored(raw: string): string[] {
