@@ -2,7 +2,7 @@
 
 ## [0.3.8](docs/releases/0.3.8.md)
 
-- The pairing phrase in **Settings › Remote › Pair a device** now stays good for 24 hours (up from five minutes), or until a phone or computer uses it, so you can type it on your other device whenever you get to it.
+- The pairing phrase in **Settings › Remote › Pair a device** now stays good for 24 hours (up from five minutes), so you can type it on your other device whenever you get to it. While Umbratic stays open, an unused phrase is replaced by a new one every 24 hours; restarting Umbratic also makes a new one.
 
 ## [0.3.7](docs/releases/0.3.7.md)
 
