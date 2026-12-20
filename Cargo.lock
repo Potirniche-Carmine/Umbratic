@@ -4174,6 +4174,7 @@ dependencies = [
  "tokio-tungstenite",
  "tower-http",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",
 ]

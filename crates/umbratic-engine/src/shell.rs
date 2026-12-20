@@ -21,8 +21,109 @@ pub const MAX_OUTPUT_BYTES: usize = 200 * 1024;
 
 struct Running {
     pid: Option<u32>,
+    #[cfg(windows)]
+    job: JobHandle,
     stdin: mpsc::UnboundedSender<String>,
     kill: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(windows)]
+type JobHandle = Arc<Mutex<Option<JobObject>>>;
+
+#[cfg(windows)]
+struct JobObject(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object kernel handle can be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for JobObject {}
+// SAFETY: `JobObject` only invokes thread-safe Win32 handle APIs (`TerminateJobObject`, `CloseHandle`).
+#[cfg(windows)]
+unsafe impl Sync for JobObject {}
+
+#[cfg(windows)]
+impl JobObject {
+    fn new() -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Null security attributes and name create an anonymous job object owned by this handle.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(format!("Could not create job object: {}", std::io::Error::last_os_error()));
+        }
+
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain Win32 C struct valid when zero-initialized.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: `handle` is valid, `info` lives for the call, and the byte length matches its size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `handle` was just created and is not owned by `Self` yet.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(format!("Could not configure job object: {err}"));
+        }
+
+        Ok(Self(handle))
+    }
+
+    fn assign_process(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) -> Result<(), String> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        // SAFETY: `self.0` is a valid job handle and `process_handle` is borrowed from the live `Child`.
+        let ok = unsafe { AssignProcessToJobObject(self.0, process_handle) };
+        if ok == 0 {
+            return Err(format!(
+                "Could not assign process to job object: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.0` is a valid job object handle owned by `self` until `Drop`.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is owned solely by this `JobObject` and closed once on drop.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn terminate_and_close_job(job: &JobHandle) {
+    let taken = job.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(job) = taken {
+        job.terminate();
+        drop(job);
+    }
 }
 
 #[derive(Default)]
@@ -51,7 +152,22 @@ impl Shells {
         #[cfg(unix)]
         cmd.process_group(0);
 
+        #[cfg(windows)]
+        let job = JobObject::new()?;
+
         let mut child = cmd.spawn().map_err(|err| format!("Could not start command: {err}"))?;
+        #[cfg(windows)]
+        let job: JobHandle = {
+            let Some(raw_handle) = child.raw_handle() else {
+                let _ = child.start_kill();
+                return Err("Could not get child process handle for job object.".to_owned());
+            };
+            if let Err(err) = job.assign_process(raw_handle.cast()) {
+                let _ = child.start_kill();
+                return Err(err);
+            }
+            Arc::new(Mutex::new(Some(job)))
+        };
         let pid = child.id();
         let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
@@ -64,7 +180,16 @@ impl Shells {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.next_id += 1;
             let id = format!("sh-{}", state.next_id);
-            state.running.insert(id.clone(), Running { pid, stdin: stdin_tx, kill: Some(kill_tx) });
+            state.running.insert(
+                id.clone(),
+                Running {
+                    pid,
+                    #[cfg(windows)]
+                    job: Arc::clone(&job),
+                    stdin: stdin_tx,
+                    kill: Some(kill_tx),
+                },
+            );
             id
         };
 
@@ -100,19 +225,33 @@ impl Shells {
             let (exit_code, forced) = tokio::select! {
                 status = child.wait() => (status.ok().and_then(|s| s.code()), false),
                 _ = &mut kill_rx => {
-                    terminate_process_group(pid, false);
-                    match tokio::time::timeout(Duration::from_millis(300), child.wait()).await {
-                        Ok(status) => (status.ok().and_then(|s| s.code()), false),
-                        Err(_) => {
-                            terminate_process_group(pid, true);
-                            let _ = child.start_kill();
-                            let code = tokio::time::timeout(Duration::from_millis(500), child.wait())
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .and_then(|s| s.code());
-                            (code, true)
+                    #[cfg(unix)]
+                    {
+                        terminate_process_group(pid, false);
+                        match tokio::time::timeout(Duration::from_millis(300), child.wait()).await {
+                            Ok(status) => (status.ok().and_then(|s| s.code()), false),
+                            Err(_) => {
+                                terminate_process_group(pid, true);
+                                let _ = child.start_kill();
+                                let code = tokio::time::timeout(Duration::from_millis(500), child.wait())
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .and_then(|s| s.code());
+                                (code, true)
+                            }
                         }
+                    }
+                    #[cfg(windows)]
+                    {
+                        terminate_and_close_job(&job);
+                        let _ = child.start_kill();
+                        let code = tokio::time::timeout(Duration::from_millis(500), child.wait())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .and_then(|s| s.code());
+                        (code, true)
                     }
                 }
             };
@@ -120,7 +259,10 @@ impl Shells {
             // Kill any leftover processes in the group before removing the run so nothing started by the
             // command outlives it, and so inherited stdout/stderr pipes close before draining below.
             if !forced {
+                #[cfg(unix)]
                 cleanup_process_group(pid, Duration::from_millis(300)).await;
+                #[cfg(windows)]
+                terminate_and_close_job(&job);
             }
 
             // Drain stdout/stderr concurrently, aborting and awaiting any reader whose pipe stays open
@@ -148,22 +290,40 @@ impl Shells {
 
     /// Stops a running shell command and its child process group. No-op if it already exited.
     pub fn stop(&self, id: &str) {
+        #[cfg(windows)]
+        let job: Option<JobHandle>;
         let (pid, kill) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = state.running.get_mut(id) else {
                 return;
             };
+            #[cfg(windows)]
+            {
+                job = Some(Arc::clone(&entry.job));
+            }
             (entry.pid, entry.kill.take())
         };
         if let Some(tx) = kill {
             // If the shell already exited and kill_rx was dropped during post-exit cleanup,
             // escalate to SIGKILL immediately so Stop still cuts off lingering children.
             if tx.send(()).is_err() {
+                #[cfg(unix)]
                 terminate_process_group(pid, true);
+                #[cfg(windows)]
+                if let Some(job) = job {
+                    terminate_and_close_job(&job);
+                }
             }
         } else {
+            #[cfg(unix)]
             terminate_process_group(pid, true);
+            #[cfg(windows)]
+            if let Some(job) = job {
+                terminate_and_close_job(&job);
+            }
         }
+        #[cfg(not(unix))]
+        let _ = pid;
     }
 
     /// Kills all running shell commands immediately on engine shutdown.
@@ -173,7 +333,10 @@ impl Shells {
             state.running.drain().map(|(_, entry)| entry).collect()
         };
         for entry in entries {
+            #[cfg(unix)]
             terminate_process_group(entry.pid, true);
+            #[cfg(windows)]
+            terminate_and_close_job(&entry.job);
             if let Some(tx) = entry.kill {
                 let _ = tx.send(());
             }
@@ -205,24 +368,17 @@ fn build_command(cwd: &Path, command: &str, lang: Option<&str>) -> Command {
     }
 }
 
+#[cfg(unix)]
 async fn cleanup_process_group(pid: Option<u32>, wait: Duration) {
-    #[cfg(unix)]
-    {
-        if !process_group_alive(pid) {
-            return;
-        }
-        terminate_process_group(pid, false);
-        let deadline = tokio::time::Instant::now() + wait;
-        while process_group_alive(pid) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if process_group_alive(pid) {
-            terminate_process_group(pid, true);
-        }
+    if !process_group_alive(pid) {
+        return;
     }
-    #[cfg(windows)]
-    {
-        let _ = wait;
+    terminate_process_group(pid, false);
+    let deadline = tokio::time::Instant::now() + wait;
+    while process_group_alive(pid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if process_group_alive(pid) {
         terminate_process_group(pid, true);
     }
 }
@@ -235,38 +391,20 @@ async fn drain_reader(task: Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
+#[cfg(unix)]
 fn process_group_alive(pid: Option<u32>) -> bool {
     let Some(pid) = pid else { return false };
-    #[cfg(unix)]
-    {
-        // SAFETY: kill(-pgid, 0) checks whether any process remains in the group without sending a signal.
-        unsafe { libc::kill(-(pid as i32), 0) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    // SAFETY: kill(-pgid, 0) checks whether any process remains in the group without sending a signal.
+    unsafe { libc::kill(-(pid as i32), 0) == 0 }
 }
 
+#[cfg(unix)]
 fn terminate_process_group(pid: Option<u32>, force: bool) {
     let Some(pid) = pid else { return };
-    #[cfg(unix)]
-    {
-        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: kill(-pgid, sig) targets the process group created via process_group(0).
-        unsafe {
-            libc::kill(-(pid as i32), signal);
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = force;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: kill(-pgid, sig) targets the process group created via process_group(0).
+    unsafe {
+        libc::kill(-(pid as i32), signal);
     }
 }
 
