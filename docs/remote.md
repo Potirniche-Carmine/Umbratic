@@ -454,6 +454,9 @@ and one they sign in to here later is installed there the next time. A CLI busy 
 the window shows the server's **Connect at least one**, as it does for a server with no CLI signed in: the installs show
 there, and **Sign in** runs the CLI's own sign-in on the server (`providers.signIn`), its link and code shown here and
 a pasted code sent with `providers.submitCode`. No token or credential goes from one computer to the other.
+Codex's browser sign-in returns to `localhost` on the computer that ran it, so on a Linux computer with no display
+(`DISPLAY` and `WAYLAND_DISPLAY` unset, as for an engine started over SSH) `providers::sign_in_arguments` runs
+`codex login --device-auth`, which shows a link and a one-time code instead.
 
 What `ssh` would ask in a terminal (a password, a key's passphrase, whether to trust a host key it has not seen) it
 asks the window, as T3 Code and Zed do: `SSH_ASKPASS` is this engine, with `SSH_ASKPASS_REQUIRE=force` and

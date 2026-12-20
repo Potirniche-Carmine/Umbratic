@@ -7473,6 +7473,15 @@ mod tests {
             vec![SignInSignal::DeviceCode("ABCD-1234".to_owned()), SignInSignal::DeviceCode("482910".to_owned())]
         );
 
+        // `codex login --device-auth`, which a server without a screen runs.
+        let mut codex = String::from(
+            "1. Open this link in your browser and sign in to your account\n   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n\n2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n   \x1b[94mQ7RT-K2M9X\x1b[0m\n",
+        );
+        assert_eq!(
+            sign_in_signals(&mut codex, false),
+            vec![SignInSignal::Link("https://auth.openai.com/codex/device".to_owned()), SignInSignal::DeviceCode("Q7RT-K2M9X".to_owned())]
+        );
+
         let mut noise = String::from("UTF-8\nSHA-256\nCTRL-C\nOpening BROWSER now...\n");
         assert_eq!(sign_in_signals(&mut noise, false), vec![]);
     }
