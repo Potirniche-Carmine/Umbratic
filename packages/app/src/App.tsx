@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {nextWaiting, sidebarOrder} from './attention';
@@ -452,6 +452,25 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
   const escapeActive = useEscapeActive();
   const confirmActive = useConfirmActive();
   const reduceMotion = useReducedMotion();
+  // Switching computers eases the new one's screen in rather than swapping it at once. Before paint, so the new
+  // screen is never seen whole first; the sidebar, where the switch was made, stays still.
+  const arriving = useRef(new Animated.Value(1)).current;
+  const shownEnv = useRef(envKey);
+  useLayoutEffect(() => {
+    if (shownEnv.current === envKey) return;
+    shownEnv.current = envKey;
+    if (reduceMotion) { arriving.setValue(1); return; }
+    arriving.setValue(0);
+    const ease = Animated.timing(arriving, {toValue: 1, duration: DURATION.environment, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
+    ease.start();
+    return () => ease.stop();
+    // Only a switch starts it: Reduce Motion changing midway lets the one under way finish.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [envKey]);
+  const arrivingStyle = useMemo(() => ({
+    opacity: arriving,
+    transform: [{translateY: arriving.interpolate({inputRange: [0, 1], outputRange: [6, 0]})}],
+  }), [arriving]);
 
   const settingsOpen = !!snapshot && !!settingsAt;
   const [settingsShown, setSettingsShown] = useState(settingsOpen);
@@ -1154,7 +1173,7 @@ function Screens({envKey, api, hasSettings, environments, elsewhere}: {
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
         environments={sidebarEnvironments} />}
-      <View style={styles.main}>{body}</View>
+      <Animated.View style={[styles.main, arrivingStyle]}>{body}</Animated.View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
           accessibilityElementsHidden={!settingsOpen}
