@@ -638,7 +638,8 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
-export type Environment = {id: string; name: string; pairing: unknown};
+/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH. */
+export type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
 
 export type Snapshot = {
   providers: Provider[];
@@ -1087,13 +1088,19 @@ export type Methods = {
   /** The other computers this one reaches, for the window on this computer alone: each answers with the whole list, in
    * the order they were added. */
   'environments.list': {params: {}; result: Environment[]};
-  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. */
-  'environments.add': {params: {name: string; pairing: unknown}; result: Environment[]};
+  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. With
+   * `ssh` in place of a pairing, a server over SSH, with an id of its own and, with no name, its host. */
+  'environments.add': {params: {name: string; pairing?: unknown; ssh?: string}; result: Environment[]};
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
   'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};
+  /** Sets up the server over SSH (installs and starts Umbratic there as needed) and opens a tunnel to its engine: how
+   * the window reaches it, as it reaches this computer's engine. Answers at once while the tunnel is open. */
+  'environments.connect': {params: {id: string}; result: {url: string; key: string}};
+  /** Closes the tunnel to a server over SSH; its engine and agents go on there. */
+  'environments.disconnect': {params: {id: string}; result: {}};
 };
 
 export type Events = {

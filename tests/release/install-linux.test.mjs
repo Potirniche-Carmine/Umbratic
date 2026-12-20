@@ -42,6 +42,7 @@ function fixture(t) {
   write(join(bin, 'uname'), '#!/bin/bash\ncase "$1" in -s) echo Linux ;; -m) echo "${TEST_MACHINE:-x86_64}" ;; *) /usr/bin/uname "$@" ;; esac\n', true);
   write(join(bin, 'ldd'), '#!/bin/bash\n[[ "${TEST_NO_WEBKIT:-0}" == 1 ]] && echo "\tlibwebkit2gtk-4.1.so.0 => not found"\nexit 0\n', true);
   if (spawnSync('sh', ['-c', 'command -v sha256sum']).status !== 0) write(join(bin, 'sha256sum'), '#!/bin/bash\nexec shasum -a 256 "$@"\n', true);
+  if (spawnSync('sh', ['-c', 'command -v setsid']).status !== 0) write(join(bin, 'setsid'), '#!/bin/bash\nexec "$@"\n', true);
   const run = (args = [], env = {}) => spawnSync('bash', [script, ...args], {
     encoding: 'utf8', env: {...process.env, PATH: `${bin}:${process.env.PATH}`, UMBRATIC_INSTALL_PREFIX: prefix, ...env},
   });
@@ -126,6 +127,53 @@ esac
   assert.notEqual(arm.status, 0);
   assert.match(arm.stderr, /does not match its SHA-256 digest .* expected 1{64}/, 'the arm64 archive is checked against the arm64 digest');
   assert.equal(readFileSync(join(f.app, 'umbratic'), 'utf8'), 'host 0.3.8');
+});
+
+test('--server installs that version alone, starts its engine once, and prints where it is', {skip: !supported}, t => {
+  const f = fixture(t);
+  // An engine that says where it is, as the real one does, and keeps running under its own name.
+  const engine = '#!/bin/bash\necho "{\\"url\\":\\"ws://127.0.0.1:4$$/ws\\",\\"key\\":\\"$UMBRATIC_ENGINE_KEY\\",\\"home\\":\\"$UMBRATIC_HOME\\"}"\nexec -a "$0" sleep 30\n';
+  const built = f.archive('0.3.8', {'umbratic-engine': engine});
+  const api = join(f.root, 'release.json');
+  writeFileSync(api, JSON.stringify({tag_name: 'v0.3.8', assets: [{name: 'Umbratic-linux-x64.tar.gz', digest: `sha256:${built.sha256}`}]}));
+  f.write(join(f.bin, 'curl'), `#!/bin/bash
+out=""; url="\${@: -1}"
+while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && out="$2"; shift; done
+echo "$url" >> "${join(f.root, 'requests')}"
+case "$url" in
+  https://api.github.com/repos/Potirniche-Carmine/Umbratic/releases/tags/v0.3.8) cat "${api}" ;;
+  https://github.com/Potirniche-Carmine/Umbratic/releases/download/v0.3.8/Umbratic-linux-x64.tar.gz) cp "${built.file}" "$out" ;;
+  *) exit 22 ;;
+esac
+`, true);
+  const home = join(f.root, 'xdg');
+  const serve = version => f.run(['--server', version], {XDG_DATA_HOME: home});
+  const data = join(home, 'umbratic-server');
+  t.after(() => { try { process.kill(Number(readFileSync(join(data, 'engine.pid'), 'utf8')), 'SIGKILL'); } catch {} });
+
+  const first = serve('v0.3.8');
+  assert.equal(first.status, 0, first.stderr);
+  const said = JSON.parse(first.stdout.trim().split('\n').at(-1));
+  assert.match(said.key, /^[0-9a-f]{64}$/);
+  assert.equal(said.home, data, 'the server keeps its own data, apart from a desktop install');
+  assert.equal(first.stdout.trim().split('\n').length, 1, 'only the address goes to standard output');
+  assert.equal(readFileSync(join(f.app, '.version'), 'utf8').trim(), 'v0.3.8');
+  assert.ok(!existsSync(join(f.prefix, 'bin', 'umbratic')) && !existsSync(join(f.prefix, 'share', 'applications')), 'no menu entry or command');
+  assert.equal(lstatSync(data).mode & 0o777, 0o700);
+
+  // Again: the same engine, at the same address, and nothing downloaded.
+  const again = serve('v0.3.8');
+  assert.equal(again.status, 0, again.stderr);
+  assert.deepEqual(JSON.parse(again.stdout.trim()), said);
+  assert.equal(readFileSync(join(f.root, 'requests'), 'utf8').trim().split('\n').length, 2);
+
+  // A version that cannot be had leaves the one running be.
+  const missing = serve('v9.9.9');
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Could not get Umbratic v9\.9\.9/);
+  assert.deepEqual(JSON.parse(serve('v0.3.8').stdout.trim()), said);
+  assert.match(serve('latest').stderr, /--server needs a version/);
+  f.assertData();
 });
 
 test('--uninstall removes the app, the command, the menu entry and the icon, and keeps the data', {skip: !supported}, t => {

@@ -2,6 +2,7 @@
 
 ## [0.3.8](docs/releases/0.3.8.md)
 
+- **Add environment** now has **SSH**: type `user@server` for a Linux server you reach with SSH, and Umbratic installs and starts itself there (in your home folder, no sudo) and connects. Its agents keep working on the server after you disconnect or close Umbratic. Your agents can add a server for you too.
 - Computers under **Environments** no longer connect when Umbratic opens. Each one connects when you click it, or choose **Connect** in its menu (right-click it or click its **⋯**), and stays connected until you choose **Disconnect** there or quit Umbratic. A computer that isn't connected sends nothing to this one.
 - Switching between **This Mac** (**This PC** on Windows) and your other computers under **Environments** now eases the new screen in with a short fade instead of swapping it at once. With Reduce Motion turned on, it stays instant.
 - A question an agent asks with a short label above it (such as **Ship 0.3.8**) no longer draws the label on top of the question's first line.

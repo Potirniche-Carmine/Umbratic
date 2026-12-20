@@ -420,12 +420,15 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
       errors.push(`${rel}: launch key must not be serialized or logged outside main.rs.`);
     }
 
-    // CLI spawning stays inside providers.rs and providers/extensions.rs (store.rs only allows /usr/bin/sips).
+    // CLI spawning stays inside providers.rs and providers/extensions.rs (store.rs only allows /usr/bin/sips, and
+    // remote/ssh.rs only the person's own ssh, for servers over SSH).
     const isProvider = rel === 'crates/umbratic-engine/src/providers.rs' || rel === 'crates/umbratic-engine/src/providers/extensions.rs';
     if (!isProvider) {
       for (const m of prod.matchAll(/Command::new\(([^)]+)\)/g)) {
         const arg = m[1].trim();
-        if (!(rel === 'crates/umbratic-engine/src/store.rs' && arg === '"/usr/bin/sips"')) {
+        const allowed = (rel === 'crates/umbratic-engine/src/store.rs' && arg === '"/usr/bin/sips"')
+          || (rel === 'crates/umbratic-engine/src/remote/ssh.rs' && arg === '"ssh"');
+        if (!allowed) {
           errors.push(`${rel}: Command::new(${arg}) outside providers.rs / providers/extensions.rs.`);
         }
       }

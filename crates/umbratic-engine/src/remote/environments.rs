@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use super::{cut, direct, held, make_folder, unb64, write_private, Answer};
+use super::{b64, cut, direct, held, make_folder, ssh, unb64, write_private, Answer};
 use crate::model::Environment;
 
 /// The most computers kept, and the longest a pairing may be, as JSON.
@@ -49,11 +49,23 @@ impl Environments {
         let mut list = held(&self.list);
         let mut changed = list.clone();
         match method {
+            "environments.add" if params.get("ssh").is_some_and(|given| !given.is_null()) => {
+                let given = params["ssh"].as_str().ok_or("That `ssh` value is not the right shape.")?;
+                let destination = ssh::destination(given).ok_or("Type the server as user@host, such as carmine@mini-pc.")?;
+                if changed.len() >= MOST {
+                    return Err(format!("At most {MOST} computers can be added."));
+                }
+                let mut id = [0u8; 16];
+                getrandom::fill(&mut id).expect("the system has no source of random numbers");
+                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination) };
+                environment.name = name(params.get("name"), &environment)?;
+                changed.push(environment);
+            }
             "environments.add" => {
                 let pairing = pairing(&params["pairing"])?;
                 let id = pairing["pairingId"].as_str().expect("checked").to_owned();
-                let name = name(params.get("name"), &pairing)?;
-                let environment = Environment { id, name, pairing };
+                let mut environment = Environment { id, name: String::new(), pairing, ssh: None };
+                environment.name = name(params.get("name"), &environment)?;
                 match changed.iter().position(|kept| kept.id == environment.id) {
                     Some(at) => changed[at] = environment,
                     None if changed.len() >= MOST => return Err(format!("At most {MOST} computers can be added.")),
@@ -71,7 +83,7 @@ impl Environments {
                     kept.pairing = given;
                 }
                 if let Some(given) = params.get("name").filter(|given| !given.is_null()) {
-                    kept.name = name(Some(given), &kept.pairing)?;
+                    kept.name = name(Some(given), kept)?;
                 }
             }
             "environments.remove" => {
@@ -109,8 +121,8 @@ fn pairing(given: &Value) -> Answer<Value> {
     }
 }
 
-/// The name given, or the relay's host when none is.
-fn name(given: Option<&Value>, pairing: &Value) -> Answer<String> {
+/// The name given, or when none is, the server's host or the relay's.
+fn name(given: Option<&Value>, environment: &Environment) -> Answer<String> {
     let name = match given.filter(|given| !given.is_null()) {
         Some(given) => cut(given.as_str().ok_or("That `name` value is not the right shape.")?),
         None => String::new(),
@@ -118,7 +130,10 @@ fn name(given: Option<&Value>, pairing: &Value) -> Answer<String> {
     if !name.is_empty() {
         return Ok(name);
     }
-    Ok(pairing["relay"].as_str().and_then(host).unwrap_or_default())
+    if let Some(destination) = &environment.ssh {
+        return Ok(ssh::host_name(destination));
+    }
+    Ok(environment.pairing["relay"].as_str().and_then(host).unwrap_or_default())
 }
 
 /// The host of an `http` or `https` origin, without its port.
@@ -155,7 +170,7 @@ mod tests {
         assert!(!data.path().join("remote").exists(), "nothing is made until one is added");
 
         let list = environments.call("environments.add", &json!({"name": "  Mini PC  ", "pairing": stored(7, "https://relay.example.com")})).unwrap();
-        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com") }]);
+        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None }]);
         let list = environments.call("environments.add", &json!({"name": "", "pairing": stored(8, "http://100.64.1.2:8787")})).unwrap();
         assert_eq!(list[1].name, "100.64.1.2");
         assert_eq!(ids(&list), [b64(&[7; 16]), b64(&[8; 16])]);
@@ -217,6 +232,26 @@ mod tests {
         // Replacing one is not adding one.
         assert!(environments.call("environments.add", &json!({"name": "y", "pairing": stored(1, "https://relay.example.com")})).is_ok());
         assert_eq!(environments.list().len(), MOST);
+    }
+
+    #[test]
+    fn a_server_is_added_by_its_ssh_address() {
+        let data = tempfile::tempdir().unwrap();
+        let environments = Environments::new(data.path());
+        let list = environments.call("environments.add", &json!({"name": "", "ssh": "ssh carmine@mini-pc"})).unwrap();
+        assert_eq!((list[0].name.as_str(), list[0].ssh.as_deref(), &list[0].pairing), ("mini-pc", Some("carmine@mini-pc"), &Value::Null));
+        assert_eq!(unb64(&list[0].id).map(|id| id.len()), Some(16));
+        let two = environments.call("environments.add", &json!({"name": "Build box", "ssh": "me@build.example.com:2222"})).unwrap();
+        assert_eq!((two[1].name.as_str(), two[1].ssh.as_deref()), ("Build box", Some("ssh://me@build.example.com:2222")));
+        assert_ne!(two[0].id, two[1].id);
+        let renamed = environments.call("environments.update", &json!({"id": two[0].id, "name": ""})).unwrap();
+        assert_eq!(renamed[0].name, "mini-pc");
+        assert!(environments.call("environments.add", &json!({"ssh": "-oProxyCommand=x"})).is_err());
+        assert!(environments.call("environments.add", &json!({"ssh": 3})).is_err());
+        // A server keeps no pairing, and its file says where it is.
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.path().join("remote/environments.json")).unwrap()).unwrap();
+        assert_eq!((&kept[0]["ssh"], &kept[0]["pairing"]), (&json!("carmine@mini-pc"), &Value::Null));
+        assert_eq!(Environments::new(data.path()).list(), renamed);
     }
 
     #[test]

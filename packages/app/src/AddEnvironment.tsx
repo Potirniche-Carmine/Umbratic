@@ -1,6 +1,6 @@
 import React, {useMemo, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
-import {Button} from './controls';
+import {Button, Segmented} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
 import {pressEscape} from './escape';
 import {desktop, keyProps, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
@@ -13,19 +13,24 @@ type Props = {
   /** Pairs with the computer named by the 16-word phrase or link, keeps it under the name given (or its address when
    * none is) and opens it: why it could not, or null. */
   onAdd: (pairing: Pairing, name: string) => Promise<string | null>;
+  /** Keeps a server reached over SSH as `user@host` under the name given (or its host) and opens it: why not, or null. */
+  onAddServer: (ssh: string, name: string) => Promise<string | null>;
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4. */
   resolveHost: (host: string) => Promise<string | null>;
   onClose: () => void;
 };
 
-/** Adds another computer using the 16-word pairing phrase shown in Settings › Remote (or a pasted pairing link). */
+/** Adds another computer using the 16-word pairing phrase shown in Settings › Remote (or a pasted pairing link), or a
+ * server over SSH, where Umbratic installs and starts itself. */
 export function AddEnvironmentDialog(props: Props) {
   return <Portal><AddEnvironmentBody {...props} /></Portal>;
 }
 
-function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
+function AddEnvironmentBody({onAdd, onAddServer, resolveHost, onClose}: Props) {
   const styles = useStyles();
   const {colors} = useTheme();
+  const [way, setWay] = useState<'phrase' | 'ssh'>('phrase');
+  const [server, setServer] = useState('');
   const [value, setValue] = useState('');
   const [address, setAddress] = useState('');
   const [name, setName] = useState('');
@@ -48,9 +53,22 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
   const showAddress = isRelayPhrase || customAddress;
   const isLink = /^umbratic:\/\//i.test(value.trim());
   const wordCount = isLink ? 0 : phraseWords(value).length;
-  const canAdd = !busy && value.trim().length > 0 && (!isRelayPhrase || address.trim().length > 0);
+  const ssh = way === 'ssh';
+  const canAdd = !busy && (ssh ? server.trim().length > 0 : value.trim().length > 0 && (!isRelayPhrase || address.trim().length > 0));
+
+  const addServer = async () => {
+    if (busy || !server.trim()) return;
+    setError(null);
+    setBusy(true);
+    const why = await onAddServer(server.trim(), name.trim());
+    if (!live.current) return;
+    if (!why) { onClose(); return; }
+    setBusy(false);
+    setError(why);
+  };
 
   const add = async () => {
+    if (ssh) { await addServer(); return; }
     if (busy || !value.trim()) return;
     setError(null);
     const givenAddress = showAddress ? address.trim() : '';
@@ -90,13 +108,19 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
 
   return <DialogSheet title="Add environment" onClose={() => { live.current = false; onClose(); }} style={styles.sheet} actions={<>
-    {!isRelayPhrase ? <Button label={customAddress ? 'Hide address' : 'Custom address'} quiet onPress={() => {
+    {!ssh && !isRelayPhrase ? <Button label={customAddress ? 'Hide address' : 'Custom address'} quiet onPress={() => {
       setCustomAddress(shown => !shown);
       setError(null);
     }} style={styles.lead} /> : null}
     <Button label="Cancel" onPress={() => { live.current = false; onClose(); }} />
-    <Button label={busy ? 'Pairing…' : 'Add'} labels={['Add', 'Pairing…']} primary disabled={!canAdd} onPress={() => { void add(); }} />
+    <Button label={busy ? (ssh ? 'Adding…' : 'Pairing…') : 'Add'} labels={['Add', 'Pairing…', 'Adding…']} primary disabled={!canAdd} onPress={() => { void add(); }} />
   </>}>
+    <Segmented label="Add with" value={way} options={[{id: 'phrase', label: 'Pairing phrase'}, {id: 'ssh', label: 'SSH'}]}
+      onChange={next => { setWay(next); setError(null); }} />
+    {ssh ? <SingleLineInput autoFocus autoCapitalize="none" autoCorrect={false} keyboardType="url" value={server} maxLength={255}
+      onChangeText={text => { setServer(text); setError(null); }}
+      placeholder="user@server" accessibilityLabel="SSH address"
+      onSubmitEditing={() => { void add(); }} /> : <>
     <Pressable focusable={false} tabIndex={-1} onPress={() => inputRef.current?.focus()}
       onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
       style={[styles.phraseBox, focused && {borderColor: colors.muted}]}>
@@ -117,11 +141,12 @@ function AddEnvironmentBody({onAdd, resolveHost, onClose}: Props) {
         style={styles.phraseInput} />
     </Pressable>
     {!isLink ? <Text style={[styles.count, wordCount > WORD_COUNT && {color: colors.danger}]}>{wordCount} of {WORD_COUNT} words</Text> : null}
+    </>}
     <SingleLineInput autoCapitalize="words" autoCorrect={false} value={name} maxLength={60}
       onChangeText={text => { setName(text); setError(null); }}
       placeholder="Name (optional)" accessibilityLabel="Name"
       onSubmitEditing={() => { void add(); }} />
-    {showAddress ? <View style={styles.field}>
+    {!ssh && showAddress ? <View style={styles.field}>
       <Text style={styles.label}>{isRelayPhrase ? 'Relay address' : 'Tailscale IP or hostname'}</Text>
       <SingleLineInput autoCapitalize="none" autoCorrect={false} keyboardType="url" value={address}
         onChangeText={text => { setAddress(text); setError(null); }}

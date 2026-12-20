@@ -309,6 +309,8 @@ pub struct Engine {
     remote: Arc<crate::remote::Remote>,
     /// The other computers this one reaches through remote control (`remote/environments.rs`).
     environments: crate::remote::environments::Environments,
+    /// The tunnels open to servers over SSH, by environment id (`remote/ssh.rs`).
+    servers: crate::remote::ssh::Servers,
     /// FIFO coalescing queue for persisting agent steps off the Tokio runtime.
     step_queue: Arc<(Mutex<StepQueue>, Condvar)>,
     /// Number of enqueued steps not yet committed and emitted (lets `flush_steps` short-circuit when idle).
@@ -746,6 +748,7 @@ impl Engine {
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
+            servers: crate::remote::ssh::Servers::default(),
             step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
             pending_steps: AtomicUsize::new(0),
             streams: Mutex::default(),
@@ -1163,9 +1166,13 @@ impl Engine {
 
     /// Changes the other computers this one reaches, and tells the windows on this computer the list as it is after.
     fn environments_changed(&self, method: &str, params: &Value) -> Answer {
+        answer(self.environments_changed_list(method, params)?)
+    }
+
+    fn environments_changed_list(&self, method: &str, params: &Value) -> Answer<Vec<crate::model::Environment>> {
         let list = self.environments.call(method, params)?;
         self.emit("environments", &list);
-        answer(list)
+        Ok(list)
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
@@ -2026,7 +2033,23 @@ impl Engine {
             "environments.list" => return answer(self.environments.list()),
             "environments.add" => return self.environments_changed(method, params),
             "environments.update" => return self.environments_changed(method, params),
-            "environments.remove" => return self.environments_changed(method, params),
+            "environments.remove" => {
+                if let Some(id) = params["id"].as_str() {
+                    self.servers.close(id);
+                }
+                return self.environments_changed(method, params);
+            }
+            // A server over SSH: set up and reached through a tunnel for the window here, or its tunnel closed.
+            "environments.connect" => {
+                let id: String = given(params, "id")?;
+                let server = self.environments.list().into_iter().find(|kept| kept.id == id).and_then(|kept| kept.ssh);
+                let destination = server.ok_or("That computer is not a server over SSH.")?;
+                return answer(self.servers.open(&id, &destination).await?);
+            }
+            "environments.disconnect" => {
+                self.servers.close(&given::<String>(params, "id")?);
+                return answer(json!({}));
+            }
             "environments.resolve" => {
                 let host: String = given(params, "host")?;
                 return answer(json!({"ip": self.environments.resolve_host(&host).await}));
@@ -5928,7 +5951,7 @@ impl Engine {
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::BridgeRequest as Asked;
         let context = grant.context.clone();
-        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. });
+        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. } | Asked::AddServer { .. });
         let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
         if !shared_tool && lead_tool == context.direct {
             return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
@@ -5940,6 +5963,7 @@ impl Engine {
             Asked::ListPeers { .. } => self.bridge_list_peers(&context),
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
+            Asked::AddServer { ssh, name, .. } => self.agent_adds_server(&ssh, name.as_deref()).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -6023,6 +6047,22 @@ impl Engine {
             Some(agent) => (agent.provider.as_str().to_owned(), agent.model.clone()),
             None => (String::new(), String::new()),
         }
+    }
+
+    /// `umbratic_add_server`: keeps the server under Environments (the same one again if it is there) and sets it up,
+    /// so the person finds it ready when they open it. The tunnel this opens stays for the window to use.
+    async fn agent_adds_server(&self, given: &str, name: Option<&str>) -> Answer<String> {
+        let destination = crate::remote::ssh::destination(given).ok_or("Give the server as user@host, such as carmine@mini-pc.")?;
+        let kept = self.environments.list().into_iter().find(|kept| kept.ssh.as_deref() == Some(destination.as_str()));
+        let environment = match kept {
+            Some(kept) => kept,
+            None => {
+                let list = self.environments_changed_list("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default()}))?;
+                list.into_iter().last().ok_or("The server could not be kept.")?
+            }
+        };
+        self.servers.open(&environment.id, &destination).await.map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
+        Ok(format!("{} is ready: Umbratic {} runs there. The person can open it under Environments in the sidebar.", environment.name, env!("CARGO_PKG_VERSION")))
     }
 
     fn bridge_list_peers(&self, context: &Context) -> Answer<String> {

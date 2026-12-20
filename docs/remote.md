@@ -375,11 +375,11 @@ person alone, in the order they were added. Methods for the interface on that co
 every change sends as the event `environments`, the whole list:
 
 ```ts
-type Environment = {id: string; name: string; pairing: unknown};
+type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
 ```
 
-`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`, `environments.resolve {host}`.
+`environments.list`, `environments.add {name, pairing}` or `{name, ssh}`, `environments.update {id, name?, pairing?}`,
+`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.disconnect {id}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
 in `100.64.0.0/10`, checking OS lookup and `tailscale status --json`, plus `127.0.0.1` in debug builds). The client uses
@@ -390,3 +390,32 @@ when a paired computer's MagicDNS name was recorded so Tailscale IP changes reco
 and an `http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters;
 with none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not
 in a snapshot.
+
+## Servers over SSH
+
+A server needs no pairing: the person's own SSH signs in and encrypts (`crates/umbratic-engine/src/remote/ssh.rs`).
+**Add environment › SSH** keeps `user@host` (or `user@host:port`, or a name from `~/.ssh/config`) as the environment's
+`ssh`, with a random 16-byte id and no pairing; with no name, it is the host. Nothing that `ssh` could read as an option
+is kept.
+
+`environments.connect {id}` runs, through the person's `ssh` with `BatchMode=yes` (no password is asked for) and
+`StrictHostKeyChecking=accept-new`, `bash -s -- --server v<this engine's version>` there, with
+`scripts/install-linux.sh`, built into the engine, on its standard input. On the server, the script:
+
+- installs that version in `~/.local/lib/umbratic` when another one, or none, is there (no sudo, no menu entry), and
+  stops the engine there only once the new one is in;
+- starts `umbratic-engine` in a session of its own (`setsid`), so it goes on after SSH disconnects, with its data in
+  `~/.local/share/umbratic-server`, apart from a desktop install's, and one key kept in `engine.key` there;
+- prints the engine's `{url, key}` line, as the engine prints it, from `engine.json`: a second connect finds it running.
+
+The engine then opens `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:<server's port>`, waits for that port, and answers
+`{url: "ws://127.0.0.1:<port>/ws", key}`. The window talks to that engine as to its own, with the limits of a paired
+computer with full control (`LOCAL_ONLY_METHODS`). When the tunnel closes, the engine sets the server up again and
+reopens it on the same port, waiting from 1 up to 30 seconds between tries; the key stays, so the window's link resumes.
+`environments.disconnect {id}`, removing the environment, or this engine stopping closes the tunnel. The server's
+engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
+engine (`$ORIGIN/lib`), so a server without sound runs it.
+
+Agents add one with the `umbratic_add_server {ssh, name?}` tool, which a DM's agent and a channel's lead both have: it
+keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is
+ready or why it is not.

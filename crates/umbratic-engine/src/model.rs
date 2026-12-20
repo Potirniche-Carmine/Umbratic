@@ -1371,13 +1371,16 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
     all
 }
 
-/// Another computer this one reaches through remote control, added by the person (`remote/environments.rs`): the
-/// pairing as the interface's remote client keeps it, opaque to the engine, and the name shown for it.
+/// Another computer this one reaches, added by the person (`remote/environments.rs`): through remote control, with the
+/// pairing as the interface's remote client keeps it, opaque to the engine; or a server over SSH (`remote/ssh.rs`),
+/// with where `ssh` reaches it and no pairing. And the name shown for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
     pub pairing: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.

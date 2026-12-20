@@ -10,6 +10,11 @@
 #
 # For checks: UMBRATIC_INSTALL_PREFIX replaces ~/.local; UMBRATIC_INSTALL_URL with UMBRATIC_INSTALL_SHA256 installs
 # that archive instead of the latest release's.
+#
+# `--server vX.Y.Z` is how Umbratic on another computer uses this one over SSH (docs/remote.md, Servers over SSH): it
+# installs that version when it is not the one here, without menu entries, starts its engine in the background unless
+# it is running, with its own data in ~/.local/share/umbratic-server, and prints the engine's address and key as the
+# last line. The engine keeps running after SSH disconnects.
 set -euo pipefail
 
 repository=Potirniche-Carmine/Umbratic
@@ -36,11 +41,13 @@ uninstall_app() {
   echo "Umbratic is uninstalled. Your teams and messages are still in ${XDG_DATA_HOME:-$HOME/.local/share}/umbratic."
 }
 
-# The release's tag and the archive's digest, from GitHub's API. Its JSON lists each asset's name before its digest.
+# The release's tag and the archive's digest, from GitHub's API: the latest release, or the one tagged $2.
+# Its JSON lists each asset's name before its digest.
 latest() {
-  local asset="$1" json tag digest
-  json="$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repository/releases/latest")" \
-    || fail "Could not reach GitHub. Check your connection and try again."
+  local asset="$1" json tag digest release="latest"
+  if [[ -n "${2:-}" ]]; then release="tags/$2"; fi
+  json="$(curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repository/releases/$release")" \
+    || fail "Could not get Umbratic ${2:-} from GitHub. Check the connection and try again."
   tag="$(grep -oE '"tag_name": *"[^"]*"' <<< "$json" | head -n 1 | sed -E 's/.*"([^"]*)"$/\1/' || true)"
   digest="$(grep -oE '"(name|digest)": *("[^"]*"|null)' <<< "$json" \
     | awk -F '": *' -v name="\"$asset\"" '!found && $1 == "\"name" && $2 == name { found = 1; next } found && $1 == "\"digest" { print $2; exit }' \
@@ -55,7 +62,9 @@ desktop_exec() {
   if [[ "$1" =~ ^[A-Za-z0-9/._+-]+$ ]]; then printf '%s' "$1"; else printf '"%s"' "$1"; fi
 }
 
+# Installs the latest release, or the version $1 alone for a server ($2 = server): no menu entry, icon or command.
 install_app() {
+  local wanted="${1:-}" server="${2:-}"
   [[ "$(uname -s)" == Linux ]] || fail "This installs Umbratic on Linux. For macOS and Windows: https://github.com/$repository/releases/latest"
   local arch
   case "$(uname -m)" in
@@ -71,7 +80,7 @@ install_app() {
     url="$UMBRATIC_INSTALL_URL" expected="${UMBRATIC_INSTALL_SHA256:?UMBRATIC_INSTALL_URL needs UMBRATIC_INSTALL_SHA256}" version=""
   else
     local found
-    found="$(latest "$asset")"
+    found="$(latest "$asset" "$wanted")"
     version="${found%% *}" expected="${found#* }"
     url="https://github.com/$repository/releases/download/$version/$asset"
   fi
@@ -89,11 +98,13 @@ install_app() {
   [[ -x "$work/umbratic/umbratic" && -x "$work/umbratic/umbratic-engine" && -d "$work/umbratic/web" ]] \
     || fail "The archive is not an Umbratic build. Nothing was changed."
 
+  if [[ -n "$version" ]]; then printf '%s\n' "$version" > "$work/umbratic/.version"; fi
   if [[ -e "$app" ]]; then mv "$app" "$work/previous"; fi
   if ! mv "$work/umbratic" "$app"; then
     if [[ -e "$work/previous" ]]; then mv "$work/previous" "$app"; fi
     fail "Could not install into $app. The previous version is still there."
   fi
+  if [[ -n "$server" ]]; then echo "Installed Umbratic ${version#v}." >&2; return; fi
 
   mkdir -p "$bin" "$applications" "$(dirname "$icon")"
   ln -sfn "$app/umbratic" "$bin/umbratic"
@@ -134,10 +145,49 @@ install_app() {
   fi
 }
 
+# Whether the engine that wrote $1 (its pid file) still runs from this install.
+engine_running() {
+  local pid
+  pid="$(cat "$1" 2> /dev/null || true)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$(ps -p "$pid" -o args= 2> /dev/null || true)" == "$app/umbratic-engine"* ]]
+}
+
+serve() {
+  local wanted="${1:-}"
+  [[ "$wanted" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--server needs a version, such as v0.3.8."
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}/umbratic-server"
+  umask 077
+  mkdir -p "$data"
+  local pids="$data/engine.pid" address="$data/engine.json"
+  if [[ "$(cat "$app/.version" 2> /dev/null || true)" != "$wanted" || ! -x "$app/umbratic-engine" ]]; then
+    # Install before stopping one that runs: a download that fails leaves it running.
+    (install_app "$wanted" server) >&2
+    if engine_running "$pids"; then
+      kill "$(cat "$pids")"
+      for _ in $(seq 50); do engine_running "$pids" || break; sleep 0.2; done
+    fi
+  fi
+  if ! engine_running "$pids" || [[ ! -s "$address" ]]; then
+    if engine_running "$pids"; then kill "$(cat "$pids")"; sleep 1; fi
+    # One key for good, so a window that loses the SSH tunnel goes on with the same key once it is back.
+    [[ -s "$data/engine.key" ]] || od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$data/engine.key"
+    rm -f "$address"
+    UMBRATIC_HOME="$data" UMBRATIC_ENGINE_KEY="$(cat "$data/engine.key")" \
+      setsid "$app/umbratic-engine" > "$address" 2>> "$data/engine.log" < /dev/null &
+    local started="$!"
+    echo "$started" > "$pids"
+    # Until it says where it is. Only that it runs: for a moment it is still setsid, about to become the engine.
+    for _ in $(seq 150); do [[ -s "$address" ]] && break; kill -0 "$started" 2> /dev/null || break; sleep 0.2; done
+    [[ -s "$address" ]] || fail "The engine did not start. $(tail -n 3 "$data/engine.log" 2> /dev/null | tr '\n' ' ')"
+  fi
+  head -n 1 "$address"
+}
+
 main() {
   case "${1:-}" in
     "") install_app ;;
     --uninstall) uninstall_app ;;
+    --server) serve "${2:-}" ;;
     -h | --help) echo "Installs or updates Umbratic in ~/.local; --uninstall removes it (your teams and messages stay)." ;;
     *) fail "Unknown option: $1 (use --uninstall, or nothing to install or update)" ;;
   esac

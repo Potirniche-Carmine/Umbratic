@@ -14,6 +14,7 @@ pub mod noise;
 pub mod phrase;
 pub mod relay;
 pub mod role;
+pub mod ssh;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
