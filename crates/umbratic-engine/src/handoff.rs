@@ -1,7 +1,7 @@
 //! The conversation so far, bounded: what a channel's lead reads at the start of a fresh session, and what a
 //! compaction by handoff carries over. Pure: no subprocesses or network calls happen here.
 
-use crate::model::{Message, MessageKind, USER};
+use crate::model::{Message, MessageKind, ANSWERS, USER};
 
 pub const MAX_HANDOFF_CHARS: usize = 6_000;
 const MAX_PRIOR_SUMMARY_CHARS: usize = 1_800;
@@ -120,6 +120,16 @@ fn format_messages_section(messages: &[Message], include_first_goal: bool) -> Ve
             if msg.kind == MessageKind::Scheduled {
                 let made: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();
                 return Some(format!("- Scheduled '{}'", made["title"].as_str().unwrap_or_default()));
+            }
+            if msg.from == ANSWERS {
+                let answered: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();
+                let each: Vec<String> = answered["questions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| format!("{} {}", item["question"].as_str().unwrap_or_default(), item["answer"].as_str().unwrap_or_default()))
+                    .collect();
+                return Some(format!("- User answered: {}", clip_head_tail(&each.join(" "), MAX_MESSAGE_EXCERPT_CHARS)));
             }
             if msg.kind == MessageKind::Automation {
                 let ran: serde_json::Value = serde_json::from_str(&msg.body).unwrap_or_default();

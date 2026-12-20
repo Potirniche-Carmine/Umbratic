@@ -15,6 +15,7 @@ const versionFiles = [
   'package-lock.json',
   'Cargo.lock',
   'crates/umbratic-engine/Cargo.toml',
+  'apps/linux/Cargo.toml',
   'macos/Umbratic-macOS/Info.plist',
   'ios/Umbratic-iOS/Info.plist',
   'apps/windows/Umbratic/UmbraticVersion.h',
@@ -33,7 +34,7 @@ function fixture(t) {
   writeFileSync(join(root, `docs/releases/${version}.md`), `Umbratic ${version}\n`);
   const state = {
     root, version, tag, release: null, dirty: '', commit, branch: 'main', pushed: true, tagCommit: null, tagOnMain: true,
-    builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profiles: new Set(['Umbratic']), windowsSignOk: true, created: null,
+    machine: 'x64', builds: [], packaged: [], verified: [], writes: [], logs: [], signing: [], profiles: new Set(['Umbratic']), windowsSignOk: true, created: null,
     identities: `  1) ${'A'.repeat(40)} "Developer ID Application: Fixture (TEAM123456)"\n     1 valid identities found\n`,
   };
   const write = target => {
@@ -110,6 +111,15 @@ function fixture(t) {
       return '';
     }
     assert.equal(program, 'bash');
+    if (args[0] === 'scripts/build-linux.sh') {
+      // The Linux build writes only the archive; the release adds the checksum beside it.
+      assert.equal(settings.env.UMBRATIC_RELEASE, '1');
+      const name = `Umbratic-linux-${state.machine}.tar.gz`;
+      mkdirSync(packageDirectory(root, `linux-${state.machine}`), {recursive: true});
+      writeFileSync(join(packageDirectory(root, `linux-${state.machine}`), name), `${name} ${version}`);
+      state.builds.push({platform: 'linux', arch: state.machine}); state.packaged.push(`linux-${state.machine}`);
+      return '';
+    }
     if (args[0] === 'scripts/build-macos.sh') {
       // The build itself always signs ad hoc; packaging signs for distribution.
       assert.ok('UMBRATIC_MACOS_SIGN_IDENTITY' in settings.env && settings.env.UMBRATIC_MACOS_SIGN_IDENTITY === undefined);
@@ -124,7 +134,7 @@ function fixture(t) {
     return '';
   };
   state.write = write;
-  state.go = (options = {}, system = 'darwin', extra = {}) => release({version, ...options}, {root, run, platform: system, env: {}, log: line => state.logs.push(line), ...extra});
+  state.go = (options = {}, system = 'darwin', extra = {}) => release({version, ...options}, {root, run, platform: system, machine: state.machine, env: {}, log: line => state.logs.push(line), ...extra});
   state.run = run;
   return state;
 }
@@ -140,25 +150,30 @@ test('arguments and platform targets', () => {
   assert.deepEqual(localTargets('darwin', 'x64'), ['macos-x64']);
   assert.deepEqual(localTargets('win32'), ['windows-arm64', 'windows-x64']);
   assert.deepEqual(localTargets('win32', 'arm64'), ['windows-arm64']);
-  assert.throws(() => localTargets('linux'), /macOS or Windows/);
+  assert.deepEqual(localTargets('linux', undefined, 'x64'), ['linux-x64']);
+  assert.deepEqual(localTargets('linux', 'arm64', 'arm64'), ['linux-arm64']);
+  assert.throws(() => localTargets('linux', 'arm64', 'x64'), /builds x64 packages only/);
+  assert.throws(() => localTargets('linux', undefined, 'ia32'), /arm64 or x64/);
+  assert.throws(() => localTargets('freebsd'), /macOS, Windows or Linux/);
 });
 
-test('the release holds both macOS and Windows builds without .sha256 sidecars', () => {
+test('the release holds the macOS, Windows and Linux builds without .sha256 sidecars', () => {
   assert.equal(distributionRepository, 'Potirniche-Carmine/Umbratic');
   assert.deepEqual(releaseAssetNames, [
     'Umbratic-macos-arm64.tar.gz', 'Umbratic-macos-arm64.dmg',
     'Umbratic-macos-x64.tar.gz', 'Umbratic-macos-x64.dmg',
     'Umbratic-windows-arm64.zip', 'Umbratic-windows-arm64-setup.exe',
     'Umbratic-windows-x64.zip', 'Umbratic-windows-x64-setup.exe',
+    'Umbratic-linux-arm64.tar.gz', 'Umbratic-linux-x64.tar.gz',
   ]);
 });
 
-test('Mac and Windows upload to the same draft; publishing waits until all 8 files exist', async t => {
+test('Mac, Windows and Linux upload to the same draft; publishing waits until all 10 files exist', async t => {
   const state = fixture(t);
   const macResult = await state.go({}, 'darwin');
   assert.equal(macResult.published, false);
-  assert.equal(macResult.missing.length, 4);
-  assert.ok(macResult.missing.every(name => name.includes('windows-')));
+  assert.equal(macResult.missing.length, 6);
+  assert.ok(macResult.missing.every(name => name.includes('windows-') || name.includes('linux-')));
   assert.equal(state.release.isDraft, true);
   assert.match(state.release.body, new RegExp(`<!-- umbratic-source: ${commit} -->`));
   assert.equal(state.created[state.created.indexOf('--target') + 1], commit);
@@ -168,16 +183,22 @@ test('Mac and Windows upload to the same draft; publishing waits until all 8 fil
 
   const winResult = await state.go({}, 'win32');
   assert.equal(winResult.published, false);
-  assert.deepEqual(winResult.missing, []);
+  assert.deepEqual(winResult.missing, ['Umbratic-linux-arm64.tar.gz', 'Umbratic-linux-x64.tar.gz']);
+  const linuxResult = await state.go({}, 'linux');
+  assert.deepEqual(linuxResult.missing, ['Umbratic-linux-arm64.tar.gz']);
+  await assert.rejects(() => state.go({skipBuild: true, publish: true}, 'linux'), /still needs Umbratic-linux-arm64\.tar\.gz/);
+  state.machine = 'arm64';
+  const armResult = await state.go({}, 'linux');
+  assert.deepEqual(armResult.missing, []);
   assert.deepEqual(state.release.assets.map(asset => asset.name).sort(), [...releaseAssetNames].sort());
-  assert.deepEqual(state.packaged, ['macos-arm64', 'macos-x64', 'windows-arm64', 'windows-x64']);
+  assert.deepEqual(state.packaged, ['macos-arm64', 'macos-x64', 'windows-arm64', 'windows-x64', 'linux-x64', 'linux-arm64']);
   assert.deepEqual(state.verified, ['Umbratic-macos-arm64.dmg', 'Umbratic-macos-x64.dmg', 'Umbratic-windows-arm64-setup.exe', 'Umbratic-windows-x64-setup.exe']);
   assert.deepEqual(state.signing, [
     ['A'.repeat(40), 'Umbratic'], ['A'.repeat(40), 'Umbratic'],
     ['windows', true], ['windows', true],
   ]);
 
-  assert.equal((await state.go({skipBuild: true, publish: true}, 'win32')).published, true);
+  assert.equal((await state.go({skipBuild: true, publish: true}, 'linux')).published, true);
   await assert.rejects(() => state.go({skipBuild: true}, 'darwin'), /already published/);
   // Temporary release staging is cleaned up and never leaves release folders inside build/.
   assert.equal(existsSync(join(state.root, 'build')), false);
@@ -226,7 +247,7 @@ test('a detached checkout is released only at the version tag, on main or releas
   assert.equal(state.builds.length, 1);
 });
 
-test('--prebuilt uploads all 8 files built by the release workflow to one draft, building nothing', async t => {
+test('--prebuilt uploads all 10 files built by the release workflow to one draft, building nothing', async t => {
   const state = fixture(t);
   state.branch = ''; state.tagCommit = commit;
   for (const target of targets) state.write(target);
@@ -245,7 +266,7 @@ test('--prebuilt uploads all 8 files built by the release workflow to one draft,
   assert.equal((await state.go({prebuilt: true, publish: true}, 'linux')).published, true);
 });
 
-test('--no-upload never contacts GitHub on macOS or Windows', async t => {
+test('--no-upload never contacts GitHub on macOS, Windows or Linux', async t => {
   const state = fixture(t);
   const mac = await state.go({noUpload: true, architecture: 'x64'}, 'darwin');
   assert.equal(mac.uploaded, false);
@@ -253,6 +274,9 @@ test('--no-upload never contacts GitHub on macOS or Windows', async t => {
   const win = await state.go({noUpload: true, architecture: 'arm64', unsigned: true}, 'win32');
   assert.equal(win.uploaded, false);
   assert.deepEqual(win.packages.map(item => item.name), packageNames('windows-arm64'));
+  const linux = await state.go({noUpload: true}, 'linux');
+  assert.deepEqual(linux.packages.map(item => item.name), ['Umbratic-linux-x64.tar.gz']);
+  assert.equal(readFileSync(`${linux.packages[0].file}.sha256`, 'utf8'), `${linux.packages[0].sha256}  Umbratic-linux-x64.tar.gz\n`);
   assert.equal(state.release, null);
   assert.deepEqual(state.writes, []);
 });

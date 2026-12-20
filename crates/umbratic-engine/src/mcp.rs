@@ -5,8 +5,8 @@
 //! `UMBRATIC_BRIDGE_TOKEN` and `UMBRATIC_BRIDGE_TOOLS` in its process environment. A DM's agent gets
 //! `umbratic_list_providers` and `umbratic_spawn_agents`; a channel's lead gets `start_task`, `message_task`,
 //! `finish_task`, `stop_task`, `update_notes`, `read_skill`, `save_skill`, `schedule`, `unschedule` and
-//! `list_schedules`; a CLI run without them (a worker, a reviewer) gets none. Each call is
-//! forwarded over loopback TCP (`127.0.0.1`) to the live engine.
+//! `list_schedules`; both get the peer tools and `umbratic_add_server`; a CLI run without them (a worker, a
+//! reviewer) gets none. Each call is forwarded over loopback TCP (`127.0.0.1`) to the live engine.
 
 use std::time::Duration;
 
@@ -138,6 +138,16 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait: Option<bool>,
     },
+    /// Adds a server over SSH under Environments and sets Umbratic up there (`remote/ssh.rs`).
+    AddServer {
+        token: String,
+        ssh: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// The private key file to sign in with, when not the person's SSH's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
 }
 
 impl BridgeRequest {
@@ -156,7 +166,8 @@ impl BridgeRequest {
             | BridgeRequest::Schedule { token, .. }
             | BridgeRequest::Unschedule { token, .. }
             | BridgeRequest::ReadPeer { token, .. }
-            | BridgeRequest::MessagePeer { token, .. } => token,
+            | BridgeRequest::MessagePeer { token, .. }
+            | BridgeRequest::AddServer { token, .. } => token,
         }
     }
 }
@@ -498,6 +509,20 @@ fn peer_tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "umbratic_add_server",
+            "description": "Add a Linux server the person reaches over SSH to Umbratic's Environments, so their agents can work there. Umbratic installs itself on the server (in ~/.local, no sudo) and starts there, and the person opens it under Environments in the sidebar. A password, a key's passphrase or a new server's fingerprint that SSH asks for is asked of the person in Umbratic's window, so tell them to look there. Answers when the server is ready, or with what went wrong, such as an SSH key the server does not accept.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ssh": { "type": "string", "description": "Where SSH reaches the server: user@host, user@host:port, or a host name from ~/.ssh/config." },
+                    "name": { "type": "string", "description": "What Environments calls it. Leave it out for the host's name." },
+                    "key": { "type": "string", "description": "Full path of the private key file to sign in with, such as ~/.ssh/id_ed25519. Leave it out for the person's own SSH setup (~/.ssh/config, ssh-agent)." }
+                },
+                "required": ["ssh"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -760,6 +785,15 @@ fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<Bri
     let needs = |key: &str| text_arg(arguments, key).filter(|v| !v.is_empty()).ok_or_else(|| format!("`{name}` needs `{key}`."));
     Some(match name {
         "umbratic_list_peers" => Ok(BridgeRequest::ListPeers { token }),
+        "umbratic_add_server" => match needs("ssh") {
+            Ok(ssh) => Ok(BridgeRequest::AddServer {
+                token,
+                ssh,
+                name: text_arg(arguments, "name").filter(|name| !name.is_empty()),
+                key: text_arg(arguments, "key").filter(|key| !key.is_empty()),
+            }),
+            Err(e) => return Some(Err(e)),
+        },
         "umbratic_read_peer" => Ok(BridgeRequest::ReadPeer {
             token,
             peer: match needs("peer") {
@@ -1217,6 +1251,7 @@ mod tests {
                 "umbratic_list_peers",
                 "umbratic_read_peer",
                 "umbratic_message_peer",
+                "umbratic_add_server",
             ]
         );
         assert_eq!(replies[1]["result"]["isError"], false);

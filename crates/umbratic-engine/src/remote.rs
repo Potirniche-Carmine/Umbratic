@@ -14,6 +14,7 @@ pub mod noise;
 pub mod phrase;
 pub mod relay;
 pub mod role;
+pub mod ssh;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -43,7 +44,7 @@ use relay::{Api, Failure};
 type Answer<T = Value> = Result<T, String>;
 
 /// How long a pairing's QR is shown at most, should the relay say longer.
-const PAIRING_LASTS: i64 = 5 * 60 * 1000;
+const PAIRING_LASTS: i64 = 24 * 60 * 60 * 1000;
 /// The longest a reconnect waits.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How often the computer says `ping`, and how long a connection may be silent before it is taken for lost.
@@ -915,7 +916,8 @@ impl Remote {
         let expiry_id = id.clone();
         let expiry = Task::spawn(async move {
             tokio::time::sleep(Duration::from_millis((expires_at - now()).max(0) as u64)).await;
-            remote.end_pairing(&expiry_id, None);
+            // A new one in its place, by a task of its own: ending this pairing ends this task.
+            Task::spawn(remote.renew_pairing(expiry_id)).detach();
         });
         Ok(Pairing { id, reached: reached.to_owned(), rows, link, phrase, expires_at, task: Some(task), _expiry: expiry })
     }
@@ -925,6 +927,22 @@ impl Remote {
         if let Some(id) = id {
             self.end_pairing(&id, None);
         }
+    }
+
+    /// A pairing that lasted its day without a device taking it gives way to a new one, so the phrase shown is always
+    /// good while the app is open; a restart makes a new one too, as pairings waiting are not kept.
+    /// Boxed: a pairing makes the task that makes the next one.
+    fn renew_pairing(self: Arc<Self>, id: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            if !held(&self.inner).pairing.as_ref().is_some_and(|pairing| pairing.id == id) {
+                return;
+            }
+            self.end_pairing(&id, None);
+            if let Err(why) = self.pair().await {
+                crate::log_warn!("remote", "a new pairing could not be made: {why}");
+            }
+            self.changed();
+        })
     }
 
     /// Ends a pairing under way: the relay is told, and the phrase & QR go.

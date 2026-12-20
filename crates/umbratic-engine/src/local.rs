@@ -696,7 +696,14 @@ fn memory() -> u64 {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+fn memory() -> u64 {
+    let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = info.lines().find_map(|line| line.strip_prefix("MemTotal:")).and_then(|kib| kib.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    total.map_or(0, |kib| kib * 1024)
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn memory() -> u64 {
     0
 }

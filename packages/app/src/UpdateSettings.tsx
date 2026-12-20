@@ -2,6 +2,7 @@ import React, {useState, useSyncExternalStore} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Button} from './controls';
 import {ConfirmDialog} from './Dialog';
+import {linux} from './host';
 import {themed, useTheme} from './theme';
 import {installUpdate, selfUpdating, updates} from './updateHost';
 import {updatePresentation, type UpdateController} from './updateFlow';
@@ -17,7 +18,7 @@ export function UpdateSettings({version, working, controller = updates}: {
   if (!selfUpdating && controller === updates) {
     return <View style={styles.plain}>
       <Text style={styles.title}>Umbratic {version}</Text>
-      <Text style={styles.status}>Updates come with the desktop app.</Text>
+      <Text style={styles.status}>{linux ? 'Run the install command again to update.' : 'Updates come with the desktop app.'}</Text>
     </View>;
   }
   return <UpdateFlow version={version} working={working} controller={controller} />;

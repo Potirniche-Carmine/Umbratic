@@ -638,7 +638,12 @@ export type RemotePhone = {id: string; name: string; pairedAt: number; here: boo
 export type RemoteStatus = 'off' | 'connecting' | 'ready' | 'offline';
 
 /** Another computer this one reaches through remote control, added by the person: the pairing as `remote/client.ts` keeps it (`StoredPairing`), and the name shown for it. */
-export type Environment = {id: string; name: string; pairing: unknown};
+/** Another computer: paired through remote control, or with `ssh` (`user@host`, and no pairing) a server over SSH. */
+export type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string};
+
+/** A question `ssh` asks while it reaches a server (`serverprompt`): something to type unseen, or whether to trust a
+ * server seen for the first time. `again` when the same try asks it again: the last answer did not work. */
+export type ServerQuestion = {id: string; environment: string; name: string; prompt: string; kind: 'secret' | 'confirm'; again?: boolean};
 
 export type Snapshot = {
   providers: Provider[];
@@ -1079,7 +1084,7 @@ export type Methods = {
   'remote.relay': {params: {origin: string}; result: Remote};
   /** Removes every phone, then forgets the relay, of either kind. */
   'remote.forget': {params: {}; result: Remote};
-  /** Starts pairing a phone: `pairing` holds the QR and its link for at most five minutes, until a device takes it.
+  /** Starts pairing a phone: `pairing` holds the QR and its link for at most a day, until a device takes it.
    * Asked again while it lasts, the same pairing is shown. */
   'remote.pair': {params: {}; result: Remote};
   /** Forgets a phone on this computer, then tells the relay. */
@@ -1087,13 +1092,21 @@ export type Methods = {
   /** The other computers this one reaches, for the window on this computer alone: each answers with the whole list, in
    * the order they were added. */
   'environments.list': {params: {}; result: Environment[]};
-  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. */
-  'environments.add': {params: {name: string; pairing: unknown}; result: Environment[]};
+  /** Its id is the pairing's `pairingId`; adding the same one again replaces it. With no name, the relay's host. With
+   * `ssh` in place of a pairing, a server over SSH, with an id of its own and, with no name, its host. */
+  'environments.add': {params: {name: string; pairing?: unknown; ssh?: string; identity?: string}; result: Environment[]};
   /** Rejects for an id that is not there, or a pairing with another `pairingId`. */
   'environments.update': {params: {id: string; name?: string; pairing?: unknown}; result: Environment[]};
   'environments.remove': {params: {id: string}; result: Environment[]};
   /** Resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4 (null if not found). */
   'environments.resolve': {params: {host: string}; result: {ip: string | null}};
+  /** Sets up the server over SSH (installs and starts Umbratic there as needed) and opens a tunnel to its engine: how
+   * the window reaches it, as it reaches this computer's engine. Answers at once while the tunnel is open. */
+  'environments.connect': {params: {id: string}; result: {url: string; key: string}};
+  /** Closes the tunnel to a server over SSH; its engine and agents go on there. */
+  'environments.disconnect': {params: {id: string}; result: {}};
+  /** Answers a `serverprompt` question: what the person typed, `yes` to trust a server, or null for Cancel. */
+  'environments.answer': {params: {id: string; answer: string | null}; result: {waiting: boolean}};
 };
 
 export type Events = {
@@ -1133,6 +1146,9 @@ export type Events = {
   remote: Remote;
   /** The other computers this one reaches, whenever the list changes. To the windows on this computer only. */
   environments: Environment[];
+  /** A question `ssh` asks while it reaches a server, or that one is closed (unanswered in time). To this computer's
+   * windows only. */
+  serverprompt: ServerQuestion | {id: string; closed: true};
 };
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};

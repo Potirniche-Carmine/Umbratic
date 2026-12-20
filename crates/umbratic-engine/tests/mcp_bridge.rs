@@ -341,6 +341,7 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
             "umbratic_list_peers",
             "umbratic_read_peer",
             "umbratic_message_peer",
+            "umbratic_add_server",
         ]
     );
     // It named its chat, as it was told in its brief, once: the second title changed nothing.

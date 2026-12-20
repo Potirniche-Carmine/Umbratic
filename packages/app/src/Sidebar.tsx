@@ -28,12 +28,14 @@ const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', work
 export type SidebarEnvironments = {
   /** This computer's row: This Mac, This PC or This computer. */
   here: string;
-  list: {id: string; name: string; status?: EnvironmentPresence}[];
+  list: {id: string; name: string; status?: EnvironmentPresence; disconnected?: boolean}[];
   /** The other computer on screen, or null for this one. */
   open: string | null;
   onOpen: (id: string | null) => void;
   onAdd: () => void;
   onRename: (item: {id: string; name: string}) => void;
+  /** Disconnects from it (false) or connects to it again (true). */
+  onConnect: (item: {id: string; name: string}, on: boolean) => void;
   onRemove: (item: {id: string; name: string}) => void;
 };
 
@@ -136,7 +138,7 @@ function SectionHeader({title, children}: {title: string; children?: React.React
  * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
  * waits, Rename, Clear history and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
  * update, the usage rings of the CLIs, the person and Settings. Under the models, Environments: this computer and the others
- * paired with, with + to add one, Rename and Remove in each one's menu. Its right edge resizes it between 200 and 400 points, following
+ * paired with, with + to add one, Rename, Disconnect or Connect, and Remove in each one's menu. Its right edge resizes it between 200 and 400 points, following
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
@@ -325,6 +327,9 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     {environments && shownEnvironment && environmentMenu ? <Popover anchor={rowMenu(environmentMenu.anchor, 190)} width={190} offset={0}
       label={`Options for ${shownEnvironment.name}`} onClose={() => setEnvironmentMenu(null)} style={styles.menu}>
       <MenuRow label="Rename…" icon="pencil" onPress={runEnvironment(() => environments.onRename(shownEnvironment))} />
+      {shownEnvironment.disconnected
+        ? <MenuRow label="Connect" icon="plug" onPress={runEnvironment(() => environments.onConnect(shownEnvironment, true))} />
+        : <MenuRow label="Disconnect" icon="unplug" onPress={runEnvironment(() => environments.onConnect(shownEnvironment, false))} />}
       <MenuRule />
       <MenuRow label="Remove…" icon="trash" danger onPress={runEnvironment(() => environments.onRemove(shownEnvironment))} />
     </Popover> : null}

@@ -31,7 +31,7 @@ use super::{b64, cut, key32, noise, now, random32, relay, unb64, write_private};
 const MAX_FRAME_BYTES: usize = 65536;
 const MAX_PHONES: usize = 16;
 /// How long a pairing waits to be claimed, and how many wait at once.
-const PAIRING_LASTS: i64 = 5 * 60 * 1000;
+const PAIRING_LASTS: i64 = 24 * 60 * 60 * 1000;
 const MAX_UNCLAIMED: usize = 8;
 /// A request may be this far from the clock, and its body this long.
 const CLOCK_SKEW: i64 = 5 * 60 * 1000;

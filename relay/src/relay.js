@@ -70,7 +70,7 @@ const REQUEST_FRAMES = 20;
 /** The day's count is written to storage once this many frames were counted since the last write. */
 const FLUSH_FRAMES = 2000;
 /** How long a pairing waits to be claimed. */
-const PAIRING_TTL_MS = 5 * 60 * 1000;
+const PAIRING_TTL_MS = 24 * 60 * 60 * 1000;
 /** Pairings waiting to be claimed, at most; the oldest makes way. */
 const MAX_UNCLAIMED = 8;
 /** Removed pairings remembered, so a later socket for one is closed with 4403 rather than answered 404. */

@@ -8,6 +8,8 @@ export const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 const textVersions = [
   ['crates/umbratic-engine/Cargo.toml', /^version = "([^"]+)"/m, version => version],
   ['Cargo.lock', /name = "umbratic-engine"\r?\nversion = "([^"]+)"/, version => version],
+  ['apps/linux/Cargo.toml', /^version = "([^"]+)"/m, version => version],
+  ['Cargo.lock', /name = "umbratic-linux"\r?\nversion = "([^"]+)"/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/, version => version],
   ['macos/Umbratic-macOS/Info.plist', /<key>CFBundleVersion<\/key>\s*<string>([^<]+)<\/string>/, version => version],
   ['ios/Umbratic-iOS/Info.plist', /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/, version => version],

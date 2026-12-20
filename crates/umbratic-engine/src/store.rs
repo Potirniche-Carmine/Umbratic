@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 
 use crate::model::{
     Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, ProviderId, Role, Seat, Settings, Step, StepAct, StepKind, Task,
-    TaskLanding, TaskStatus, TeamSetup, Verdict, Waiting, LEAD, USER,
+    TaskLanding, TaskStatus, TeamSetup, Verdict, Waiting, ANSWERS, AUTOMATION, LEAD, USER,
 };
 use crate::providers::{Did, Seen, STEP_PICTURE_BYTES};
 use crate::team;
@@ -1518,7 +1518,7 @@ impl Store {
         };
         let max_seq = messages.last().map_or(last_seq, |message| message.seq.max(last_seq));
         let has_unread = unread_count > 0
-            || messages.iter().any(|message| message.main && message.from != "user" && message.from != "automation" && message.seq > read_seq);
+            || messages.iter().any(|message| message.main && ![USER, AUTOMATION, ANSWERS].contains(&message.from.as_str()) && message.seq > read_seq);
         let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq || unread_count > 0;
         let pending = (need_current || need_read_seq).then(|| OpenChannelWrite {
@@ -2447,8 +2447,8 @@ impl Store {
     pub fn post(&self, draft: Draft) -> Result<Message> {
         let at = now();
         // A quiet line in the main chat, as a skill saved, is not a reply: the person has nothing new to read or answer.
-        // Nor is an automation's run, which asks the lead as the person would.
-        let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation | MessageKind::Scheduled);
+        // Nor is an automation's run, which asks the lead as the person would, nor the person's answers to its questions.
+        let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation | MessageKind::Scheduled) && draft.from != ANSWERS;
         let next_waiting = if reply && draft.from != USER {
             team::waiting(draft.kind, draft.body)
         } else {

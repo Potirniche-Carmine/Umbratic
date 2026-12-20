@@ -17,7 +17,8 @@ type UpdateModule = {
 };
 const host = NativeModules.UmbraticUpdate as UpdateModule | undefined;
 
-/** True where Umbratic can update itself: the desktop apps (macOS and Windows). */
+/** True where Umbratic can update itself: the desktop apps for macOS and Windows. The Linux app has no updater and
+ * checks for none: the install command or the AUR package updates it (README.md, "Install"). */
 export const selfUpdating = !!host?.appBuild;
 
 const missing = () => Promise.reject(new Error('Updates come with the desktop app.'));

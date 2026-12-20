@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, deviceName, environmentPresence, isTailscaleEnvironment, namedAfter, REMOTE_METHODS, remoteWords, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, deviceName, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -85,12 +85,6 @@ test('the link says how it stands until it is up', () => {
   assert.equal(remoteWords({kind: 'failed'}, 'Mini'), 'Could not pair');
 });
 
-test('tailscale environments are distinguished from external relays for background warming', () => {
-  assert.equal(isTailscaleEnvironment({pairing: {relay: 'http://100.101.102.103:24512'}}), true);
-  assert.equal(isTailscaleEnvironment({pairing: {relay: 'http://127.0.0.1:24512'}}), true);
-  assert.equal(isTailscaleEnvironment({pairing: {relay: 'https://relay.example.com'}}), false);
-  assert.equal(isTailscaleEnvironment({pairing: null}), false);
-});
 
 test('environment presence maps link states to green/red/connecting sidebar dots', () => {
   assert.equal(environmentPresence(undefined), undefined);

@@ -31,7 +31,7 @@ use crate::model::{
     agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
-    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, AUTOMATION, DEFAULT, LEAD,
+    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
     REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, McpCommand, Paths, Steering, Turn, TurnUsage};
@@ -309,6 +309,8 @@ pub struct Engine {
     remote: Arc<crate::remote::Remote>,
     /// The other computers this one reaches through remote control (`remote/environments.rs`).
     environments: crate::remote::environments::Environments,
+    /// The tunnels open to servers over SSH, by environment id (`remote/ssh.rs`).
+    servers: crate::remote::ssh::Servers,
     /// FIFO coalescing queue for persisting agent steps off the Tokio runtime.
     step_queue: Arc<(Mutex<StepQueue>, Condvar)>,
     /// Number of enqueued steps not yet committed and emitted (lets `flush_steps` short-circuit when idle).
@@ -673,6 +675,19 @@ fn chat_title(title: &str) -> Option<String> {
     Some(title).filter(|title| !title.is_empty())
 }
 
+/// The quiet line that keeps the person's answers to an agent's questions in the chat (`ANSWERS`): each question
+/// with what they chose or wrote for it, in the order asked. None when no question has an answer.
+fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<String, String>) -> Option<String> {
+    let answered: Vec<Value> = questions
+        .iter()
+        .filter_map(|question| {
+            let answer = answers.get(&question.question).map(|answer| answer.trim()).filter(|answer| !answer.is_empty())?;
+            Some(json!({"question": question.question, "answer": answer}))
+        })
+        .collect();
+    (!answered.is_empty()).then(|| json!({"questions": answered}).to_string())
+}
+
 fn answer<T: Serialize>(value: T) -> Answer {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
@@ -703,6 +718,7 @@ impl Engine {
             provider.sign_in_code = None;
             provider.error = None;
         }
+        let events = broadcast::channel(4096).0;
         let engine = Arc::new(Engine {
             data_dir: data.to_path_buf(),
             data_display: data.display().to_string(),
@@ -713,7 +729,7 @@ impl Engine {
             providers: Mutex::new(cached_providers),
             connected_providers: Mutex::new(connected_providers),
             newest: Mutex::default(),
-            events: broadcast::channel(4096).0,
+            events: events.clone(),
             step_watchers: Arc::new(Mutex::default()),
             runs: Mutex::default(),
             workers: Mutex::default(),
@@ -746,6 +762,7 @@ impl Engine {
             browsers: crate::browser::Browsers::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
+            servers: crate::remote::ssh::Servers::new(events.clone()),
             step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
             pending_steps: AtomicUsize::new(0),
             streams: Mutex::default(),
@@ -1163,9 +1180,13 @@ impl Engine {
 
     /// Changes the other computers this one reaches, and tells the windows on this computer the list as it is after.
     fn environments_changed(&self, method: &str, params: &Value) -> Answer {
+        answer(self.environments_changed_list(method, params)?)
+    }
+
+    fn environments_changed_list(&self, method: &str, params: &Value) -> Answer<Vec<crate::model::Environment>> {
         let list = self.environments.call(method, params)?;
         self.emit("environments", &list);
-        answer(list)
+        Ok(list)
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
@@ -1433,21 +1454,42 @@ impl Engine {
     }
 
     /// The person's answer to what a CLI asked, with what they chose for its questions. One that is asked no longer is
-    /// answered already, or its turn is over.
+    /// answered already, or its turn is over. Answers to questions stay in the main chat, as a quiet line where the
+    /// questions were (`ANSWERS`).
     fn allow(&self, channel_id: &str, id: &str, allow: bool, answers: Option<&HashMap<String, String>>) {
         let asked = {
             let mut asks = held(&self.asks);
             let Some(of_channel) = asks.get_mut(channel_id) else { return };
-            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at).2);
+            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at));
             if of_channel.is_empty() {
                 asks.remove(channel_id);
             }
             asked
         };
-        if let Some(asked) = asked {
-            asked.answer(allow, answers);
-            self.changed_channel(channel_id);
+        let Some((handle, _, asked)) = asked else { return };
+        let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers));
+        if asked.answer(allow, answers) {
+            if let Some(body) = answered {
+                let run_id = held(&self.runs).get(channel_id).map_or_else(|| random_id(8), |run| run.id.clone());
+                let draft = Draft {
+                    channel_id,
+                    run_id: &run_id,
+                    from: ANSWERS,
+                    to: vec![handle],
+                    kind: MessageKind::Message,
+                    main: true,
+                    body: &body,
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                };
+                if let Ok(message) = self.store.post(draft) {
+                    self.emit("message", &message);
+                }
+            }
         }
+        self.changed_channel(channel_id);
     }
 
     fn pending_for(&self, id: &str) -> Pending {
@@ -2026,7 +2068,28 @@ impl Engine {
             "environments.list" => return answer(self.environments.list()),
             "environments.add" => return self.environments_changed(method, params),
             "environments.update" => return self.environments_changed(method, params),
-            "environments.remove" => return self.environments_changed(method, params),
+            "environments.remove" => {
+                if let Some(id) = params["id"].as_str() {
+                    self.servers.close(id);
+                }
+                return self.environments_changed(method, params);
+            }
+            // A server over SSH: set up and reached through a tunnel for the window here, or its tunnel closed.
+            "environments.connect" => {
+                let id: String = given(params, "id")?;
+                let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
+                return answer(self.servers.open(&environment).await?);
+            }
+            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel.
+            "environments.answer" => {
+                let id: String = given(params, "id")?;
+                let said = params.get("answer").and_then(Value::as_str).map(str::to_owned);
+                return answer(json!({"waiting": self.servers.answer(&id, said)}));
+            }
+            "environments.disconnect" => {
+                self.servers.close(&given::<String>(params, "id")?);
+                return answer(json!({}));
+            }
             "environments.resolve" => {
                 let host: String = given(params, "host")?;
                 return answer(json!({"ip": self.environments.resolve_host(&host).await}));
@@ -2791,7 +2854,8 @@ impl Engine {
 
     async fn look_for_providers(&self, paths: &Paths) {
         let changes = held(&self.jobs).changes.clone();
-        let found = join_all(ProviderId::ALL.map(|id| providers::detect(id, paths))).await;
+        // Each on the heap: five of these futures side by side are more than a worker thread's stack holds in a debug build.
+        let found = join_all(ProviderId::ALL.map(|id| Box::pin(providers::detect(id, paths)))).await;
         let jobs = held(&self.jobs);
         let newest = held(&self.newest);
         let mut known = held(&self.providers);
@@ -5927,7 +5991,7 @@ impl Engine {
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::BridgeRequest as Asked;
         let context = grant.context.clone();
-        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. });
+        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. } | Asked::AddServer { .. });
         let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
         if !shared_tool && lead_tool == context.direct {
             return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
@@ -5939,6 +6003,7 @@ impl Engine {
             Asked::ListPeers { .. } => self.bridge_list_peers(&context),
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
+            Asked::AddServer { ssh, name, key, .. } => self.agent_adds_server(&ssh, name.as_deref(), key.as_deref()).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body),
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -6022,6 +6087,22 @@ impl Engine {
             Some(agent) => (agent.provider.as_str().to_owned(), agent.model.clone()),
             None => (String::new(), String::new()),
         }
+    }
+
+    /// `umbratic_add_server`: keeps the server under Environments (the same one again if it is there) and sets it up,
+    /// so the person finds it ready when they open it. The tunnel this opens stays for the window to use.
+    async fn agent_adds_server(&self, given: &str, name: Option<&str>, key: Option<&str>) -> Answer<String> {
+        let destination = crate::remote::ssh::destination(given).ok_or("Give the server as user@host, such as carmine@mini-pc.")?;
+        let kept = self.environments.list().into_iter().find(|kept| kept.ssh.as_deref() == Some(destination.as_str()));
+        let environment = match kept {
+            Some(kept) => kept,
+            None => {
+                let list = self.environments_changed_list("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default(), "identity": key}))?;
+                list.into_iter().last().ok_or("The server could not be kept.")?
+            }
+        };
+        self.servers.open(&environment).await.map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
+        Ok(format!("{} is ready: Umbratic {} runs there. The person can open it under Environments in the sidebar.", environment.name, env!("CARGO_PKG_VERSION")))
     }
 
     fn bridge_list_peers(&self, context: &Context) -> Answer<String> {
@@ -6524,7 +6605,9 @@ impl Engine {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
-                Heard::Usage(_) | Heard::Said(_) | Heard::Session(_) | Heard::Stream(_) => {}
+                // What it told by itself, as it asked the person something, stays in its log.
+                Heard::Said(text) => self.enqueue_steps(channel_id, run_id, &agent.handle, after, vec![providers::Did::wrote(text)]),
+                Heard::Usage(_) | Heard::Session(_) | Heard::Stream(_) => {}
                 Heard::Speed(rate) => self.speed_note(channel_id, &agent.handle, rate),
                 Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
@@ -7337,7 +7420,7 @@ mod tests {
 
     use super::{held, read_file, sign_in_signals, strip_line_suffix, Engine, Kept, KeptContext, SignInSignal, MAX_FILE_BYTES};
     use crate::automations::Schedule;
-    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, AUTOMATION, DEFAULT, LEAD};
+    use crate::model::{Author, ContextUsage, Extensions, MessageKind, ProviderId, Skill, ANSWERS, AUTOMATION, DEFAULT, LEAD};
     use crate::providers::extensions;
     use crate::store::random_id;
 
@@ -8596,6 +8679,42 @@ mod tests {
     async fn only_the_skills_a_cli_listed_are_read() {
         let (_scratch, _project, engine) = started().await;
         assert!(engine.call("skills.read", &json!({"path": "/etc/passwd"})).await.is_err());
+    }
+
+    /// The person's answers to an agent's questions stay in the main chat, once its CLI has them, as a quiet line that is
+    /// no reply to read; a dismissed question leaves none.
+    #[tokio::test]
+    async fn answers_to_questions_stay_in_the_chat() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        let lead = context.agent(LEAD).unwrap().clone();
+        let (to, mut cli) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ask = |request: &str| {
+            let questions = json!([{"question": "Which database?", "header": "Database", "multiSelect": false,
+                "options": [{"label": "Postgres", "description": ""}, {"label": "SQLite", "description": ""}]},
+                {"question": "Which name?", "header": "Name", "multiSelect": false, "options": [{"label": "app", "description": ""}]}]);
+            let event = json!({"type": "control_request", "request_id": request,
+                "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}});
+            crate::providers::Asked::read(&event, to.downgrade()).unwrap()
+        };
+
+        engine.asks_person(&id, &lead, ask("q-1"));
+        let chosen = std::collections::HashMap::from([("Which database?".to_owned(), "SQLite".to_owned()), ("Which name?".to_owned(), " umbra ".to_owned())]);
+        engine.allow(&id, "q-1", true, Some(&chosen));
+        assert!(cli.try_recv().unwrap().contains("SQLite"));
+        let line = engine.store.messages(&id).unwrap().pop().unwrap();
+        assert_eq!((line.from.as_str(), line.main, line.to.as_slice()), (ANSWERS, true, [LEAD.to_owned()].as_slice()));
+        assert_eq!(serde_json::from_str::<Value>(&line.body).unwrap(),
+            json!({"questions": [{"question": "Which database?", "answer": "SQLite"}, {"question": "Which name?", "answer": "umbra"}]}));
+        assert_eq!(engine.store.channel(&id).unwrap().unread, 0, "answers are not a reply");
+
+        let kept = engine.store.messages(&id).unwrap().len();
+        engine.asks_person(&id, &lead, ask("q-2"));
+        engine.allow(&id, "q-2", false, None);
+        assert!(cli.try_recv().unwrap().contains("deny"));
+        assert_eq!(engine.store.messages(&id).unwrap().len(), kept);
     }
 
     /// A lead's task names skills: their bodies go under its prompt in the worker's brief, and a name that is not a

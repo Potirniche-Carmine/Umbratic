@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
 use umbratic_engine::logging::{self, Level};
-use umbratic_engine::{ask, mcp, providers, server};
+use umbratic_engine::{ask, mcp, providers, remote, server};
 
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
 /// Debug builds default to `Umbratic-Dev` so development and testing never touch the live database.
@@ -86,7 +86,8 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     umbratic_engine::log_info!("main", "listening on 127.0.0.1:{port} (owned={owned})");
     println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme()}));
-    if web.is_some() {
+    // Only for a person who started it: an app (the Linux one runs it `--owned --web`) may keep what it prints in a log.
+    if web.is_some() && !owned {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
     }
     // Only now, with the address out, do folders left by removed channels or an earlier version go.
@@ -202,6 +203,11 @@ fn main() -> ExitCode {
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console_if_interactive();
     // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
+    // `ssh`'s SSH_ASKPASS, for a server over SSH (`remote/ssh.rs`): it gives the question as the one argument.
+    if let Some(told) = std::env::var(remote::ssh::ASK_ENV).ok().filter(|told| !told.is_empty()) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
+        return ExitCode::from(runtime.block_on(remote::ssh::run_askpass(&told)));
+    }
     let first_arg = std::env::args().nth(1);
     if first_arg.as_deref() == Some("--ask") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");

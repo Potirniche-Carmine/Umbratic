@@ -90,7 +90,7 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
         })}
       </View>
       <StepArrows current={current} total={questions.length} onStep={show} />
-    </View> : question.header ? <View style={[styles.tabs, styles.clearsX]}>
+    </View> : question.header ? <View style={[styles.heading, styles.clearsX]}>
       <View style={[styles.pill, {backgroundColor: colors.tag}]}>
         <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: colors.tagText}]}>{question.header}</Text>
       </View>
@@ -101,10 +101,10 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
         question={question.question} multi={question.multiSelect} selected={!!chosen[current]?.includes(option.label)} disabled={busy}
         onPress={() => pick(option.label)} />)}
       <OwnAnswer key={current} number={question.options.length + 1} multi={question.multiSelect} value={written} question={question.question}
-        disabled={busy} field={field} dictation={dictation}
+        disabled={busy} field={field} dictation={dictation} onSend={atOnce ? () => send(chosen, other) : undefined}
         onChange={text => { dictation.typed(text); write(current, text); }} onSubmit={submit} />
     </View>
-    {!atOnce || written.trim() ? <View style={styles.foot}>
+    {!atOnce ? <View style={styles.foot}>
       <Button label="Send" primary disabled={busy || !ready(questions, chosen, other)} onPress={() => send(chosen, other)}
         accessibilityLabel={`Send answers: ${questions[0].question}`} />
     </View> : null}
@@ -171,6 +171,20 @@ function Choice({number, label, description, question, multi, selected, disabled
   </Hoverable>;
 }
 
+/** Questions once answered, as the chat keeps them: each question with what was chosen or written for it. */
+export const AnsweredQuestions = memo(function AnsweredQuestions({answered}: {answered: {question: string; answer: string}[]}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <View style={[styles.card, styles.inlineCard]}>
+    {answered.map((item, index) => <View key={index} style={[styles.answeredRow, index > 0 && styles.answeredRule]}>
+      <Text style={styles.answeredAsk}>{item.question}</Text>
+      {item.answer ? <View style={styles.answeredChoice}>
+        <Icon name="check" color={colors.text} size={13} stroke={2.4} />
+        <Text style={styles.answeredText}>{item.answer}</Text>
+      </View> : <Text style={styles.answeredSkipped}>Skipped</Text>}
+    </View>)}
+  </View>;
+});
+
 /**
  * Inline multi-question card rendered inside chat messages when any CLI (Antigravity, Codex, Grok, OpenCode, or Claude
  * in Markdown) asks one or more questions with options. Uses the exact same numbered-badge, Recommended-pill, and
@@ -189,18 +203,7 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
 
   if (!open) {
     const matched = answer ? matchQuestionAnswers(answer, questions).answers : {};
-    return <View style={[styles.card, styles.inlineCard]}>
-      {questions.map((item, index) => {
-        const chosenAnswer = matched[index];
-        return <View key={index} style={[styles.answeredRow, index > 0 && styles.answeredRule]}>
-          <Text style={styles.answeredAsk}>{item.ask}</Text>
-          {chosenAnswer ? <View style={styles.answeredChoice}>
-            <Icon name="check" color={colors.text} size={13} stroke={2.4} />
-            <Text style={styles.answeredText}>{chosenAnswer}</Text>
-          </View> : <Text style={styles.answeredSkipped}>Skipped</Text>}
-        </View>;
-      })}
-    </View>;
+    return <AnsweredQuestions answered={questions.map((item, index) => ({question: item.ask, answer: matched[index] ?? ''}))} />;
   }
 
   const q = questions[current] ?? questions[0];
@@ -295,19 +298,36 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
         <TextInput ref={field} {...noFocusRing} value={written} placeholder={'Type something\u2026'} placeholderTextColor={colors.faint}
           selectionColor={windows ? undefined : colors.selection} accessibilityLabel={`Your answer: ${q.ask}`}
           onChangeText={writeOther} onSubmitEditing={submitOwn} style={styles.input} />
+        {several ? null : <SendAnswer question={q.ask} filled={!!written.trim()} disabled={false} onPress={submitOwn} />}
       </Pressable>
     </View>
-    {several || written.trim() ? <View style={styles.foot}>
+    {several ? <View style={styles.foot}>
       <Button label="Send" primary disabled={!allReady} onPress={() => submitAll(merged)}
         accessibilityLabel="Send answers" />
     </View> : null}
   </View>;
 });
 
-/** The last row: the person's own answer, written or dictated. Enter goes on as Send does. */
-function OwnAnswer({number, multi, value, question, disabled, field, dictation, onChange, onSubmit}: {
+/**
+ * Sends what was written for a question a click answers, which has no Send under it. It keeps its room while there is
+ * nothing to send, so writing moves nothing.
+ */
+function SendAnswer({question, filled, disabled, onPress}: {question: string; filled: boolean; disabled: boolean; onPress: () => void}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const off = disabled || !filled;
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Send answer: ${question}`} accessibilityState={{disabled: off}}
+    accessibilityElementsHidden={!filled} importantForAccessibility={filled ? 'auto' : 'no-hide-descendants'}
+    disabled={off} hitSlop={6} onPress={onPress}
+    style={({pressed}) => [styles.sendAnswer, {backgroundColor: colors.ink}, !filled && styles.unseen, pressed && !off && {opacity: 0.72}]}>
+    <Icon name="arrowUp" color={colors.onInk} size={12} stroke={2.2} />
+  </Hoverable>;
+}
+
+/** The last row: the person's own answer, written or dictated. Enter goes on as Send does; `onSend`, for a question a
+ * click answers, sends it from the row. */
+function OwnAnswer({number, multi, value, question, disabled, field, dictation, onSend, onChange, onSubmit}: {
   number: number; multi: boolean; value: string; question: string; disabled: boolean; field: React.RefObject<TextInput | null>;
-  dictation: ReturnType<typeof useFieldDictation>; onChange: (text: string) => void; onSubmit: () => void;
+  dictation: ReturnType<typeof useFieldDictation>; onSend?: () => void; onChange: (text: string) => void; onSubmit: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [over, setOver] = useState(false);
@@ -331,6 +351,7 @@ function OwnAnswer({number, multi, value, question, disabled, field, dictation, 
         {({hovered}) => <DictateGlyph active={dictation.dictating} loading={dictation.loading} hovered={hovered} available />}
       </Hoverable>
     </Tip> : null}
+    {onSend ? <SendAnswer question={question} filled={filled} disabled={disabled} onPress={onSend} /> : null}
   </Pressable>;
 }
 
@@ -347,6 +368,8 @@ const useStyles = themed(colors => StyleSheet.create({
   inlineCard: {flex: 0, marginHorizontal: 0, marginTop: 8, width: '100%', maxWidth: 640},
   navBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   tabs: {flex: 1, minWidth: 0, flexDirection: 'row', flexWrap: 'wrap', gap: 4, paddingHorizontal: 2},
+  // One question's label on a line of its own, as tall as the label: `tabs` grows along a row, not down a card.
+  heading: {flexDirection: 'row', paddingHorizontal: 2},
   stepper: {flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0},
   arrowBtn: {width: 24, height: 24, borderRadius: 6, alignItems: 'center', justifyContent: 'center'},
   arrowDisabled: {opacity: 0.32},
@@ -379,5 +402,7 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: 'transparent', borderWidth: 0},
   disabled: {opacity: 0.5},
   foot: {flexDirection: 'row', justifyContent: 'flex-end'},
+  sendAnswer: {width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center'},
+  unseen: {opacity: 0},
   x: {position: 'absolute', top: 8, right: 8},
 }));

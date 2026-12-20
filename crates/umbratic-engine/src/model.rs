@@ -1349,6 +1349,9 @@ pub struct BrowserFrame {
 pub const USER: &str = "user";
 /// An automation, as the `from` of the message it posts when it runs.
 pub const AUTOMATION: &str = "automation";
+/// The person's answers to an agent's questions, as the `from` of the quiet line in the main chat that keeps them once
+/// they are sent. Its body is `{"questions": [{"question": string, "answer": string}]}`.
+pub const ANSWERS: &str = "answers";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 
@@ -1371,13 +1374,19 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
     all
 }
 
-/// Another computer this one reaches through remote control, added by the person (`remote/environments.rs`): the
-/// pairing as the interface's remote client keeps it, opaque to the engine, and the name shown for it.
+/// Another computer this one reaches, added by the person (`remote/environments.rs`): through remote control, with the
+/// pairing as the interface's remote client keeps it, opaque to the engine; or a server over SSH (`remote/ssh.rs`),
+/// with where `ssh` reaches it and no pairing. And the name shown for it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Environment {
     pub id: String,
     pub name: String,
     pub pairing: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
+    /// For a server over SSH, the private key file the person chose, offered alone; none for their SSH's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// How remote control stands (`remote.rs`, `docs/remote.md`): the `remote` event sends it whole at every change.

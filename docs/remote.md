@@ -81,7 +81,7 @@ signature holds is told `clock`, so no one else learns the relay's time. A body 
 | Request | Who | Body | Answer |
 | --- | --- | --- | --- |
 | `GET /api/relay` | computer | | `{version, limits: Limits, frames}`: the relay's version, a string, and the frames counted today |
-| `POST /api/pairings` | computer | `{claimHash, short?}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `short: true` asks for an 8-byte id for a 16-word phrase; `expiresAt` is in ms, five minutes on |
+| `POST /api/pairings` | computer | `{claimHash, short?}` | `{pairingId, expiresAt}`; `claimHash` is SHA-256 of the claim; `short: true` asks for an 8-byte id for a 16-word phrase; `expiresAt` is in ms, a day on |
 | `GET /api/pairings` | computer | | `{pairings: [{pairingId, phoneName, pairedAt}]}`, this computer's claimed ones |
 | `DELETE /api/pairings/:id` | computer | | `{}`; both ends are cut off at once. Asked again for one it removed, `{}` again |
 | `POST /api/pairings/:id/claim` | phone, unsigned | `{claim, publicKey, name}` | `{}`; once, before it expires. The same key claiming again is answered `{}` |
@@ -229,7 +229,7 @@ An address is only kept as an `https` origin, except `http://127.0.0.1` and `htt
    and joins the new room as its desktop.
 2. It shows a QR of `umbratic://pair?v=1&r=<relay origin, percent-encoded>&p=<pairing id>&k=<computer's X25519 public key>&s=<secret>`
    for an iPhone camera, together with a **16-word pairing phrase** (`remote/phrase.rs`, `packages/app/src/remote/phrase.ts`)
-   for typing or copying to another computer, for at most five minutes. With a relay, it also shows the relay address (or
+   for typing or copying to another computer, for at most a day. With a relay, it also shows the relay address (or
    falls back to the pairing link if an older relay returns a 16-byte id). Closing the dialog leaves the pairing waiting
    until a device takes it or it expires; asking to pair again meanwhile shows the same one.
 3. The device makes its two keys, claims the pairing with its Ed25519 public key, and joins.
@@ -366,19 +366,20 @@ team/settings, landing git changes, and managing local models) while keeping `re
 dictation, and feedback strictly local to the host computer. A phone paired without `"kind": "computer"` remains on the
 restricted `Role::Phone` allowlist and can never elevate on reconnect.
 
-Paired Tailscale environments stay connected in the background for instant switching and presence status in the sidebar;
-relay environments connect when first opened and stay warm in that session so idle relays do not consume frames.
+Paired environments have no link at launch. One connects when the person opens it or chooses **Connect** in its
+sidebar menu, then stays connected in the background for that session, for instant switching and its presence dot,
+until they choose **Disconnect**, which closes the link.
 
 With no Keychain, the desktop's own engine keeps its pairings for it in `remote/environments.json`, readable by the
 person alone, in the order they were added. Methods for the interface on that computer alone; each answers with, and
 every change sends as the event `environments`, the whole list:
 
 ```ts
-type Environment = {id: string; name: string; pairing: unknown};
+type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
 ```
 
-`environments.list`, `environments.add {name, pairing}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`, `environments.resolve {host}`.
+`environments.list`, `environments.add {name, pairing}` or `{name, ssh}`, `environments.update {id, name?, pairing?}`,
+`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.disconnect {id}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
 in `100.64.0.0/10`, checking OS lookup and `tailscale status --json`, plus `127.0.0.1` in debug builds). The client uses
@@ -389,3 +390,43 @@ when a paired computer's MagicDNS name was recorded so Tailscale IP changes reco
 and an `http` or `https` `relay`, in at most 8 KiB. Adding the same id again replaces it. A name is cut to 60 characters;
 with none, it is the relay's host. At most 16 are kept. A device never lists, changes or hears of them, and they are not
 in a snapshot.
+
+## Servers over SSH
+
+A server needs no pairing: the person's own SSH signs in and encrypts (`crates/umbratic-engine/src/remote/ssh.rs`).
+**Add environment › SSH** keeps `user@host` (or `user@host:port`, or a name from `~/.ssh/config`) as the environment's
+`ssh`, with a random 16-byte id and no pairing; with no name, it is the host. Nothing that `ssh` could read as an option
+is kept. **Private key**, when filled in, is kept as `identity`: a full path (or `~/…`) to a file that is there, given to
+`ssh` as `-i <path> -o IdentitiesOnly=yes`. Without it, `ssh` signs in as it would in a terminal: `~/.ssh/config`, the
+agent, the usual keys.
+
+`environments.connect {id}` runs, through the person's `ssh`, `bash -s -- --server v<this engine's version>` there, with
+`scripts/install-linux.sh`, built into the engine, on its standard input. On the server, the script:
+
+- installs that version in `~/.local/lib/umbratic` when another one, or none, is there (no sudo, no menu entry), and
+  stops the engine there only once the new one is in;
+- starts `umbratic-engine` in a session of its own (`setsid`), so it goes on after SSH disconnects, with its data in
+  `~/.local/share/umbratic-server`, apart from a desktop install's, and one key kept in `engine.key` there;
+- prints the engine's `{url, key}` line, as the engine prints it, from `engine.json`: a second connect finds it running.
+
+The engine then opens `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:<server's port>`, waits for that port, and answers
+`{url: "ws://127.0.0.1:<port>/ws", key}`. The window talks to that engine as to its own, with the limits of a paired
+computer with full control (`LOCAL_ONLY_METHODS`). When the tunnel closes, the engine sets the server up again and
+reopens it on the same port, waiting from 1 up to 30 seconds between tries; the key stays, so the window's link resumes.
+`environments.disconnect {id}`, removing the environment, or this engine stopping closes the tunnel. The server's
+engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
+engine (`$ORIGIN/lib`), so a server without sound runs it.
+
+What `ssh` would ask in a terminal (a password, a key's passphrase, whether to trust a host key it has not seen) it
+asks the window, as T3 Code and Zed do: `SSH_ASKPASS` is this engine, with `SSH_ASKPASS_REQUIRE=force` and
+`UMBRATIC_SSH_ASK=<port>:<word>:<run>`. Run that way, the engine sends the question to a door on `127.0.0.1` that only
+answers that word, and prints the answer. The engine sends the window `serverprompt {id, environment, name, prompt,
+kind, again}` (`kind` is `confirm` for a yes/no question, else `secret`), and the window answers with
+`environments.answer {id, answer}` (`null` is **Cancel**), or gets `serverprompt {id, closed: true}`. Answers stay in
+this engine's memory for that environment, so a reconnect asks again only when one was wrong (the same question twice in
+one run, shown with `again`); they are never written down, and Disconnect or removing the environment forgets them.
+**Cancel** ends that connect: later questions in it are not shown. A changed host key is refused by `ssh` itself.
+
+Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
+keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is
+ready or why it is not.

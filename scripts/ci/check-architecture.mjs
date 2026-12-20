@@ -221,7 +221,7 @@ export function parseTsProtocol(source) {
 }
 
 /** Parses RPC method match arms and broadcast event names from `engine.rs` and `server.rs`. */
-export function parseRustRpcAndEvents(engineSource, serverSource) {
+export function parseRustRpcAndEvents(engineSource, serverSource, sshSource) {
   const callStart = engineSource.indexOf('pub async fn call(');
   if (callStart < 0) throw new Error('Could not locate `pub async fn call(` in engine.rs');
   const slice = engineSource.slice(callStart);
@@ -257,6 +257,8 @@ export function parseRustRpcAndEvents(engineSource, serverSource) {
 
   const events = new Set();
   for (const m of engineSource.matchAll(/\bself\.emit(?:_tagged)?\(\s*"([a-z]+)"/g)) events.add(m[1]);
+  // remote/ssh.rs sends its questions on the engine's own events, as `serverprompt`.
+  for (const m of (sshSource ?? '').matchAll(/BroadcastEvent \{ name: "([a-z]+)"/g)) events.add(m[1]);
   return {methods: [...methods].sort(), events: [...events].sort()};
 }
 
@@ -276,6 +278,7 @@ export function checkContractParity(root = repositoryRoot) {
   const rpc = parseRustRpcAndEvents(
     read(root, 'crates/umbratic-engine/src/engine.rs'),
     read(root, 'crates/umbratic-engine/src/server.rs'),
+    read(root, 'crates/umbratic-engine/src/remote/ssh.rs'),
   );
 
   for (const [name, rustFields] of rust.structs) {
@@ -420,12 +423,15 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
       errors.push(`${rel}: launch key must not be serialized or logged outside main.rs.`);
     }
 
-    // CLI spawning stays inside providers.rs and providers/extensions.rs (store.rs only allows /usr/bin/sips).
+    // CLI spawning stays inside providers.rs and providers/extensions.rs (store.rs only allows /usr/bin/sips, and
+    // remote/ssh.rs only the person's own ssh, for servers over SSH).
     const isProvider = rel === 'crates/umbratic-engine/src/providers.rs' || rel === 'crates/umbratic-engine/src/providers/extensions.rs';
     if (!isProvider) {
       for (const m of prod.matchAll(/Command::new\(([^)]+)\)/g)) {
         const arg = m[1].trim();
-        if (!(rel === 'crates/umbratic-engine/src/store.rs' && arg === '"/usr/bin/sips"')) {
+        const allowed = (rel === 'crates/umbratic-engine/src/store.rs' && arg === '"/usr/bin/sips"')
+          || (rel === 'crates/umbratic-engine/src/remote/ssh.rs' && arg === '"ssh"');
+        if (!allowed) {
           errors.push(`${rel}: Command::new(${arg}) outside providers.rs / providers/extensions.rs.`);
         }
       }
@@ -468,6 +474,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     'apps/windows/Umbratic/Updater/update-core.psm1',
     'apps/windows/Umbratic/Updater/update-helper.ps1',
     'scripts/release/local-release.mjs',
+    'scripts/install-linux.sh',
     'scripts/windows/setup.iss',
   ];
   for (const rel of [...releaseFiles, 'packages/app/src/SettingsPage.tsx']) {

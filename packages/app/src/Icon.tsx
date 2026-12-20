@@ -37,6 +37,7 @@ import {__iconData as PauseIcon} from 'lucide-react-native/icons/pause';
 import {__iconData as PencilIcon} from 'lucide-react-native/icons/pencil';
 import {__iconData as PlayIcon} from 'lucide-react-native/icons/play';
 import {__iconData as PlugIcon} from 'lucide-react-native/icons/plug';
+import {__iconData as UnplugIcon} from 'lucide-react-native/icons/unplug';
 import {__iconData as RefreshIcon} from 'lucide-react-native/icons/refresh-cw';
 import {__iconData as ResetIcon} from 'lucide-react-native/icons/rotate-ccw';
 import {__iconData as ShieldCheckIcon} from 'lucide-react-native/icons/shield-check';
@@ -165,7 +166,7 @@ const drawings = {
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
   hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
-  plug: PlugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
+  plug: PlugIcon, unplug: UnplugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
   monitor: MonitorIcon, server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
   trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };

@@ -315,6 +315,21 @@ export function caption(message: Message, reader?: string): {text: string; tone:
   }
 }
 
+/** Who the quiet line that keeps the person's answers to an agent's questions in the chat is from. */
+export const ANSWERS = 'answers';
+
+/** The person's answers to an agent's questions, as the chat keeps them once sent: each question with what they chose
+ * or wrote for it. Null for any other message. */
+export function answeredOf(message: Message): {question: string; answer: string}[] | null {
+  if (message.from !== ANSWERS) return null;
+  try {
+    const kept = JSON.parse(message.body) as {questions?: {question?: unknown; answer?: unknown}[]};
+    return (kept.questions ?? []).map(item => ({question: String(item.question ?? ''), answer: String(item.answer ?? '')}));
+  } catch {
+    return [];
+  }
+}
+
 const PEER_FROM = /^\[From (.+?)\]: ?/;
 
 /** A message another chat's agent sent this one, as the chat shows it: the chat it came from, by name and by its id
@@ -471,7 +486,7 @@ export function leadLog(run: Run, steps: Step[]): LogItem[] {
     if (next > from) items.push({type: 'work', key: `after-${last}`, steps: did.slice(from, next)});
   };
   for (const message of run.messages) {
-    if (message.from === 'user' || message.kind === 'skill' || message.kind === 'scheduled') continue;
+    if (message.from === 'user' || message.from === ANSWERS || message.kind === 'skill' || message.kind === 'scheduled') continue;
     if (message.from === 'lead' && !message.main && (message.kind === 'task' || message.to.includes('reviewer'))) {
       const handle = message.kind === 'task' && message.to.length === 1 ? message.to[0] : null;
       if (!handle || !SUBAGENT.test(handle) || handed.has(handle)) continue;
@@ -537,7 +552,7 @@ const MARKS = new WeakMap<Message, Mark>();
 function markOf(message: Message): Mark {
   let mark = MARKS.get(message);
   if (!mark) {
-    mark = message.from === 'user' ? {seq: message.seq, at: message.at} : {seq: message.seq};
+    mark = message.from === 'user' || message.from === ANSWERS ? {seq: message.seq, at: message.at} : {seq: message.seq};
     MARKS.set(message, mark);
   }
   return mark;
