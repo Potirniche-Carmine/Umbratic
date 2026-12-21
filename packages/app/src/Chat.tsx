@@ -4,7 +4,7 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, desktop, hoverProps, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
+import {copyText, cursorStyle, desktop, hoverProps, ios, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
@@ -337,7 +337,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   const run = useMemo(() => automationRun(message), [message]);
   const body = run ? run.prompt : message.body;
   const above = first ? 0 : head ? ROW : 8;
-  const showCopy = !!body && (hovered || keepCopy);
+  const showCopy = !!body && (hovered || keepCopy || (ios && head));
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
     {head && !first ? <View style={[styles.rail, {top: 0, height: above - 3}]} /> : null}
     {last ? null : <View style={[styles.rail, {top: head ? above + FACE + 5 : 0, bottom: 0}]} />}

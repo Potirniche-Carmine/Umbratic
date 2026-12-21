@@ -1,9 +1,10 @@
 import React, {createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans, type Colors} from './colors';
-import {copyText, cursorStyle, hoverProps, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
 import {Icon} from './Icon';
-import {codeRuns, columnWeights, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, type Block, type ListItem} from './markdownBlocks';
+import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand,
+  type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
 import type {ShellEvent} from './protocol';
 import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
@@ -314,18 +315,36 @@ const tokenStyleFor = (kind: TokenKind, styles: ReturnType<typeof useStyles>): T
   }
 };
 
-const CodeLines = memo(function CodeLines({text, highlighted, styles, innerStyle}: {
-  text: string; highlighted: Token[][] | null; styles: ReturnType<typeof useStyles>; innerStyle?: StyleProp<any>;
+/**
+ * Native selectable text: on iOS uses a non-editable multiline `UITextView` (`TextInput editable={false} multiline
+ * scrollEnabled={false}`) so double-tap word selection, drag selection handles, and multi-paragraph selection work
+ * natively with the system Copy menu instead of React Native `<Text selectable>`'s whole-block long-press only.
+ */
+export function SelectableText({children, style, streaming = false}: {
+  children: ReactNode; style?: StyleProp<TextStyle>; streaming?: boolean;
+}) {
+  const styles = useStyles();
+  if (ios && !streaming) {
+    return <TextInput editable={false} multiline scrollEnabled={false} contextMenuHidden={false} dataDetectorTypes="link"
+      style={[style, styles.iosSelectable]}>
+      {children}
+    </TextInput>;
+  }
+  return <Text selectable {...noFocusRing} style={style}>{children}</Text>;
+}
+
+const CodeLines = memo(function CodeLines({text, highlighted, styles, innerStyle, streaming = false}: {
+  text: string; highlighted: Token[][] | null; styles: ReturnType<typeof useStyles>; innerStyle?: StyleProp<any>; streaming?: boolean;
 }) {
   return <View style={innerStyle ?? styles.codeInner}>
     {highlighted
-      ? <Text selectable {...noFocusRing} style={styles.codeText}>
+      ? <SelectableText streaming={streaming} style={styles.codeText}>
         {highlighted.map((lineTokens, row) => <React.Fragment key={row}>
           {row > 0 ? '\n' : null}
           {lineTokens.map((token, idx) => (token.kind === 'plain' ? token.text : <Text key={idx} style={tokenStyleFor(token.kind, styles)}>{token.text}</Text>))}
         </React.Fragment>)}
-      </Text>
-      : <Text selectable {...noFocusRing} style={styles.codeText}>{text}</Text>}
+      </SelectableText>
+      : <SelectableText streaming={streaming} style={styles.codeText}>{text}</SelectableText>}
   </View>;
 });
 
@@ -471,17 +490,17 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
           <Text selectable={false} style={styles.codeLang}>{lang}</Text>
           {actionButtons}
         </View>
-        <CodeLines text={text} highlighted={highlighted} styles={styles} />
+        <CodeLines text={text} highlighted={highlighted} styles={styles} streaming={streaming} />
       </>
       : <View style={styles.codeNoLangWrap}>
-        <CodeLines text={text} highlighted={highlighted} styles={styles} innerStyle={[styles.codeInnerNoLang, {paddingRight: noLangPadRight}]} />
+        <CodeLines text={text} highlighted={highlighted} styles={styles} innerStyle={[styles.codeInnerNoLang, {paddingRight: noLangPadRight}]} streaming={streaming} />
         <View style={styles.codeActionsFloat}>{actionButtons}</View>
       </View>}
     {runState.status !== 'idle' ? <View style={styles.shellPanel}>
       {runState.output.length > 0 || runState.error ? <ScrollView ref={outScrollRef} style={styles.shellScroll} contentContainerStyle={styles.shellScrollInner}
         onContentSizeChange={() => outScrollRef.current?.scrollToEnd({animated: false})}>
-        {runState.output.length > 0 ? <Text selectable {...noFocusRing} style={styles.shellOutput}>{runState.output}</Text> : null}
-        {runState.error ? <Text selectable {...noFocusRing} style={styles.shellError}>{runState.error}</Text> : null}
+        {runState.output.length > 0 ? <SelectableText streaming={runState.status === 'running'} style={styles.shellOutput}>{runState.output}</SelectableText> : null}
+        {runState.error ? <SelectableText style={styles.shellError}>{runState.error}</SelectableText> : null}
       </ScrollView> : null}
       <View style={styles.shellFooter}>
         {runState.status === 'running'
@@ -507,13 +526,7 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
   </View>;
 });
 
-type TableBlock = Extract<Block, {type: 'table'}>;
-type ProseBlock = Exclude<Block, {type: 'code'} | {type: 'list'} | TableBlock>;
-type Section =
-  | {type: 'prose'; blocks: ProseBlock[]}
-  | {type: 'list'; items: ListItem[]}
-  | {type: 'code'; text: string; lang?: string}
-  | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
+type Section = MarkdownSection;
 /** The size, height and colour of the text a caller asks for, which a table's cells take as prose does. */
 type Metrics = {fontSize?: number; lineHeight?: number; color?: TextStyle['color']};
 type Press = {person: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void};
@@ -522,9 +535,9 @@ type Press = {person: string; onMentionPress?: (handle: string) => void; onFileP
  * A pipe table, in a View because its columns need one: each cell wraps within its column, whose share of the width
  * follows the longest text in it. No horizontal ScrollView, for the reason CodeBlock gives.
  */
-const Table = memo(function Table({section, marginTop, metrics, press, sectionIndex, styles, headStyles}: {
+const Table = memo(function Table({section, marginTop, metrics, press, sectionIndex, styles, headStyles, streaming = false}: {
   section: Extract<Section, {type: 'table'}>; marginTop: number; metrics: Metrics; press: Press; sectionIndex: number;
-  styles: Styles; headStyles: Styles;
+  styles: Styles; headStyles: Styles; streaming?: boolean;
 }) {
   const {table, weight, word} = section;
   const size = metrics.fontSize ?? 14;
@@ -533,9 +546,9 @@ const Table = memo(function Table({section, marginTop, metrics, press, sectionIn
   return <View style={[styles.table, {marginTop}]}>
     {rows.map((row, r) => <View key={r} style={r === 0 ? styles.tableHead : styles.tableRow}>
       {row.map((cell, c) => <View key={c} style={[styles.tableCell, {flexGrow: weight[c], minWidth: Math.min(word[c] * size * 0.6 + 16, 96)}]}>
-        <Text selectable {...noFocusRing} style={[cellText, r === 0 && styles.bold, table.align[c] ? {textAlign: table.align[c]!} : null]}>
+        <SelectableText streaming={streaming} style={[cellText, r === 0 && styles.bold, table.align[c] ? {textAlign: table.align[c]!} : null]}>
           {inline(cell, r === 0 ? headStyles : styles, `${sectionIndex}.${r}.${c}.`, press.onMentionPress, press.person, press.onFilePress)}
-        </Text>
+        </SelectableText>
       </View>)}
     </View>)}
   </View>;
@@ -578,42 +591,18 @@ const List = memo(function List({items, marginTop, style, metrics, press, sectio
   </View>;
 });
 
-/** Groups contiguous prose blocks (paragraphs, headings, quotes) so native text selection spans across them in one drag. */
-function groupSections(blocks: Block[]): Section[] {
-  const sections: Section[] = [];
-  for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i];
-    if (block.type === 'code') {
-      sections.push({type: 'code', text: block.text, lang: block.lang});
-      continue;
-    }
-    if (block.type === 'table') {
-      sections.push({type: 'table', table: block, ...columnWeights(block)});
-      continue;
-    }
-    if (block.type === 'list') {
-      sections.push({type: 'list', items: block.items});
-      continue;
-    }
-    const last = sections[sections.length - 1];
-    if (last?.type === 'prose') last.blocks.push(block);
-    else sections.push({type: 'prose', blocks: [block]});
-  }
-  return sections;
-}
-
 const SECTIONS_CACHE = new Map<string, Section[]>();
 const MAX_SECTIONS_CACHE = 256;
 
 function sectionsOf(body: string, cache = true): Section[] {
-  if (!cache) return groupSections(parseBlocks(body));
+  if (!cache) return groupMarkdownSections(parseBlocks(body), ios);
   const cached = SECTIONS_CACHE.get(body);
   if (cached) {
     SECTIONS_CACHE.delete(body);
     SECTIONS_CACHE.set(body, cached);
     return cached;
   }
-  const sections = groupSections(parseBlocks(body));
+  const sections = groupMarkdownSections(parseBlocks(body), ios);
   if (SECTIONS_CACHE.size >= MAX_SECTIONS_CACHE) {
     const oldest = SECTIONS_CACHE.keys().next().value;
     if (oldest !== undefined) SECTIONS_CACHE.delete(oldest);
@@ -658,6 +647,20 @@ function renderProseBlocks(
           {inline(line, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
         </React.Fragment>)}
       </Text>);
+    } else if (block.type === 'list') {
+      children.push(<Text key={`l${index}`}>
+        {block.items.map((item, row) => {
+          const bullet = item.marker === '•' ? BULLETS[item.depth % BULLETS.length] : item.marker;
+          const box = item.task === undefined ? '' : item.task ? '☑' : '☐';
+          const mark = !box ? bullet : item.marker === '•' ? box : `${bullet} ${box}`;
+          const indent = item.depth ? '  '.repeat(item.depth) : '';
+          return <React.Fragment key={row}>
+            {row > 0 ? '\n' : null}
+            <Text style={styles.inlineListMark}>{`${indent}${mark} `}</Text>
+            {inline(item.text, styles, `${prefix}${row}.`, onMentionPress, person, onFilePress)}
+          </React.Fragment>;
+        })}
+      </Text>);
     } else {
       children.push(<Text key={`r${index}`} style={styles.rule}>{RULE}</Text>);
     }
@@ -665,8 +668,8 @@ function renderProseBlocks(
   return children;
 }
 
-const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press}: {
-  blocks: ProseBlock[]; sectionIndex: number; styles: Styles; style?: StyleProp<TextStyle>; marginTop?: number; metrics: Metrics; press: Press;
+const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press, streaming = false}: {
+  blocks: ProseBlock[]; sectionIndex: number; styles: Styles; style?: StyleProp<TextStyle>; marginTop?: number; metrics: Metrics; press: Press; streaming?: boolean;
 }) {
   const children = useMemo(
     () => renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press),
@@ -675,7 +678,7 @@ const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, s
   const textStyle = marginTop
     ? [styles.proseText, style, {marginTop}]
     : (style ? [styles.proseText, style] : styles.proseText);
-  return <Text selectable {...noFocusRing} style={textStyle}>{children}</Text>;
+  return <SelectableText streaming={streaming} style={textStyle}>{children}</SelectableText>;
 });
 
 /** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */
@@ -698,7 +701,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
     return picked;
   }, [style]);
   if (sections.length === 1 && sections[0].type === 'prose') {
-    return <ProseSection blocks={sections[0].blocks} sectionIndex={0} styles={styles} style={style} metrics={metrics} press={press} />;
+    return <ProseSection blocks={sections[0].blocks} sectionIndex={0} styles={styles} style={style} metrics={metrics} press={press} streaming={streaming} />;
   }
   return <View style={styles.root}>
     {sections.map((section, sectionIndex) => {
@@ -716,9 +719,9 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
       if (section.type === 'table') {
         // A table's head row has the code's gray ground, which the code in it is laid over.
         return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex}
-          styles={styles} headStyles={macos ? onSurface(base, colors, opaqueOver(colors.code, ground)) : styles} />;
+          styles={styles} headStyles={macos ? onSurface(base, colors, opaqueOver(colors.code, ground)) : styles} streaming={streaming} />;
       }
-      return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} />;
+      return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} streaming={streaming} />;
     })}
   </View>;
 });
@@ -775,6 +778,8 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {gap: 4, minWidth: 0, maxWidth: 860},
   listItem: {flexDirection: 'row', alignItems: 'flex-start', minWidth: 0},
   listMark: {marginRight: 7, color: colors.secondary, fontVariant: ['tabular-nums']},
+  inlineListMark: {color: colors.secondary, fontVariant: ['tabular-nums']},
+  iosSelectable: {padding: 0, paddingTop: 0, paddingBottom: 0, paddingHorizontal: 0},
   listBody: {flex: 1, minWidth: 0},
   table: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, overflow: 'hidden', maxWidth: 860, minWidth: 0},
   tableHead: {flexDirection: 'row', backgroundColor: colors.code},

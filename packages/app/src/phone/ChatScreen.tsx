@@ -7,7 +7,7 @@ import {Chat} from '../Chat';
 import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
-import {Markdown} from '../Markdown';
+import {Markdown, SelectableText} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
@@ -340,7 +340,7 @@ export const TaskScreen = memo(function TaskScreen({task, messages, agents, prov
   return <View style={styles.screen}>
     <Bar back title={taskName(task)} subtitle={`${roleLabel(task.handle)} · ${statusWord(task.status)}`} />
     <ScrollView contentContainerStyle={styles.task}>
-      <Text style={styles.taskTitle}>{task.title}</Text>
+      <SelectableText style={styles.taskTitle}>{task.title}</SelectableText>
       {thread.map(message => <View key={message.id} style={styles.entry}>
         <View style={styles.entryHead}>
           <Avatar provider={message.author?.provider ?? null} size={22} />
@@ -354,7 +354,7 @@ export const TaskScreen = memo(function TaskScreen({task, messages, agents, prov
         ? <Pressable accessibilityRole="button" onPress={showDiff} style={({pressed}) => [styles.changes, pressed && styles.pressed]}>
           <Text style={styles.changesLabel}>Changes</Text>
         </Pressable>
-        : <ScrollView horizontal style={styles.diff} contentContainerStyle={styles.diffInside}><Text selectable style={styles.diffText}>{diff}</Text></ScrollView>) : null}
+        : <ScrollView horizontal style={styles.diff} contentContainerStyle={styles.diffInside}><SelectableText style={styles.diffText}>{diff}</SelectableText></ScrollView>) : null}
     </ScrollView>
   </View>;
 });

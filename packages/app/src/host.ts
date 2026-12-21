@@ -37,6 +37,7 @@ function windowEmitter(): NativeEventEmitter {
   return sharedWindowEmitter ?? (sharedWindowEmitter = new NativeEventEmitter(NativeModules.UmbraticWindow));
 }
 
+export const ios = Platform.OS === 'ios';
 export const macos = Platform.OS === 'macos';
 export const windows = Platform.OS === 'windows';
 export const desktop = macos || windows;

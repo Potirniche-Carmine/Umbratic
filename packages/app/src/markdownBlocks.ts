@@ -346,3 +346,39 @@ export function prepareShellCommand(text: string, lang?: string): string {
   if (key !== 'console') return text;
   return text.split('\n').map(line => line.replace(/^\s*\$\s/, '')).join('\n');
 }
+
+export type TableBlock = Extract<Block, {type: 'table'}>;
+export type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock>;
+export type MarkdownSection =
+  | {type: 'prose'; blocks: ProseBlock[]}
+  | {type: 'list'; items: ListItem[]}
+  | {type: 'code'; text: string; lang?: string}
+  | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
+
+/**
+ * Groups contiguous prose blocks so native text selection spans across paragraphs, headings, and quotes in one drag.
+ * When `mergeLists` is true (iOS), list blocks join the same prose section so a single read-only `UITextView` covers
+ * multi-paragraph messages with lists seamlessly.
+ */
+export function groupMarkdownSections(blocks: Block[], mergeLists = false): MarkdownSection[] {
+  const sections: MarkdownSection[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.type === 'code') {
+      sections.push({type: 'code', text: block.text, lang: block.lang});
+      continue;
+    }
+    if (block.type === 'table') {
+      sections.push({type: 'table', table: block, ...columnWeights(block)});
+      continue;
+    }
+    if (block.type === 'list' && !mergeLists) {
+      sections.push({type: 'list', items: block.items});
+      continue;
+    }
+    const last = sections[sections.length - 1];
+    if (last?.type === 'prose') last.blocks.push(block);
+    else sections.push({type: 'prose', blocks: [block]});
+  }
+  return sections;
+}

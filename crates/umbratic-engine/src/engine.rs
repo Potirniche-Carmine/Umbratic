@@ -3073,17 +3073,30 @@ impl Engine {
         Ok(Value::Null)
     }
 
-    /// The latest chat with a model in a folder (`None` for scratch) that is not archived, or a new one there.
+    /// The latest personal chat with a model in a folder (`None` for scratch) that is not archived (excluding
+    /// dedicated automation chats), or a new one there.
     fn open_dm(&self, params: &Value) -> Answer<Channel> {
         let provider: ProviderId = given(params, "provider")?;
         let model: String = given(params, "model")?;
         let folder = folder_param(params)?;
+        let automation_dms: HashSet<String> = self
+            .store
+            .automations()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|automation| automation.last_channel_id)
+            .collect();
         let latest = self
             .store
             .snapshot_data(SETTINGS, CURRENT)?
             .channels
             .iter()
-            .filter(|stored| Self::chats_with(stored, provider, &model) && stored.folder == folder && !stored.archived)
+            .filter(|stored| {
+                Self::chats_with(stored, provider, &model)
+                    && stored.folder == folder
+                    && !stored.archived
+                    && !automation_dms.contains(&stored.id)
+            })
             .max_by_key(|stored| (stored.replied_at.unwrap_or(0).max(stored.created_at), stored.created_at))
             .cloned();
         let id = match latest {
@@ -4734,12 +4747,94 @@ impl Engine {
         }
     }
 
-    /// Runs an automation: when `model` is set and its CLI is available, opens or reuses the DM with that seat in
-    /// the channel's folder and sends the automation's prompt there using the normal DM run path (trigger message,
-    /// queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt to the channel's lead as the
-    /// person's would (posting a quiet notice in the channel if falling back from an unavailable model). Run on its
-    /// schedule, its next run is the first after now, so runs it missed come to one; a one-time one is gone once it
-    /// ran. Run by the person, its schedule stays as it is.
+    /// Returns whether `dm_id` is exclusively dedicated to `automation.id` (not shared with another automation and
+    /// not a personal chat that started with a user message or another automation's trigger).
+    fn is_dedicated_automation_dm(&self, automation: &Automation, dm_id: &str) -> bool {
+        let shared = self
+            .store
+            .automations()
+            .ok()
+            .is_some_and(|list| list.iter().any(|other| other.id != automation.id && other.last_channel_id.as_deref() == Some(dm_id)));
+        if shared {
+            return false;
+        }
+        let Ok(messages) = self.store.messages(dm_id) else {
+            return false;
+        };
+        let mut saw_first = false;
+        for message in messages.iter().filter(|message| message.main) {
+            if !saw_first {
+                saw_first = true;
+                if message.kind != MessageKind::Automation {
+                    return false;
+                }
+                let id = serde_json::from_str::<Value>(&message.body).ok().and_then(|value| value["id"].as_str().map(str::to_owned));
+                if id.as_deref() != Some(automation.id.as_str()) {
+                    return false;
+                }
+            } else if message.kind == MessageKind::Automation {
+                let id = serde_json::from_str::<Value>(&message.body).ok().and_then(|value| value["id"].as_str().map(str::to_owned));
+                if let Some(other_id) = id.filter(|value| !value.is_empty()) {
+                    if other_id != automation.id {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Reuses this automation's own dedicated DM chat when it still exists and matches `seat` and `folder`, or
+    /// creates a fresh dedicated DM named after the automation so scheduled runs never collide with personal chats
+    /// or with other automations.
+    fn ensure_automation_dm(&self, automation: &Automation, seat: &Seat, folder: Option<&str>) -> Answer<Channel> {
+        if let Some(existing_id) = automation.last_channel_id.as_deref() {
+            if let Ok(existing) = self.store.channel(existing_id) {
+                if existing.kind == ChannelKind::Dm
+                    && Self::chats_with(&existing, seat.provider, &seat.model)
+                    && existing.folder.as_deref() == folder
+                    && self.is_dedicated_automation_dm(automation, existing_id)
+                {
+                    let mut kept_seat = existing.model.clone().unwrap_or_else(|| Seat {
+                        provider: seat.provider,
+                        model: seat.model.clone(),
+                        effort: DEFAULT.to_owned(),
+                        fast: false,
+                    });
+                    let before = kept_seat.clone();
+                    if !seat.effort.is_empty() {
+                        kept_seat.effort = seat.effort.clone();
+                    }
+                    kept_seat.fast = seat.fast;
+                    if kept_seat != before {
+                        self.store.set_channel_model(&existing.id, &kept_seat)?;
+                    }
+                    return self.single_channel(&existing.id);
+                }
+            }
+        }
+        let effort = if !seat.effort.is_empty() {
+            seat.effort.clone()
+        } else {
+            self.settings()?
+                .efforts
+                .get(&format!("{}/{}", seat.provider.as_str(), seat.model))
+                .cloned()
+                .unwrap_or_else(|| DEFAULT.to_owned())
+        };
+        let dm_seat = Seat { provider: seat.provider, model: seat.model.clone(), effort, fast: seat.fast };
+        let name = chat_name(&automation.title).unwrap_or_else(|| NEW_CHAT.to_owned());
+        let created = self.store.add_channel(ChannelKind::Dm, &name, folder, Some(&dm_seat), false)?;
+        self.changed();
+        self.single_channel(&created.id)
+    }
+
+    /// Runs an automation: when `model` is set and its CLI is available, opens or reuses that automation's own
+    /// dedicated DM with that seat in the channel's folder and sends the automation's prompt there using the normal
+    /// DM run path (trigger message, queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt
+    /// to the channel's lead as the person's would (posting a quiet notice in the channel if falling back from an
+    /// unavailable model). Run on its schedule, its next run is the first after now, so runs it missed come to one; a
+    /// one-time one is gone once it ran. Run by the person, its schedule stays as it is.
     fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
         let stored = self.store.channel(&automation.channel_id)?;
         let now = (self.clock)();
@@ -4769,18 +4864,7 @@ impl Engine {
         }
         let body = body_json.to_string();
         if let Some(seat) = automation.model.clone().filter(|_| fallback_note.is_none()) {
-            let mut dm_params = json!({
-                "provider": seat.provider,
-                "model": seat.model,
-                "folder": stored.folder,
-            });
-            if !seat.effort.is_empty() {
-                dm_params["effort"] = json!(seat.effort);
-            }
-            if seat.fast {
-                dm_params["fast"] = json!(true);
-            }
-            let dm = self.open_dm(&dm_params)?;
+            let dm = self.ensure_automation_dm(&automation, &seat, stored.folder.as_deref())?;
             automation.last_channel_id = Some(dm.id.clone());
             match self.task_skills(&automation.skills) {
                 Err(error) => {
@@ -9900,6 +9984,83 @@ mod tests {
         let heard = std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.as_ref().contains("\"event\":\"automations\""));
         assert!(heard, "no automations event");
         assert!(engine.call("automations.remove", &json!({"id": automation.id})).await.is_err());
+    }
+
+    /// Each single-model automation creates its own dedicated DM chat the first time it runs, reuses only that chat
+    /// on subsequent runs, never collides with other automations or personal chats, and is skipped by `dms.open`.
+    #[tokio::test]
+    async fn each_model_automation_creates_and_reuses_its_own_dedicated_dm() {
+        let (_scratch, project, engine, _time) = started_at(crate::store::now()).await;
+        for provider in held(&engine.providers).iter_mut() {
+            if provider.id == ProviderId::Claude {
+                provider.installed = true;
+                provider.signed_in = true;
+            }
+        }
+        let channel_id = channel_in(&engine, &project).await;
+        let folder = project.to_string_lossy().to_string();
+        let seat = crate::model::Seat { provider: ProviderId::Claude, model: "claude-sonnet-4-5".into(), effort: "high".into(), fast: false };
+
+        // Start a personal DM with the same model and folder, with a user message in it.
+        let personal = engine
+            .call("dms.open", &json!({"provider": "claude", "model": "claude-sonnet-4-5", "folder": folder}))
+            .await
+            .unwrap();
+        let personal_id = personal["id"].as_str().unwrap().to_owned();
+        engine.store.post(super::written(&personal_id, "r0", "Working on a feature", Vec::new())).unwrap();
+
+        let bugs = engine
+            .add_automation(&channel_id, "Daily bug hunt", "Hunt bugs.", Schedule::Daily { time: "07:00".into() }, Vec::new(), Some(seat.clone()))
+            .unwrap();
+        let scout = engine
+            .add_automation(&channel_id, "Daily feature scout", "Scout features.", Schedule::Daily { time: "08:00".into() }, Vec::new(), Some(seat.clone()))
+            .unwrap();
+
+        // First run of `bugs` creates its own dedicated DM and leaves `personal` untouched.
+        engine.call("automations.run", &json!({"id": bugs.id})).await.unwrap();
+        let bugs_after_1 = engine.store.automation(&bugs.id).unwrap();
+        let bugs_dm = bugs_after_1.last_channel_id.clone().expect("bugs got a dedicated DM");
+        assert_ne!(bugs_dm, personal_id);
+        assert_eq!(engine.store.channel(&bugs_dm).unwrap().name, "Daily bug hunt");
+        assert!(automation_runs(&engine, &personal_id).is_empty());
+        assert_eq!(automation_runs(&engine, &bugs_dm).len(), 1);
+
+        // Second run of `bugs` reuses that exact same dedicated DM.
+        engine.call("automations.run", &json!({"id": bugs.id})).await.unwrap();
+        let bugs_after_2 = engine.store.automation(&bugs.id).unwrap();
+        assert_eq!(bugs_after_2.last_channel_id.as_deref(), Some(bugs_dm.as_str()));
+        assert_eq!(automation_runs(&engine, &bugs_dm).len(), 2);
+
+        // `scout` on the exact same model and folder gets its own separate dedicated DM.
+        engine.call("automations.run", &json!({"id": scout.id})).await.unwrap();
+        let scout_dm = engine.store.automation(&scout.id).unwrap().last_channel_id.expect("scout got a dedicated DM");
+        assert_ne!(scout_dm, personal_id);
+        assert_ne!(scout_dm, bugs_dm);
+        assert_eq!(engine.store.channel(&scout_dm).unwrap().name, "Daily feature scout");
+        assert_eq!(automation_runs(&engine, &scout_dm).len(), 1);
+
+        // Opening a normal DM with the same model and folder returns the personal chat, not an automation's chat.
+        let reopened = engine
+            .call("dms.open", &json!({"provider": "claude", "model": "claude-sonnet-4-5", "folder": folder}))
+            .await
+            .unwrap();
+        assert_eq!(reopened["id"].as_str(), Some(personal_id.as_str()));
+
+        // A legacy automation whose `last_channel_id` previously pointed to a personal chat migrates to its own DM.
+        let mut legacy = engine
+            .add_automation(&channel_id, "Weekly summary", "Summarize.", Schedule::Daily { time: "09:00".into() }, Vec::new(), Some(seat))
+            .unwrap();
+        legacy.last_channel_id = Some(personal_id.clone());
+        engine.store.put_automation(&legacy).unwrap();
+        engine.call("automations.run", &json!({"id": legacy.id})).await.unwrap();
+        let legacy_dm = engine.store.automation(&legacy.id).unwrap().last_channel_id.expect("legacy migrated to dedicated DM");
+        assert_ne!(legacy_dm, personal_id);
+        assert!(automation_runs(&engine, &personal_id).is_empty());
+        assert_eq!(automation_runs(&engine, &legacy_dm).len(), 1);
+
+        for stop_id in [&bugs_dm, &scout_dm, &legacy_dm, &personal_id, &channel_id] {
+            engine.stop(stop_id, false).await;
+        }
     }
 
     /// Clearing a channel empties its chat for good and leaves what the person set up; a DM is not cleared.

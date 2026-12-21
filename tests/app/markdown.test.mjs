@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codeRuns, columnWeights, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, tableCells} from '../../packages/app/src/markdownBlocks.ts';
+import {codeRuns, columnWeights, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, tableCells} from '../../packages/app/src/markdownBlocks.ts';
 
 test('a pipe table becomes a table block with its header, alignments and cells', () => {
   const blocks = parseBlocks([
@@ -112,6 +112,15 @@ test('inline code is cut where a line can break inside it, and its runs put back
   assert.deepEqual(codeRuns('a 👩‍💻 é'), ['a', ' ', '👩‍💻', ' ', 'é']);
   for (const code of ['x', 'a  b', 'path/to/file.ts:12', 'été_x', '\u{1F600}-\uD800']) assert.equal(codeRuns(code).join(''), code);
   assert.deepEqual(codeRuns(''), []);
+});
+
+test('groupMarkdownSections merges lists into prose only when requested for iOS multi-paragraph selection', () => {
+  const blocks = parseBlocks('Intro paragraph.\n\n## Findings\n\n1. First item\n2. Second item\n\nClosing paragraph.\n\n```ts\nconst x = 1;\n```\n\nAfter code.');
+  assert.deepEqual(groupMarkdownSections(blocks, false).map(s => s.type), ['prose', 'list', 'prose', 'code', 'prose']);
+  const merged = groupMarkdownSections(blocks, true);
+  assert.deepEqual(merged.map(s => s.type), ['prose', 'code', 'prose']);
+  assert.equal(merged[0].type, 'prose');
+  assert.deepEqual(merged[0].blocks.map(b => b.type), ['paragraph', 'heading', 'list', 'paragraph']);
 });
 
 test('a ground that shows through is given as the solid colour it looks on the window', () => {

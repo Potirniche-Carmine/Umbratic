@@ -7,6 +7,8 @@
 - **Complete team panel on iPhone.** In a channel on the iPhone, tap the panel button in the top right to see the **Lead**, **Workers**, and **Reviewer** (and any active subagents), change any seat's model, effort, **Fast**, or **Auto**, change every worker at once, add or remove workers, turn the reviewer on or off, switch **Access** (**Read**, **Auto**, **Full**), and read or edit channel **Notes**. Update Umbratic on your computer as well.
 - **Usage limits on iPhone.** The bottom of the iPhone home screen now shows usage limit rings for your connected coding agents, matching the desktop sidebar; tap a ring or open **Settings › Usage limits** to see every limit window, percentage used, and reset time, and refresh them on demand.
 - **Direct Messages settings and chat controls on iPhone.** Open **Settings** (or tap the gear beside **Direct Messages**) to add or remove models listed under **Direct Messages**. Tap **+** beside **Channels** to create a channel, and touch and hold any channel or direct-message chat to **Rename…**, **Archive** / **Unarchive**, **Mark as read**, or **Delete…** it.
+- **Dedicated chat for each scheduled automation.** Each scheduled automation that runs with a model now creates its own chat under **Direct Messages** (named after the automation) the first time it runs and keeps reusing only that chat on future runs, instead of interrupting your active chats or colliding with other automations.
+- **Native text selection and copy on iPhone.** Double-tap and drag selection handles across words, multiple paragraphs, headings, lists, code blocks, and diffs in chats and tasks on iPhone, or tap **Copy** on a message header to copy the whole reply at once.
 
 ## [0.3.11](docs/releases/0.3.11.md)
 
