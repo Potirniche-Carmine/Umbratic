@@ -1,10 +1,10 @@
-import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useMemo, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
 import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
 import {since} from './attention';
 import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, DONE_HOURS, type BoardCard, type BoardColumn, type BoardColumnId} from './boardColumns';
-import {Pulse, TaskStatusMark} from './Chat';
+import {Pulse, TaskStatusMark, useNow} from './Chat';
 import {Logo} from './Connect';
 import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {ConfirmDialog} from './Dialog';
@@ -12,7 +12,7 @@ import {folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
-import type {Agent, Automation, Channel, Provider, Schedule, Task} from './protocol';
+import type {Agent, Automation, Channel, Provider, Schedule, Task, UmbraticSkill} from './protocol';
 import {scheduleWords} from './schedules';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -22,16 +22,6 @@ const STACK_BELOW = 720;
 /** The widest a lane grows on a wide window, and the room between lanes. */
 const LANE_MOST = 380;
 const LANE_GAP = 16;
-
-/** Now, to the half minute: the times on the cards. */
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, []);
-  return now;
-}
 
 const Card = memo(function Card({card, channel, lead, agents, providers, now, paused, onOpen, onOpenTask}: {
   card: Extract<BoardCard, {kind: 'task' | 'question'}>; channel: Channel; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
@@ -101,8 +91,9 @@ export type AutomationActions = {
 
 /** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
  * what can be done with it; a click opens its channel. */
-const AutomationCard = memo(function AutomationCard({automation, channel, now, onOpen, onMenu}: {
-  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
+const AutomationCard = memo(function AutomationCard({automation, channel, now, onOpen, onOpenSkill, onMenu}: {
+  automation: Automation; channel: Channel; now: number; onOpen: (channelId: string) => void;
+  onOpenSkill?: (name: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -119,6 +110,17 @@ const AutomationCard = memo(function AutomationCard({automation, channel, now, o
         <View style={styles.lineIcon}><Icon name="clock" color={colors.secondary} size={15} /></View>
         <Text selectable={false} numberOfLines={1} style={styles.who}>{scheduleWords(automation.schedule)}</Text>
       </View>
+      {automation.skills.length > 0 ? (onOpenSkill
+        ? <Hoverable accessibilityRole="button" accessibilityLabel={`Open skill ${automation.skills[0]}`}
+          onPress={event => { event?.stopPropagation?.(); onOpenSkill(automation.skills[0]); }}
+          style={({hovered: over}) => [styles.line, over && {opacity: 0.72}]}>
+          <View style={styles.lineIcon}><Icon name="bookOpen" color={colors.muted} size={13} /></View>
+          <Text selectable={false} numberOfLines={1} style={styles.skillLine}>{automation.skills.join(' · ')}</Text>
+        </Hoverable>
+        : <View style={styles.line}>
+          <View style={styles.lineIcon}><Icon name="bookOpen" color={colors.muted} size={13} /></View>
+          <Text selectable={false} numberOfLines={1} style={styles.skillLine}>{automation.skills.join(' · ')}</Text>
+        </View>) : null}
       <View style={[styles.line, styles.foot]}>
         <Text selectable={false} numberOfLines={1} style={styles.where}>#{channel.name}</Text>
         <Text selectable={false} style={styles.time}>{cardStatus({kind: 'automation', key: '', automation, at: automation.nextRun}, now)}</Text>
@@ -143,9 +145,10 @@ function LaneDot({id, busy, paused}: {id: BoardColumnId; busy: boolean; paused?:
 }
 
 /** One column of the Board: a lane with its dot, title and count over its cards, or an empty slot. */
-const Lane = memo(function Lane({column, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onMenu}: {
+const Lane = memo(function Lane({column, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onOpenSkill, onMenu}: {
   column: BoardColumn; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   stacked: boolean; onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
+  onOpenSkill?: (name: string) => void;
   onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const styles = useStyles();
@@ -162,7 +165,7 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
         if (!channel) return null;
         if (card.kind === 'chat') return <ChatCard key={card.key} card={card} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
         return card.kind === 'automation'
-          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onMenu={onMenu} />
+          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} now={now} onOpen={onOpen} onOpenSkill={onOpenSkill} onMenu={onMenu} />
           : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
             onOpen={onOpen} onOpenTask={onOpenTask} />;
       }) : <View style={styles.nothing}><Text selectable={false} style={styles.nothingText}>Nothing here</Text></View>}
@@ -176,15 +179,15 @@ const Lane = memo(function Lane({column, byId, lead, agents, providers, now, pau
  * thread beside it. Each lane is as tall as its cards. Over the lanes, Workers takes the workers' tasks off it, but for
  * those that need the person, and the hours say how far back Done goes.
  */
-export const Board = memo(function Board({channels, tasksById, automations, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onNewChannel, automationActions}: {
-  channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
+export const Board = memo(function Board({channels, tasksById, automations, skills, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onOpenSkill, onNewChannel, automationActions}: {
+  channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; skills?: UmbraticSkill[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
   workers: boolean; onWorkers: (shown: boolean) => void; hours: number; onHours: (hours: number) => void;
-  onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
+  onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onOpenSkill?: (name: string) => void;
   /** Both absent for another computer's Board: its channels and automations are made and changed there. */
   onNewChannel?: () => void; automationActions?: AutomationActions;
 }) {
   const styles = useStyles();
-  const now = useNow();
+  const now = useNow(!paused);
   const [stacked, setStacked] = useState(false);
   const [menu, setMenu] = useState<{automation: Automation; anchor: Rect} | null>(null);
   const [editing, setEditing] = useState<Automation | null>(null);
@@ -223,7 +226,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
       </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
         {columns.map(column => <Lane key={column.id} column={column} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
-          paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onMenu={automationActions ? onMenu : undefined} />)}
+          paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onOpenSkill={onOpenSkill} onMenu={automationActions ? onMenu : undefined} />)}
       </View>
     </View>
     {menu && automationActions ? <Popover anchor={rowMenu(menu.anchor, 190, 30)} width={190} offset={4}
@@ -236,7 +239,7 @@ export const Board = memo(function Board({channels, tasksById, automations, agen
       <MenuRule />
       <MenuRow label="Delete…" icon="trash" danger onPress={run(setRemoving)} />
     </Popover> : null}
-    {editing && automationActions ? <AutomationDialog automation={editing} onClose={() => setEditing(null)}
+    {editing && automationActions ? <AutomationDialog automation={editing} skills={skills} onOpenSkill={onOpenSkill} onClose={() => setEditing(null)}
       onSave={change => automationActions.set(editing.id, change)} /> : null}
     {removing && automationActions ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
       onConfirm={() => automationActions.remove(removing.id)} /> : null}
@@ -276,6 +279,7 @@ const useStyles = themed(colors => StyleSheet.create({
   lineIcon: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
   foot: {paddingTop: 8, borderTopWidth: 1, borderColor: colors.hairline},
   who: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.secondary},
+  skillLine: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
   // The foot's words share one size so they stand centered with each other and with TaskStatusMark.
   where: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
   changes: {fontVariant: ['tabular-nums']},

@@ -1,6 +1,7 @@
 import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
+import {useNow} from './Chat';
 import {mono} from './colors';
 import {ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
@@ -93,7 +94,6 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   const [selectedPlugin, setSelectedPlugin] = useState<Plugin | null>(null);
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
   const [expanded, setExpanded] = useState(false);
   /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
   const asked = useRef(0);
@@ -142,11 +142,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   }, [needsLimits, onAskLimits, id]);
 
   const hasLimitReset = provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null);
-  useEffect(() => {
-    if (!hasLimitReset) return;
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, [hasLimitReset]);
+  const now = useNow(hasLimitReset);
 
   useEffect(() => () => onError(null), [onError]);
 

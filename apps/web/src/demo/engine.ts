@@ -821,6 +821,16 @@ export class Engine {
         return {branch: 'main', base: null, dirty: true, ahead: 0, unmerged: 0, remote: true};
       }
       case 'skills.read': return '';
+      case 'skills.list': return [];
+      case 'skills.get': {
+        const {name} = params as Methods['skills.get']['params'];
+        throw new Error(`There is no skill ${name}.`);
+      }
+      case 'skills.save': {
+        const {name, description, body} = params as Methods['skills.save']['params'];
+        return {name, description, body};
+      }
+      case 'skills.remove': return false;
       case 'automations.list': return this.automationList();
       case 'automations.set': {
         const {id, ...change} = params as Methods['automations.set']['params'];

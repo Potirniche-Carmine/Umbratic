@@ -239,26 +239,55 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
  * `last` say where the thread's line begins and ends. `answer` is what the person wrote back next, or null when they
  * have not yet.
  */
-// Single shared 30s clock for relative timestamps across all mounted TaskRows (instead of 1 timer per TaskRows).
+// Single shared 30s clock for relative timestamps across all mounted TaskRows, Board, LimitRings, ProviderPage, and RemoteSettings.
 let sharedNow = Date.now();
 let sharedNowTimer: ReturnType<typeof setInterval> | null = null;
+let sharedNowFocused = true;
+let sharedNowOffBlur: (() => void) | null = null;
+let sharedNowOffReturn: (() => void) | null = null;
 const sharedNowListeners = new Set<() => void>();
 
-function subscribeHalfMinute(listener: () => void): () => void {
-  sharedNowListeners.add(listener);
-  if (sharedNowTimer === null) {
-    sharedNow = Date.now();
-    sharedNowTimer = setInterval(() => {
-      sharedNow = Date.now();
-      for (const fn of sharedNowListeners) fn();
-    }, 30000);
+function tickSharedNow() {
+  sharedNow = Date.now();
+  for (const fn of sharedNowListeners) fn();
+}
+
+function syncSharedNowTimer() {
+  if (sharedNowListeners.size > 0 && sharedNowFocused) {
+    if (sharedNowTimer === null) {
+      sharedNowTimer = setInterval(tickSharedNow, 30000);
+    }
+  } else if (sharedNowTimer !== null) {
+    clearInterval(sharedNowTimer);
+    sharedNowTimer = null;
   }
+}
+
+function subscribeHalfMinute(listener: () => void): () => void {
+  const first = sharedNowListeners.size === 0;
+  sharedNowListeners.add(listener);
+  if (first) {
+    sharedNow = Date.now();
+    if (desktop) {
+      sharedNowOffBlur = onWindowBlur(() => { sharedNowFocused = false; syncSharedNowTimer(); });
+      sharedNowOffReturn = onReturn(() => {
+        sharedNowFocused = true;
+        tickSharedNow();
+        syncSharedNowTimer();
+      });
+    }
+  }
+  syncSharedNowTimer();
   return () => {
     sharedNowListeners.delete(listener);
-    if (sharedNowListeners.size === 0 && sharedNowTimer !== null) {
-      clearInterval(sharedNowTimer);
-      sharedNowTimer = null;
+    if (sharedNowListeners.size === 0) {
+      sharedNowOffBlur?.();
+      sharedNowOffReturn?.();
+      sharedNowOffBlur = null;
+      sharedNowOffReturn = null;
+      sharedNowFocused = true;
     }
+    syncSharedNowTimer();
   };
 }
 
@@ -677,7 +706,7 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, changes, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, onOpenSkill, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   limitLine?: string | null;
@@ -700,6 +729,8 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
   /** The automations there are, for the line saying the lead made one, which opens it. */
   automations?: Automation[];
   onOpenAutomation?: (automation: Automation) => void;
+  /** Opens a saved skill's instructions when clicking its `Saved skill …` line. */
+  onOpenSkill?: (name: string) => void;
   /** The person's messages written while the lead works, by id: those that wait for its next turn, those written to
    * it that it has not read yet, and those it has read. */
   queued?: string[]; sent?: string[]; read?: string[];
@@ -1041,7 +1072,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
             }
             if (block.type === 'skill') {
               return <View key={block.key} style={styles.steps}>
-                <Line text={`Saved skill ${block.name}`} />
+                <Line text={`Saved skill ${block.name}`} onPress={onOpenSkill ? () => onOpenSkill(block.name) : undefined} />
               </View>;
             }
             if (block.type === 'peer') {

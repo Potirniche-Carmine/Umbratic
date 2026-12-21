@@ -11,21 +11,22 @@ import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, Seat, KeepAwake, Settings, Theme} from './protocol';
+import type {Automation, BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, Seat, KeepAwake, Settings, Theme, UmbraticSkill} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {RemoteSettings, type RemoteActions} from './RemoteSettings';
 import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from './settings';
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
+import {SkillsPage} from './SkillsPage';
 import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {RemoteUpdateSettings, UpdateSettings, type RemoteUpdater} from './UpdateSettings';
 
-export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'dms' | 'skills' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
-  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'connections', label: 'Connections'},
+  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'skills', label: 'Skills'}, {id: 'connections', label: 'Connections'},
   {id: 'local', label: 'Local models'}, {id: 'remote', label: 'Remote'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
@@ -51,7 +52,7 @@ export type Recording = {id: string; refusal: string | null};
  * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, extensionsByProvider, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Connections. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -75,6 +76,10 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   /** The remote computer's own updater, driven from here, when it has one. */
   awayUpdates?: RemoteUpdater;
   extensionsByProvider?: Partial<Record<ProviderId, Extensions>>;
+  skills?: UmbraticSkill[];
+  automations?: Automation[];
+  onOpenSkill?: (name: string) => void;
+  onRemoveSkill?: (name: string) => Promise<unknown>;
   onAskLimits: (id: ProviderId) => void;
   onOpenSkillFile?: (file: FileView) => void;
   onEditProfile?: () => void;
@@ -249,6 +254,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
+  } else if (section === 'skills') {
+    body = <SkillsPage skills={skills ?? []} automations={automations ?? []} onOpen={onOpenSkill ?? (() => undefined)} onRemove={onRemoveSkill} />;
   } else if (opened) {
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
       browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}

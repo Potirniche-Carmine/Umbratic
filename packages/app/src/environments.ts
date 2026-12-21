@@ -2,6 +2,7 @@
  * Other computers this one reaches as a phone does, through remote control (`docs/remote.md`): what the sidebar calls
  * them, what a link to one may ask for, and what the window says of it while it is not up.
  */
+import type {EngineStatus} from './engine';
 import type {Methods, Provider, ProviderId, Settings} from './protocol';
 import type {RemoteState, StoredPairing} from './remote/client';
 import {relayHost} from './remote/pairing';
@@ -45,7 +46,7 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
-  'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'channels.git', 'steps', 'steps.watch',
+  'snapshot', 'board', 'automations.list', 'skills.list', 'skills.get', 'channels.open', 'channels.earlier', 'channels.read', 'channels.git', 'steps', 'steps.watch',
   'dms.open', 'dms.newSession', 'dms.past', 'dms.setEffort', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
   'tasks.diff', 'dictation.transcribe', 'dictation.feed', 'settings.set',
 ];
@@ -79,6 +80,13 @@ export function viewSettings(remote: Settings, here: Partial<Settings>): Setting
     if (here[key] !== undefined) (merged as Record<string, unknown>)[key] = here[key];
   }
   return merged;
+}
+
+/** Quiet status label shown while switching to a remote environment before its first snapshot arrives. */
+export function environmentLoadingLabel(name: string, state: RemoteState | undefined, status: EngineStatus): string {
+  const computer = name.trim() || 'computer';
+  if (state?.kind === 'ready' || status === 'open') return `Loading ${computer}…`;
+  return `Connecting to ${computer}…`;
 }
 
 /** What the window says of the link to another computer, or null while it is up. */

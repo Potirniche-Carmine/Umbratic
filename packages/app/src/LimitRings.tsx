@@ -1,6 +1,7 @@
-import React, {memo, useEffect, useRef, useState, type RefObject} from 'react';
+import React, {memo, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
+import {useNow} from './Chat';
 import {brandColors} from './colors';
 import {themed, useTheme} from './theme';
 import {Hoverable, ProgressRing} from './controls';
@@ -110,19 +111,16 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
 }) {
   const styles = useStyles();
   const over = useRef<ProviderId | null>(null);
-  const [now, setNow] = useState(() => Date.now());
+  const [hoverNow, setHoverNow] = useState(0);
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
   const active = providers.filter(hasRing);
   const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
-  useEffect(() => {
-    if (!hasTimedLimits) return;
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, [hasTimedLimits]);
+  const sharedNow = useNow(hasTimedLimits);
+  const now = Math.max(sharedNow, hoverNow);
   if (!active.length) return null;
   const detailed = shown && active.find(provider => provider.id === shown.id);
   const show = (provider: Provider, ref: RefObject<View | null>) => {
-    setNow(Date.now());
+    setHoverNow(Date.now());
     if (provider.signedIn) onAsk(provider.id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
     measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });

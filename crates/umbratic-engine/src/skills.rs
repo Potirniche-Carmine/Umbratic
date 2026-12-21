@@ -128,6 +128,17 @@ pub fn save(folder: &Path, name: &str, description: &str, body: &str) -> Result<
     Ok(SkillText { name: name.to_owned(), description, body: body.to_owned() })
 }
 
+/// Deletes a saved skill by name. Returns `Ok(true)` if removed, `Ok(false)` if it was not found.
+pub fn remove(folder: &Path, name: &str) -> Result<bool, String> {
+    let name = name.trim();
+    let file = path_of(folder, name)?;
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("The skill could not be removed: {error}.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +189,23 @@ mod tests {
         let (name, description, body) = parse("---\nname: triage-bug\ndescription: \"Triage a bug report\"\nallowed-tools: Read\n---\n\nReproduce it first.\n");
         assert_eq!((name.as_deref(), description.as_str(), body.as_str()), (Some("triage-bug"), "Triage a bug report", "Reproduce it first."));
         assert_eq!(parse("Just a body.").2, "Just a body.");
+    }
+
+    #[test]
+    fn skills_can_be_removed_safely() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = folder(scratch.path());
+        // Missing skill (even before folder exists) returns Ok(false).
+        assert_eq!(remove(&folder, "missing-skill"), Ok(false));
+
+        save(&folder, "weekly-update", "Write the weekly update", "1. Read merged PRs.").unwrap();
+        save(&folder, "release-notes", "Write release notes", "From commits.").unwrap();
+        assert_eq!(remove(&folder, " weekly-update "), Ok(true));
+        assert_eq!(remove(&folder, "weekly-update"), Ok(false));
+        assert_eq!(list(&folder).iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["release-notes"]);
+
+        for bad in ["", "../escape", "Weekly", "weekly_update", "a/b", &"a".repeat(65)] {
+            assert!(remove(&folder, bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 }

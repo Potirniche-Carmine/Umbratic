@@ -142,7 +142,7 @@ function SectionHeader({title, children}: {title: string; children?: React.React
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving, loading}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
@@ -162,6 +162,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   environments?: SidebarEnvironments;
   /** How the channels and direct messages of a computer just switched to ease in (`Screens`). */
   arriving?: Animated.WithAnimatedObject<ViewStyle>;
+  /** True while switching to a remote environment before its first snapshot arrives. */
+  loading?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
@@ -272,6 +274,14 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Animated.View style={[styles.lists, arriving]}>
+      {loading ? <View accessibilityLabel="Loading" style={styles.skeleton}>
+        <View style={[styles.skeletonBar, {width: '68%'}]} />
+        <View style={[styles.skeletonBar, {width: '54%'}]} />
+        <View style={[styles.skeletonBar, {width: '76%'}]} />
+        <View style={styles.skeletonGap} />
+        <View style={[styles.skeletonBar, {width: '60%'}]} />
+        <View style={[styles.skeletonBar, {width: '48%'}]} />
+      </View> : <>
       <Tip text={homeTip}>
         <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
       </Tip>
@@ -290,6 +300,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         return <Row key={key} seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
           selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       })}
+      </>}
       </Animated.View>
       {environments ? <View style={styles.places}>
         <SectionHeader title="Environments">
@@ -345,6 +356,9 @@ const useStyles = themed(colors => StyleSheet.create({
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12},
   lists: {gap: 1},
+  skeleton: {gap: 14, paddingHorizontal: 10, paddingTop: 10, paddingBottom: 6},
+  skeletonBar: {height: 12, borderRadius: 6, backgroundColor: colors.fill},
+  skeletonGap: {height: 10},
   places: {gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},

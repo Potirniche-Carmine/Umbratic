@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme, UpdateStep} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -326,6 +326,15 @@ function sameAutomations(a: Automation[], b: Automation[]): boolean {
   return true;
 }
 
+function sameSkills(a: UmbraticSkill[], b: UmbraticSkill[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].name !== b[i].name || a[i].description !== b[i].description) return false;
+  }
+  return true;
+}
+
 function sameProviders(a: Provider[], b: Provider[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -420,6 +429,7 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_BROWSERS: BrowserSession[] = [];
+const EMPTY_SKILLS: UmbraticSkill[] = [];
 
 /** The methods of remote control. */
 type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
@@ -452,6 +462,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const [tasksById, setTasksById] = useState<Record<string, Task[]>>({});
   /** Every channel's automations, kept current by `automations` events. */
   const [automations, setAutomations] = useState<Automation[]>([]);
+  const [skills, setSkills] = useState<UmbraticSkill[]>(EMPTY_SKILLS);
   /** Live Playwright browser sessions currently open across all chats. */
   const [browsers, setBrowsers] = useState<BrowserSession[]>(EMPTY_BROWSERS);
   const [error, setError] = useState<string | null>(null);
@@ -872,11 +883,13 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
+        engine.call('skills.list', {}).catch(() => EMPTY_SKILLS),
         phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
-      ]).then(([board, autoList, liveBrowsers]) => {
+      ]).then(([board, autoList, skillList, liveBrowsers]) => {
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
         setAutomations(prev => (sameAutomations(prev, autoList) ? prev : autoList));
+        setSkills(prev => (sameSkills(prev, skillList) ? prev : skillList));
         setBrowsers(prev => (prev.length === 0 && liveBrowsers.length === 0 ? prev : liveBrowsers));
       }, fail);
     };
@@ -891,6 +904,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('automations', list => setAutomations(prev => (sameAutomations(prev, list) ? prev : list))),
+      engine.on('skills', list => setSkills(prev => (sameSkills(prev, list) ? prev : list))),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
       engine.on('stream', item => { if (activeRef.current) tellStream(item.channelId, item.handle, item.text); }),
       engine.on('message', message => {
@@ -999,6 +1013,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (activeRef.current) setLiveContext(channelId, context);
       }),
     ];
+    setStatus(engine.status);
+    if (engine.status === 'open') reload();
     return () => {
       offBlur();
       offReturn();
@@ -1333,6 +1349,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     taskDiff(channelId: string, taskId: string) { return call('tasks.diff', {channelId, taskId}); },
     /** Reads the markdown body of a single skill or command of a CLI's own, on demand. */
     readSkill(path: string) { return call('skills.read', {path}); },
+    getSkill(name: string) { return call('skills.get', {name}); },
+    saveSkill(name: string, description: string, body: string) { return call('skills.save', {name, description, body}); },
+    removeSkill(name: string) { return call('skills.remove', {name}); },
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
@@ -1398,6 +1417,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     activityById,
     tasksById,
     automations,
+    skills,
     browsers,
     error,
     teamError,
@@ -1407,7 +1427,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     extensionsByProvider,
     actions,
   }), [hasEngine, status, effectiveSnapshot, home, channel, messagesById, hasMoreById, loadingEarlierById, loadingById, activityById,
-    tasksById, automations, browsers, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions]);
+    tasksById, automations, skills, browsers, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions]);
 }
 
 /**
