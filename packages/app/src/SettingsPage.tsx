@@ -3,6 +3,7 @@ import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
+import {DragList} from './DragList';
 import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
@@ -299,7 +300,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     body = <>
       <Group><View style={styles.padded}><UpdateSettings version={version} working={working} /></View></Group>
       <Group>
-        <Row label="Check for updates automatically" caption="Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours." last>
+        <Row label="Check for updates automatically" caption={linux
+          ? 'Umbratic looks for new versions of the coding agents when it opens, then every ten hours.'
+          : 'Umbratic looks for a new version of itself and of the coding agents when it opens, then every ten hours.'} last>
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
       </Group>
@@ -375,11 +378,15 @@ function DirectMessages({settings, providers, onSet}: {settings: Settings; provi
   const name = (seat: Seat) => agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
   return <>
     <Group>
-      {listed.map((seat, index) => <View key={`${seat.provider}/${seat.model}`} style={[styles.row, styles.dmRow, index === listed.length - 1 && styles.rowLast]}>
-        <Avatar provider={seat.provider} size={22} />
-        <Text selectable={false} numberOfLines={1} style={styles.dmName}>{name(seat)}</Text>
-        <IconButton icon="close" label={`Remove ${name(seat)}`} size={14} onPress={() => onSet({dmModels: listed.filter(item => !same(item, seat))})} />
-      </View>)}
+      <DragList keys={listed.map(seat => `${seat.provider}/${seat.model}`)} lifted={styles.dmLifted}
+        onReorder={keys => onSet({dmModels: keys.flatMap(key => listed.filter(seat => `${seat.provider}/${seat.model}` === key))})}>{index => {
+          const seat = listed[index];
+          return <View style={[styles.row, styles.dmRow, index === listed.length - 1 && styles.rowLast]}>
+            <Avatar provider={seat.provider} size={22} />
+            <Text selectable={false} numberOfLines={1} style={styles.dmName}>{name(seat)}</Text>
+            <IconButton icon="close" label={`Remove ${name(seat)}`} size={14} onPress={() => onSet({dmModels: listed.filter(item => !same(item, seat))})} />
+          </View>;
+        }}</DragList>
       {!listed.length ? <View style={[styles.row, styles.rowLast]}><Text style={styles.caption}>No models yet.</Text></View> : null}
     </Group>
     <View style={styles.footer}>
@@ -569,6 +576,7 @@ const useStyles = themed(colors => StyleSheet.create({
   keepAwake: {width: 330},
   dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
   dmName: {flex: 1, fontSize: 14, color: colors.text},
+  dmLifted: {zIndex: 1, backgroundColor: colors.raised},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},

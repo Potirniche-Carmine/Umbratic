@@ -408,10 +408,13 @@ test('a DM\'s run reads in order: what the person writes while the agent works s
   const [open] = groupRuns([request]);
   assert.deepEqual(dmLive(open), {key: `work-s-${request.id}`, from: {seq: request.seq, at: 1000}});
   assert.deepEqual(dmTurn(open).map(part => part.type), ['message']);
-  // What subagents said after the last message is work of its own; with nothing said there is none.
+  // What subagents said after the last message is work of its own, with nothing said there is none.
   const report = message('s', 'subagent-1', ['lead'], 'report', false, {at: 9800});
   const after = dmTurn(groupRuns([request, steer, answer, report])[0]);
   assert.deepEqual(after[after.length - 1], {type: 'work', key: `work-s-${answer.id}`, from: {seq: answer.seq}, to: null, ms: 800, agents: ['subagent-1']});
+  // One already shown where it was started is not named again further down.
+  const again = dmTurn(groupRuns([request, task, steer, answer, report])[0]);
+  assert.deepEqual(again[again.length - 1].agents, []);
 });
 
 test('a DM agent that answers more than once in a run has each answer where it gave it, with the work after it under it', () => {

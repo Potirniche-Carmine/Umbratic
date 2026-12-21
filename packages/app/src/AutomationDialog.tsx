@@ -47,7 +47,7 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
   };
   const openPicker = () => { measure(runnerRef).then(setPicker); };
   const field = {placeholderTextColor: colors.faint, selectionColor: windows ? undefined : colors.selection};
-  const time = <SingleLineInput value={form.time} onChangeText={value => change({time: value})} placeholder="9:00 AM" accessibilityLabel="Time" style={styles.short} inputStyle={styles.centered} />;
+  const time = <SingleLineInput value={form.time} onChangeText={value => change({time: value})} placeholder="9:00 AM" accessibilityLabel="Time" style={styles.short} />;
 
   return <>
     <DialogSheet title="Edit automation" onClose={onClose} style={styles.card} actions={<>
@@ -66,16 +66,10 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
       <View style={styles.group}>
         <Text selectable={false} style={styles.label}>Schedule</Text>
         <Segmented label="Schedule" value={form.kind} options={KINDS} onChange={kind => change({kind})} />
-        {/* As tall for every kind as for Weekly, with its days under the time, so the dialog and the time keep their places. */}
-        <View style={styles.schedule}>
-          <View style={styles.when}>
-            {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} inputStyle={styles.centered} /> : null}
-            {form.kind === 'every' ? <>
-              <Text style={styles.words}>Every</Text>
-              <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} inputStyle={styles.centered} />
-              <Text style={styles.words}>hours</Text>
-            </> : <>{form.kind === 'once' ? null : <Text style={styles.words}>At</Text>}{time}</>}
-          </View>
+        {/* One line that reads as a sentence for every kind, so the dialog keeps its height. */}
+        <View style={styles.when}>
+          {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} /> : null}
+          {form.kind === 'daily' ? <Text selectable={false} style={styles.words}>Every day</Text> : null}
           {form.kind === 'weekly' ? <View style={styles.days}>
             {DAYS.map((day, index) => {
               const on = form.days.includes(day);
@@ -85,6 +79,11 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
               </Pressable>;
             })}
           </View> : null}
+          {form.kind === 'every' ? <>
+            <Text selectable={false} style={styles.words}>Every</Text>
+            <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} />
+            <Text selectable={false} style={styles.words}>hours</Text>
+          </> : <><Text selectable={false} style={styles.words}>at</Text>{time}</>}
         </View>
       </View>
       <View style={styles.group}>
@@ -141,16 +140,13 @@ const useStyles = themed(colors => StyleSheet.create({
   label: {fontSize: 12.5, fontWeight: '500', color: colors.secondary},
   prompt: {minHeight: 96, maxHeight: 220, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 8,
     fontSize: 14, lineHeight: 20, color: colors.text, backgroundColor: colors.raised},
-  // A field's height, the gap and the days' row.
-  schedule: {gap: 12, marginTop: 4, minHeight: 36 + 12 + 32},
-  days: {flexDirection: 'row', justifyContent: 'center', gap: 6},
-  day: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
+  days: {flexDirection: 'row', gap: 4},
+  day: {width: 30, height: 30, borderRadius: 15, borderWidth: 1, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   dayText: {fontSize: 13, fontWeight: '500', color: colors.secondary},
-  when: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
+  when: {flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 36, marginTop: 4},
   words: {fontSize: 14, color: colors.secondary},
-  short: {width: 120},
+  short: {width: 108},
   hours: {width: 64},
-  centered: {textAlign: 'center'},
   skills: {gap: 6},
   skillPill: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
     backgroundColor: colors.bg, paddingHorizontal: 10, paddingVertical: 8, gap: 3},

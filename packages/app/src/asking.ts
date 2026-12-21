@@ -13,12 +13,24 @@ export function askDetail(asking: Asking): string {
 }
 
 /** What an agent's CLI asks, in a single line: a question to the person in its own words, or who asks to use which tool and
- * what it would do with it. Internal newlines in `detail` collapse to spaces for single-line chips and notices. */
+ * what it would do with it. In `detail`, a ↵ marks each line
+ * break, so that a command of several lines never reads as one in a chip or a notice. */
 export function askLine(asking: Asking): string {
   const head = askHead(asking);
   if (asking.questions?.[0]) return head;
-  const flat = askDetail(asking).replace(/\s+/g, ' ');
+  const flat = askDetail(asking).replace(/[^\S\n]*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
   return flat ? `${head}: ${flat}` : head;
+}
+
+/** How many lines a permission prompt's detail has when it has several, to mark them where not all show; else ''. */
+export function askLines(asking: Asking): string {
+  const lines = askDetail(asking).split('\n').length;
+  return lines > 1 ? `${lines} lines` : '';
+}
+
+/** Whether a scrolled view still has something below what it shows. */
+export function moreBelow(offset: number, viewHeight: number, contentHeight: number): boolean {
+  return viewHeight > 0 && contentHeight - viewHeight - offset > 2;
 }
 
 /** Whether a compact single-line permission chip overflows its room (`maxChipWidth`) or spans multiple lines. */

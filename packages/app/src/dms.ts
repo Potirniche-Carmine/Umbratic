@@ -16,13 +16,21 @@ export function chatsWith(channel: Channel, seat: Pick<Seat, 'provider' | 'model
 /** When a chat was last at: its last reply, else when it began. */
 export const lastAt = (channel: Channel) => channel.repliedAt ?? channel.createdAt;
 
-/** The chat a model's row opens: the newest of its DMs that is not archived, or none. */
+/** The newest of a model's DMs that is not archived and that no automation made, or none. */
 export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>): Channel | null {
   let latest: Channel | null = null;
   for (const channel of channels) {
-    if (chatsWith(channel, seat) && !channel.archived && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
+    if (chatsWith(channel, seat) && !channel.archived && !channel.automation && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
   }
   return latest;
+}
+
+/** The chat a model's row opens: the one last open with it, or the latest when that one is gone, archived, an
+ * automation's or now with another model. */
+export function modelChat(channels: Channel[], seat: Pick<Seat, 'provider' | 'model'>, lastChats: Record<string, string> | undefined): Channel | null {
+  const id = lastChats?.[`${seat.provider}/${seat.model}`];
+  const last = id ? channels.find(channel => channel.id === id) : undefined;
+  return last && chatsWith(last, seat) && !last.archived && !last.automation ? last : latestDm(channels, seat);
 }
 
 /** The channel an automation opens when clicked on the Board: the DM it last ran in when that chat still exists

@@ -13,7 +13,7 @@ import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {homeDictation} from './dictating';
-import {dmModels, latestDm, nextChat} from './dms';
+import {dmModels, modelChat, nextChat} from './dms';
 import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
@@ -123,13 +123,36 @@ function LoadingSpinner({label, text}: {label: string; text?: string}) {
   </View>;
 }
 
+/** Keeps a fault in drawing the interface from leaving an empty window: it says so, and **Reload** draws it afresh. */
+class Guard extends React.Component<{children: React.ReactNode}, {failed: boolean}> {
+  state = {failed: false};
+  static getDerivedStateFromError() { return {failed: true}; }
+  render() {
+    return this.state.failed ? <Failed onReload={() => this.setState({failed: false})} /> : this.props.children;
+  }
+}
+
+function Failed({onReload}: {onReload: () => void}) {
+  const styles = useStyles();
+  return <View style={[styles.root, styles.centered]}>
+    <Text style={styles.quiet}>Something went wrong.</Text>
+    <Button label="Reload" onPress={onReload} />
+  </View>;
+}
+
+type AppProps = {engine?: EngineProps; engineError?: string; settings?: boolean};
+
+export default function App(props: AppProps) {
+  return <Guard><Interface {...props} /></Guard>;
+}
+
 /**
  * The whole interface. The host hands it the engine's address and the key of this launch; everything else comes from the
  * engine. `engineError` is the host's reason there is no engine, where it has one. `settings` is false only in the
  * website's demo, which has no Settings to open. When the engine stops, the host starts it again on the same address
  * and key, and the socket reconnects by itself; only when it keeps stopping does the window say so, with Try again.
  */
-export default function App(props: {engine?: EngineProps; engineError?: string; settings?: boolean}) {
+function Interface(props: AppProps) {
   const [engine, setEngine] = useState(props.engine);
   const [engineError, setEngineError] = useState(props.engineError);
   const [starting, setStarting] = useState(false);
@@ -1022,10 +1045,21 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (!can('settings.set') || effortsRef.current[effortKey(seat)] === effort) return;
     actions.setSettings({efforts: {...effortsRef.current, [effortKey(seat)]: effort}});
   }, [actions, can]);
+  const lastChatsRef = useRef(settings.lastChats);
+  lastChatsRef.current = settings.lastChats;
+  // The DM chat that is open is the one its model's row opens next, unless an automation made it. Another computer
+  // that lets this one do only what a phone does keeps none for it.
+  const keepsChats = can('settings.set') && (!away || fullControl);
+  const openChat = dm && !dm.automation ? dm.id : null;
+  const openModel = dm ? `${dm.model.provider}/${dm.model.model}` : null;
+  useEffect(() => {
+    if (!keepsChats || !openChat || !openModel || lastChatsRef.current?.[openModel] === openChat) return;
+    actions.setSettings({lastChats: {...lastChatsRef.current, [openModel]: openChat}});
+  }, [openChat, openModel, keepsChats, actions]);
   const onOpenDm = useCallback((seat: Seat) => {
     onCloseSettings();
-    const latest = channels ? latestDm(channels, seat) : null;
-    if (latest) { actions.open(latest.id); return; }
+    const last = channels ? modelChat(channels, seat, lastChatsRef.current) : null;
+    if (last) { actions.open(last.id); return; }
     actions.openDm({...seat, effort: effortsRef.current[effortKey(seat)] ?? seat.effort});
   }, [channels, onCloseSettings, actions]);
 
@@ -1273,6 +1307,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onClearChannel = useCallback((item: Channel) => setDialog({kind: 'clearChannel', channel: item}), []);
   const onRemoveChannel = useCallback((item: Channel) => setDialog({kind: 'removeChannel', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
+  const onReorderDms = useCallback((keys: string[]) => {
+    actions.setSettings({dmModels: keys.flatMap(key => dms.filter(seat => `${seat.provider}/${seat.model}` === key))});
+  }, [actions, dms]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => setView({sidebarWidth}), [setView]);
   const onBoardWorkers = useCallback((boardWorkers: boolean) => setView({boardWorkers}), [setView]);
   const onBoardHours = useCallback((boardHours: number) => setView({boardHours}), [setView]);
@@ -1484,6 +1521,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
         onResizeEnd={onSidebarWidth} onHome={onHome} onOpen={onOpenChannel} onOpenDm={onOpenDm} onCreate={can('channels.create') ? onNewChannel : undefined}
         onRename={can('channels.rename') ? onRenameChannel : undefined} onMarkRead={onMarkRead} onClear={can('channels.clear') ? onClearChannel : undefined}
         onRemove={can('channels.remove') ? onRemoveChannel : undefined}
+        onReorderChannels={can('channels.reorder') ? actions.reorderChannels : undefined} onReorderDms={can('settings.set') ? onReorderDms : undefined}
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
         environments={sidebarEnvironments} arriving={listsArriving} loading={away && (!snapshot || unlooked)} />}
@@ -1563,7 +1601,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       onRemove={canRemoveSkill ? actions.removeSkill : undefined}
       onClose={() => setOpenSkillName(null)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
-      load={actions.readFile} onClose={closeViewer} />}
+      load={actions.readFile} loadPage={actions.readPage} here={!away} onOpenFile={fileOpener} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
       watch={actions.watchBrowser} listen={actions.onBrowserFrame} onClose={closeBrowser} />}
     {openComputer && <ComputerViewer session={liveComputer ?? openComputer} live={!!liveComputer} paused={settingsPaused}

@@ -402,7 +402,7 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
+        for method in ["providers.signIn", "providers.install", "browse", "files.read", "files.page", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("team.set") && allowed("providers.limits") && allowed("channels.setNotes") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.archive") && allowed("dms.unarchive"));
@@ -443,7 +443,7 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop", "skills.list", "skills.get", "skills.save", "skills.remove"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "files.page", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop", "skills.list", "skills.get", "skills.save", "skills.remove"] {
             assert!(computer_allowed(ok), "{ok}");
         }
         for denied in ["remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {

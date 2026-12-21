@@ -576,7 +576,7 @@ export function stepsBetween(steps: Step[], from: Mark | null, to: Mark | null):
 }
 
 /** A part of a DM's run as its chat draws it: a message in the main chat, or what the agent did between two of them,
- * how long that took and the subagents it handed work to there. `key` stays the same while the part goes on. */
+ * how long that took and the subagents it first handed work to there. `key` stays the same while the part goes on. */
 export type TurnPart =
   | {type: 'message'; message: Message}
   | {type: 'work'; key: string; from: Mark | null; to: Mark | null; ms: number; agents: string[]};
@@ -584,13 +584,20 @@ export type TurnPart =
 /**
  * A DM's run in order: its main messages with the agent's work between each two of them, so what the person writes
  * while the agent works stands where they wrote it. A skill or automation line the agent made is a line of its own,
- * not a place the work splits. What subagents said goes with the work it was said in; work after the last message
- * shows only when subagents said something there, and the chat adds it while the agent still works.
+ * not a place the work splits. A subagent goes with the work it was started in and no later one, whenever it reports;
+ * work after the last message shows only when subagents said something there, and the chat adds it while the agent
+ * still works.
  */
 export function dmTurn(run: Run): TurnPart[] {
   const out: TurnPart[] = [];
   let prev: Message | null = null;
   let agents: string[] = [];
+  const seen = new Set<string>();
+  const start = (handle: string) => {
+    if (!led(handle) || seen.has(handle)) return;
+    seen.add(handle);
+    agents.push(handle);
+  };
   /** When the newest of the subagents' messages since `prev` was written: 0 for none. */
   let aside = 0;
   const part = (to: Message | null, end: number) => {
@@ -605,8 +612,8 @@ export function dmTurn(run: Run): TurnPart[] {
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (!message.main) {
-      if (led(message.from) && !agents.includes(message.from)) agents.push(message.from);
-      for (const handle of message.to) if (led(handle) && !agents.includes(handle)) agents.push(handle);
+      start(message.from);
+      for (const handle of message.to) start(handle);
       aside = message.at;
       continue;
     }

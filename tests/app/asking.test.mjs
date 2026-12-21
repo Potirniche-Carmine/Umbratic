@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, askLines, moreBelow, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
 
 const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
 const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
@@ -13,7 +13,7 @@ test('a tool permission reads as before, collapsing newlines only in the single-
   assert.equal(askHead(asking()), 'Claude asks to use Write');
   const multi = asking({tool: 'run_command', detail: '  git add .\n  git commit -m "hi"  '});
   assert.equal(askDetail(multi), 'git add .\n  git commit -m "hi"');
-  assert.equal(askLine(multi), 'Claude asks to use run_command: git add . git commit -m "hi"');
+  assert.equal(askLine(multi), 'Claude asks to use run_command: git add . ↵ git commit -m "hi"');
 });
 
 test('clipped or multi-line permission commands offer expansion', () => {
@@ -30,6 +30,19 @@ test('clipped or multi-line permission commands offer expansion', () => {
   assert.equal(askIsClipped(longCmd, 0, 0), true);
   assert.equal(askIsLong(longCmd), true);
   assert.equal(askIsLong(short), false);
+});
+
+test('a command of several lines is marked as such wherever not all of it shows', () => {
+  const hidden = asking({tool: 'Bash', detail: `echo hi\n\n\nrm -rf build`});
+  assert.equal(askLine(hidden), 'Claude asks to use Bash: echo hi ↵ rm -rf build');
+  assert.equal(askLines(hidden), '4 lines');
+  assert.equal(askDetail(hidden), 'echo hi\n\n\nrm -rf build');
+  assert.equal(askLines(asking()), '');
+  // The expanded view says there is more until it is scrolled to the end.
+  assert.equal(moreBelow(0, 220, 600), true);
+  assert.equal(moreBelow(380, 220, 600), false);
+  assert.equal(moreBelow(0, 220, 120), false);
+  assert.equal(moreBelow(0, 0, 600), false);
 });
 
 test('a question reads as the question, never as a tool to allow', () => {

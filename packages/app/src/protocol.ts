@@ -494,6 +494,8 @@ export type Channel = {
   /** A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and the
    * Board. Writing in it brings it back. Always false on a channel. */
   archived: boolean;
+  /** A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone. */
+  automation?: boolean;
   /** Milliseconds since 1970. */
   createdAt: number;
 };
@@ -638,6 +640,8 @@ export type Settings = {
   queueMessages: boolean;
   /** The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at. */
   efforts: Record<string, string>;
+  /** The DM chat last open with a model, by `provider/model`: the one its row opens. */
+  lastChats: Record<string, string>;
   /** The models the person keeps in the list of DMs. */
   dmModels: Seat[];
   /** Agents on local models may use the internet. Without it their sandbox (macOS only) lets them reach only their model and Umbratic's tools. */
@@ -929,7 +933,25 @@ export type FileView = {
   truncated: boolean;
   binary: boolean;
   size: number;
+  /** How to show a file that is not text: a PDF, a picture or an Office file. */
+  document?: DocumentView;
 };
+
+export type PageSize = {width: number; height: number};
+export type DocumentSection = {title: string | null; blocks: DocumentBlock[]};
+export type DocumentBlock = {kind: 'heading' | 'text' | 'item' | 'table' | 'image'; level?: number; text?: string; rows?: string[][]; url?: string};
+/** `pdf` has pages, drawn one at a time by `files.page`; `image` has a `url`; `slides`, `document` and `sheets` hold
+ * the content read from the file; `none` says why in `message`. */
+export type DocumentView = {
+  kind: 'pdf' | 'image' | 'slides' | 'document' | 'sheets' | 'none';
+  pages?: PageSize[];
+  pageTotal?: number;
+  url?: string;
+  sections?: DocumentSection[];
+  cut?: boolean;
+  message?: string;
+};
+export type PageImage = {url: string; width: number; height: number};
 
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type FeedbackKind = 'bug' | 'idea' | 'feedback';
@@ -1032,6 +1054,8 @@ export type Methods = {
   'browse': {params: {path?: string; files?: boolean}; result: Browse};
   /** Reads a file in a channel's folder, or in its team's worktree once it has one, for the in-app file viewer. */
   'files.read': {params: {channelId: string; path: string}; result: FileView};
+  /** Page `page`, from 0, of a PDF or of the PDF a document converts to, about `width` pixels wide. */
+  'files.page': {params: {channelId: string; path: string; page: number; width: number}; result: PageImage};
   /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. None for a
    * channel or DM without a folder of the person's. */
   'files.find': {params: {channelId: string; query: string; most: number}; result: Found[]};
@@ -1058,6 +1082,8 @@ export type Methods = {
    * its team may read and change besides it: each is kept once, and none that is `folder`. */
   'channels.create': {params: {name: string; folder?: string | null; extraFolders?: string[]}; result: Channel};
   'channels.rename': {params: {id: string; name: string}; result: null};
+  /** Puts the channels in this order; one not named goes after them, by age. */
+  'channels.reorder': {params: {ids: string[]}; result: null};
   /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
   'channels.remove': {params: {id: string}; result: null};
   /** Empties a channel's chat: stops its team, and removes its messages, its tasks and the worktrees they were in. Its

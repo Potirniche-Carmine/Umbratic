@@ -19,7 +19,7 @@ import {automationRun, scheduledBy, scheduledLine} from './schedules';
 import {placeTasks, repliesLabel, taskStatusLabel, workingWho} from './tasks';
 import {since} from './attention';
 import {createFollow, followOnContentSize, followOnLayout, followOnScroll, pauseFollow, resetFollow} from './follow';
-import {SUBAGENT, agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
+import {agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
 import {Steps, useNote, useSteps, useStream, type StepsSource} from './Work';
 import {TITLE_HEIGHT} from './TitleBar';
 import {KeptThumb, MESSAGE_PICTURE, type ImagePreview} from './Thumb';
@@ -454,7 +454,8 @@ const DmLive = memo(function DmLive({channelId, name, paused, onOpenFile}: {
   </>;
 });
 
-/** At the foot of a channel while its team works: who is at work, in a few quiet words. It opens what that one does. */
+/** At the foot of a channel while its team works: the lead and what it is doing, which it opens, or that its team is
+ * at work. Who of the team is shows on the tasks, where they were handed out, and in the side panel. */
 const ChannelLive = memo(function ChannelLive({channelId, runId, activity, paused, onOpenAgent}: {
   channelId: string | null; runId: string; activity: Record<string, Activity>; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void;
@@ -583,18 +584,6 @@ const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newes
     if (!open) onUnfold();
     setPicked(!open);
   }, [open, onUnfold]);
-  // While it works, a subagent the engine says is at work shows before any message names it.
-  const shown = useMemo(() => {
-    if (!live) return agents;
-    let out = agents;
-    for (const item of Object.values(activity)) {
-      if (!item.working || !SUBAGENT.test(item.handle) || out.some(agent => agent.handle === item.handle)) continue;
-      out = [...out, {handle: item.handle, author: item.author ?? null}];
-    }
-    return out.length > 1 && out !== agents
-      ? [...out].sort((a, b) => a.handle.localeCompare(b.handle, undefined, {numeric: true}))
-      : out;
-  }, [live, agents, activity]);
   // How many tools it used, when the steps already read hold all of this part.
   const used = useMemo(() => {
     if (open || !source?.cached) return null;
@@ -604,12 +593,12 @@ const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newes
   }, [open, source, runId, from, to]);
   const words = [`Worked for ${took(ms)}`];
   if (used) words.push(used === 1 ? '1 step' : `${used} steps`);
-  if (shown.length) words.push(shown.length === 1 ? '1 subagent' : `${shown.length} subagents`);
+  if (agents.length) words.push(agents.length === 1 ? '1 subagent' : `${agents.length} subagents`);
   return <View style={styles.steps}>
     {live ? null : source ? <FoldLine text={words.join(' · ')} open={open} onPress={toggle} /> : <Line text={words.join(' · ')} />}
     {open && source ? <DmSteps source={source} runId={runId} from={from} to={to} onOpenFile={onOpenFile} /> : null}
-    {(open || !source) && shown.length ? <View style={styles.chips}>
-      {shown.map(agent => <SubagentChip key={agent.handle} handle={agent.handle} runId={runId} author={agent.author ?? activity[agent.handle]?.author ?? null}
+    {(open || !source) && agents.length ? <View style={styles.chips}>
+      {agents.map(agent => <SubagentChip key={agent.handle} handle={agent.handle} runId={runId} author={agent.author ?? activity[agent.handle]?.author ?? null}
         providers={providers} working={!!activity[agent.handle]?.working} paused={paused} onOpen={onOpenAgent} />)}
     </View> : null}
     {live ? <DmLive channelId={channelId} name={name} paused={paused} onOpenFile={onOpenFile} /> : null}

@@ -10,7 +10,7 @@ import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {EASE_OUT, useReducedMotion} from '../motion';
-import {automationTargetChannel, latestDm, phoneDmModels} from '../dms';
+import {automationTargetChannel, modelChat, phoneDmModels} from '../dms';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {onNotificationClick} from '../host';
@@ -294,12 +294,12 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     actions.openDm(withEffort(seat));
     setScreens(current => [...current.filter(screen => screen.kind !== 'new'), {kind: 'chat'}]);
   }, [actions, withEffort]);
-  // A new chat in the folder of the model's latest one, as New chat does on the desktop.
+  // A new chat in the folder of the chat last open with the model, as New chat does on the desktop.
   const newChatWith = useCallback((seat: Seat) => {
-    const latest = latestDm(channels ?? [], seat);
-    if (latest) void actions.newChat(latest.id); else actions.openDm(withEffort(seat));
+    const last = modelChat(channels ?? [], seat, settings.lastChats);
+    if (last) void actions.newChat(last.id); else actions.openDm(withEffort(seat));
     push({kind: 'chat'});
-  }, [actions, channels, push, withEffort]);
+  }, [actions, channels, push, withEffort, settings.lastChats]);
   /** The open DM's effort and Fast; the effort is kept as where a new chat with its model starts. */
   const setEffort = useCallback((change: {effort?: string; fast?: boolean}) => {
     const dm = api.channel;

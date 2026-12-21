@@ -9,8 +9,9 @@ function byNumber(a: Task, b: Task): number {
 /**
  * Which message of the main chat each task's row hangs under, by message id: the lead's message whose `seq` is the
  * task's `rootSeq`; failing that, the newest lead message at or before it; failing that (the lead has said nothing
- * yet, or that message is not loaded), the newest message of the chat. `main` is the main chat, oldest first. Only a
- * task still under way, or one whose changes wait on the person, has a row: once the lead is done with it, it has none.
+ * yet, or that message is not loaded), the message the task was started after, so that it stays there. `main` is the
+ * main chat, oldest first. Only a task still under way, or one whose changes wait on the person, has a row: once the
+ * lead is done with it, it has none.
  */
 export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
@@ -21,7 +22,6 @@ export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]>
   for (let i = 0; i < main.length; i++) {
     if (main[i].from === 'lead') leads.push(main[i]);
   }
-  const newest = main[main.length - 1];
   let sorted = true;
   for (let i = 1; i < tasks.length; i++) {
     if (byNumber(tasks[i - 1], tasks[i]) > 0) { sorted = false; break; }
@@ -46,7 +46,7 @@ export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]>
       }
       if (best >= 0) anchor = leads[best];
     }
-    const id = (anchor ?? newest).id;
+    const id = (anchor ?? main.reduce((under, message) => (message.at <= task.createdAt ? message : under), main[0])).id;
     (out[id] ??= []).push(task);
   }
   return out;
@@ -229,13 +229,12 @@ export function stepsByMessage(thread: Message[], handle: string, steps: Step[])
 }
 
 /**
- * Who the working line at the foot of a channel names: the lead while it is at work, else the one agent at work, else
- * how many are. `handle` is who it opens, when it names one.
+ * Who the working line at the foot of a channel names: the lead while it is at work, else only its team. `handle` is
+ * who it opens, when it names one.
  */
 export function workingWho(busy: string[]): {text: string; handle: string | null} {
   if (busy.includes('lead') || !busy.length) return {text: 'Lead', handle: 'lead'};
-  if (busy.length === 1) return {text: roleLabel(busy[0]), handle: busy[0]};
-  return {text: `${busy.length} at work`, handle: null};
+  return {text: 'Team', handle: null};
 }
 
 /** The most a channel's Notes hold: `channels.setNotes` takes no more. */

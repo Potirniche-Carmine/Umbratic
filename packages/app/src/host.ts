@@ -50,8 +50,33 @@ export const linux = typeof linuxHost?.postMessage === 'function';
 function askLinux(request: object) {
   linuxHost?.postMessage?.(JSON.stringify(request));
 }
+type LinuxAnswer = {id: number; result?: unknown; error?: string};
+let linuxAsked = 0;
+const linuxWaiting = new Map<number, (answer: LinuxAnswer) => void>();
+if (linux) {
+  (globalThis as {umbraticAnswer?: (answer: LinuxAnswer) => void}).umbraticAnswer = answer => {
+    const waiting = linuxWaiting.get(answer.id);
+    linuxWaiting.delete(answer.id);
+    waiting?.(answer);
+  };
+}
+/** A request the Linux app answers. */
+function askLinuxFor(request: object): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const id = ++linuxAsked;
+    linuxWaiting.set(id, answer => (answer.error !== undefined ? reject(new Error(answer.error)) : resolve(answer.result)));
+    askLinux({id, ...request});
+  });
+}
+/** Runs the install command again on Linux: `current` when this is the latest version, else Umbratic starts again as
+ * the new one and there is no answer. */
+export function updateLinux(): Promise<unknown> {
+  return askLinuxFor({update: true});
+}
 /** Whether a folder of this computer can be shown in the system's file manager. */
 export const canOpenFolder = desktop || linux;
+/** Whether a document of this computer can be opened in the person's own app for it. */
+export const canOpenDocument = macos || linux;
 
 /**
  * Hands remote control the host's secure random numbers (`UmbraticRandom`), or the browser's in the preview. Null when
@@ -297,6 +322,12 @@ export function openFolder(path: string) {
   if (windows) window_?.openFolder?.(path);
   else if (macos) openLink(fileUri(path));
   else if (linux) askLinux({open: path});
+}
+
+/** Opens a document of this computer in the person's own app for it. */
+export function openDocument(path: string) {
+  if (macos) openLink(fileUri(path));
+  else if (linux) askLinux({openDocument: path});
 }
 
 /** Calls `back` each time the person comes back to Umbratic from another app, a terminal for one. Returns what stops it. */
@@ -659,12 +690,14 @@ export function restartEngine(): Promise<{url: string; key: string; theme?: stri
 
 /** Whether Umbratic opens when the person logs in; null where the host cannot say or change it. */
 export function getLaunchAtLogin(): Promise<boolean | null> {
+  if (linux) return askLinuxFor({openAtLogin: null}).then(on => (typeof on === 'boolean' ? on : null), () => null);
   if (!desktop || typeof window_?.getLaunchAtLogin !== 'function') return Promise.resolve(null);
   return window_.getLaunchAtLogin().then(on => (typeof on === 'boolean' ? on : null), () => null);
 }
 
 /** Has Umbratic open, or not, when the person logs in; resolves to whether it now does. */
 export function setLaunchAtLogin(on: boolean): Promise<boolean> {
+  if (linux) return askLinuxFor({openAtLogin: on}).then(Boolean);
   if (!desktop || typeof window_?.setLaunchAtLogin !== 'function') return Promise.resolve(false);
   return window_.setLaunchAtLogin(on).then(Boolean);
 }

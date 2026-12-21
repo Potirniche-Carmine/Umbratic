@@ -311,6 +311,22 @@ const MIGRATIONS: &[Migration] = &[
         // v32: the DM channel id an automation last ran in (null = team channel or never ran).
         tx.execute_batch("alter table automations add column last_channel_id text;")
     },
+    |tx| {
+        // v33: a chat an automation made says so itself (channels.automation), for it stays one after the automation
+        // is gone. Marked are the chats whose first message an automation wrote, and empty ones an automation points
+        // to. A chat the person began, which an automation once ran in, stays theirs.
+        tx.execute_batch(
+            "alter table channels add column automation integer not null default 0 check (automation in (0, 1));
+             update channels set automation = 1 where kind = 1 and (
+               (select sender from messages where channel_id = channels.id and main = 1 order by seq limit 1) = 'automation'
+               or (id in (select last_channel_id from automations where last_channel_id is not null)
+                   and not exists (select 1 from messages where channel_id = channels.id and main = 1)));",
+        )
+    },
+    |tx| {
+        // v34: where the person put a channel among the channels (null = after those put somewhere, by age).
+        tx.execute_batch("alter table channels add column position integer;")
+    },
 ];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
@@ -642,6 +658,8 @@ pub struct StoredChannel {
     pub extra_folders: Vec<String>,
     /// Per-channel team setup (lead, workers, reviewer, review), or None to inherit the global default team.
     pub team: Option<TeamSetup>,
+    /// A DM chat an automation made for itself: never the one a model's row or `dms.open` goes to.
+    pub automation: bool,
     pub created_at: i64,
 }
 
@@ -706,7 +724,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, notes, created_at,
-           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team
+           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation
          from channels"
     };
 }
@@ -1442,7 +1460,7 @@ impl Store {
         self.data_dir.join("scratch").join(id)
     }
 
-    const CHANNELS_ALL: &'static str = concat!(channel_select!(), " order by created_at, rowid");
+    const CHANNELS_ALL: &'static str = concat!(channel_select!(), " order by position is null, position, created_at, rowid");
     const CHANNEL_ONE: &'static str = concat!(channel_select!(), " where id = ?1");
 
     fn channel_row(row: &Row) -> rusqlite::Result<StoredChannel> {
@@ -1480,6 +1498,7 @@ impl Store {
             archived: row.get(22)?,
             extra_folders: serde_json::from_str(extra_folders).unwrap_or_default(),
             team: team.and_then(|raw| serde_json::from_str(raw).ok()),
+            automation: row.get(25)?,
         })
     }
 
@@ -1735,6 +1754,15 @@ impl Store {
         Ok(inserted)
     }
 
+    /// Adds the DM chat an automation makes for itself, marked as one for good.
+    pub fn add_automation_chat(&self, name: &str, folder: Option<&str>, model: &Seat) -> Result<StoredChannel> {
+        let added = self.add_channel(ChannelKind::Dm, name, folder, Some(model), false)?;
+        let db = self.lock();
+        db.prepare_cached("update channels set automation = 1 where id = ?1").map_err(failed)?.execute([&added.id]).map_err(failed)?;
+        self.patch_channel(&added.id, |channel| channel.automation = true);
+        Ok(StoredChannel { automation: true, ..added })
+    }
+
     /// Gives a fresh database its first channel, a channel `name` with no folder of its own. Only once: the mark
     /// `Store::open` made with the database is taken in the same transaction that adds the channel, so a later launch,
     /// or one after the person removed the channel, adds nothing. A database that was kept as it was has no mark.
@@ -1804,6 +1832,7 @@ impl Store {
             archived: false,
             extra_folders: Vec::new(),
             team: None,
+            automation: false,
             created_at,
         })
     }
@@ -1828,6 +1857,24 @@ impl Store {
                 }
             }
         });
+    }
+
+    /// Puts the channels in the order of `ids`. One not named goes after them, by age; an id that is no channel's is
+    /// passed over.
+    pub fn reorder_channels(&self, ids: &[String]) -> Result<()> {
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        tx.execute("update channels set position = null where position is not null", []).map_err(failed)?;
+        {
+            let mut update = tx.prepare_cached("update channels set position = ?2 where id = ?1 and kind = 0").map_err(failed)?;
+            for (position, id) in ids.iter().enumerate() {
+                update.execute(params![id, position as i64]).map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)?;
+        // The cached channels are in the old order: the next snapshot reads them again.
+        self.mutate_snapshot(|slot| *slot = None);
+        Ok(())
     }
 
     pub fn rename_channel(&self, id: &str, name: &str) -> Result<()> {
@@ -4345,12 +4392,12 @@ mod tests {
             assert_eq!(columns, 0);
         }
 
-        let migrations: [Migration; 1] = [|tx| {
-            tx.execute_batch("alter table channels add column color text; update channels set color = 'blue';")
-        }];
+        // The real steps, then one of the test's own.
+        let mut migrations: Vec<Migration> = MIGRATIONS.to_vec();
+        migrations.push(|tx| tx.execute_batch("alter table channels add column color text; update channels set color = 'blue';"));
         let store = Store::open_with(&db_path, &migrations).unwrap();
         let version: i64 = store.read_lock().query_row("pragma user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, BASELINE + 1);
+        assert_eq!(version, SCHEMA_VERSION + 1);
         assert_eq!(store.channels().unwrap().len(), 2);
         assert_eq!(store.channel(&channel).unwrap().folder.as_deref(), Some("/tmp/repo"));
         let color: String = store.read_lock().query_row("select color from channels where id = ?1", [&channel], |row| row.get(0)).unwrap();
@@ -4904,6 +4951,34 @@ mod tests {
             let store = Store::open(&older_path).unwrap();
             assert!(store.add_first_channel("general").unwrap().is_some(), "schema v{version}");
             assert_eq!(store.channels().unwrap().len(), 1, "schema v{version}");
+        }
+    }
+
+    /// The upgrade marks the chats automations made, and leaves the ones the person began.
+    #[test]
+    fn an_upgrade_marks_the_chats_automations_made() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let store = Store::open_with(&db_path, &MIGRATIONS[..3]).unwrap();
+            store
+                .lock()
+                .execute_batch(
+                    "insert into channels (id, kind, name, created_at) values
+                       ('c', 0, 'general', 1), ('made', 1, 'Nightly', 2), ('empty', 1, 'Weekly', 3), ('mine', 1, 'Claude', 4);
+                     insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, at) values
+                       ('m1', 'made', 'r', 1, 'automation', '[]', 7, 1, '{}', 1),
+                       ('m2', 'mine', 'r', 1, 'user', '[]', 0, 1, 'Hi', 1),
+                       ('m3', 'mine', 'r', 2, 'automation', '[]', 7, 1, '{}', 2);
+                     insert into automations (id, channel_id, title, prompt, schedule, skills, last_channel_id, next_run, paused, created_at) values
+                       ('a1', 'c', 'Weekly', 'p', '{}', '[]', 'empty', 0, 1, 1), ('a2', 'c', 'Old', 'p', '{}', '[]', 'mine', 0, 1, 1);",
+                )
+                .unwrap();
+        }
+        // The first three migrations are what a v32 database has had; `channel` reads the columns of the newest.
+        let store = Store::open(&db_path).unwrap();
+        for (id, made) in [("c", false), ("made", true), ("empty", true), ("mine", false)] {
+            assert_eq!(store.channel(id).unwrap().automation, made, "{id}");
         }
     }
 

@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 
 use crate::auto;
 use crate::automations::{self, Schedule};
+use crate::documents;
 use crate::finder;
 use crate::handoff;
 use crate::model::{
@@ -517,28 +518,23 @@ struct ActiveReview {
     cancel: Arc<Notify>,
 }
 
-fn format_open_app_detail(command: &str, args: &[String], env: &HashMap<String, String>) -> String {
-    let mut parts = Vec::with_capacity(1 + args.len());
-    parts.push(command.trim().to_owned());
-    for arg in args {
-        if arg.is_empty() || arg.chars().any(char::is_whitespace) {
-            parts.push(format!("{arg:?}"));
+/// All of what opening an app would run: the command and its arguments, the folder it starts in, and each
+/// environment variable with its value, a line each. Nothing is left out.
+fn format_open_app_detail(command: &str, args: &[String], cwd: &Path, env: &HashMap<String, String>) -> String {
+    // Quoted where it would otherwise not be told from its neighbours, or would break out of its line.
+    let word = |word: &str| {
+        if word.is_empty() || word.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '"') {
+            format!("{word:?}")
         } else {
-            parts.push(arg.clone());
+            word.to_owned()
         }
-    }
-    let mut text = parts.join(" ");
-    if !env.is_empty() {
-        let mut keys: Vec<&str> = env.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        text.push_str(&format!(" (env: {})", keys.join(", ")));
-    }
-    if text.chars().count() > 300 {
-        let clipped: String = text.chars().take(299).collect();
-        format!("{clipped}…")
-    } else {
-        text
-    }
+    };
+    let run: Vec<String> = std::iter::once(command.trim()).chain(args.iter().map(String::as_str)).map(word).collect();
+    let mut lines = vec![run.join(" "), format!("Folder: {}", word(&cwd.to_string_lossy()))];
+    let mut env: Vec<(&String, &String)> = env.iter().collect();
+    env.sort_unstable();
+    lines.extend(env.into_iter().map(|(name, value)| format!("{}={}", word(name), word(value))));
+    lines.join("\n")
 }
 
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
@@ -645,7 +641,8 @@ fn task_run(id: &str) -> String {
 
 /// What an agent's CLI asks, as the person is shown it.
 fn asking(agent: &str, asked: &providers::Asked) -> Asking {
-    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool: asked.tool.clone(), detail: asked.detail.clone(), questions: asked.questions.clone() }
+    let (tool, detail) = (providers::visible(&asked.tool), providers::visible(&asked.detail));
+    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone() }
 }
 
 /// Whether a task is still to be finished (running, waiting, paused, queued, or being reviewed).
@@ -1607,6 +1604,7 @@ impl Engine {
             paused_by: stored.paused_by.clone(),
             tasks_paused,
             archived: stored.archived,
+            automation: stored.automation,
             created_at: stored.created_at,
         }
     }
@@ -2240,18 +2238,21 @@ impl Engine {
             "automations.list" => return answer(self.store.automations()?),
             "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
             "files.read" => {
-                let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
+                let channel: String = given(params, "channelId")?;
                 let path: String = given(params, "path")?;
-                let folder = self.folder_of(&stored);
-                if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
-                    let paths = self.ready().await;
-                    if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await {
-                        if let Ok(view) = read_file(&team_cwd, &path) {
-                            return answer(view);
-                        }
-                    }
-                }
-                return answer(read_file(&folder, &path)?);
+                let file = self.channel_file(&channel, &path).await?;
+                let Some(kind) = documents::kind(&file.path) else { return answer(file.text()?) };
+                let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
+                return answer(FileView { document: Some(shown), ..file.empty(true) });
+            }
+            "files.page" => {
+                let channel: String = given(params, "channelId")?;
+                let path: String = given(params, "path")?;
+                let file = self.channel_file(&channel, &path).await?;
+                let kind = documents::kind(&file.path).ok_or("This file has no pages to show.")?;
+                let page = params["page"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as usize;
+                let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
+                return answer(documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await?);
             }
             "files.find" => {
                 let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
@@ -2654,6 +2655,12 @@ impl Engine {
                 }
                 self.changed();
                 answer(self.single_channel(&stored.id)?)
+            }
+            "channels.reorder" => {
+                let ids: Vec<String> = given(params, "ids")?;
+                self.store.reorder_channels(&ids)?;
+                self.changed();
+                Ok(Value::Null)
             }
             "channels.rename" => {
                 let id: String = given(params, "id")?;
@@ -3095,6 +3102,26 @@ impl Engine {
     // ---- Channels and DMs
 
     /// The folder a channel works in: its own, or its scratch folder.
+    /// Where the file viewer keeps what it converts.
+    fn documents_dir(&self) -> PathBuf {
+        self.data_dir.join("tmp").join("documents")
+    }
+
+    /// The file `reference` names for a channel: in its team's worktree once it has one, else in its folder.
+    async fn channel_file(self: &Arc<Self>, channel: &str, reference: &str) -> Answer<WorkspaceFile> {
+        let stored = self.store.channel(channel)?;
+        let folder = self.folder_of(&stored);
+        if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
+            let paths = self.ready().await;
+            if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await {
+                if let Ok(file) = find_file(&team_cwd, reference) {
+                    return Ok(file);
+                }
+            }
+        }
+        find_file(&folder, reference)
+    }
+
     fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
         stored.folder.as_ref().map_or_else(|| self.store.scratch(&stored.id), PathBuf::from)
     }
@@ -3153,18 +3180,11 @@ impl Engine {
     }
 
     /// The latest personal chat with a model in a folder (`None` for scratch) that is not archived (excluding
-    /// dedicated automation chats), or a new one there.
+    /// the chats automations made), or a new one there.
     fn open_dm(&self, params: &Value) -> Answer<Channel> {
         let provider: ProviderId = given(params, "provider")?;
         let model: String = given(params, "model")?;
         let folder = folder_param(params)?;
-        let automation_dms: HashSet<String> = self
-            .store
-            .automations()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|automation| automation.last_channel_id)
-            .collect();
         let latest = self
             .store
             .snapshot_data(SETTINGS, CURRENT)?
@@ -3174,7 +3194,7 @@ impl Engine {
                 Self::chats_with(stored, provider, &model)
                     && stored.folder == folder
                     && !stored.archived
-                    && !automation_dms.contains(&stored.id)
+                    && !stored.automation
             })
             .max_by_key(|stored| (stored.replied_at.unwrap_or(0).max(stored.created_at), stored.created_at))
             .cloned();
@@ -4918,7 +4938,7 @@ impl Engine {
         };
         let dm_seat = Seat { provider: seat.provider, model: seat.model.clone(), effort, fast: seat.fast };
         let name = chat_name(&automation.title).unwrap_or_else(|| NEW_CHAT.to_owned());
-        let created = self.store.add_channel(ChannelKind::Dm, &name, folder, Some(&dm_seat), false)?;
+        let created = self.store.add_automation_chat(&name, folder, &dm_seat)?;
         self.changed();
         self.single_channel(&created.id)
     }
@@ -7059,6 +7079,7 @@ impl Engine {
         grant: &ComputerGrant,
         command: &str,
         args: &[String],
+        cwd: &Path,
         env: &HashMap<String, String>,
     ) -> Result<(), String> {
         if !grant.asks {
@@ -7080,7 +7101,7 @@ impl Engine {
         }
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let detail = format_open_app_detail(command, args, env);
+        let detail = format_open_app_detail(command, args, cwd, env);
         let asked = providers::Asked::by_computer(ask_id.clone(), "Open app".to_owned(), detail, tx);
         let mut guard = UnaskGuard {
             engine: self,
@@ -7133,12 +7154,13 @@ impl Engine {
                 if command.trim().is_empty() {
                     return BridgeResponse::err("`command` is required to launch an application.");
                 }
+                let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| grant.cwd.clone());
                 if grant.access == Access::Auto {
-                    if let Err(error) = self.approve_computer_open_app(&grant, &command, &args, &env).await {
+                    if let Err(error) = self.approve_computer_open_app(&grant, &command, &args, &cwd, &env).await {
                         return BridgeResponse::err(error);
                     }
                 }
-                let cwd = cwd.map(PathBuf::from).or_else(|| Some(grant.cwd.clone()));
+                let cwd = Some(cwd);
                 match self
                     .computers
                     .open_app(&self.data_dir, &grant.lease_id, &grant.channel_id, &grant.handle, command, args, app, cwd, env, width, height)
@@ -8504,8 +8526,33 @@ fn find_in_workspace(root: &Path, normalized: &str) -> Option<PathBuf> {
     fallback
 }
 
-/// Reads a workspace file for the in-app file viewer, rejecting paths outside `root` and capping size cleanly.
-fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
+/// A file the file viewer may show: found inside a channel's folder.
+struct WorkspaceFile {
+    path: PathBuf,
+    given: String,
+    relative_path: String,
+    name: String,
+    size: u64,
+}
+
+impl WorkspaceFile {
+    fn empty(&self, binary: bool) -> FileView {
+        FileView {
+            path: self.path.display().to_string(),
+            relative_path: self.relative_path.clone(),
+            name: self.name.clone(),
+            content: String::new(),
+            lines: 0,
+            truncated: false,
+            binary,
+            size: self.size,
+            document: None,
+        }
+    }
+}
+
+/// Finds a workspace file for the in-app file viewer, rejecting paths outside `root`.
+fn find_file(root: &Path, reference: &str) -> Answer<WorkspaceFile> {
     let cleaned = strip_line_suffix(reference).trim();
     if cleaned.is_empty() || cleaned.contains('\0') {
         return Err("No file path was given.".to_owned());
@@ -8544,20 +8591,30 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
     }
 
     let size = metadata.len();
-    let mut handle = std::fs::File::open(&canonical_file).map_err(|_| format!("{cleaned} could not be opened."))?;
-    let mut bytes = Vec::with_capacity((size as usize).min(MAX_FILE_BYTES + 1));
-    handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
-
     let relative_path = canonical_file
         .strip_prefix(&canonical_root)
         .map(|rel| rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
         .unwrap_or_else(|_| cleaned.to_owned());
     let name = canonical_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| relative_path.clone());
-    let full_path = canonical_file.display().to_string();
+    Ok(WorkspaceFile { path: canonical_file, given: cleaned.to_owned(), relative_path, name, size })
+}
+
+#[cfg(test)]
+fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
+    find_file(root, reference)?.text()
+}
+
+impl WorkspaceFile {
+    /// The file as text, capped, or marked binary.
+    fn text(&self) -> Answer<FileView> {
+    let cleaned = &self.given;
+    let mut handle = std::fs::File::open(&self.path).map_err(|_| format!("{cleaned} could not be opened."))?;
+    let mut bytes = Vec::with_capacity((self.size as usize).min(MAX_FILE_BYTES + 1));
+    handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
 
     let binary = bytes[..bytes.len().min(8192)].contains(&0);
     if binary {
-        return Ok(FileView { path: full_path, relative_path, name, content: String::new(), lines: 0, truncated: false, binary: true, size });
+        return Ok(self.empty(true));
     }
 
     let truncated = bytes.len() > MAX_FILE_BYTES;
@@ -8588,7 +8645,8 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
         Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     };
     let lines = if content.is_empty() { 0 } else { content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1 };
-    Ok(FileView { path: full_path, relative_path, name, content, lines, truncated, binary: false, size })
+    Ok(FileView { content, lines, truncated, ..self.empty(false) })
+    }
 }
 
 #[cfg(test)]
@@ -8805,6 +8863,30 @@ mod tests {
     }
 
     /// A phone's dictation is refused plainly when the model is not here, or its pieces are not sound.
+    #[tokio::test]
+    async fn channels_keep_the_order_they_are_put_in() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let mut ids = Vec::new();
+        for name in ["one", "two", "three"] {
+            ids.push(engine.call("channels.create", &json!({"name": name})).await.unwrap()["id"].as_str().unwrap().to_owned());
+        }
+        let names = || async {
+            let snapshot = engine.call("snapshot", &json!({"fast": true})).await.unwrap();
+            let channels = snapshot["channels"].as_array().unwrap().iter().filter(|channel| channel["kind"] == "channel");
+            channels.filter_map(|channel| channel["name"].as_str()).filter(|name| ["one", "two", "three", "four"].contains(name)).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(names().await, ["one", "two", "three"]);
+        engine.call("channels.reorder", &json!({"ids": [ids[2], "no-such-channel", ids[0]]})).await.unwrap();
+        // The one not named comes after, and so does one made since.
+        engine.call("channels.create", &json!({"name": "four"})).await.unwrap();
+        assert_eq!(names().await, ["three", "one", "two", "four"]);
+        drop(engine);
+        let again = Engine::start(data.path(), false).unwrap();
+        let kept: Vec<String> = again.store.channels().unwrap().into_iter().map(|channel| channel.name).filter(|name| ["one", "two", "three", "four"].contains(&name.as_str())).collect();
+        assert_eq!(kept, ["three", "one", "two", "four"]);
+    }
+
     #[tokio::test]
     async fn a_phone_dictation_needs_the_model() {
         let data = tempfile::tempdir().unwrap();
@@ -9758,6 +9840,27 @@ mod tests {
         assert_eq!(idea["content"], "idea\n");
     }
 
+    /// A document comes back as what to show, its pages are drawn on request, and neither reads outside the folder.
+    #[tokio::test]
+    async fn documents_are_shown_under_the_same_rules_as_files() {
+        let (scratch, project, engine) = started().await;
+        std::fs::write(project.join("My Deck.pdf"), b"not a pdf").unwrap();
+        std::fs::write(project.join("dot.png"), b"\x89PNG\0").unwrap();
+        std::fs::write(scratch.path().join("outside.pdf"), b"x").unwrap();
+        let id = channel_in(&engine, &project).await;
+        let pdf = engine.call("files.read", &json!({"channelId": id, "path": "My Deck.pdf"})).await.unwrap();
+        assert_eq!((pdf["binary"].clone(), pdf["document"]["kind"].clone()), (json!(true), json!("none")));
+        assert_eq!(pdf["name"], "My Deck.pdf");
+        let picture = engine.call("files.read", &json!({"channelId": id, "path": "dot.png"})).await.unwrap();
+        assert!(picture["document"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        for path in ["../outside.pdf".to_owned(), scratch.path().join("outside.pdf").display().to_string()] {
+            let params = json!({"channelId": id, "path": path, "page": 0, "width": 400});
+            assert!(engine.call("files.read", &params).await.is_err());
+            assert!(engine.call("files.page", &params).await.is_err());
+        }
+        assert!(engine.call("files.page", &json!({"channelId": id, "path": "My Deck.pdf", "page": 0})).await.is_err());
+    }
+
     /// `files.find` finds in a channel's folder, and a chat without one finds nothing, not its scratch folder.
     #[tokio::test]
     async fn files_are_found_in_the_channels_folder_only() {
@@ -10272,9 +10375,29 @@ mod tests {
         assert!(automation_runs(&engine, &personal_id).is_empty());
         assert_eq!(automation_runs(&engine, &legacy_dm).len(), 1);
 
+        // With the automations gone, their chats are still not the model's chat: the next message goes to the person's.
+        for id in [&bugs.id, &scout.id, &legacy.id] {
+            engine.call("automations.remove", &json!({"id": id})).await.unwrap();
+        }
+        let reopened = engine
+            .call("dms.open", &json!({"provider": "claude", "model": "claude-sonnet-4-5", "folder": folder}))
+            .await
+            .unwrap();
+        assert_eq!(reopened["id"].as_str(), Some(personal_id.as_str()));
+        assert!(engine.store.channel(&bugs_dm).unwrap().automation && !engine.store.channel(&personal_id).unwrap().automation);
+
         for stop_id in [&bugs_dm, &scout_dm, &legacy_dm, &personal_id, &channel_id] {
             engine.stop(stop_id, false).await;
         }
+    }
+
+    /// However long, the open-app prompt names every argument, the folder and each variable's value.
+    #[test]
+    fn the_open_app_prompt_leaves_nothing_out() {
+        let env = std::collections::HashMap::from([("B".to_owned(), "two\nlines".to_owned()), ("A".to_owned(), "x".repeat(1000))]);
+        let detail = super::format_open_app_detail("/usr/bin/app", &["a".repeat(1000), "--last".to_owned()], std::path::Path::new("/work"), &env);
+        let expected = format!("/usr/bin/app {} --last\nFolder: /work\nA={}\nB=\"two\\nlines\"", "a".repeat(1000), "x".repeat(1000));
+        assert_eq!(detail, expected);
     }
 
     /// Clearing a channel empties its chat for good and leaves what the person set up; a DM is not cleared.
@@ -10935,7 +11058,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(asking.tool, "Open app");
-        assert!(asking.detail.contains("/bin/echo") && asking.detail.contains("hello world") && asking.detail.contains("FOO"), "{}", asking.detail);
+        let lines: Vec<&str> = asking.detail.lines().collect();
+        assert_eq!(lines[0], r#"/bin/echo "hello world""#);
+        assert!(lines[1].starts_with("Folder: "), "{}", asking.detail);
+        assert!(lines.contains(&"FOO=bar"), "{}", asking.detail);
         engine.allow(&ch, &asking.id, false, None);
         let resp = call.await.unwrap();
         assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
