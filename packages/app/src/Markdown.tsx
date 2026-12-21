@@ -1,7 +1,7 @@
 import React, {createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans, type Colors} from './colors';
-import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web} from './host';
+import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web, windows} from './host';
 import {Icon} from './Icon';
 import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand,
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
@@ -86,7 +86,7 @@ function hasWebSelection(): boolean {
 /** A pointer, an underline on hover and a dimming while pressed, for any run of text that opens something. */
 function usePressLook() {
   const [bits, setBits] = useState(0);
-  const hovered = web && (bits & 1) !== 0;
+  const hovered = (web || windows) && (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered);
   const onHover = useCallback((next: boolean) => {
@@ -94,8 +94,9 @@ function usePressLook() {
   }, []);
   // RCTVirtualTextView / RCTTextView on react-native-macos do not implement setOnMouseEnter:/setOnMouseLeave:;
   // cursorStyle('pointer') already sets the native pointer cursor on macOS without attaching View hover handlers.
+  // Windows has no cursor style, but tells of the pointer over a text inside a text, so there the hover sets it.
   const props: object = {
-    ...(web ? hoverProps(onHover) : {}),
+    ...(web || windows ? hoverProps(onHover) : {}),
     ...(web ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)} : {}),
     onPressIn: () => setBits(b => b | 2), onPressOut: () => setBits(b => b & ~2),
   };
