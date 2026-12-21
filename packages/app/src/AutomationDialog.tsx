@@ -8,7 +8,7 @@ import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
 import {Portal} from './Portal';
 import {ProviderMark} from './ProviderMark';
-import type {Automation, Provider, Schedule, Seat} from './protocol';
+import type {Automation, Provider, Schedule, Seat, UmbraticSkill} from './protocol';
 import {DAY_LETTERS, DAYS, formSchedule, scheduleForm, type ScheduleForm} from './schedules';
 import {automationRunnerLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -20,8 +20,9 @@ const KINDS: {id: Schedule['kind']; label: string}[] = [
 export type AutomationChange = {title: string; prompt: string; schedule: Schedule; model: Seat | null};
 
 /** Kept inside the Portal subtree so controlled inputs update synchronously on Windows. */
-function AutomationDialogBody({automation, providers, onSave, onClose}: {
-  automation: Automation; providers: Provider[]; onSave: (change: AutomationChange) => Promise<unknown>; onClose: () => void;
+function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSave, onClose}: {
+  automation: Automation; providers: Provider[]; skills?: UmbraticSkill[]; onOpenSkill?: (name: string) => void;
+  onSave: (change: AutomationChange) => Promise<unknown>; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [title, setTitle] = useState(automation.title);
@@ -46,7 +47,7 @@ function AutomationDialogBody({automation, providers, onSave, onClose}: {
   };
   const openPicker = () => { measure(runnerRef).then(setPicker); };
   const field = {placeholderTextColor: colors.faint, selectionColor: windows ? undefined : colors.selection};
-  const time = <SingleLineInput value={form.time} onChangeText={value => change({time: value})} placeholder="9:00 AM" accessibilityLabel="Time" style={styles.short} />;
+  const time = <SingleLineInput value={form.time} onChangeText={value => change({time: value})} placeholder="9:00 AM" accessibilityLabel="Time" style={styles.short} inputStyle={styles.centered} />;
 
   return <>
     <DialogSheet title="Edit automation" onClose={onClose} style={styles.card} actions={<>
@@ -68,10 +69,10 @@ function AutomationDialogBody({automation, providers, onSave, onClose}: {
         {/* As tall for every kind as for Weekly, with its days under the time, so the dialog and the time keep their places. */}
         <View style={styles.schedule}>
           <View style={styles.when}>
-            {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} /> : null}
+            {form.kind === 'once' ? <SingleLineInput value={form.date} onChangeText={value => change({date: value})} placeholder="Dec 19" accessibilityLabel="Day" style={styles.short} inputStyle={styles.centered} /> : null}
             {form.kind === 'every' ? <>
               <Text style={styles.words}>Every</Text>
-              <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} />
+              <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} inputStyle={styles.centered} />
               <Text style={styles.words}>hours</Text>
             </> : <>{form.kind === 'once' ? null : <Text style={styles.words}>At</Text>}{time}</>}
           </View>
@@ -97,6 +98,28 @@ function AutomationDialogBody({automation, providers, onSave, onClose}: {
           </Hoverable>
         </View>
       </View>
+      {automation.skills.length > 0 ? <View style={styles.group}>
+        <Text selectable={false} style={styles.label}>Skills</Text>
+        <View style={styles.skills}>
+          {automation.skills.map(skillName => {
+            const meta = skills?.find(item => item.name === skillName);
+            const content = <>
+              <View style={styles.skillHead}>
+                <Icon name="bookOpen" color={colors.secondary} size={13} />
+                <Text selectable={false} numberOfLines={1} style={styles.skillName}>{skillName}</Text>
+              </View>
+              {meta?.description ? <Text selectable={false} numberOfLines={2} style={styles.skillDesc}>{meta.description}</Text> : null}
+            </>;
+            return onOpenSkill
+              ? <Hoverable key={skillName} accessibilityRole="button" accessibilityLabel={`Open skill ${skillName}`}
+                onPress={() => onOpenSkill(skillName)}
+                style={({hovered, pressed}) => [styles.skillPill, hovered && {backgroundColor: colors.fill, borderColor: colors.muted}, pressed && {opacity: 0.78}]}>
+                {content}
+              </Hoverable>
+              : <View key={skillName} style={styles.skillPill}>{content}</View>;
+          })}
+        </View>
+      </View> : null}
       {refused ? <Text style={styles.refused}>{refused}</Text> : null}
     </DialogSheet>
     {picker ? <ModelPicker anchor={picker} label="Runs with" providers={providers} value={model} auto autoLabel="Team"
@@ -106,7 +129,8 @@ function AutomationDialogBody({automation, providers, onSave, onClose}: {
 
 /** Edits an automation: its title, prompt, schedule and runner. */
 export function AutomationDialog(props: {
-  automation: Automation; providers: Provider[]; onSave: (change: AutomationChange) => Promise<unknown>; onClose: () => void;
+  automation: Automation; providers: Provider[]; skills?: UmbraticSkill[]; onOpenSkill?: (name: string) => void;
+  onSave: (change: AutomationChange) => Promise<unknown>; onClose: () => void;
 }) {
   return <Portal><AutomationDialogBody {...props} /></Portal>;
 }
@@ -119,13 +143,20 @@ const useStyles = themed(colors => StyleSheet.create({
     fontSize: 14, lineHeight: 20, color: colors.text, backgroundColor: colors.raised},
   // A field's height, the gap and the days' row.
   schedule: {gap: 12, marginTop: 4, minHeight: 36 + 12 + 32},
-  days: {flexDirection: 'row', gap: 6},
+  days: {flexDirection: 'row', justifyContent: 'center', gap: 6},
   day: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   dayText: {fontSize: 13, fontWeight: '500', color: colors.secondary},
-  when: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  when: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8},
   words: {fontSize: 14, color: colors.secondary},
   short: {width: 120},
   hours: {width: 64},
+  centered: {textAlign: 'center'},
+  skills: {gap: 6},
+  skillPill: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
+    backgroundColor: colors.bg, paddingHorizontal: 10, paddingVertical: 8, gap: 3},
+  skillHead: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  skillName: {fontSize: 13, fontWeight: '500', color: colors.text, flexShrink: 1},
+  skillDesc: {fontSize: 12, lineHeight: 16, color: colors.muted},
   runner: {height: 36, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.inputBorder,
     paddingHorizontal: 10, backgroundColor: colors.raised},
   runnerText: {flex: 1, fontSize: 14, color: colors.text},

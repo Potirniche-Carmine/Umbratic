@@ -1184,7 +1184,7 @@ impl Remote {
         let mut pace = Duration::ZERO;
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.reset();
-        let mut flush = tokio::time::interval(Duration::from_secs(1));
+        let mut flush: Option<tokio::time::Interval> = None;
         let mut heard_at = Instant::now();
         loop {
             let from_session = async {
@@ -1193,11 +1193,17 @@ impl Remote {
                     _ => std::future::pending().await,
                 }
             };
+            let flush_tick = async {
+                match flush.as_mut() {
+                    Some(interval) if !held_back.is_empty() => interval.tick().await,
+                    _ => std::future::pending().await,
+                }
+            };
             let next = tokio::select! {
                 frame = stream.next() => Next::Frame(frame),
                 said = from_session => Next::Said(said),
                 _ = ping.tick() => Next::Ping,
-                _ = flush.tick(), if !pace.is_zero() && !held_back.is_empty() => Next::Flush,
+                _ = flush_tick => Next::Flush,
             };
             match next {
                 Next::Ping => {
@@ -1223,7 +1229,9 @@ impl Remote {
                     } else {
                         if held_back.is_empty() {
                             // The first held after a quiet time waits one interval from now, not from the last tick.
-                            flush.reset();
+                            if let Some(interval) = flush.as_mut() {
+                                interval.reset();
+                            }
                         }
                         held_back.hold(said.line, said.subject);
                     }
@@ -1252,6 +1260,7 @@ impl Remote {
                                 Some("pace") => {
                                     pace = Duration::from_millis(said["everyMs"].as_u64().unwrap_or(0).min(60_000));
                                     if pace.is_zero() {
+                                        flush = None;
                                         if let Some(Session::Live { channel, batch, .. }) = session.as_mut() {
                                             for line in held_back.take(*batch) {
                                                 if send(&mut sink, channel, &line).await.is_err() {
@@ -1260,11 +1269,12 @@ impl Remote {
                                             }
                                         }
                                     } else {
-                                        flush = tokio::time::interval(pace);
+                                        let mut interval = tokio::time::interval(pace);
                                         // A tick that passed while nothing was held is not made up for: what is
                                         // held next waits a whole interval, and so does all that follows it.
-                                        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                                        flush.reset();
+                                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                                        interval.reset();
+                                        flush = Some(interval);
                                     }
                                 }
                                 _ => {}

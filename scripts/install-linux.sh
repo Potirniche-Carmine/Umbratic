@@ -216,7 +216,7 @@ serve() {
     [[ -s "$data/engine.key" ]] || od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$data/engine.key"
     rm -f "$address" "$version_file"
     UMBRATIC_HOME="$data" UMBRATIC_ENGINE_KEY="$(cat "$data/engine.key")" \
-      setsid "$app/umbratic-engine" > "$address" 2>> "$data/engine.log" < /dev/null &
+      setsid "$app/umbratic-engine" --server > "$address" 2>> "$data/engine.log" < /dev/null &
     local started="$!"
     echo "$started" > "$pids"
     # Until it says where it is. Only that it runs: for a moment it is still setsid, about to become the engine.

@@ -17,6 +17,8 @@ const METHODS: &[(&str, &[&str])] = &[
     ("snapshot", &["fast"]),
     ("board", &[]),
     ("automations.list", &[]),
+    ("skills.list", &[]),
+    ("skills.get", &["name"]),
     ("channels.open", &["id", "includeLast", "afterSeq", "limit"]),
     ("channels.earlier", &["id", "beforeSeq", "limit"]),
     ("channels.read", &["id"]),
@@ -51,7 +53,7 @@ const METHODS: &[(&str, &[&str])] = &[
 ];
 
 /// The events a phone hears.
-const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "stream", "cleared"];
+const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream", "cleared"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
 const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
@@ -387,6 +389,7 @@ mod tests {
             assert!(event(&line(name, json!({}))).is_none(), "{name}");
         }
         assert!(event(&line("settings", json!({"userName": "Ada"}))).is_some());
+        assert!(event(&line("skills", json!([{"name": "triage-bug", "description": "Triage a bug"}]))).is_some());
         let message = line("message", json!({"id": "m"}));
         assert_eq!(event(&message), Some((message.clone(), None)));
         assert!(event(&line("cleared", json!({"channelId": "c"}))).is_some());
@@ -399,11 +402,11 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "automations.run"] {
+        for method in ["providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("team.set") && allowed("providers.limits") && allowed("channels.setNotes") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.archive") && allowed("dms.unarchive"));
-        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git"));
+        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
@@ -440,7 +443,7 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop", "skills.list", "skills.get", "skills.save", "skills.remove"] {
             assert!(computer_allowed(ok), "{ok}");
         }
         for denied in ["remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {

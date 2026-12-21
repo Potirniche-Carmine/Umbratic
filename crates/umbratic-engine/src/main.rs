@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! `umbratic-engine [--port <n>] [--web <folder>] [--owned]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
+//! `umbratic-engine [--port <n>] [--web <folder>] [--owned] [--server]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
 //!
 //! Prints one line when it is listening, `{"url": "ws://127.0.0.1:<port>/ws", "key": "<64 hex digits>"}`, which is
 //! how the app that started it finds it and gets the key everything on that socket is sealed with (`link.rs`).
@@ -61,6 +61,7 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
             "--port" => port = value()?.parse().map_err(|_| "--port takes a number.".to_owned())?,
             "--web" => web = Some(PathBuf::from(value()?)),
             "--owned" => owned = true,
+            "--server" => {}
             "--verbose" | "-v" => log_level = Some(Level::Debug),
             "--log-level" => {
                 let raw = value()?;
@@ -73,7 +74,7 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
             "--mcp-computer" => return mcp::run_computer_bridge().await,
             _ => {
                 return Err(format!(
-                    "Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --verbose, --log-level <level>, --log-file <path>, --mcp-bridge, --mcp-computer."
+                    "Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --server, --verbose, --log-level <level>, --log-file <path>, --mcp-bridge, --mcp-computer."
                 ))
             }
         }
@@ -230,9 +231,19 @@ fn main() -> ExitCode {
     }
     // Read before any other thread starts, as changing the environment is only safe then.
     let key = chosen_key();
-    let workers = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+    let server_mode = std::env::args().skip(1).any(|arg| arg == "--server");
+    let low_mem = server_mode || umbratic_engine::store::low_memory();
+    if server_mode {
+        umbratic_engine::store::set_low_memory(true);
+    }
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    if low_mem {
+        runtime_builder.worker_threads(available.clamp(1, 2)).max_blocking_threads(8);
+    } else {
+        runtime_builder.worker_threads(available.clamp(2, 4));
+    }
+    let runtime = runtime_builder
         .enable_all()
         .build()
         .expect("Failed to start Tokio runtime");

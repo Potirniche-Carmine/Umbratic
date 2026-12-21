@@ -11,6 +11,14 @@
 - **Native text selection and copy on iPhone.** Double-tap and drag selection handles across words, multiple paragraphs, headings, lists, code blocks, and diffs in chats and tasks on iPhone, or tap **Copy** on a message header to copy the whole reply at once.
 - **Switching environments no longer sticks on Connecting….** Opening another computer under **Environments** now syncs immediately if the connection is already ready, times out and recovers stalled handshakes or hung sockets automatically, retries a failed initial snapshot, and never leaves the screen faded out when switching back and forth.
 
+## [0.4.0](docs/releases/0.4.0.md)
+
+- Antigravity leads, reviewers, and read-only subagents no longer fail with `plan model not specified` on startup or get stuck in interactive planning mode. Umbratic keeps read-only Antigravity turns in default mode with safe read-only inspection commands allowed inside the sandbox, matches model and effort IDs cleanly when resuming sessions, and retries once automatically on transient startup or model-catalog timeouts. Channel workers and reviewers also recover cleanly from stale sessions across providers.
+- Clicking a computer under **Environments** that has not been connected yet now shows **Connecting to…** / **Loading…** with quiet sidebar placeholders instead of flashing your local workspace or leaving the remote computer's channels and chats hidden until you switch to **This Mac** (**This PC** on Windows) and back. Fast SSH tunnel connections hydrate their channels and chats immediately on open.
+- **Settings › Skills** lists every saved skill, its description, and which automations use it. Click any skill there, a **Saved skill** line in chat, a skill chip on a **Scheduled** card on the **Board**, or a linked skill inside **Edit automation** to view its full instructions, **Edit** it, or **Delete…** it.
+- In **Edit automation**, the schedule time, date, hour interval, and weekly day buttons are now centered.
+- Servers reached over **SSH** now run the engine in `--server` low-memory mode with fewer worker threads and a compact SQLite cache for Raspberry Pi and small Linux hosts. On the desktop, SQLite caches and worker threads are trimmed, idle remote timers are omitted, and relative-time clocks across the chat, **Board**, usage rings, and **Settings** share one timer that pauses when the window is in the background.
+
 ## [0.3.11](docs/releases/0.3.11.md)
 
 - When you open another computer under **Environments**, such as one with no microphone, the microphone in the message box and in question cards now dictates with this computer's microphone, with **Cohere Transcribe** or your system's dictation, and writes into that computer's chat.

@@ -2279,7 +2279,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
                 }
             }
             mode_candidates = match turn.access {
-                Access::Read => vec!["plan"],
+                Access::Read => vec!["default"],
                 Access::Auto | Access::Full => vec!["auto", "default"],
             };
         }
@@ -2343,7 +2343,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             computer: turn.computer.filter(|_| turn.access != Access::Read),
             bridge: turn.bridge,
             asks,
-            sandboxed_commands: turn.provider == ProviderId::Antigravity && turn.access == Access::Auto,
+            sandboxed_commands: turn.provider == ProviderId::Antigravity && matches!(turn.access, Access::Read | Access::Auto),
             allow_empty_reply,
             local: None,
         },
@@ -3630,6 +3630,21 @@ fn gist(doing: String) -> String {
     }
 }
 
+/// Whether an ACP failure that occurred before any progress was emitted is a transient startup/catalog error
+/// worth retrying once with a fresh child process.
+fn is_retryable_acp_startup_error(error: &str) -> bool {
+    let lower = strip_ansi(error).to_ascii_lowercase();
+    [
+        "plan model not specified",
+        "model catalog unavailable",
+        "tls handshake timeout",
+        "closed before answering",
+        "closed before finishing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, batched things it did, and what its CLI
 /// says of its limits.
 pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) -> Result<Reply, String> {
@@ -3651,8 +3666,6 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             }
             None => None,
         };
-        let (acp_args, mut launch) = acp_launch(&turn, false);
-        launch.local = lease.as_ref();
         // An OpenCode turn on a Mac that is not on Full access runs in a sandbox made for it, which lasts as long as the turn.
         let sandbox = match turn.sandbox.filter(|_| crate::sandbox::applies(turn.provider, turn.access)) {
             Some(bounds) => {
@@ -3670,47 +3683,74 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             }
             None => None,
         };
-        let mut command = match &sandbox {
-            Some(sandbox) => {
-                let mut command = paths.command(Path::new(crate::sandbox::PROGRAM));
-                command.args(sandbox.arguments(&program)).env("OPENCODE_DISABLE_AUTOUPDATE", "1").env("TMPDIR", sandbox.tmp());
-                command
+        let mut reply = Err(String::new());
+        for attempt in 0..2 {
+            let (acp_args, mut launch) = acp_launch(&turn, false);
+            launch.local = lease.as_ref();
+            let mut command = match &sandbox {
+                Some(sandbox) => {
+                    let mut command = paths.command(Path::new(crate::sandbox::PROGRAM));
+                    command.args(sandbox.arguments(&program)).env("OPENCODE_DISABLE_AUTOUPDATE", "1").env("TMPDIR", sandbox.tmp());
+                    command
+                }
+                None => turn_command(paths, &program, turn.provider),
+            };
+            command
+                .args(acp_args)
+                .current_dir(turn.folder)
+                .stdin(Stdio::piped())
+                .env_remove(crate::mcp::ENV_PORT)
+                .env_remove(crate::mcp::ENV_TOKEN)
+                .env_remove(crate::mcp::ENV_TOOLS)
+                .env_remove(crate::mcp::ENV_COMPUTER_PORT)
+                .env_remove(crate::mcp::ENV_COMPUTER_TOKEN)
+                .env_remove(crate::ask::ENV);
+            if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
+                command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
             }
-            None => turn_command(paths, &program, turn.provider),
-        };
-        command
-            .args(acp_args)
-            .current_dir(turn.folder)
-            .stdin(Stdio::piped())
-            .env_remove(crate::mcp::ENV_PORT)
-            .env_remove(crate::mcp::ENV_TOKEN)
-            .env_remove(crate::mcp::ENV_TOOLS)
-            .env_remove(crate::mcp::ENV_COMPUTER_PORT)
-            .env_remove(crate::mcp::ENV_COMPUTER_TOKEN)
-            .env_remove(crate::ask::ENV);
-        if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
-            command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
+            // A sandboxed turn on a local model is handed no keys or tokens from the engine's environment: it signs in nowhere.
+            if sandbox.is_some() && lease.is_some() {
+                for name in crate::sandbox::secret_variables() {
+                    command.env_remove(name);
+                }
+            }
+            if turn.provider == ProviderId::OpenCode {
+                let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
+                if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
+                    command.env(OPENCODE_CONFIG_CONTENT, config);
+                }
+                // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
+                if lease.is_some() {
+                    command.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
+                }
+            }
+            #[cfg(unix)]
+            command.process_group(0);
+            let child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
+            let mut emitted_progress = false;
+            reply = acp::run_child(child, launch, |event| {
+                if matches!(event, Heard::Did(_) | Heard::Said(_) | Heard::Stream(_) | Heard::Asks(_)) {
+                    emitted_progress = true;
+                }
+                heard(event);
+            })
+            .await;
+            if attempt == 0 && !emitted_progress {
+                if let Err(err) = &reply {
+                    if is_retryable_acp_startup_error(err) {
+                        crate::log_warn!(
+                            "providers",
+                            "retrying acp turn after startup error: provider={} err={}",
+                            turn.provider.as_str(),
+                            err
+                        );
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                }
+            }
+            break;
         }
-        // A sandboxed turn on a local model is handed no keys or tokens from the engine's environment: it signs in nowhere.
-        if sandbox.is_some() && lease.is_some() {
-            for name in crate::sandbox::secret_variables() {
-                command.env_remove(name);
-            }
-        }
-        if turn.provider == ProviderId::OpenCode {
-            let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
-            if let Some(config) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
-                command.env(OPENCODE_CONFIG_CONTENT, config);
-            }
-            // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
-            if lease.is_some() {
-                command.env("OPENCODE_DISABLE_MODELS_FETCH", "1");
-            }
-        }
-        #[cfg(unix)]
-        command.process_group(0);
-        let child = command.spawn().map_err(|error| format!("{} could not be started: {error}.", facts.name))?;
-        let mut reply = acp::run_child(child, launch, heard).await;
         let speed = lease.as_ref().and_then(crate::local::Lease::speed);
         drop(lease);
         drop(sandbox);
@@ -4631,6 +4671,17 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(told, [(StepKind::Tool, "Using browser_take_screenshot".to_owned(), vec![png()])]);
+    }
+
+    #[test]
+    fn retryable_acp_startup_error_classifier() {
+        assert!(is_retryable_acp_startup_error("failed to construct executor: plan model not specified; you must specify a valid model"));
+        assert!(is_retryable_acp_startup_error("Antigravity model catalog unavailable on startup."));
+        assert!(is_retryable_acp_startup_error("Post \"https://example.com\": net/http: TLS handshake timeout"));
+        assert!(is_retryable_acp_startup_error("Antigravity closed before answering."));
+        assert!(is_retryable_acp_startup_error("Antigravity closed before finishing its turn."));
+        assert!(!is_retryable_acp_startup_error("Antigravity ended its turn without an answer."));
+        assert!(!is_retryable_acp_startup_error("permission denied"));
     }
 
     #[test]
@@ -6023,10 +6074,12 @@ cat > /dev/null
         );
         let (agy_read, agy_read_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Read, None), false);
         assert_eq!(agy_read.join(" "), "acp --sandbox");
-        assert_eq!(agy_read_launch.mode_candidates, ["plan"]);
+        assert_eq!(agy_read_launch.mode_candidates, ["default"]);
+        assert!(agy_read_launch.sandboxed_commands);
         let (agy_auto, agy_auto_launch) = acp_launch(&turn(ProviderId::Antigravity, Access::Auto, None), false);
         assert_eq!(agy_auto.join(" "), "acp --sandbox");
         assert_eq!(agy_auto_launch.mode_candidates, ["auto", "default"]);
+        assert!(agy_auto_launch.sandboxed_commands);
     }
 
     /// A channel's extra folders go to each CLI that takes folders besides the one it works in; OpenCode takes none.

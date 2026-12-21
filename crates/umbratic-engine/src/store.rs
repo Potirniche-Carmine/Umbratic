@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,79 @@ use crate::team;
 /// upgrades keep what a database has.
 const BASELINE: i64 = 29;
 const MAX_SCHEMA_BACKUPS: usize = 3;
-const MAX_READERS: usize = 4;
+
+static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const LOW_MEMORY_THRESHOLD_KIB: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SqliteProfile {
+    writer_cache_kib: i64,
+    writer_mmap_bytes: i64,
+    wal_autocheckpoint: i64,
+    journal_size_limit: i64,
+    reader_cache_kib: i64,
+    reader_mmap_bytes: i64,
+    max_readers: usize,
+}
+
+fn sqlite_profile(low_mem: bool) -> SqliteProfile {
+    if low_mem {
+        SqliteProfile {
+            writer_cache_kib: -2000,
+            writer_mmap_bytes: 0,
+            wal_autocheckpoint: 400,
+            journal_size_limit: 4_194_304,
+            reader_cache_kib: -1000,
+            reader_mmap_bytes: 0,
+            max_readers: 2,
+        }
+    } else {
+        SqliteProfile {
+            writer_cache_kib: -8000,
+            writer_mmap_bytes: 67_108_864,
+            wal_autocheckpoint: 1000,
+            journal_size_limit: 16_777_216,
+            reader_cache_kib: -4000,
+            reader_mmap_bytes: 67_108_864,
+            max_readers: 3,
+        }
+    }
+}
+
+/// Parses `MemTotal:` in KiB from Linux `/proc/meminfo` text.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_meminfo_kib(contents: &str) -> Option<u64> {
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<u64>().ok())
+}
+
+fn detect_low_memory() -> bool {
+    if let Some(val) = std::env::var_os("UMBRATIC_LOW_MEMORY") {
+        return val == "1" || val.eq_ignore_ascii_case("true");
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(contents) = std::fs::read_to_string("/proc/meminfo") {
+        if let Some(total_kib) = parse_meminfo_kib(&contents) {
+            return total_kib <= LOW_MEMORY_THRESHOLD_KIB;
+        }
+    }
+    false
+}
+
+/// Enables or disables the low-memory SQLite profile (e.g. for `--server` mode on small hosts).
+pub fn set_low_memory(on: bool) {
+    LOW_MEMORY.store(on, Ordering::Relaxed);
+}
+
+/// Returns whether the low-memory profile is active via `set_low_memory`, `UMBRATIC_LOW_MEMORY=1`,
+/// or automatic detection of <= 4 GiB total RAM on Linux.
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::Relaxed) || detect_low_memory()
+}
 
 /// The tables of the baseline schema, v29. Never change it: a change to the schema is a new entry in `MIGRATIONS`,
 /// which a fresh database runs after it as an upgraded one does.
@@ -372,6 +444,8 @@ struct ReaderPoolState {
 /// one reader eagerly at `Store::open` for fast cold startup.
 struct ReaderPool {
     file: PathBuf,
+    max_readers: usize,
+    profile: SqliteProfile,
     state: Mutex<ReaderPoolState>,
     available: Condvar,
 }
@@ -418,27 +492,30 @@ impl Drop for AllReadersGuard<'_> {
 }
 
 impl ReaderPool {
-    fn new(file: PathBuf, first: Connection) -> Self {
-        let mut conns = Vec::with_capacity(MAX_READERS);
+    fn new(file: PathBuf, first: Connection, profile: SqliteProfile) -> Self {
+        let mut conns = Vec::with_capacity(profile.max_readers);
         conns.push(Some(first));
         Self {
             file,
+            max_readers: profile.max_readers,
+            profile,
             state: Mutex::new(ReaderPoolState { conns, opened: 1, draining: false }),
             available: Condvar::new(),
         }
     }
 
-    fn open_one(file: &Path) -> Result<Connection> {
+    fn open_one(file: &Path, profile: SqliteProfile) -> Result<Connection> {
         let reader = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
         reader.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         reader
-            .execute_batch(
+            .execute_batch(&format!(
                 "pragma query_only = on;
                  pragma busy_timeout = 5000;
                  pragma temp_store = memory;
-                 pragma cache_size = -16000;
-                 pragma mmap_size = 268435456;",
-            )
+                 pragma cache_size = {};
+                 pragma mmap_size = {};",
+                profile.reader_cache_kib, profile.reader_mmap_bytes
+            ))
             .map_err(failed)?;
         Ok(reader)
     }
@@ -450,10 +527,11 @@ impl ReaderPool {
                 if let Some(Some(conn)) = state.conns.pop() {
                     return PooledReader { pool: self, conn: Some(conn) };
                 }
-                if state.opened < MAX_READERS {
+                if state.opened < self.max_readers {
                     state.opened += 1;
+                    let profile = self.profile;
                     drop(state);
-                    match Self::open_one(&self.file) {
+                    match Self::open_one(&self.file, profile) {
                         Ok(conn) => return PooledReader { pool: self, conn: Some(conn) },
                         Err(_) => {
                             state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1082,22 +1160,26 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let db = Connection::open_with_flags(file, flags)?;
         db.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        // Per-connection pragmas: 8 KiB pages, WAL + synchronous=NORMAL + 32 MiB cache & 256 MiB mmap keeps hot reads,
-        // indexes, and cascade deletes in memory without disk thrashing. `page_size` and `auto_vacuum` only take on a
-        // fresh file before any tables are created.
+        let profile = sqlite_profile(low_memory());
+        // Per-connection pragmas: 8 KiB pages, WAL + synchronous=NORMAL, scaled by `SqliteProfile`. `page_size` and
+        // `auto_vacuum` only take on a fresh file before any tables are created.
         if !existed {
             db.execute_batch("pragma page_size = 8192; pragma auto_vacuum = incremental; pragma journal_mode = wal;")?;
         }
-        db.execute_batch(
+        db.execute_batch(&format!(
             "pragma synchronous = normal;
              pragma busy_timeout = 5000;
              pragma foreign_keys = on;
              pragma temp_store = memory;
-             pragma cache_size = -32000;
-             pragma mmap_size = 268435456;
-             pragma wal_autocheckpoint = 1000;
-             pragma journal_size_limit = 16777216;",
-        )?;
+             pragma cache_size = {};
+             pragma mmap_size = {};
+             pragma wal_autocheckpoint = {};
+             pragma journal_size_limit = {};",
+            profile.writer_cache_kib,
+            profile.writer_mmap_bytes,
+            profile.wal_autocheckpoint,
+            profile.journal_size_limit
+        ))?;
         if existed {
             // Reads the file's header: one that is no database fails here.
             let mode: String = db.query_row("pragma journal_mode", [], |row| row.get(0))?;
@@ -1172,7 +1254,8 @@ impl Store {
             }
         };
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-        let first_reader = ReaderPool::open_one(file)?;
+        let profile = sqlite_profile(low_memory());
+        let first_reader = ReaderPool::open_one(file, profile)?;
         let images_dir = data_dir.join("images");
         Ok(Store {
             inner: Mutex::new(db),
@@ -1180,7 +1263,7 @@ impl Store {
             snapshot: RwLock::new(None),
             snapshot_epoch: AtomicU64::new(0),
             authors: RwLock::new(AuthorRegistry::default()),
-            readers: ReaderPool::new(file.to_path_buf(), first_reader),
+            readers: ReaderPool::new(file.to_path_buf(), first_reader, profile),
             data_dir,
             images_dir,
             opened_at,
@@ -1303,9 +1386,12 @@ impl Store {
     /// updates and restarts always see a compact, single-file SQLite database.
     pub fn close_cleanly(&self) {
         let db = self.lock();
-        let _readers = self.readers.lock_all();
+        let readers = self.readers.lock_all();
         Self::reclaim_freelist(&db, None);
-        let _ = db.execute_batch("pragma optimize; pragma wal_checkpoint(truncate);");
+        for conn in &readers.conns {
+            let _ = conn.execute_batch("pragma shrink_memory;");
+        }
+        let _ = db.execute_batch("pragma optimize; pragma wal_checkpoint(truncate); pragma shrink_memory;");
         crate::log_debug!("store", "checkpointed and optimized database on shutdown");
     }
 
@@ -5117,6 +5203,37 @@ mod tests {
         assert_eq!(store.channel(&c1).unwrap().unread, 1);
         let snap = store.snapshot_data("settings", "current").unwrap();
         assert_eq!(snap.channels.iter().find(|c| c.id == c1).unwrap().unread, 1);
+    }
+
+    #[test]
+    fn sqlite_profiles_and_meminfo_parsing() {
+        let low = sqlite_profile(true);
+        assert_eq!(low.writer_cache_kib, -2000);
+        assert_eq!(low.writer_mmap_bytes, 0);
+        assert_eq!(low.wal_autocheckpoint, 400);
+        assert_eq!(low.journal_size_limit, 4_194_304);
+        assert_eq!(low.reader_cache_kib, -1000);
+        assert_eq!(low.reader_mmap_bytes, 0);
+        assert_eq!(low.max_readers, 2);
+
+        let std = sqlite_profile(false);
+        assert_eq!(std.writer_cache_kib, -8000);
+        assert_eq!(std.writer_mmap_bytes, 67_108_864);
+        assert_eq!(std.wal_autocheckpoint, 1000);
+        assert_eq!(std.journal_size_limit, 16_777_216);
+        assert_eq!(std.reader_cache_kib, -4000);
+        assert_eq!(std.reader_mmap_bytes, 67_108_864);
+        assert_eq!(std.max_readers, 3);
+
+        let pi_meminfo = "MemTotal:        3884032 kB\nMemFree:         1234567 kB\n";
+        assert_eq!(parse_meminfo_kib(pi_meminfo), Some(3_884_032));
+        assert!(parse_meminfo_kib(pi_meminfo).unwrap() <= LOW_MEMORY_THRESHOLD_KIB);
+
+        let desktop_meminfo = "MemTotal:       16384000 kB\nMemFree:         8000000 kB\n";
+        assert_eq!(parse_meminfo_kib(desktop_meminfo), Some(16_384_000));
+        assert!(parse_meminfo_kib(desktop_meminfo).unwrap() > LOW_MEMORY_THRESHOLD_KIB);
+
+        assert_eq!(parse_meminfo_kib("MemFree: 1000 kB\n"), None);
     }
 
     #[test]
