@@ -562,6 +562,46 @@ export type BrowserFrame = {
   title: string;
 };
 
+/** Computer use in isolated background windows: per CLI. */
+export type ComputerSettings = {
+  claude: boolean;
+  codex: boolean;
+  antigravity: boolean;
+  grok: boolean;
+  opencode: boolean;
+};
+
+export type ComputerSession = {
+  /** Unique id for this session, passed to `computer.watch`. */
+  id: string;
+  /** Channel or direct message whose agent opened or attached to this window. */
+  channelId: string;
+  /** Agent handle (`lead`, `worker-1`, `subagent-1`, …). */
+  handle: string;
+  /** Application name (e.g. `Umbratic`). */
+  app: string;
+  /** Current window title. */
+  title: string;
+  /** Window width in pixels. */
+  width: number;
+  /** Window height in pixels. */
+  height: number;
+  /** Epoch milliseconds when this session started. */
+  startedAt: number;
+  /** True when running isolated in the background without touching the user's desktop. */
+  background: boolean;
+};
+
+export type ComputerFrame = {
+  id: string;
+  /** `data:image/jpeg;base64,…` live frame for the viewer. */
+  uri: string;
+  width: number;
+  height: number;
+  app: string;
+  title: string;
+};
+
 /** What the person set in Settings. The engine keeps it with everything else. */
 export type Settings = {
   theme: Theme;
@@ -587,6 +627,8 @@ export type Settings = {
   boardHours: number;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
+  /** Computer use in isolated background windows, per CLI. */
+  computer: ComputerSettings;
   /** Relative paths or patterns of small local ignored files copied into fresh worktrees. */
   copyIgnored: string[];
   /** What is written while the team works waits for the run's answer, instead of steering it. */
@@ -1072,6 +1114,10 @@ export type Methods = {
   'browser.list': {params: {}; result: BrowserSession[]};
   /** Subscribes this window to live `browserframe` events for one browser session, or stops watching when `id` is null. */
   'browser.watch': {params: {id?: string | null}; result: null};
+  /** Currently open background computer-use window sessions, oldest first. */
+  'computer.list': {params: {}; result: ComputerSession[]};
+  /** Subscribes this window to live `computerframe` events for one computer-use session, or stops watching when `id` is null. */
+  'computer.watch': {params: {id?: string | null}; result: null};
   /** The person writes in a channel: to its lead, whoever the message names. With `threadId`, in a task's thread: its
    * worker reads it, and the lead hears of it. `queue` decides for this one message what Queue messages decides
    * while the team works (true: it waits for the run's answer; false: it steers the run); absent, the setting does. */
@@ -1180,6 +1226,10 @@ export type Events = {
   browsers: BrowserSession[];
   /** One live JPEG frame from the browser session this window is watching via `browser.watch`. */
   browserframe: BrowserFrame;
+  /** Currently open background computer-use window sessions whenever one opens, updates or closes. */
+  computers: ComputerSession[];
+  /** One live JPEG frame from the computer-use window session this window is watching via `computer.watch`. */
+  computerframe: ComputerFrame;
   /** Live output chunk or exit status from a command started via `shell.run`. */
   shell: ShellEvent;
   /** Ephemeral live streaming response text from an agent while it writes (empty string clears it). */

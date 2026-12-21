@@ -184,6 +184,9 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
     // Per-connection browser frame filter set by `browser.watch`: `None` forwards no frames until a window watches one.
     let mut browser_filter: Option<String> = None;
     let mut browser_watch: Option<crate::browser::BrowserWatchGuard> = None;
+    // Per-connection computer-use frame filter set by `computer.watch`: `None` forwards no frames until a window watches one.
+    let mut computer_filter: Option<String> = None;
+    let mut computer_watch: Option<crate::computer::ComputerWatchGuard> = None;
     // Last channel opened by this local window so background `stream` frames are skipped until switched to.
     let mut open_channel: Option<String> = None;
     let (answered, mut answers) = mpsc::unbounded_channel::<String>();
@@ -223,6 +226,11 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                         continue;
                     }
                 }
+                if let Some(computer_id) = &event.computer {
+                    if computer_filter.as_deref() != Some(computer_id.as_str()) {
+                        continue;
+                    }
+                }
                 match role {
                     Role::Window => outbound.send(Outgoing::Event { line: &event.line, subject: None }).await,
                     Role::Computer => match crate::remote::role::computer_event(&event.line) {
@@ -255,6 +263,9 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                     }
                     if wants_event("browserframe") {
                         browser_watch = Some(engine.register_browser_watcher());
+                    }
+                    if wants_event("computerframe") {
+                        computer_watch = Some(engine.register_computer_watcher());
                     }
                 }
                 let method = request["method"].as_str().unwrap_or_default();
@@ -292,6 +303,22 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                     }
                     if let Some(cached) = cached {
                         let event = json!({"event": "browserframe", "data": cached}).to_string();
+                        if !outbound.send(Outgoing::Event { line: &event, subject: None }).await {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if method == "computer.watch" {
+                    let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
+                    computer_filter = id.clone();
+                    let cached = computer_watch.as_mut().and_then(|guard| guard.set(id));
+                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
+                    if !outbound.send(Outgoing::Answer(&reply)).await {
+                        break;
+                    }
+                    if let Some(cached) = cached {
+                        let event = json!({"event": "computerframe", "data": cached}).to_string();
                         if !outbound.send(Outgoing::Event { line: &event, subject: None }).await {
                             break;
                         }

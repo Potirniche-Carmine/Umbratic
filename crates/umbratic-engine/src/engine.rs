@@ -28,7 +28,7 @@ use crate::automations::{self, Schedule};
 use crate::finder;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ContextUsage, Extensions, FileView, Found,
+    agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
@@ -133,6 +133,8 @@ pub struct BroadcastEvent {
     pub step: Option<(String, String, String)>,
     /// Present only for `"browserframe"` events: the watched browser session id.
     pub browser: Option<String>,
+    /// Present only for `"computerframe"` events: the watched computer-use session id.
+    pub computer: Option<String>,
 }
 
 /// Queue entry processed sequentially on `Engine`'s dedicated step-writer thread.
@@ -305,6 +307,8 @@ pub struct Engine {
     bridge_port: tokio::sync::OnceCell<u16>,
     /// Ephemeral bearer tokens active while a Direct-mode run executes, mapped to the run grant.
     bridge_grants: Mutex<HashMap<String, BridgeGrant>>,
+    /// Ephemeral bearer tokens active while a turn with Computer use executes, mapped to its computer grant.
+    computer_grants: Mutex<HashMap<String, ComputerGrant>>,
     /// Serializes extension listings/refreshes per CLI so manual refreshes never collide with background preloads.
     extension_locks: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes worker->`team/` snapshots and merges per channel (`merge_lock` -> `turns[(ws, lead)]`).
@@ -325,6 +329,8 @@ pub struct Engine {
     fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
+    /// Live background and attached desktop app sessions tracked while agents run (`computer.rs`).
+    computers: crate::computer::Computers,
     /// Shell commands started from code blocks in chat (`shell.rs`).
     shells: crate::shell::Shells,
     /// Remote control (`remote.rs`): off, with nothing made, until the person turns it on.
@@ -528,6 +534,7 @@ struct Context {
     browser: BrowserSettings,
     /// The command that starts the browser agents use, or None when it is not ready: no CLI gets browser access then.
     browser_command: Option<McpCommand>,
+    computer: ComputerSettings,
     copy_ignored: Vec<String>,
     want_worktrees: bool,
     channel_name: String,
@@ -544,6 +551,38 @@ impl Context {
     /// ready, or in OpenCode's sandbox, where Playwright's server cannot start (npx may not write its cache there).
     fn browser_for(&self, id: ProviderId, access: Access) -> Option<&McpCommand> {
         self.browser_command.as_ref().filter(|_| self.browser.active_for(id) && !crate::sandbox::applies(id, access))
+    }
+
+    /// Whether `id`'s agents on `access` get background computer-use tools (`umbratic_computer`).
+    fn computer_for(&self, id: ProviderId, access: Access) -> bool {
+        self.computer.active_for(id) && !crate::sandbox::applies(id, access)
+    }
+}
+
+#[derive(Clone)]
+struct ComputerGrant {
+    lease_id: String,
+    channel_id: String,
+    handle: String,
+    cwd: PathBuf,
+}
+
+struct ComputerGrantGuard {
+    engine: Arc<Engine>,
+    token: String,
+    port: u16,
+    _lease: crate::computer::ComputerLease,
+}
+
+impl ComputerGrantGuard {
+    fn env(&self) -> providers::ComputerEnv<'_> {
+        providers::ComputerEnv { port: self.port, token: self.token.as_str() }
+    }
+}
+
+impl Drop for ComputerGrantGuard {
+    fn drop(&mut self) {
+        held(&self.engine.computer_grants).remove(&self.token);
     }
 }
 
@@ -832,6 +871,7 @@ impl Engine {
             chromium: Mutex::default(),
             bridge_port: tokio::sync::OnceCell::new(),
             bridge_grants: Mutex::default(),
+            computer_grants: Mutex::default(),
             extension_locks: Mutex::default(),
             merge_locks: Mutex::default(),
             repo_locks: Mutex::default(),
@@ -842,6 +882,7 @@ impl Engine {
             dictation: crate::dictation::Dictation::default(),
             fed: crate::dictation::Fed::default(),
             browsers: crate::browser::Browsers::default(),
+            computers: crate::computer::Computers::default(),
             shells: crate::shell::Shells::default(),
             remote: crate::remote::Remote::new(data),
             environments: crate::remote::environments::Environments::new(data),
@@ -864,6 +905,18 @@ impl Engine {
         engine.browsers.when_frame(move |frame| {
             if let Some(engine) = told_frame.upgrade() {
                 engine.emit_browser_frame(&frame);
+            }
+        });
+        let told_computers = Arc::downgrade(&engine);
+        engine.computers.when_changed(move |list| {
+            if let Some(engine) = told_computers.upgrade() {
+                engine.computers_changed(&list);
+            }
+        });
+        let told_computer_frame = Arc::downgrade(&engine);
+        engine.computers.when_frame(move |frame| {
+            if let Some(engine) = told_computer_frame.upgrade() {
+                engine.emit_computer_frame(&frame);
             }
         });
         let told = Arc::downgrade(&engine);
@@ -926,6 +979,7 @@ impl Engine {
             cvar.notify_all();
         }
         self.browsers.shutdown();
+        self.computers.shutdown();
         self.shells.shutdown();
         let _ = std::fs::remove_file(self.data_dir.join("engine.working"));
         let _ = std::fs::remove_file(self.data_dir.join("engine.version"));
@@ -1217,12 +1271,18 @@ impl Engine {
         self.browsers.register_watcher()
     }
 
+    /// Registers a WebSocket connection's `computer.watch` subscription.
+    pub fn register_computer_watcher(&self) -> crate::computer::ComputerWatchGuard {
+        self.computers.register_watcher()
+    }
+
     fn emit_tagged<T: Serialize>(
         &self,
         event: &'static str,
         data: &T,
         step: Option<(String, String, String)>,
         browser: Option<String>,
+        computer: Option<String>,
         channel_id: Option<String>,
     ) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
@@ -1235,12 +1295,12 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, step, browser });
+            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, step, browser, computer });
         }
     }
 
     fn emit<T: Serialize>(&self, event: &'static str, data: &T) {
-        self.emit_tagged(event, data, None, None, None);
+        self.emit_tagged(event, data, None, None, None, None);
     }
 
     fn emit_stream(&self, channel_id: &str, handle: &str, text: &str) {
@@ -1261,7 +1321,7 @@ impl Engine {
             handle: &'a str,
             text: &'a str,
         }
-        self.emit_tagged("stream", &StreamEvent { channel_id, handle, text }, None, None, Some(channel_id.to_owned()));
+        self.emit_tagged("stream", &StreamEvent { channel_id, handle, text }, None, None, None, Some(channel_id.to_owned()));
     }
 
     /// Serialized `"stream"` events for agents currently streaming in `channel_id`, replayed when a window switches to it.
@@ -1310,7 +1370,15 @@ impl Engine {
     }
 
     fn emit_browser_frame(&self, frame: &crate::model::BrowserFrame) {
-        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None);
+        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None, None);
+    }
+
+    fn computers_changed(&self, list: &[crate::model::ComputerSession]) {
+        self.emit("computers", &list);
+    }
+
+    fn emit_computer_frame(&self, frame: &crate::model::ComputerFrame) {
+        self.emit_tagged("computerframe", frame, None, None, Some(frame.id.clone()), None);
     }
 
     fn emit_step(&self, step: &crate::model::Step) {
@@ -1330,7 +1398,7 @@ impl Engine {
                 return;
             }
         }
-        self.emit_tagged("step", step, Some(target), None, None);
+        self.emit_tagged("step", step, Some(target), None, None, None);
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -1807,6 +1875,26 @@ impl Engine {
         self.browsers.prepare(&self.data_dir, channel_id, handle, base?, Arc::clone(&self.clock))
     }
 
+    /// Creates a turn-scoped computer-use lease and loopback bearer token when Computer use is enabled for this turn.
+    async fn prepare_computer(self: &Arc<Self>, enabled: bool, channel_id: &str, handle: &str, cwd: &Path) -> Option<ComputerGrantGuard> {
+        if !enabled {
+            return None;
+        }
+        let port = self.ensure_bridge_listener().await.ok()?;
+        let lease = self.computers.lease(&self.data_dir, channel_id, handle);
+        let token = crate::link::fresh_token();
+        held(&self.computer_grants).insert(
+            token.clone(),
+            ComputerGrant {
+                lease_id: lease.id().to_owned(),
+                channel_id: channel_id.to_owned(),
+                handle: handle.to_owned(),
+                cwd: cwd.to_owned(),
+            },
+        );
+        Some(ComputerGrantGuard { engine: Arc::clone(self), token, port, _lease: lease })
+    }
+
     /// Downloads Chromium, its progress and how it ended told in snapshots. One already under way goes on.
     fn download_chromium(self: &Arc<Self>) {
         {
@@ -1843,7 +1931,7 @@ impl Engine {
         };
         for (name, value) in changes {
             if let Some(kept) = kept.get_mut(name) {
-                if name == "browser" {
+                if name == "browser" || name == "computer" {
                     if let (Some(dst), Some(src)) = (kept.as_object_mut(), value.as_object()) {
                         for (k, v) in src {
                             dst.insert(k.clone(), v.clone());
@@ -2159,6 +2247,8 @@ impl Engine {
             "steps.watch" => return Ok(Value::Null),
             "browser.list" => return answer(self.browsers.list()),
             "browser.watch" => return Ok(Value::Null),
+            "computer.list" => return answer(self.computers.list()),
+            "computer.watch" => return Ok(Value::Null),
             "board" => return answer(self.board_result()?),
             "channels.open" => return answer(self.open_channel_result(params)?),
             "channels.earlier" => return answer(self.earlier_messages_result(params)?),
@@ -3853,6 +3943,7 @@ impl Engine {
             access,
             browser: settings.browser.clone(),
             browser_command: self.browser_command(&settings.browser),
+            computer: settings.computer.clone(),
             copy_ignored: settings.copy_ignored.clone(),
             channel_name: stored.name,
             person: team::user_handle(&settings.user_name),
@@ -5415,17 +5506,20 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
+        let claude_mcp = if (browser.is_some() || computer.is_some()) && agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            providers::ensure_claude_mcp_config(dir, browser, false)?
+            providers::ensure_claude_mcp_config(dir, browser, false, computer.is_some())?
         } else {
             None
         };
-        // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser tools after it.
+        // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser & computer tools after it.
         let writes = writable(cwd, &context.extra_folders, access);
-        let briefed = session
-            .is_none()
-            .then(|| team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet)));
+        let briefed = session.is_none().then(|| {
+            let b = team::with_computer(team::with_browser(prompt.to_owned(), browser.is_some()), computer.is_some());
+            team::with_sandbox(b, sandboxed(agent, access, &writes, context.internet))
+        });
         let prompt = briefed.as_deref().unwrap_or(prompt);
         let turn = Turn {
             provider: agent.provider,
@@ -5441,6 +5535,7 @@ impl Engine {
             browser,
             browser_mcp_config: claude_mcp.as_deref(),
             bridge: None,
+            computer,
             live: None,
             teammates: false,
             system: None,
@@ -6251,6 +6346,8 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let allow_subagents = !context.direct || self.local_subagents_allowed(agent);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv {
             port: *port,
@@ -6260,7 +6357,7 @@ impl Engine {
         });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some())?
+            providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some(), computer.is_some())?
         } else {
             None
         };
@@ -6290,7 +6387,7 @@ impl Engine {
                 Some(handoff) => format!("{brief}\n\n{handoff}"),
                 None => brief,
             };
-            team::with_browser(brief, browser.is_some())
+            team::with_computer(team::with_browser(brief, browser.is_some()), computer.is_some())
         };
         let browser_mcp_ref = browser_mcp_config.as_deref();
         let heard_roster_ref = heard_roster.as_str();
@@ -6327,6 +6424,7 @@ impl Engine {
                 browser,
                 browser_mcp_config: browser_mcp_ref,
                 bridge: bridge_env,
+                computer,
                 live: steering,
                 teammates: !context.direct,
                 system,
@@ -6607,32 +6705,34 @@ impl Engine {
         }
     }
 
-    /// Starts the internal `127.0.0.1` loopback listener for `--mcp-bridge` connections once on demand.
-    async fn ensure_bridge_listener(self: &Arc<Self>) -> Result<u16, String> {
-        self.bridge_port
-            .get_or_try_init(|| async {
-                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                    .await
-                    .map_err(|error| format!("Could not start internal MCP bridge listener: {error}."))?;
-                let port = listener
-                    .local_addr()
-                    .map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?
-                    .port();
-                let weak = Arc::downgrade(self);
-                tokio::spawn(async move {
-                    loop {
-                        let Ok((stream, _)) = listener.accept().await else { break };
-                        let _ = stream.set_nodelay(true);
-                        let Some(engine) = weak.upgrade() else { break };
-                        tokio::spawn(async move {
-                            engine.handle_bridge_connection(stream).await;
-                        });
-                    }
-                });
-                Ok(port)
-            })
-            .await
-            .copied()
+    /// Starts the internal `127.0.0.1` loopback listener for `--mcp-bridge` / `--mcp-computer` connections once on demand.
+    fn ensure_bridge_listener<'a>(self: &'a Arc<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.bridge_port
+                .get_or_try_init(|| async {
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                        .await
+                        .map_err(|error| format!("Could not start internal MCP bridge listener: {error}."))?;
+                    let port = listener
+                        .local_addr()
+                        .map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?
+                        .port();
+                    let weak = Arc::downgrade(self);
+                    tokio::spawn(async move {
+                        loop {
+                            let Ok((stream, _)) = listener.accept().await else { break };
+                            let _ = stream.set_nodelay(true);
+                            let Some(engine) = weak.upgrade() else { break };
+                            tokio::spawn(async move {
+                                engine.handle_bridge_connection(stream).await;
+                            });
+                        }
+                    });
+                    Ok(port)
+                })
+                .await
+                .copied()
+        })
     }
 
     async fn read_bridge_line<R: AsyncRead + Unpin>(reader: &mut tokio::io::BufReader<R>, limit: usize) -> Result<Option<String>, String> {
@@ -6676,17 +6776,14 @@ impl Engine {
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => return,
                 Ok(Err(error)) => {
-                    let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse { ok: false, text: error }).await;
+                    let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse::err(error)).await;
                     return;
                 }
                 Err(_) => {
                     if !handled_any {
                         let _ = Self::write_bridge_reply(
                             &mut write_half,
-                            &crate::mcp::BridgeResponse {
-                                ok: false,
-                                text: "Timed out waiting for bridge request.".to_owned(),
-                            },
+                            &crate::mcp::BridgeResponse::err("Timed out waiting for bridge request."),
                         )
                         .await;
                     }
@@ -6700,10 +6797,7 @@ impl Engine {
                 Err(error) => {
                     let _ = Self::write_bridge_reply(
                         &mut write_half,
-                        &crate::mcp::BridgeResponse {
-                            ok: false,
-                            text: format!("Invalid bridge request: {error}."),
-                        },
+                        &crate::mcp::BridgeResponse::err(format!("Invalid bridge request: {error}.")),
                     )
                     .await;
                     return;
@@ -6711,6 +6805,23 @@ impl Engine {
             };
 
             let presented_token = request.token();
+            if request.is_computer() {
+                let grant = {
+                    let grants = held(&self.computer_grants);
+                    grants
+                        .iter()
+                        .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
+                        .map(|(_, grant)| grant.clone())
+                };
+                let response = match grant {
+                    None => crate::mcp::BridgeResponse::err("Computer-use token is invalid, or the turn it was for has already ended."),
+                    Some(grant) => self.bridge_computer_call(grant, request).await,
+                };
+                if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let grant = {
                 let grants = held(&self.bridge_grants);
                 grants
@@ -6723,10 +6834,7 @@ impl Engine {
             // work (the person steering it), its CLI and this connection go, and the reports go to its next turn.
             let spawned = matches!(request, crate::mcp::BridgeRequest::SpawnAgents { .. }).then(|| grant.as_ref().map(|grant| grant.context.channel_id.clone())).flatten();
             let response = match grant {
-                None => crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: "Umbratic bridge token is invalid, or the run it was for has already ended.".to_owned(),
-                },
+                None => crate::mcp::BridgeResponse::err("Umbratic bridge token is invalid, or the run it was for has already ended."),
                 Some(grant) => {
                     let call = self.bridge_call(grant, request);
                     tokio::pin!(call);
@@ -6751,6 +6859,84 @@ impl Engine {
         }
     }
 
+    /// Executes a background computer-use tool request (`umbratic_computer`) scoped to `grant`'s turn lease.
+    async fn bridge_computer_call(self: &Arc<Self>, grant: ComputerGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
+        use crate::mcp::{BridgeRequest as Asked, BridgeResponse};
+        let capture_reply = |label: &str, captured: crate::computer::CapturedWindow| -> BridgeResponse {
+            let s = &captured.session;
+            let meta = json!({
+                "session_id": s.id,
+                "app": s.app,
+                "title": s.title,
+                "width": s.width,
+                "height": s.height,
+                "background": s.background,
+            });
+            BridgeResponse::with_image(format!("{label}\n{}", meta), captured.jpeg_base64, captured.mime_type)
+        };
+        let action_reply = |label: &str, result: Result<Option<crate::computer::CapturedWindow>, String>| -> BridgeResponse {
+            match result {
+                Ok(Some(captured)) => capture_reply(label, captured),
+                Ok(None) => BridgeResponse::ok(label),
+                Err(error) => BridgeResponse::err(error),
+            }
+        };
+        match request {
+            Asked::ComputerListWindows { .. } => match self.computers.list_windows().await {
+                Ok(windows) => BridgeResponse::ok(serde_json::to_string_pretty(&windows).unwrap_or_else(|_| "[]".to_owned())),
+                Err(error) => BridgeResponse::err(error),
+            },
+            Asked::ComputerOpenApp { command, args, app, cwd, env, width, height, .. } => {
+                let cwd = cwd.map(PathBuf::from).or_else(|| Some(grant.cwd.clone()));
+                match self
+                    .computers
+                    .open_app(&self.data_dir, &grant.lease_id, &grant.channel_id, &grant.handle, command, args, app, cwd, env, width, height)
+                    .await
+                {
+                    Ok(captured) => capture_reply("Opened app window in background.", captured),
+                    Err(error) => BridgeResponse::err(error),
+                }
+            }
+            Asked::ComputerAttachWindow { window_id, app, title, .. } => {
+                match self.computers.attach_window(&grant.lease_id, &grant.channel_id, &grant.handle, window_id, app, title).await {
+                    Ok(captured) => capture_reply("Attached to window.", captured),
+                    Err(error) => BridgeResponse::err(error),
+                }
+            }
+            Asked::ComputerScreenshot { session_id, .. } => match self.computers.screenshot(&session_id).await {
+                Ok(captured) => capture_reply("Captured window screenshot.", captured),
+                Err(error) => BridgeResponse::err(error),
+            },
+            Asked::ComputerClick { session_id, x, y, button, clicks, screenshot, .. } => {
+                action_reply(&format!("Clicked ({x}, {y})."), self.computers.click(&session_id, x, y, button, clicks, screenshot).await)
+            }
+            Asked::ComputerMove { session_id, x, y, screenshot, .. } => {
+                action_reply(&format!("Moved cursor to ({x}, {y})."), self.computers.move_cursor(&session_id, x, y, screenshot).await)
+            }
+            Asked::ComputerDrag { session_id, x1, y1, x2, y2, screenshot, .. } => {
+                action_reply(&format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."), self.computers.drag(&session_id, x1, y1, x2, y2, screenshot).await)
+            }
+            Asked::ComputerScroll { session_id, x, y, delta_x, delta_y, screenshot, .. } => {
+                action_reply(&format!("Scrolled ({delta_x}, {delta_y}) at ({x}, {y})."), self.computers.scroll(&session_id, x, y, delta_x, delta_y, screenshot).await)
+            }
+            Asked::ComputerType { session_id, text, screenshot, .. } => {
+                action_reply("Typed text.", self.computers.type_text(&session_id, text, screenshot).await)
+            }
+            Asked::ComputerPressKey { session_id, key, screenshot, .. } => {
+                action_reply(&format!("Pressed `{key}`."), self.computers.press_key(&session_id, key, screenshot).await)
+            }
+            Asked::ComputerWait { session_id, ms, .. } => match self.computers.wait(&session_id, ms).await {
+                Ok(captured) => capture_reply(&format!("Waited {ms}ms."), captured),
+                Err(error) => BridgeResponse::err(error),
+            },
+            Asked::ComputerClose { session_id, .. } => match self.computers.close_session(&session_id) {
+                Ok(app) => BridgeResponse::ok(format!("Closed {app} window session `{session_id}`.")),
+                Err(error) => BridgeResponse::err(error),
+            },
+            _ => BridgeResponse::err("That tool is not a computer-use tool."),
+        }
+    }
+
     /// What one of Umbratic's tools does: a DM's agent has the subagent ones and names its chat, a channel's lead has the task ones,
     /// and both share same-project peer communication tools (`umbratic_list_peers`, `umbratic_read_peer`, `umbratic_message_peer`).
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
@@ -6759,7 +6945,7 @@ impl Engine {
         let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. } | Asked::AddServer { .. });
         let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. } | Asked::NameChat { .. });
         if !shared_tool && lead_tool == context.direct {
-            return crate::mcp::BridgeResponse { ok: false, text: "That tool is not available here.".to_owned() };
+            return crate::mcp::BridgeResponse::err("That tool is not available here.");
         }
         let done = match request {
             Asked::ListProviders { .. } => return self.bridge_list_providers(&context),
@@ -6783,10 +6969,11 @@ impl Engine {
             Asked::Unschedule { id, .. } => self.lead_unschedules(&context, &id),
             Asked::ListSchedules { .. } => self.lead_lists_schedules(&context),
             Asked::ScheduleModels { .. } => self.lead_schedule_models(),
+            _ => Err("That tool is not available here.".to_owned()),
         };
         match done {
-            Ok(text) => crate::mcp::BridgeResponse { ok: true, text },
-            Err(text) => crate::mcp::BridgeResponse { ok: false, text },
+            Ok(text) => crate::mcp::BridgeResponse::ok(text),
+            Err(text) => crate::mcp::BridgeResponse::err(text),
         }
     }
 
@@ -7214,7 +7401,7 @@ impl Engine {
             })
             .collect();
         let text = format!("{}\n\n{}", lines.join("\n"), serde_json::to_string_pretty(&summary).unwrap_or_default());
-        crate::mcp::BridgeResponse { ok: true, text }
+        crate::mcp::BridgeResponse::ok(text)
     }
 
     fn resolve_provider_id(name: &str) -> Option<ProviderId> {
@@ -7242,30 +7429,18 @@ impl Engine {
         specs: Vec<crate::mcp::SpawnAgentSpec>,
     ) -> crate::mcp::BridgeResponse {
         if specs.is_empty() {
-            return crate::mcp::BridgeResponse {
-                ok: false,
-                text: "`agents` must contain at least one subagent.".to_owned(),
-            };
+            return crate::mcp::BridgeResponse::err("`agents` must contain at least one subagent.");
         }
         if specs.len() > crate::mcp::MAX_AGENTS_PER_CALL {
-            return crate::mcp::BridgeResponse {
-                ok: false,
-                text: format!("At most {} subagents can be spawned per call.", crate::mcp::MAX_AGENTS_PER_CALL),
-            };
+            return crate::mcp::BridgeResponse::err(format!("At most {} subagents can be spawned per call.", crate::mcp::MAX_AGENTS_PER_CALL));
         }
 
         let context = grant.context.clone();
         let Some(lead_agent) = context.team.first().cloned() else {
-            return crate::mcp::BridgeResponse {
-                ok: false,
-                text: "Direct session is missing its lead seat.".to_owned(),
-            };
+            return crate::mcp::BridgeResponse::err("Direct session is missing its lead seat.");
         };
         if !self.local_subagents_allowed(&lead_agent) {
-            return crate::mcp::BridgeResponse {
-                ok: false,
-                text: "Subagent spawning is disabled for this local model in Settings › Local models.".to_owned(),
-            };
+            return crate::mcp::BridgeResponse::err("Subagent spawning is disabled for this local model in Settings › Local models.");
         }
         let parent_local = (lead_agent.provider == ProviderId::OpenCode)
             .then(|| crate::local::named(&lead_agent.model).map(str::to_owned))
@@ -7276,54 +7451,36 @@ impl Engine {
         let mut planned: Vec<(Agent, crate::mcp::SpawnAgentSpec)> = Vec::with_capacity(specs.len());
         for spec in specs {
             if spec.prompt.trim().is_empty() {
-                return crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: "Every subagent must include a non-empty `prompt`.".to_owned(),
-                };
+                return crate::mcp::BridgeResponse::err("Every subagent must include a non-empty `prompt`.");
             }
             let provider_id = match spec.provider.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
                 Some(name) => match Self::resolve_provider_id(name) {
                     Some(id) => id,
                     None => {
-                        return crate::mcp::BridgeResponse {
-                            ok: false,
-                            text: format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok, opencode."),
-                        };
+                        return crate::mcp::BridgeResponse::err(format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok, opencode."));
                     }
                 },
                 None => lead_agent.provider,
             };
             let Some(provider_info) = providers.iter().find(|provider| provider.id == provider_id) else {
-                return crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: format!("Provider `{}` is unavailable.", provider_id.as_str()),
-                };
+                return crate::mcp::BridgeResponse::err(format!("Provider `{}` is unavailable.", provider_id.as_str()));
             };
             if !provider_info.installed {
-                return crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: format!("{} is not installed on this computer.", provider_info.name),
-                };
+                return crate::mcp::BridgeResponse::err(format!("{} is not installed on this computer.", provider_info.name));
             }
             if !provider_info.signed_in {
-                return crate::mcp::BridgeResponse {
-                    ok: false,
-                    text: format!("{} is not signed in. Reconnect it in Connections first.", provider_info.name),
-                };
+                return crate::mcp::BridgeResponse::err(format!("{} is not signed in. Reconnect it in Connections first.", provider_info.name));
             }
 
             let (model, effort, fast) = match resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref(), spec.effort.as_deref()) {
                 Ok(seat) => seat,
-                Err(text) => return crate::mcp::BridgeResponse { ok: false, text },
+                Err(text) => return crate::mcp::BridgeResponse::err(text),
             };
             if let Some(parent_id) = parent_local.as_deref() {
                 if provider_id == ProviderId::OpenCode {
                     if let Some(target_id) = crate::local::named(&model) {
                         if target_id != parent_id {
-                            return crate::mcp::BridgeResponse {
-                                ok: false,
-                                text: "Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.".to_owned(),
-                            };
+                            return crate::mcp::BridgeResponse::err("Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.");
                         }
                     }
                 }
@@ -7353,7 +7510,7 @@ impl Engine {
             .map(|item| item.summary)
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
-        crate::mcp::BridgeResponse { ok, text: format!("{}\n\n{reports}", team::subagent_reports(&context.person)) }
+        crate::mcp::BridgeResponse { ok, text: format!("{}\n\n{reports}", team::subagent_reports(&context.person)), image: None }
     }
 
     /// One turn of an agent of a channel that keeps no session of the channel's (a subagent, a task's worker, the
@@ -7462,13 +7619,15 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let brief = team::with_browser(brief, browser.is_some());
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
+        let brief = team::with_computer(team::with_browser(brief, browser.is_some()), computer.is_some());
         let writes = writable(cwd, &context.extra_folders, access);
         let brief = team::with_sandbox(brief, sandboxed(&agent, access, &writes, context.internet));
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
-        let claude_mcp = if browser.is_some() && agent.provider == ProviderId::Claude {
+        let claude_mcp = if (browser.is_some() || computer.is_some()) && agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            match providers::ensure_claude_mcp_config(dir, browser, false) {
+            match providers::ensure_claude_mcp_config(dir, browser, false, computer.is_some()) {
                 Ok(cfg) => cfg,
                 Err(error) => {
                     self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
@@ -7494,6 +7653,7 @@ impl Engine {
             browser,
             browser_mcp_config: claude_mcp.as_deref(),
             bridge: None,
+            computer,
             live: None,
             teammates: false,
             system: None,
@@ -8751,7 +8911,7 @@ mod tests {
         written(dm.clone(), first).await;
         assert_eq!(named(&dm), "1. it looks super compressed here the image we pasted");
         let mut events = engine.events();
-        let BridgeResponse { ok, text } = engine.bridge_call(grant(&dm), name("\"Compressed pasted image.\"")).await;
+        let BridgeResponse { ok, text, .. } = engine.bridge_call(grant(&dm), name("\"Compressed pasted image.\"")).await;
         assert!(ok, "{text}");
         assert_eq!(named(&dm), "Compressed pasted image");
         let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();

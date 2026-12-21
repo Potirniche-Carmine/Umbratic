@@ -12,6 +12,7 @@ import type {RemoteState} from '../remote/client';
 import {clockTime} from '../tasks';
 import {agentModelName} from '../team';
 import {themed, useTheme} from '../theme';
+import {HomeLimitRings} from './LimitsScreen';
 import {Bar, DotMark, GlyphButton, Heading, Row} from './ui';
 
 const NO_CHANNELS: Channel[] = [];
@@ -24,10 +25,11 @@ export type EnvironmentRow = {id: string; name: string; open: boolean};
  * last at, and the computers paired with, the open one ticked. A model opens its chats; a computer switches to it, and
  * held down, renames or removes it.
  */
-export const Home = memo(function Home({title, channels, dms, providers, boardDot, environments, onOpen, onDms, onBoard, onNew, onSettings, onEnvironment, onEnvironmentMenu, onAddEnvironment}: {
+export const Home = memo(function Home({title, channels, dms, providers, boardDot, environments, onOpen, onDms, onBoard, onNew, onSettings, onEnvironment, onEnvironmentMenu, onAddEnvironment, onNewChannel, onChannelMenu, onManageDms, onLimits}: {
   title: string; channels: Channel[] | undefined; dms: Seat[]; providers: Provider[]; boardDot: boolean; environments: EnvironmentRow[];
   onOpen: (channel: Channel) => void; onDms: (seat: Seat) => void; onBoard: () => void; onNew: () => void; onSettings: () => void;
   onEnvironment: (id: string) => void; onEnvironmentMenu: (id: string) => void; onAddEnvironment: () => void;
+  onNewChannel?: () => void; onChannelMenu?: (channel: Channel) => void; onManageDms?: () => void; onLimits?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
@@ -45,13 +47,16 @@ export const Home = memo(function Home({title, channels, dms, providers, boardDo
         <GlyphButton name="settings" label="Settings" onPress={onSettings} />
       </>} />
     <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.list}>
-      {teams.length ? <Heading text="Channels" /> : null}
-      {teams.map(channel => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}>
+      {teams.length || onNewChannel ? <Heading text="Channels"
+        action={onNewChannel ? <GlyphButton name="plus" label="New channel" size={18} onPress={onNewChannel} /> : undefined} /> : null}
+      {teams.map(channel => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
+        onLongPress={onChannelMenu ? () => onChannelMenu(channel) : undefined}>
         <View style={styles.face}><Icon name="hash" size={18} color={colors.muted} /></View>
         <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
         <DotMark dot={dot(channel)} />
       </Row>)}
-      {dms.length ? <Heading text="Direct Messages" /> : null}
+      {dms.length || onManageDms ? <Heading text="Direct Messages"
+        action={onManageDms ? <GlyphButton name="settings" label="Manage direct messages" size={16} color={colors.muted} onPress={onManageDms} /> : undefined} /> : null}
       {dms.map(seat => {
         const key = `${seat.provider}/${seat.model}`;
         const state = dots.get(key) ?? null;
@@ -70,6 +75,7 @@ export const Home = memo(function Home({title, channels, dms, providers, boardDo
         <Text numberOfLines={1} style={[styles.name, styles.grow]}>{item.name}</Text>
         {item.open ? <Icon name="check" size={18} color={colors.text} /> : null}
       </Row>)}
+      {onLimits ? <HomeLimitRings providers={providers} onOpen={onLimits} /> : null}
     </ScrollView>
   </View>;
 });
@@ -80,14 +86,16 @@ export function seatName(seat: Pick<Seat, 'provider' | 'model'>, providers: Prov
 }
 
 /** Every chat with a model, by folder and newest first, then the archived ones, folded away until asked for. */
-export const DmChats = memo(function DmChats({seat, channels, providers, onOpen, onNew}: {
+export const DmChats = memo(function DmChats({seat, channels, providers, onOpen, onNew, onChatMenu}: {
   seat: Seat; channels: Channel[] | undefined; providers: Provider[]; onOpen: (channel: Channel) => void; onNew: () => void;
+  onChatMenu?: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const [showArchived, setShowArchived] = useState(false);
   const {groups, archived} = useMemo(() => pastChats(chatsOf(channels ?? NO_CHANNELS, seat)), [channels, seat]);
-  const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}>
+  const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
+    onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
     <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
     <Text style={styles.meta}>{since(lastAt(channel), now)}</Text>
     <DotMark dot={dot(channel)} />

@@ -41,12 +41,16 @@ export type ChatProps = {
   loadGit: (channelId: string) => Promise<GitState | null>;
   /** A DM's model, as its bar offers it: another model opens a chat with it in the same folder. */
   onPickModel?: (seat: Seat) => void;
+  /** Opens the searchable model picker screen for a DM's model. */
+  onPickModelScreen?: () => void;
   /** A DM's effort and Fast. */
   onEffort?: (change: {effort?: string; fast?: boolean}) => void;
+  /** Opens the team & settings panel for a team channel. */
+  onOpenTeam?: () => void;
 };
 
 /** A DM's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
-function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void) {
+function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void, onPickModelScreen?: () => void) {
   const seat = channel.kind === 'dm' ? channel.model : null;
   if (!seat) return {line: null, tune: undefined};
   const model = resolvedModel(seat, providers);
@@ -59,6 +63,7 @@ function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: 
     });
   };
   const models = () => {
+    if (onPickModelScreen) { onPickModelScreen(); return; }
     const ready = providers.filter(provider => provider.signedIn && provider.models.length)
       .flatMap(provider => provider.models.map(item => ({provider, item})));
     pick('Model', ready.map(({provider, item}) => `${provider.agent} ${modelLabel(item)}`),
@@ -70,7 +75,7 @@ function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: 
     pick('Effort', list.map(effortLabel), list.indexOf(seat.effort), index => onEffort?.({effort: list[index]}));
   };
   const actions: [string, () => void][] = [];
-  if (onPickModel) actions.push(['Model…', models]);
+  if (onPickModel || onPickModelScreen) actions.push(['Model…', models]);
   if (onEffort && model?.efforts.length) actions.push(['Effort…', efforts]);
   if (onEffort && model?.fast) actions.push([seat.fast ? 'Turn Off Fast' : 'Turn On Fast', () => onEffort({fast: !seat.fast})]);
   if (!actions.length) return {line, tune: undefined};
@@ -97,10 +102,13 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   }, [tasks, props.onOpenTask]);
   const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
   const noop = useCallback(() => undefined, []);
-  const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort);
+  const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort, props.onPickModelScreen);
+  const rightButton = channel.kind === 'channel' && props.onOpenTeam
+    ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} />
+    : props.onNewChat ? <GlyphButton name="plus" label="New chat" onPress={props.onNewChat} /> : null;
   return <View style={styles.screen}>
     <Bar back title={channel.name} subtitle={tuning.line} onSubtitle={tuning.tune} subtitleLabel={tuning.line ? `${tuning.line}. Change model or effort` : undefined}
-      right={props.onNewChat ? <GlyphButton name="plus" label="New chat" onPress={props.onNewChat} /> : null} />
+      right={rightButton} />
     <View style={styles.chat}>
       <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}

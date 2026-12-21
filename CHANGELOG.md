@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](docs/releases/0.4.1.md)
+
+- **Computer use in the background.** Turn on **Computer use** in **Settings › General** (or on a coding agent's page under **Settings › Connections**) to let agents launch or attach to a specific app window in the background, inspect it with window-only screenshots, and click, drag, scroll, type, or press keys inside it without taking over your screen, moving your mouse, or stealing keyboard focus. On Linux, launched apps run inside an isolated invisible background session so your desktop stays untouched.
+- **Watch what an agent is doing in an app.** While an agent controls an app window, that app appears in the chat's **Running** card beside any open **Browser**. Click it to open a live view of just that window, streaming while open and stopping when you close it.
+- **Complete team panel on iPhone.** In a channel on the iPhone, tap the panel button in the top right to see the **Lead**, **Workers**, and **Reviewer** (and any active subagents), change any seat's model, effort, **Fast**, or **Auto**, change every worker at once, add or remove workers, turn the reviewer on or off, switch **Access** (**Read**, **Auto**, **Full**), and read or edit channel **Notes**. Update Umbratic on your computer as well.
+- **Usage limits on iPhone.** The bottom of the iPhone home screen now shows usage limit rings for your connected coding agents, matching the desktop sidebar; tap a ring or open **Settings › Usage limits** to see every limit window, percentage used, and reset time, and refresh them on demand.
+- **Direct Messages settings and chat controls on iPhone.** Open **Settings** (or tap the gear beside **Direct Messages**) to add or remove models listed under **Direct Messages**. Tap **+** beside **Channels** to create a channel, and touch and hold any channel or direct-message chat to **Rename…**, **Archive** / **Unarchive**, **Mark as read**, or **Delete…** it.
+
 ## [0.3.11](docs/releases/0.3.11.md)
 
 - When you open another computer under **Environments**, such as one with no microphone, the microphone in the message box and in question cards now dictates with this computer's microphone, with **Cohere Transcribe** or your system's dictation, and writes into that computer's chat.

@@ -5,6 +5,7 @@ import {nextWaiting, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
 import {Chat} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
+import {ComputerViewer} from './ComputerViewer';
 import {AskRow} from './AskRow';
 import {AddEnvironmentDialog} from './AddEnvironment';
 import {ServerPromptDialog} from './ServerPrompt';
@@ -35,7 +36,7 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, ComputerSession, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
@@ -86,6 +87,7 @@ const EMPTY_TASKS: Task[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_PROVIDERS: Provider[] = [];
 const EMPTY_BROWSERS: BrowserSession[] = [];
+const EMPTY_COMPUTERS: ComputerSession[] = [];
 const ROSTER_VIEW: PanelView = {kind: 'roster'};
 
 function Centered({children, detail, action, onPress}: {children: string; detail?: string; action?: React.ReactNode; onPress?: () => void}) {
@@ -571,7 +573,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status, snapshot: rawSnapshot, home: homeChosen, channel,
-    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
+    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, computers, actions,
   } = api;
   const snapshot = elsewhere?.pending ? null : rawSnapshot;
   const away = !!elsewhere;
@@ -617,6 +619,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
   const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
+  const [openComputer, setOpenComputer] = useState<ComputerSession | null>(null);
   // Reset per-environment ephemeral overlays & history when switching between environments without unmounting the shell.
   useEffect(() => {
     setSettingsAt(null);
@@ -626,6 +629,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setFileRef(null);
     setSkillFile(null);
     setOpenBrowser(null);
+    setOpenComputer(null);
     setPanelView(ROSTER_VIEW);
     setNav({entries: [], index: -1});
     setViewed({});
@@ -742,7 +746,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     taskToOpen.current = null;
     setPanelView(taskId ? {kind: 'task', taskId} : prev => (prev.kind === 'roster' ? prev : ROSTER_VIEW));
   }, [channelId]);
-  useEffect(() => { setFileRef(null); setOpenBrowser(null); }, [channelId]);
+  useEffect(() => { setFileRef(null); setOpenBrowser(null); setOpenComputer(null); }, [channelId]);
   useEffect(() => { updates.setAutomatic(hasSnapshot && settings.checkUpdates); }, [hasSnapshot, settings.checkUpdates]);
   useEffect(() => { if (settingsAt !== 'keyboard') setRecording(null); }, [settingsAt]);
 
@@ -793,6 +797,31 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (found) setOpenBrowser(found);
   }, [channelBrowsers]);
   const closeBrowser = useCallback(() => setOpenBrowser(null), []);
+  const prevComputersRef = useRef<ComputerSession[]>(EMPTY_COMPUTERS);
+  const channelComputers = useMemo(() => {
+    if (!channelId || !computers.length) { prevComputersRef.current = EMPTY_COMPUTERS; return EMPTY_COMPUTERS; }
+    const next = computers.filter(item => item.channelId === channelId);
+    if (!next.length) { prevComputersRef.current = EMPTY_COMPUTERS; return EMPTY_COMPUTERS; }
+    const prev = prevComputersRef.current;
+    if (prev.length === next.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (prev[i] !== next[i]) { same = false; break; }
+      }
+      if (same) return prev;
+    }
+    prevComputersRef.current = next;
+    return next;
+  }, [computers, channelId]);
+  const liveComputer = useMemo(() => (openComputer ? channelComputers.find(item => item.id === openComputer.id) ?? null : null), [openComputer, channelComputers]);
+  useEffect(() => {
+    if (liveComputer) setOpenComputer(prev => (prev && prev.id === liveComputer.id && prev.app === liveComputer.app && prev.title === liveComputer.title && prev.width === liveComputer.width && prev.height === liveComputer.height ? prev : liveComputer));
+  }, [liveComputer]);
+  const onOpenComputer = useCallback((id: string) => {
+    const found = channelComputers.find(item => item.id === id);
+    if (found) setOpenComputer(found);
+  }, [channelComputers]);
+  const closeComputer = useCallback(() => setOpenComputer(null), []);
   const loading = channelId ? !!loadingById[channelId] : false;
   const dm = channel?.kind === 'dm' && channel.model ? channel as Channel & {model: Seat} : null;
   const dmName = dm && providers
@@ -1029,7 +1058,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || menuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile || !!openBrowser;
+  const held = !!dialog || menuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile || !!openBrowser || !!openComputer;
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
@@ -1364,8 +1393,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
           </ShellRunnerContext.Provider>
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
-            tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
-            onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
+            tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers} computers={channelComputers}
+            onOpenBrowser={onOpenBrowser} onOpenComputer={onOpenComputer} onOpenAgent={openAgent} onOpenTask={openTask} />
         </View>
         {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
         {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
@@ -1490,6 +1519,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       load={actions.readFile} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
       watch={actions.watchBrowser} listen={actions.onBrowserFrame} onClose={closeBrowser} />}
+    {openComputer && <ComputerViewer session={liveComputer ?? openComputer} live={!!liveComputer} paused={settingsPaused}
+      watch={actions.watchComputer} listen={actions.onComputerFrame} onClose={closeComputer} />}
   </View>;
 }
 

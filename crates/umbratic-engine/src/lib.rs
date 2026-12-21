@@ -6,6 +6,7 @@ pub mod ask;
 pub mod auto;
 pub mod automations;
 pub mod browser;
+pub mod computer;
 pub mod dictation;
 pub mod engine;
 pub mod feedback;

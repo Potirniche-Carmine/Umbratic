@@ -715,11 +715,12 @@ async fn a_phone_drives_the_engine_through_the_relay() {
 
     // What is held back is refused, and does nothing.
     for (method, params) in [
-        // Only the settings the phone shows: browser access and the like are not among them.
-        ("settings.set", json!({"localInternet": true, "browser": {"claude": true}})),
+        // Only the settings the phone shows: browser access, computer use and the like are not among them.
+        ("settings.set", json!({"localInternet": true, "browser": {"claude": true}, "computer": {"claude": true}})),
         ("files.read", json!({"channelId": channel["id"], "path": "x"})),
         ("remote.revoke", json!({"id": phone_id})),
-        ("channels.remove", json!({"id": channel["id"]})),
+        ("channels.clear", json!({"id": channel["id"]})),
+        ("computer.watch", json!({"id": "c1"})),
         ("browse", json!({})),
         ("environments.list", json!({})),
         ("environments.add", json!({"name": "Mallory", "pairing": {"pairingId": "AAAAAAAAAAAAAAAAAAAAAA", "relay": "https://evil.example.com"}})),
@@ -728,6 +729,9 @@ async fn a_phone_drives_the_engine_through_the_relay() {
         let refused = phone.ask(method, params).await;
         assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from another device.")), "{method}");
     }
+    // A phone can edit a channel's team, notes, and DM models.
+    assert_eq!(phone.ask("channels.setNotes", json!({"id": channel["id"], "notes": "Keep PRs small."})).await["ok"], true);
+    assert_eq!(phone.ask("team.set", json!({"channelId": channel["id"], "lead": null, "workers": [null, null], "reviewer": null, "review": false, "access": "auto"})).await["ok"], true);
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;
     assert_eq!(opened["error"], "Not available from another device.");
     assert_eq!(call(&engine, "snapshot", json!({})).await["settings"]["localInternet"], false);

@@ -45,9 +45,11 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
-  'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'channels.git', 'steps', 'steps.watch',
-  'dms.open', 'dms.newSession', 'dms.past', 'dms.setEffort', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read',
-  'tasks.diff', 'dictation.transcribe', 'dictation.feed', 'settings.set',
+  'snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'channels.create',
+  'channels.rename', 'channels.remove', 'channels.setNotes', 'channels.git', 'team.set', 'providers.limits',
+  'steps', 'steps.watch', 'dms.open', 'dms.newSession', 'dms.past', 'dms.setEffort', 'dms.archive', 'dms.unarchive',
+  'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read', 'tasks.diff',
+  'dictation.transcribe', 'dictation.feed', 'settings.set',
 ];
 
 /** Methods that stay local to the host computer even when a paired desktop Environment has full remote control. */

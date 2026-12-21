@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
     act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
-    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, Did, Doing, Heard, McpCommand,
-    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
+    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -45,6 +45,7 @@ pub(super) struct Launch<'a> {
     /// Vendor `_meta` fields merged into `session/new` / `session/resume` / `session/load`.
     pub session_meta: Option<Map<String, Value>>,
     pub browser: Option<&'a McpCommand>,
+    pub computer: Option<ComputerEnv<'a>>,
     pub bridge: Option<BridgeEnv<'a>>,
     pub asks: bool,
     /// Whether the CLI runs terminal commands inside an OS sandbox (`agy acp --sandbox`), so routine non-escalated
@@ -805,6 +806,18 @@ pub(super) fn build_mcp_servers(launch: &Launch<'_>) -> Result<Vec<Value>, Strin
             "env": [],
         }));
     }
+    if let Some(computer) = launch.computer {
+        let binary = bridge_binary()?;
+        servers.push(json!({
+            "name": COMPUTER_MCP_NAME,
+            "command": binary,
+            "args": ["--mcp-computer"],
+            "env": [
+                {"name": crate::mcp::ENV_COMPUTER_PORT, "value": computer.port.to_string()},
+                {"name": crate::mcp::ENV_COMPUTER_TOKEN, "value": computer.token},
+            ],
+        }));
+    }
     if let Some(bridge) = launch.bridge {
         let binary = bridge_binary()?;
         servers.push(json!({
@@ -1002,6 +1015,7 @@ fn handle_permission_request(
     let lead = launch.bridge.is_some_and(|b| b.lead);
     let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title, raw_input);
     let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, &title, raw_input);
+    let is_computer_tool = launch.computer.is_some() && is_umbratic_computer_tool(&name, &title, raw_input);
     let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
         || (lead && kind == "fetch");
 
@@ -1011,11 +1025,12 @@ fn handle_permission_request(
         (Some(is_read_only), false)
     } else if launch.access == Access::Auto {
         let auto_allow = is_browser_tool
+            || is_computer_tool
             || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
             || is_workspace_edit(&kind, raw_input, tc, prior, launch)
             || (launch.sandboxed_commands && kind == "execute" && is_safe_auto_command(raw_input));
         if auto_allow {
-            (Some(true), is_browser_tool)
+            (Some(true), is_browser_tool || is_computer_tool)
         } else if !launch.asks {
             (Some(false), false)
         } else {
@@ -1070,6 +1085,32 @@ fn is_umbratic_browser_tool(name: &str, title: &str, raw_input: &Value) -> bool 
     if let Some(obj) = raw_input.as_object() {
         let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
         if server.is_some_and(is_browser_server) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_umbratic_computer_tool(name: &str, title: &str, raw_input: &Value) -> bool {
+    let is_computer_server = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == COMPUTER_MCP_NAME || lower.starts_with("umbratic_computer_")
+    };
+    let check = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == COMPUTER_MCP_NAME
+            || lower.starts_with("umbratic_computer_")
+            || lower.starts_with("umbratic_computer/")
+            || lower.starts_with("mcp__umbratic_computer__")
+            || lower.starts_with("mcp_umbratic_computer_")
+            || lower.starts_with("computer_")
+    };
+    if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
+        return true;
+    }
+    if let Some(obj) = raw_input.as_object() {
+        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
+        if server.is_some_and(is_computer_server) {
             return true;
         }
     }
@@ -1832,6 +1873,7 @@ mod tests {
             mode_candidates: vec!["auto", "default"],
             session_meta: None,
             browser: None,
+            computer: None,
             bridge: None,
             asks: true,
             sandboxed_commands: true,

@@ -828,6 +828,30 @@ impl BrowserSettings {
     }
 }
 
+/// Computer use in isolated background windows, a switch for each CLI. Every CLI starts without it; the switch in
+/// Settings › General turns it on or off for all of them at once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComputerSettings {
+    pub claude: bool,
+    pub codex: bool,
+    pub antigravity: bool,
+    pub grok: bool,
+    pub opencode: bool,
+}
+
+impl ComputerSettings {
+    pub fn active_for(&self, id: ProviderId) -> bool {
+        match id {
+            ProviderId::Claude => self.claude,
+            ProviderId::Codex => self.codex,
+            ProviderId::Antigravity => self.antigravity,
+            ProviderId::Grok => self.grok,
+            ProviderId::OpenCode => self.opencode,
+        }
+    }
+}
+
 /// Which system notifications the desktop shows, set in Settings › General › Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -872,6 +896,8 @@ pub struct Settings {
     pub board_hours: u16,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
+    /// Computer use in isolated background windows, per CLI.
+    pub computer: ComputerSettings,
     /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
     pub copy_ignored: Vec<String>,
     /// What is written while the team works waits for the run's answer, instead of steering it.
@@ -998,6 +1024,7 @@ impl Default for Settings {
             board_workers: true,
             board_hours: 24,
             browser: BrowserSettings::default(),
+            computer: ComputerSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,
             efforts: BTreeMap::new(),
@@ -1414,6 +1441,42 @@ pub struct BrowserFrame {
     pub width: u32,
     pub height: u32,
     pub url: String,
+    pub title: String,
+}
+
+/// A live background or attached application window an agent currently controls through Computer use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerSession {
+    /// Unique id for this session, passed to `computer.watch`.
+    pub id: String,
+    /// Channel or direct message whose agent opened or attached to this window.
+    pub channel_id: String,
+    /// Handle of the agent using it (`lead`, `worker-1`, `subagent-1`, …).
+    pub handle: String,
+    /// Application name (e.g. `Umbratic`).
+    pub app: String,
+    /// Current window title.
+    pub title: String,
+    /// Window width in pixels.
+    pub width: u32,
+    /// Window height in pixels.
+    pub height: u32,
+    /// Epoch milliseconds when this session started.
+    pub started_at: i64,
+    /// True when running isolated in the background without touching the user's desktop.
+    pub background: bool,
+}
+
+/// One live JPEG frame from a watched computer-use window session, carried as a `data:image/jpeg;base64,…` URI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerFrame {
+    pub id: String,
+    pub uri: String,
+    pub width: u32,
+    pub height: u32,
+    pub app: String,
     pub title: String,
 }
 

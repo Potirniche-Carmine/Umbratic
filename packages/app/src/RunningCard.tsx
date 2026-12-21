@@ -5,7 +5,7 @@ import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
 import {hoverProps} from './host';
 import {Icon} from './Icon';
-import type {Activity, Agent, BrowserSession, Provider, Step, Task} from './protocol';
+import type {Activity, Agent, BrowserSession, ComputerSession, Provider, Step, Task} from './protocol';
 import {MOST_RUNNING, noteSeen, running, shownRunning, type Running} from './running';
 import {taskRun} from './tasks';
 import {themed, useTheme} from './theme';
@@ -168,18 +168,20 @@ function useLogs(source: StepsSource, channelId: string, targets: Target[]): Ste
  * at. Its wrapper fills the chat, above the message box, and lets everything outside the card through
  * to the messages; the card stays inside it, as a view outside its parent gets no hover or click on the Mac.
  */
-export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, browsers, onOpenBrowser, onOpenAgent, onOpenTask}: {
+export const RunningCard = memo(function RunningCard({channelId, direct, working, paused, runId, activity, tasks, agents, providers, steps, browsers, computers, onOpenBrowser, onOpenComputer, onOpenAgent, onOpenTask}: {
   channelId: string; direct: boolean; working: boolean; paused?: boolean;
   /** The chat's newest run: the one under way while it works. */
   runId: string | null;
   activity: Record<string, Activity>; tasks: Task[]; agents: Agent[]; providers: Provider[]; steps: StepsSource;
   browsers?: BrowserSession[];
+  computers?: ComputerSession[];
   onOpenBrowser?: (id: string) => void;
+  onOpenComputer?: (id: string) => void;
   onOpenAgent: (handle: string, runId?: string, call?: string) => void; onOpenTask: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const hasBrowsers = !!browsers?.length;
-  const now = useNow(working || hasBrowsers);
+  const hasLive = !!browsers?.length || !!computers?.length;
+  const now = useNow(working || hasLive);
   const [size, setSize] = useState({width: 0, height: 0});
   const [expanded, setExpanded] = useState(false);
   useEffect(() => { setExpanded(false); }, [channelId]);
@@ -209,8 +211,8 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
     return out;
   }, [working, runId, direct, activity, tasks]);
   const logs = useLogs(steps, channelId, targets);
-  const items = useMemo(() => (working || hasBrowsers ? running({activity, tasks, logs, seen, agents, providers, browsers, now: Date.now()}) : []),
-    [working, hasBrowsers, activity, tasks, logs, seen, agents, providers, browsers]);
+  const items = useMemo(() => (working || hasLive ? running({activity, tasks, logs, seen, agents, providers, browsers, computers, now: Date.now()}) : []),
+    [working, hasLive, activity, tasks, logs, seen, agents, providers, browsers, computers]);
   const fit = Math.floor((size.height - AROUND) / ROW_HEIGHT);
   const collapsedLimit = Math.min(MOST_RUNNING, fit);
   const canExpand = items.length > collapsedLimit && fit > collapsedLimit;
@@ -223,9 +225,10 @@ export const RunningCard = memo(function RunningCard({channelId, direct, working
   const open = useCallback((item: Running) => {
     if (!item.open) return;
     if ('browser' in item.open) onOpenBrowser?.(item.open.browser);
+    else if ('computer' in item.open) onOpenComputer?.(item.open.computer);
     else if ('task' in item.open) onOpenTask(item.open.task);
     else onOpenAgent(item.open.handle, item.open.runId ?? runId ?? undefined, item.open.call);
-  }, [onOpenBrowser, onOpenAgent, onOpenTask, runId]);
+  }, [onOpenBrowser, onOpenComputer, onOpenAgent, onOpenTask, runId]);
   return <View pointerEvents="box-none" style={styles.place} onLayout={onLayout}>
     {rows.length || more ? <Card folds={size.width < ROOM} paused={paused}>
       {rows.map(item => <RunningRow key={item.key} item={item} now={now} onOpen={item.open ? open : undefined} />)}
@@ -262,7 +265,7 @@ function Card({folds, paused, children}: {folds: boolean; paused?: boolean; chil
 }
 
 /** Each kind of thing running: its icon, and the word that says what it is. */
-const KINDS = {browser: ['globe', 'browser'], subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
+const KINDS = {browser: ['globe', 'browser'], computer: ['monitor', 'app'], subagent: ['bot', 'subagent'], command: ['terminal', 'command'], task: ['listTodo', 'task']} as const;
 
 /** One thing running: its kind's icon, its name, cut short, and how long it has been going, with the whole of its name
  * and model in its tip. It opens its log or thread, if it has one. */

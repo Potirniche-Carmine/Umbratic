@@ -2,17 +2,21 @@
  * The phone's Settings: the open computer (how it is reached, and the few of its settings a phone may change),
  * the phone's own notifications and appearance, and Unpair.
  */
-import React, {useEffect, useState, type ReactNode} from 'react';
+import React, {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {ActionSheetIOS, Alert, AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import {Avatar} from '../Avatar';
+import {dmModels} from '../dms';
 import {Icon} from '../Icon';
 import type {NoticeKind} from '../notify';
-import type {KeepAwake, Settings, Theme} from '../protocol';
+import type {KeepAwake, Provider, Seat, Settings, Theme} from '../protocol';
 import type {RemoteState, StoredPairing} from '../remote/client';
 import {relayHost} from '../remote/pairing';
 import {themed, useTheme} from '../theme';
+import {seatName} from './Lists';
 import {noticeStatus, type NoticeStatus} from './native';
 import type {PhonePrefs} from './prefs';
-import {Bar, Heading, WideButton} from './ui';
+import {removeDmModel} from './teamHelpers';
+import {Bar, GlyphButton, Heading, WideButton} from './ui';
 
 const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
 const BOARD_HOURS: {hours: number; label: string}[] = [{hours: 12, label: '12 hours'}, {hours: 24, label: '24 hours'}, {hours: 168, label: '7 days'}];
@@ -34,14 +38,15 @@ function choose<T>(title: string, choices: {label: string; value: T}[], chosen: 
   });
 }
 
-export function PhoneSettings({computer, pairing, state, settings, connected, prefs, onPrefs, onSet, onRename, onUnpair}: {
-  computer: string; pairing: StoredPairing; state: RemoteState; settings: Settings | null;
+export function PhoneSettings({computer, pairing, state, settings, providers = [], connected, prefs, onPrefs, onSet, onRename, onUnpair, onLimits, onAddDmModel}: {
+  computer: string; pairing: StoredPairing; state: RemoteState; settings: Settings | null; providers?: Provider[];
   /** Whether the computer can be reached now: its settings are changed only then. */
   connected: boolean;
   prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void;
   onSet: (change: Partial<Settings>) => void; onRename: () => void; onUnpair: () => void;
+  onLimits?: () => void; onAddDmModel?: () => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const [allowed, setAllowed] = useState<NoticeStatus | null>(null);
   useEffect(() => {
     const look = () => { noticeStatus().then(setAllowed, () => undefined); };
@@ -54,6 +59,7 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
   const anyNotice = NOTICES.some(({id}) => notices[id]);
   const setNotice = (change: Partial<PhonePrefs['notices']>) => onPrefs({...prefs, notices: {...notices, ...change}});
   const editable = connected && !!settings;
+  const listedDms = useMemo(() => (settings ? dmModels(settings.dmModels, providers) : []), [settings, providers]);
 
   return <View style={styles.screen}>
     <Bar back title="Settings" />
@@ -64,6 +70,7 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
         <Line label="Connection" value={stateWords(state) ?? 'Connected'} />
         <Line label="Reached through" value={reachedThrough(pairing)} />
         {state.computer?.version ? <Line label="Version" value={state.computer.version} /> : null}
+        {onLimits ? <Line label="Usage limits" onPress={onLimits} chevron /> : null}
       </Group>
       {settings ? <Group>
         <Line label="Your name" value={settings.userName.trim() || 'You'} first disabled={!editable}
@@ -78,6 +85,22 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
         <Line label="Board's Done shows" value={BOARD_HOURS.find(item => item.hours === settings.boardHours)?.label ?? `${settings.boardHours} hours`} disabled={!editable}
           onPress={() => choose("Board's Done shows", BOARD_HOURS.map(item => ({label: item.label, value: item.hours})), settings.boardHours, boardHours => onSet({boardHours}))} />
       </Group> : null}
+
+      {settings ? <>
+        <Heading text="Direct Messages" />
+        <Group>
+          {listedDms.map((seat, index) => {
+            const name = seatName(seat, providers);
+            return <View key={`${seat.provider}/${seat.model}`} style={[styles.dmRow, index > 0 && styles.rule]}>
+              <Avatar provider={seat.provider} size={28} />
+              <Text numberOfLines={1} style={[styles.name, styles.grow, !editable && styles.dim]}>{name}</Text>
+              <GlyphButton name="close" label={`Remove ${name}`} size={16} color={colors.muted} disabled={!editable}
+                onPress={() => onSet({dmModels: removeDmModel(settings.dmModels, providers, seat)})} />
+            </View>;
+          })}
+          {onAddDmModel ? <Line label="Add model…" first={!listedDms.length} disabled={!editable} onPress={onAddDmModel} chevron /> : null}
+        </Group>
+      </> : null}
 
       <Heading text="Notifications" />
       <Group>
@@ -122,15 +145,42 @@ function Group({children}: {children: ReactNode}) {
   return <View style={styles.group}>{children}</View>;
 }
 
+/** A focused screen to manage the models listed under Direct Messages. */
+export function DmModelsScreen({settings, providers, connected, onSet, onAddModel}: {
+  settings: Settings; providers: Provider[]; connected: boolean;
+  onSet: (change: Partial<Settings>) => void; onAddModel: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const listedDms = useMemo(() => dmModels(settings.dmModels, providers), [settings.dmModels, providers]);
+  return <View style={styles.screen}>
+    <Bar back title="Direct Messages" right={<GlyphButton name="plus" label="Add model" disabled={!connected} onPress={onAddModel} />} />
+    <ScrollView contentContainerStyle={styles.list}>
+      <Group>
+        {listedDms.map((seat, index) => {
+          const name = seatName(seat, providers);
+          return <View key={`${seat.provider}/${seat.model}`} style={[styles.dmRow, index > 0 && styles.rule]}>
+            <Avatar provider={seat.provider} size={28} />
+            <Text numberOfLines={1} style={[styles.name, styles.grow, !connected && styles.dim]}>{name}</Text>
+            <GlyphButton name="close" label={`Remove ${name}`} size={16} color={colors.muted} disabled={!connected}
+              onPress={() => onSet({dmModels: removeDmModel(settings.dmModels, providers, seat)})} />
+          </View>;
+        })}
+        <Line label="Add model…" first={!listedDms.length} disabled={!connected} onPress={onAddModel} chevron />
+      </Group>
+    </ScrollView>
+  </View>;
+}
+
 /** A row: its name, and its value or a tick; with `onPress` a button. */
-function Line({label, value, checked, onPress, first, disabled}: {
-  label: string; value?: string; checked?: boolean; onPress?: () => void; first?: boolean; disabled?: boolean;
+function Line({label, value, checked, chevron, onPress, first, disabled}: {
+  label: string; value?: string; checked?: boolean; chevron?: boolean; onPress?: () => void; first?: boolean; disabled?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const body = <>
     <Text style={[styles.name, styles.grow, disabled && styles.dim]}>{label}</Text>
     {value !== undefined ? <Text numberOfLines={1} style={styles.value}>{value}</Text> : null}
     {checked ? <Icon name="check" size={18} color={colors.text} /> : null}
+    {chevron ? <Icon name="chevronRight" size={16} color={colors.muted} /> : null}
   </>;
   if (!onPress) return <View style={[styles.setting, !first && styles.rule]}>{body}</View>;
   return <Pressable accessibilityRole="button" accessibilityState={{disabled, selected: checked}} disabled={disabled} onPress={onPress}
@@ -150,6 +200,7 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {paddingBottom: 32},
   group: {marginHorizontal: 16, marginBottom: 8, borderRadius: 12, backgroundColor: colors.panel, overflow: 'hidden'},
   setting: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 10},
+  dmRow: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingLeft: 16, paddingRight: 4, paddingVertical: 6},
   rule: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
   name: {fontSize: 17, color: colors.text},
   grow: {flex: 1},

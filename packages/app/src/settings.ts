@@ -1,4 +1,4 @@
-import type {Browser, BrowserSettings, BrowserState, ProviderId} from './protocol';
+import type {Browser, BrowserSettings, BrowserState, ComputerSettings, ProviderId} from './protocol';
 
 export type SettingsSection = 'general' | 'dms' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
@@ -50,6 +50,21 @@ export function everyBrowser(on: boolean, installed?: readonly ProviderId[]): Om
  * General is on and lists them. */
 export function anyBrowser(browser: BrowserSettings, installed?: readonly ProviderId[]): boolean {
   return CLIS.some(id => browser[id] && (!installed || installed.includes(id)));
+}
+
+/**
+ * Computer use for many CLIs at once: what the switch in Settings › General turns on or off. On, it is on for the
+ * `installed` CLIs only (every CLI when not given); off, it is off for all of them.
+ */
+export function everyComputer(on: boolean, installed?: readonly ProviderId[]): ComputerSettings {
+  const has = (id: ProviderId) => on && (!installed || installed.includes(id));
+  return {claude: has('claude'), codex: has('codex'), antigravity: has('antigravity'), grok: has('grok'), opencode: has('opencode')};
+}
+
+/** Whether any of the `installed` CLIs (any CLI when not given) has computer use: then the switch in Settings ›
+ * General is on and lists them. */
+export function anyComputer(computer: ComputerSettings, installed?: readonly ProviderId[]): boolean {
+  return CLIS.some(id => computer[id] && (!installed || installed.includes(id)));
 }
 
 /** Each browser by the name it has on screen. */

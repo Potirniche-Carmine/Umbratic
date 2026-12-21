@@ -16,7 +16,7 @@ import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {RemoteSettings, type RemoteActions} from './RemoteSettings';
-import {anyBrowser, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections, type SettingsSection} from './settings';
+import {anyBrowser, anyComputer, browserRow, everyBrowser, everyComputer, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections, type SettingsSection} from './settings';
 export type {SettingsSection};
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {agentModelName} from './team';
@@ -151,6 +151,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     const installedList = providerList.filter(item => item.installed);
     const installed = installedList.map(item => item.id);
     const browserOn = anyBrowser(settings.browser, installed);
+    const computerOn = anyComputer(settings.computer, installed);
     const pick = browserRow(browser);
     body = <>
       <Group>
@@ -228,6 +229,19 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 style={[styles.browsers, {width: pick.choices.length * BROWSER_SEGMENT + 4}]} />}
           </View>
         </Row> : null}
+        <Row label="Computer use" caption="Let coding agents control app windows in the background."
+          below={computerOn ? <View style={styles.browserList}>
+            {installedList.map((item, index) => (
+              <View key={item.id} style={[styles.browserRow, index === installedList.length - 1 && styles.rowLast]}>
+                <Avatar provider={item.id} size={18} />
+                <Text selectable={false} numberOfLines={1} style={styles.browserName}>{item.name}</Text>
+                <Switch label={`Computer use for ${item.name}`} value={settings.computer[item.id]}
+                  onChange={on => onSet({computer: {...settings.computer, [item.id]: on}})} />
+              </View>
+            ))}
+          </View> : undefined}>
+          <Switch label="Computer use" value={computerOn} disabled={!installed.length} onChange={on => onSet({computer: {...settings.computer, ...everyComputer(on, installed)}})} />
+        </Row>
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
         </Row>
@@ -253,6 +267,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   } else if (opened) {
     body = <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
       browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
+      computerEnabled={settings.computer[opened.id]} onToggleComputer={on => onSet({computer: {...settings.computer, [opened.id]: on}})}
       onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />;
   } else if (section === 'connections') {
     body = <>

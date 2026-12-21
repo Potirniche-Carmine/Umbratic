@@ -21,8 +21,14 @@ pub const ENV_PORT: &str = "UMBRATIC_BRIDGE_PORT";
 pub const ENV_TOKEN: &str = "UMBRATIC_BRIDGE_TOKEN";
 /// Env var naming the tools the CLI gets: `lead` for a channel's lead, `dm` for a DM's agent.
 pub const ENV_TOOLS: &str = "UMBRATIC_BRIDGE_TOOLS";
+/// Env var carrying the active engine's loopback port for `--mcp-computer`.
+pub const ENV_COMPUTER_PORT: &str = "UMBRATIC_COMPUTER_PORT";
+/// Env var carrying the per-turn bearer token for `--mcp-computer`.
+pub const ENV_COMPUTER_TOKEN: &str = "UMBRATIC_COMPUTER_TOKEN";
 /// MCP server name registered in provider configs.
 pub const SERVER_NAME: &str = "umbratic";
+/// MCP server name registered for Umbratic's background computer-use tools.
+pub const COMPUTER_SERVER_NAME: &str = "umbratic_computer";
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -150,12 +156,140 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// Background computer-use tools (`--mcp-computer`, authorized only by a turn's computer token).
+    ComputerListWindows {
+        token: String,
+    },
+    ComputerOpenApp {
+        token: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: std::collections::HashMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+    },
+    ComputerAttachWindow {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    ComputerScreenshot {
+        token: String,
+        session_id: String,
+    },
+    ComputerClick {
+        token: String,
+        session_id: String,
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: crate::computer::MouseButton,
+        #[serde(default = "one_click")]
+        clicks: u8,
+        #[serde(default = "default_true")]
+        screenshot: bool,
+    },
+    ComputerMove {
+        token: String,
+        session_id: String,
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        screenshot: bool,
+    },
+    ComputerDrag {
+        token: String,
+        session_id: String,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[serde(default = "default_true")]
+        screenshot: bool,
+    },
+    ComputerScroll {
+        token: String,
+        session_id: String,
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        delta_x: i32,
+        #[serde(default)]
+        delta_y: i32,
+        #[serde(default = "default_true")]
+        screenshot: bool,
+    },
+    ComputerType {
+        token: String,
+        session_id: String,
+        text: String,
+        #[serde(default = "default_true")]
+        screenshot: bool,
+    },
+    ComputerPressKey {
+        token: String,
+        session_id: String,
+        key: String,
+        #[serde(default = "default_true")]
+        screenshot: bool,
+    },
+    ComputerWait {
+        token: String,
+        session_id: String,
+        ms: u64,
+    },
+    ComputerClose {
+        token: String,
+        session_id: String,
+    },
+}
+
+fn one_click() -> u8 {
+    1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl BridgeRequest {
+    pub fn is_computer(&self) -> bool {
+        matches!(
+            self,
+            BridgeRequest::ComputerListWindows { .. }
+                | BridgeRequest::ComputerOpenApp { .. }
+                | BridgeRequest::ComputerAttachWindow { .. }
+                | BridgeRequest::ComputerScreenshot { .. }
+                | BridgeRequest::ComputerClick { .. }
+                | BridgeRequest::ComputerMove { .. }
+                | BridgeRequest::ComputerDrag { .. }
+                | BridgeRequest::ComputerScroll { .. }
+                | BridgeRequest::ComputerType { .. }
+                | BridgeRequest::ComputerPressKey { .. }
+                | BridgeRequest::ComputerWait { .. }
+                | BridgeRequest::ComputerClose { .. }
+        )
+    }
+
     pub fn token(&self) -> &str {
         match self {
-            BridgeRequest::ListProviders { token } | BridgeRequest::ListSchedules { token } | BridgeRequest::ScheduleModels { token } | BridgeRequest::ListPeers { token } => token,
+            BridgeRequest::ListProviders { token }
+            | BridgeRequest::ListSchedules { token }
+            | BridgeRequest::ScheduleModels { token }
+            | BridgeRequest::ListPeers { token }
+            | BridgeRequest::ComputerListWindows { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::NameChat { token, .. }
             | BridgeRequest::StartTask { token, .. }
@@ -168,17 +302,56 @@ impl BridgeRequest {
             | BridgeRequest::Unschedule { token, .. }
             | BridgeRequest::ReadPeer { token, .. }
             | BridgeRequest::MessagePeer { token, .. }
-            | BridgeRequest::AddServer { token, .. } => token,
+            | BridgeRequest::AddServer { token, .. }
+            | BridgeRequest::ComputerOpenApp { token, .. }
+            | BridgeRequest::ComputerAttachWindow { token, .. }
+            | BridgeRequest::ComputerScreenshot { token, .. }
+            | BridgeRequest::ComputerClick { token, .. }
+            | BridgeRequest::ComputerMove { token, .. }
+            | BridgeRequest::ComputerDrag { token, .. }
+            | BridgeRequest::ComputerScroll { token, .. }
+            | BridgeRequest::ComputerType { token, .. }
+            | BridgeRequest::ComputerPressKey { token, .. }
+            | BridgeRequest::ComputerWait { token, .. }
+            | BridgeRequest::ComputerClose { token, .. } => token,
         }
     }
 }
 
-/// JSON-line response returned from the engine's loopback bridge listener to `--mcp-bridge`.
+/// Optional image attachment returned alongside text from a bridge tool (e.g. window screenshot).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeImage {
+    pub data: String,
+    pub mime_type: String,
+}
+
+/// JSON-line response returned from the engine's loopback bridge listener to `--mcp-bridge` / `--mcp-computer`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeResponse {
     pub ok: bool,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<BridgeImage>,
+}
+
+impl BridgeResponse {
+    pub fn ok(text: impl Into<String>) -> Self {
+        BridgeResponse { ok: true, text: text.into(), image: None }
+    }
+
+    pub fn err(text: impl Into<String>) -> Self {
+        BridgeResponse { ok: false, text: text.into(), image: None }
+    }
+
+    pub fn with_image(text: impl Into<String>, data: String, mime_type: impl Into<String>) -> Self {
+        BridgeResponse {
+            ok: true,
+            text: text.into(),
+            image: Some(BridgeImage { data, mime_type: mime_type.into() }),
+        }
+    }
 }
 
 /// Constant-time comparison for loopback bearer tokens.
@@ -218,6 +391,7 @@ enum Tools {
     Dm,
     DmNoSubagents,
     Lead,
+    Computer,
 }
 
 enum BridgeConfig {
@@ -242,11 +416,31 @@ impl BridgeConfig {
             _ => Self::Unavailable("Umbratic tools are only active inside a running DM or a channel's lead.".to_owned()),
         }
     }
+
+    fn from_computer_env() -> Self {
+        let port_raw = std::env::var(ENV_COMPUTER_PORT).ok().filter(|value| !value.trim().is_empty());
+        let token = std::env::var(ENV_COMPUTER_TOKEN).ok().filter(|value| !value.trim().is_empty());
+        match (port_raw, token) {
+            (Some(port_str), Some(token)) => match port_str.trim().parse::<u16>() {
+                Ok(port) if port > 0 => Self::Ready { port, token, tools: Tools::Computer },
+                _ => Self::Unavailable(format!("Invalid {ENV_COMPUTER_PORT} value.")),
+            },
+            _ => Self::Unavailable("Computer use is only active inside a running agent turn with Computer use enabled.".to_owned()),
+        }
+    }
 }
 
 /// Entrypoint for `umbratic-engine --mcp-bridge`.
 pub async fn run_bridge() -> Result<(), String> {
     let config = BridgeConfig::from_env();
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    serve_stdio(stdin, stdout, config).await
+}
+
+/// Entrypoint for `umbratic-engine --mcp-computer`.
+pub async fn run_computer_bridge() -> Result<(), String> {
+    let config = BridgeConfig::from_computer_env();
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     serve_stdio(stdin, stdout, config).await
@@ -404,6 +598,10 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                 .and_then(Value::as_str)
                 .filter(|version| !version.is_empty())
                 .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
+            let server_name = match config {
+                BridgeConfig::Ready { tools: Tools::Computer, .. } => COMPUTER_SERVER_NAME,
+                _ => SERVER_NAME,
+            };
             json_result(
                 id,
                 json!({
@@ -412,7 +610,7 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": SERVER_NAME,
+                        "name": server_name,
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),
@@ -424,6 +622,7 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                 BridgeConfig::Ready { tools: Tools::Dm, .. } => dm_tools(true),
                 BridgeConfig::Ready { tools: Tools::DmNoSubagents, .. } => dm_tools(false),
                 BridgeConfig::Ready { tools: Tools::Lead, .. } => lead_tools(),
+                BridgeConfig::Ready { tools: Tools::Computer, .. } => computer_tools(),
                 BridgeConfig::Unavailable(_) => json!([]),
             };
             json_result(id, json!({ "tools": tools }))
@@ -470,6 +669,200 @@ fn tool_result(text: String, is_error: bool) -> Value {
         ],
         "isError": is_error,
     })
+}
+
+fn tool_response(response: BridgeResponse) -> Value {
+    let mut content = vec![json!({
+        "type": "text",
+        "text": response.text,
+    })];
+    if let Some(image) = response.image {
+        content.push(json!({
+            "type": "image",
+            "data": image.data,
+            "mimeType": image.mime_type,
+        }));
+    }
+    json!({
+        "content": content,
+        "isError": !response.ok,
+    })
+}
+
+fn computer_tools() -> Value {
+    json!([
+        {
+            "name": "computer_list_windows",
+            "description": "List open desktop windows (app, title, id, bounds) and any active background app sessions. Use this to find a specific app window without taking over the whole screen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_open_app",
+            "description": "Launch an application in an isolated background window (invisible on the person's desktop so their work is never interrupted). Returns the `session_id`, window size, and an initial screenshot of just that window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Executable path or app name to launch (e.g. `/path/to/umbratic`, `firefox`, `Calculator`)." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Optional command-line arguments." },
+                    "app": { "type": "string", "description": "Optional display name shown in Umbratic's Running card (defaults to the executable name)." },
+                    "cwd": { "type": "string", "description": "Optional working directory for the app." },
+                    "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional environment variables (e.g. `UMBRATIC_HOME` for an isolated dev build)." },
+                    "width": { "type": "integer", "minimum": 320, "maximum": 2560, "description": "Window width in pixels (default 1280)." },
+                    "height": { "type": "integer", "minimum": 320, "maximum": 2560, "description": "Window height in pixels (default 820)." }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_attach_window",
+            "description": "Attach to an existing specific desktop window by `window_id`, `app`, or `title` (from `computer_list_windows`). Captures only that window, never the whole desktop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string", "description": "Exact window id from `computer_list_windows`." },
+                    "app": { "type": "string", "description": "Case-insensitive substring of the application name." },
+                    "title": { "type": "string", "description": "Case-insensitive substring of the window title." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_screenshot",
+            "description": "Take a screenshot of just the controlled app window (`session_id`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session id from `computer_open_app` or `computer_attach_window`." }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_click",
+            "description": "Click at window-relative pixel coordinates `(x, y)` inside the controlled window without moving the person's mouse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "x": { "type": "integer", "description": "X coordinate relative to the window's top-left corner." },
+                    "y": { "type": "integer", "description": "Y coordinate relative to the window's top-left corner." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default `left`)." },
+                    "clicks": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Click count (1 = single, 2 = double; default 1)." },
+                    "screenshot": { "type": "boolean", "description": "Return an updated window screenshot after clicking (default true)." }
+                },
+                "required": ["session_id", "x", "y"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_move",
+            "description": "Move the virtual cursor to `(x, y)` inside the controlled window (e.g. to reveal hover menus or tooltips).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "screenshot": { "type": "boolean", "description": "Return an updated screenshot (default false)." }
+                },
+                "required": ["session_id", "x", "y"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_drag",
+            "description": "Press and drag from `(x1, y1)` to `(x2, y2)` inside the controlled window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "screenshot": { "type": "boolean", "description": "Return an updated screenshot (default true)." }
+                },
+                "required": ["session_id", "x1", "y1", "x2", "y2"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_scroll",
+            "description": "Scroll inside the controlled window at `(x, y)` by `(delta_x, delta_y)` (positive `delta_y` scrolls down, negative scrolls up).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "delta_x": { "type": "integer", "description": "Horizontal scroll delta (default 0)." },
+                    "delta_y": { "type": "integer", "description": "Vertical scroll delta (positive = down, negative = up)." },
+                    "screenshot": { "type": "boolean", "description": "Return an updated screenshot (default true)." }
+                },
+                "required": ["session_id", "x", "y"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_type",
+            "description": "Type text into the controlled window without stealing the person's keyboard focus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "screenshot": { "type": "boolean", "description": "Return an updated screenshot after typing (default true)." }
+                },
+                "required": ["session_id", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_press_key",
+            "description": "Press a key or shortcut combo (e.g. `Return`, `Escape`, `Tab`, `BackSpace`, `ctrl+k`, `shift+Tab`) inside the controlled window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "key": { "type": "string" },
+                    "screenshot": { "type": "boolean", "description": "Return an updated screenshot after pressing the key (default true)." }
+                },
+                "required": ["session_id", "key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_wait",
+            "description": "Wait `ms` milliseconds (up to 10000) for the app UI to settle, then return a fresh screenshot of the window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "ms": { "type": "integer", "minimum": 50, "maximum": 10000, "description": "Milliseconds to wait (default 1000)." }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "computer_close",
+            "description": "Close a computer-use window session and clean up its background app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" }
+                },
+                "required": ["session_id"],
+                "additionalProperties": false
+            }
+        }
+    ])
 }
 
 fn peer_tools() -> Vec<Value> {
@@ -828,6 +1221,102 @@ fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<Bri
     })
 }
 
+fn computer_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequest, String> {
+    let token = token.to_owned();
+    let needs = |key: &str| text_arg(arguments, key).filter(|v| !v.is_empty()).ok_or_else(|| format!("`{name}` needs `{key}`."));
+    let int_arg = |key: &str| arguments[key].as_i64().map(|n| n as i32).ok_or_else(|| format!("`{name}` needs integer `{key}`."));
+    Ok(match name {
+        "computer_list_windows" => BridgeRequest::ComputerListWindows { token },
+        "computer_open_app" => {
+            let args = arguments["args"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            let env = arguments["env"]
+                .as_object()
+                .map(|obj| obj.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
+                .unwrap_or_default();
+            BridgeRequest::ComputerOpenApp {
+                token,
+                command: needs("command")?,
+                args,
+                app: text_arg(arguments, "app").filter(|s| !s.is_empty()),
+                cwd: text_arg(arguments, "cwd").filter(|s| !s.is_empty()),
+                env,
+                width: arguments["width"].as_u64().map(|n| n as u32),
+                height: arguments["height"].as_u64().map(|n| n as u32),
+            }
+        }
+        "computer_attach_window" => BridgeRequest::ComputerAttachWindow {
+            token,
+            window_id: text_arg(arguments, "window_id").filter(|s| !s.is_empty()),
+            app: text_arg(arguments, "app").filter(|s| !s.is_empty()),
+            title: text_arg(arguments, "title").filter(|s| !s.is_empty()),
+        },
+        "computer_screenshot" => BridgeRequest::ComputerScreenshot { token, session_id: needs("session_id")? },
+        "computer_click" => {
+            let button = match arguments["button"].as_str() {
+                Some("right") => crate::computer::MouseButton::Right,
+                Some("middle") => crate::computer::MouseButton::Middle,
+                _ => crate::computer::MouseButton::Left,
+            };
+            BridgeRequest::ComputerClick {
+                token,
+                session_id: needs("session_id")?,
+                x: int_arg("x")?,
+                y: int_arg("y")?,
+                button,
+                clicks: arguments["clicks"].as_u64().unwrap_or(1).clamp(1, 3) as u8,
+                screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
+            }
+        }
+        "computer_move" => BridgeRequest::ComputerMove {
+            token,
+            session_id: needs("session_id")?,
+            x: int_arg("x")?,
+            y: int_arg("y")?,
+            screenshot: arguments["screenshot"].as_bool().unwrap_or(false),
+        },
+        "computer_drag" => BridgeRequest::ComputerDrag {
+            token,
+            session_id: needs("session_id")?,
+            x1: int_arg("x1")?,
+            y1: int_arg("y1")?,
+            x2: int_arg("x2")?,
+            y2: int_arg("y2")?,
+            screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
+        },
+        "computer_scroll" => BridgeRequest::ComputerScroll {
+            token,
+            session_id: needs("session_id")?,
+            x: int_arg("x")?,
+            y: int_arg("y")?,
+            delta_x: arguments["delta_x"].as_i64().unwrap_or(0) as i32,
+            delta_y: arguments["delta_y"].as_i64().unwrap_or(0) as i32,
+            screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
+        },
+        "computer_type" => BridgeRequest::ComputerType {
+            token,
+            session_id: needs("session_id")?,
+            text: arguments["text"].as_str().ok_or_else(|| "`computer_type` needs `text`.".to_owned())?.to_owned(),
+            screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
+        },
+        "computer_press_key" => BridgeRequest::ComputerPressKey {
+            token,
+            session_id: needs("session_id")?,
+            key: needs("key")?,
+            screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
+        },
+        "computer_wait" => BridgeRequest::ComputerWait {
+            token,
+            session_id: needs("session_id")?,
+            ms: arguments["ms"].as_u64().unwrap_or(1000).clamp(50, 10_000),
+        },
+        "computer_close" => BridgeRequest::ComputerClose { token, session_id: needs("session_id")? },
+        other => return Err(format!("Unknown computer-use tool `{other}`.")),
+    })
+}
+
 async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Value {
     let BridgeConfig::Ready { port, token, tools } = config else {
         let BridgeConfig::Unavailable(message) = config else {
@@ -835,6 +1324,16 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
         };
         return tool_result(message.clone(), true);
     };
+
+    if *tools == Tools::Computer {
+        return match computer_request(&params.name, &params.arguments, token) {
+            Ok(request) => match forward_to_engine(*port, &request, conn).await {
+                Ok(response) => tool_response(response),
+                Err(error) => tool_result(error, true),
+            },
+            Err(error) => tool_result(error, true),
+        };
+    }
 
     if let Some(peer_req) = peer_request(&params.name, &params.arguments, token) {
         return match peer_req {
@@ -1059,10 +1558,12 @@ mod tests {
                     BridgeRequest::ListProviders { token } => BridgeResponse {
                         ok: ct_eq(token.as_bytes(), b"secret-123"),
                         text: "grok (connected)".into(),
+                        image: None,
                     },
                     BridgeRequest::SpawnAgents { token, agents } => BridgeResponse {
                         ok: ct_eq(token.as_bytes(), b"secret-123") && agents.len() == 1,
                         text: format!("ran {} subagent(s)", agents.len()),
+                        image: None,
                     },
                     other => panic!("unexpected {other:?}"),
                 };
@@ -1151,6 +1652,7 @@ mod tests {
                 let mut out = serde_json::to_string(&BridgeResponse {
                     ok: true,
                     text: format!("call-{handled}"),
+                    image: None,
                 })
                 .expect("json");
                 out.push('\n');
@@ -1222,7 +1724,7 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).await.expect("read line");
                 requests.push(serde_json::from_str::<BridgeRequest>(line.trim()).expect("BridgeRequest"));
-                let mut out = serde_json::to_string(&BridgeResponse { ok: true, text: "done".into() }).expect("json");
+                let mut out = serde_json::to_string(&BridgeResponse { ok: true, text: "done".into(), image: None }).expect("json");
                 out.push('\n');
                 write_half.write_all(out.as_bytes()).await.expect("write");
             }
