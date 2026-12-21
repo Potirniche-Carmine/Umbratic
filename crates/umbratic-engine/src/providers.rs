@@ -1311,7 +1311,7 @@ impl Asked {
         Some(Asked {
             id: event["request_id"].as_str()?.to_owned(),
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
-            detail: clip(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), 300),
+            detail: clip_detail(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), ASK_DETAIL_LIMIT),
             questions: None,
             to: Answers::Claude { input, to },
         })
@@ -1325,7 +1325,13 @@ impl Asked {
         let command = text_of(&input["command"]);
         let detail = command.clone().filter(|_| tool == "Bash").or_else(|| text_of(&input["description"])).or(command);
         // Codex gives its questions no name of their own.
-        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: clip(&detail.unwrap_or_default(), 300), questions: None, to: Answers::Hook(to) })
+        Some(Asked {
+            id: crate::link::fresh_token(),
+            tool: tool.to_owned(),
+            detail: clip_detail(&detail.unwrap_or_default(), ASK_DETAIL_LIMIT),
+            questions: None,
+            to: Answers::Hook(to),
+        })
     }
 
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
@@ -2830,6 +2836,9 @@ fn given(input: &Value) -> Option<String> {
     }
 }
 
+/// Generous cap for a permission prompt's detail so long or multi-line commands stay readable when expanded.
+pub(crate) const ASK_DETAIL_LIMIT: usize = 16_000;
+
 pub(crate) fn clip(text: &str, length: usize) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     if line.chars().count() <= length {
@@ -2837,6 +2846,15 @@ pub(crate) fn clip(text: &str, length: usize) -> String {
     } else {
         format!("{}…", line.chars().take(length).collect::<String>())
     }
+}
+
+/// Keeps a permission prompt's full detail (preserving newlines) up to `length` characters so the person can expand
+/// and inspect the entire command before allowing it.
+pub(crate) fn clip_detail(text: &str, length: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(length).collect();
+    if chars.next().is_some() { format!("{head}…") } else { head }
 }
 
 fn file_name(path: &Value) -> String {
@@ -5108,6 +5126,37 @@ pub(crate) mod tests {
         // Once its turn reads no more, there is no one to answer.
         drop(to);
         assert!(!other.answer(true, None));
+    }
+
+    /// Long and multi-line commands in permission prompts stay intact (up to `ASK_DETAIL_LIMIT`) so the person can
+    /// expand and inspect the entire command before allowing it.
+    #[test]
+    fn permission_detail_keeps_long_and_multiline_commands() {
+        let (to, _written) = mpsc::unbounded_channel::<String>();
+        let long_cmd = format!("git branch -D {}", (0..40).map(|i| format!("feature/branch-{i:02}")).collect::<Vec<_>>().join(" "));
+        assert!(long_cmd.len() > 600);
+        let multiline = "set -e\ngit status\ngit push origin main";
+
+        let claude_long = Asked::read(
+            &json!({"type": "control_request", "request_id": "r-long", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash", "input": {"command": long_cmd}}}),
+            to.downgrade(),
+        )
+        .unwrap();
+        assert_eq!(claude_long.detail, long_cmd);
+
+        let claude_multi = Asked::read(
+            &json!({"type": "control_request", "request_id": "r-multi", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "display_name": "Bash", "input": {"command": multiline}}}),
+            to.downgrade(),
+        )
+        .unwrap();
+        assert_eq!(claude_multi.detail, multiline);
+
+        let (tx, _rx) = oneshot::channel();
+        let codex_multi = Asked::by_codex(&json!({"tool_name": "Bash", "tool_input": {"command": multiline}}), tx).unwrap();
+        assert_eq!(codex_multi.detail, multiline);
+
+        assert_eq!(clip_detail("  alpha\nbeta  ", 100), "alpha\nbeta");
+        assert_eq!(clip_detail("abcdef", 4), "abcd…");
     }
 
     /// Claude Code's questions to the person are read as questions, and answered with what the person chose for each,

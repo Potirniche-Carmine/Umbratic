@@ -1174,7 +1174,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (!asking || !channelId) return null;
     if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={speech}
       onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
-    return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
+    return <AskRow key={asking.id} asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
   }, [asking, channelId, actions, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);

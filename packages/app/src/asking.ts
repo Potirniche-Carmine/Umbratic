@@ -1,12 +1,40 @@
 import type {AskQuestion, Asking} from './protocol';
 
-/** What an agent's CLI asks, in a line: a question to the person in its own words, or who asks to use which tool and
- * what it would do with it. */
-export function askLine(asking: Asking): string {
+/** The header of what an agent's CLI asks, before any command or detail. */
+export function askHead(asking: Asking): string {
   const first = asking.questions?.[0];
   if (first) return `${asking.agent} asks: ${first.question}`;
-  const asks = `${asking.agent} asks to use ${asking.tool}`;
-  return asking.detail ? `${asks}: ${asking.detail}` : asks;
+  return `${asking.agent} asks to use ${asking.tool}`;
+}
+
+/** The full trimmed detail of a permission prompt, keeping newlines for expanded inspection. */
+export function askDetail(asking: Asking): string {
+  return asking.detail.trim();
+}
+
+/** What an agent's CLI asks, in a single line: a question to the person in its own words, or who asks to use which tool and
+ * what it would do with it. Internal newlines in `detail` collapse to spaces for single-line chips and notices. */
+export function askLine(asking: Asking): string {
+  const head = askHead(asking);
+  if (asking.questions?.[0]) return head;
+  const flat = askDetail(asking).replace(/\s+/g, ' ');
+  return flat ? `${head}: ${flat}` : head;
+}
+
+/** Whether a compact single-line permission chip overflows its room (`maxChipWidth`) or spans multiple lines. */
+export function askIsClipped(asking: Asking, chipWidth: number, maxChipWidth: number): boolean {
+  const detail = askDetail(asking);
+  if (!detail) return false;
+  if (/[\r\n]/.test(detail)) return true;
+  if (chipWidth > 0 && maxChipWidth > 0) return chipWidth >= maxChipWidth - 4;
+  return askLine(asking).length > 80;
+}
+
+/** Whether a compact multi-line permission card (such as on the phone) should offer expanding to the full command. */
+export function askIsLong(asking: Asking, maxChars = 96): boolean {
+  const detail = askDetail(asking);
+  if (!detail) return false;
+  return /[\r\n]/.test(detail) || askLine(asking).length > maxChars;
 }
 
 /** Whether one click on an option answers it: a single question, one choice. Otherwise choices wait for Send. */

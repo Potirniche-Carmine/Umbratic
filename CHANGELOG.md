@@ -10,6 +10,7 @@
 - **Dedicated chat for each scheduled automation.** Each scheduled automation that runs with a model now creates its own chat under **Direct Messages** (named after the automation) the first time it runs and keeps reusing only that chat on future runs, instead of interrupting your active chats or colliding with other automations.
 - **Native text selection and copy on iPhone.** Double-tap and drag selection handles across words, multiple paragraphs, headings, lists, code blocks, and diffs in chats and tasks on iPhone, or tap **Copy** on a message header to copy the whole reply at once.
 - **Switching environments no longer sticks on Connecting….** Opening another computer under **Environments** now syncs immediately if the connection is already ready, times out and recovers stalled handshakes or hung sockets automatically, retries a failed initial snapshot, and never leaves the screen faded out when switching back and forth.
+- **Expand long permission commands.** When an agent asks permission to run a long or multi-line command, the full command is preserved instead of cut short; click or tap the prompt beside **Don't allow** and **Allow** to expand a scrollable monospace view of the entire command before deciding.
 
 ## [0.4.0](docs/releases/0.4.0.md)
 

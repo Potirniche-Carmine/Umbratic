@@ -18,9 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
-    act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
+    act_of, additive_usage, bridge_binary, clip, clip_detail, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
     read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
-    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    Progress, Reply, Running, Seen, ASK_DETAIL_LIMIT, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -1108,7 +1108,7 @@ fn handle_permission_request(
         .pending_permissions
         .push(rpc_id.clone());
     pending_perms.push(PendingPermission { rpc_id, options, rx });
-    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, clip(&detail, 300), tx)));
+    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, clip_detail(&detail, ASK_DETAIL_LIMIT), tx)));
     Ok(())
 }
 

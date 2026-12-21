@@ -1,7 +1,7 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
-import React, {memo, useCallback, useMemo, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ActionSheetIOS, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../asking';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, nextUnanswered, ready} from '../asking';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
 import {useGitActions} from '../GitActions';
@@ -143,12 +143,34 @@ const GitRow = memo(function GitRow({channel, load, onSend}: {
   </ScrollView>;
 });
 
-/** What an agent's CLI asks before it uses a tool: the question, then Don't allow and Allow. */
+/** What an agent's CLI asks before it uses a tool: the question (expandable when long or multi-line), then Don't allow and Allow. */
 const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id: string, allow: boolean) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => { setExpanded(false); }, [asking.id]);
+  const head = askHead(asking);
+  const detail = askDetail(asking);
   const line = askLine(asking);
+  const expandable = askIsLong(asking);
   return <View accessibilityRole="alert" style={styles.ask}>
-    <Text style={styles.askLine}>{line}</Text>
+    {expanded && detail ? <>
+      <Pressable accessibilityRole="button" accessibilityLabel={`Hide full command: ${head}`} accessibilityState={{expanded: true}}
+        onPress={() => setExpanded(false)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
+        <Icon name="chevronDown" size={15} color={colors.secondary} />
+        <Text numberOfLines={2} style={[styles.askLine, styles.askLineFlex, styles.askHeadText]}>{head}</Text>
+      </Pressable>
+      <ScrollView style={styles.askDetailScroll} contentContainerStyle={styles.askDetailInside}>
+        <SelectableText style={styles.askDetailText}>{detail}</SelectableText>
+      </ScrollView>
+    </> : expandable ? (
+      <Pressable accessibilityRole="button" accessibilityLabel={`Show full command: ${line}`} accessibilityState={{expanded: false}}
+        onPress={() => setExpanded(true)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
+        <Text numberOfLines={3} ellipsizeMode="tail" style={[styles.askLine, styles.askLineFlex]}>{line}</Text>
+        <Icon name="chevronRight" size={15} color={colors.secondary} />
+      </Pressable>
+    ) : (
+      <Text style={styles.askLine}>{line}</Text>
+    )}
     <View style={styles.askButtons}>
       <Pressable accessibilityRole="button" accessibilityLabel={`Don't allow: ${line}`} onPress={() => onAnswer(asking.id, false)}
         style={({pressed}) => [styles.askButton, {backgroundColor: colors.fill}, pressed && styles.pressed]}>
@@ -365,7 +387,13 @@ const useStyles = themed(colors => StyleSheet.create({
   pressed: {opacity: 0.6},
   error: {marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 10, overflow: 'hidden', backgroundColor: colors.dangerTint, color: colors.danger, fontSize: 15},
   ask: {marginHorizontal: 12, marginBottom: 8, padding: 12, gap: 10, borderRadius: 14, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  askToggle: {flexDirection: 'row', alignItems: 'center', gap: 6},
   askLine: {fontSize: 15, color: colors.text},
+  askLineFlex: {flex: 1},
+  askHeadText: {fontWeight: '500'},
+  askDetailScroll: {maxHeight: 220, borderRadius: 10, backgroundColor: colors.code},
+  askDetailInside: {padding: 10},
+  askDetailText: {fontFamily: mono, fontSize: 13, lineHeight: 18, color: colors.text},
   askButtons: {flexDirection: 'row', gap: 8},
   askButton: {flex: 1, minHeight: TARGET, borderRadius: 10, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12},
   askLabel: {fontSize: 16, fontWeight: '600'},

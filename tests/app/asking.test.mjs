@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {answersAtOnce, answersOf, askLine, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
 
 const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
 const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
 const many = {question: 'Which checks?', header: 'Checks', options: [{label: 'Lint', description: ''}, {label: 'Tests', description: ''}], multiSelect: true};
 const asking = (more = {}) => ({id: 'a1', agent: 'Claude', tool: 'Write', detail: 'src/main.rs', ...more});
 
-test('a tool permission reads as before', () => {
+test('a tool permission reads as before, collapsing newlines only in the single-line summary', () => {
   assert.equal(askLine(asking()), 'Claude asks to use Write: src/main.rs');
   assert.equal(askLine(asking({detail: ''})), 'Claude asks to use Write');
+  assert.equal(askHead(asking()), 'Claude asks to use Write');
+  const multi = asking({tool: 'run_command', detail: '  git add .\n  git commit -m "hi"  '});
+  assert.equal(askDetail(multi), 'git add .\n  git commit -m "hi"');
+  assert.equal(askLine(multi), 'Claude asks to use run_command: git add . git commit -m "hi"');
+});
+
+test('clipped or multi-line permission commands offer expansion', () => {
+  const short = asking({tool: 'run_command', detail: 'git push origin v0.4.1'});
+  assert.equal(askIsClipped(short, 320, 540), false);
+  assert.equal(askIsClipped(short, 536, 540), true);
+  assert.equal(askIsClipped(asking({detail: ''}), 540, 540), false);
+
+  const multi = asking({tool: 'run_command', detail: 'echo a\necho b'});
+  assert.equal(askIsClipped(multi, 200, 540), true);
+  assert.equal(askIsLong(multi), true);
+
+  const longCmd = asking({tool: 'run_command', detail: `git branch -D ${'branch-name '.repeat(20)}`});
+  assert.equal(askIsClipped(longCmd, 0, 0), true);
+  assert.equal(askIsLong(longCmd), true);
+  assert.equal(askIsLong(short), false);
 });
 
 test('a question reads as the question, never as a tool to allow', () => {
