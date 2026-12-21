@@ -4227,6 +4227,10 @@ impl Engine {
     /// Avoids resetting mid-wave while tasks are still open unless the hard budget is reached, so active prompt caches
     /// and multi-worker plans stay intact.
     fn fresh_lead(&self, context: &Context) {
+        self.fresh_lead_at(context, Instant::now());
+    }
+
+    fn fresh_lead_at(&self, context: &Context, now: Instant) {
         let lead = &context.team[0];
         let id = &context.channel_id;
         let Ok(data) = self.store.snapshot_data(SETTINGS, CURRENT) else { return };
@@ -4245,7 +4249,7 @@ impl Engine {
             } else {
                 used * 100 > window * LEAD_CONTEXT_BUDGET
                     || used > LEAD_CONTEXT_SOFT_CAP
-                    || (kept.last_turn_at.elapsed() >= LEAD_IDLE_ROLLOVER && used >= LEAD_IDLE_ROLLOVER_TOKENS)
+                    || (now.saturating_duration_since(kept.last_turn_at) >= LEAD_IDLE_ROLLOVER && used >= LEAD_IDLE_ROLLOVER_TOKENS)
             }
         });
         if !(other_cli || other_model || full) {
@@ -4255,7 +4259,7 @@ impl Engine {
         held(&self.handoffs).remove(id);
         held(&self.seen_notes).remove(id);
         let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
-        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone(), last_turn_at: Instant::now() });
+        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone(), last_turn_at: now });
         self.emit_context(id, &usage);
     }
 
@@ -9316,11 +9320,12 @@ mod tests {
         engine.store.set_task_status(&id, "1", crate::model::TaskStatus::Done).unwrap();
         engine.store.set_session(&id, LEAD, lead.provider, Some("s4"), &lead.model, "").unwrap();
         let idle_usage = ContextUsage { used: 35_000, window: 1_000_000, cached: 0, compacting: false, has_session: true };
+        let last_turn_at = Instant::now();
         held(&engine.contexts).insert(
             id.clone(),
-            KeptContext { provider: lead.provider, model: lead.model.clone(), usage: idle_usage, last_turn_at: Instant::now() - Duration::from_secs(16 * 60) },
+            KeptContext { provider: lead.provider, model: lead.model.clone(), usage: idle_usage, last_turn_at },
         );
-        engine.fresh_lead(&context);
+        engine.fresh_lead_at(&context, last_turn_at + Duration::from_secs(16 * 60));
         assert!(!kept());
 
         engine.store.set_task_status(&id, "1", crate::model::TaskStatus::Working).unwrap();
