@@ -204,7 +204,11 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     [pairing.pairingId]);
   useEffect(() => () => link.close(), [link]);
   const [state, setState] = useState<RemoteState>(link.state);
-  useEffect(() => link.onState(setState), [link]);
+  useEffect(() => {
+    const off = link.onState(setState);
+    setState(link.state);
+    return off;
+  }, [link]);
   // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
   const notices = prefs.notices;
   const linger = notices.questions || notices.tasks || notices.replies || notices.automations;

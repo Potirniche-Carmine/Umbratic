@@ -854,8 +854,19 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     setExtensionsByProvider({});
     setPendingTeam(null);
     hasLoadedOnceRef.current = false;
+    let alive = true;
+    let snapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let snapshotRetryMs = 1000;
+    const clearSnapshotRetry = () => {
+      if (snapshotRetryTimer !== null) {
+        clearTimeout(snapshotRetryTimer);
+        snapshotRetryTimer = null;
+      }
+      snapshotRetryMs = 1000;
+    };
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
+      clearSnapshotRetry();
       const shown = openRef.current;
       if (activeRef.current) clearLiveContexts();
       stepsCacheRef.current.clear();
@@ -881,17 +892,35 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       if (watchedComputerRef.current) {
         engine.call('computer.watch', {id: watchedComputerRef.current}).catch(() => undefined);
       }
-      engine.call('snapshot', {fast: true}).then(result => {
-        notices.seedChannels(result.channels);
-        accept(result);
-        if (shown && shown === openRef.current) loadChannel(shown);
-      }, fail);
+      const fetchSnapshot = () => {
+        engine.call('snapshot', {fast: true}).then(result => {
+          if (!alive) return;
+          clearSnapshotRetry();
+          notices.seedChannels(result.channels);
+          accept(result);
+          if (shown && shown === openRef.current) loadChannel(shown);
+        }, cause => {
+          if (!alive) return;
+          fail(cause);
+          // Never leave an environment stuck on "Connecting…" if the initial snapshot call failed transiently.
+          if (!snapshotRef.current && engine.status === 'open') {
+            const delay = snapshotRetryMs;
+            snapshotRetryMs = Math.min(snapshotRetryMs * 2, 5000);
+            snapshotRetryTimer = setTimeout(() => {
+              snapshotRetryTimer = null;
+              if (alive && !snapshotRef.current && engine.status === 'open') fetchSnapshot();
+            }, delay);
+          }
+        });
+      };
+      fetchSnapshot();
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
         phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
         phone ? Promise.resolve(EMPTY_COMPUTERS) : engine.call('computer.list', {}).catch(() => EMPTY_COMPUTERS),
       ]).then(([board, autoList, liveBrowsers, liveComputers]) => {
+        if (!alive) return;
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
         setAutomations(prev => (sameAutomations(prev, autoList) ? prev : autoList));
@@ -905,7 +934,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (next === 'open') reload();
       }),
       engine.onBehind(reload),
-      engine.on('snapshot', accept),
+      engine.on('snapshot', next => {
+        clearSnapshotRetry();
+        accept(next);
+      }),
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
@@ -1019,7 +1051,12 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (activeRef.current) setLiveContext(channelId, context);
       }),
     ];
+    // Sync current status immediately: `Engine` / `RemoteEngine` connect during render and may already be `'open'`.
+    setStatus(engine.status);
+    if (engine.status === 'open') reload();
     return () => {
+      alive = false;
+      clearSnapshotRetry();
       offBlur();
       offReturn();
       offQuit();
@@ -1478,6 +1515,7 @@ export function useEnvironments(props: EngineProps | undefined) {
         ? now.filter(item => item.id !== asked.id)
         : [...now.filter(item => item.id !== asked.id), asked]))),
     ];
+    if (engine.status === 'open') refresh();
     return () => { offs.forEach(off => off()); engine.close(); };
   }, [engine]);
   const actions = useMemo(() => {

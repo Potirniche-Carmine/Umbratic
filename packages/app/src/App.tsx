@@ -430,7 +430,18 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
   useEffect(() => () => { link.close(); onReportRef.current(id, null); }, [link, id]);
   useEffect(() => onReturn(() => link.wake()), [link]);
   const [state, setState] = useState<RemoteState>(link.state);
-  useEffect(() => link.onState(setState), [link]);
+  useEffect(() => {
+    const off = link.onState(setState);
+    setState(link.state);
+    return off;
+  }, [link]);
+  // Switching to this environment wakes a stalled or backing-off link immediately instead of waiting for the next retry timer.
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    const becameActive = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (becameActive && link.state.kind !== 'ready') link.wake();
+  }, [active, link]);
   const environmentRef = useRef(environment);
   environmentRef.current = environment;
   const computer = state.kind === 'ready' ? state.computer?.name : null;
@@ -482,8 +493,13 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   useEffect(() => () => { disconnect(id); onReportRef.current(id, null); }, [disconnect, id]);
   const link = useMemo(() => (reached ? new Engine(reached.url, reached.key) : null), [reached?.url, reached?.key]);
   useEffect(() => () => link?.close(), [link]);
-  const [status, setStatus] = useState<EngineStatus>('connecting');
-  useEffect(() => (link ? link.onStatus(setStatus) : undefined), [link]);
+  const [status, setStatus] = useState<EngineStatus>(() => link?.status ?? 'connecting');
+  useEffect(() => {
+    if (!link) { setStatus('connecting'); return; }
+    const off = link.onStatus(setStatus);
+    setStatus(link.status);
+    return off;
+  }, [link]);
   const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active);
   const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
@@ -646,7 +662,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   // when a computer still connecting has its own to show. Before paint, so the new screen is never seen whole first;
   // the Environments rows, where the switch was made, stay still.
   const arriving = useRef(new Animated.Value(1)).current;
-  const shown = `${envKey}:${api.snapshot ? 'here' : 'coming'}`;
+  const shown = `${envKey}:${snapshot ? 'here' : 'coming'}`;
   const shownEnv = useRef(shown);
   // Switched to a computer that had nothing to show yet: its first screen eases in too.
   const awaited = useRef(false);
@@ -655,18 +671,22 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (before === shown) return;
     shownEnv.current = shown;
     if (!before.startsWith(`${envKey}:`)) {
-      awaited.current = !api.snapshot;
-    } else if (awaited.current && api.snapshot) {
+      awaited.current = !snapshot;
+    } else if (awaited.current && snapshot) {
       awaited.current = false;
     } else {
       // Launch, or the same computer losing its link and getting it back: nothing moves.
+      arriving.setValue(1);
       return;
     }
     if (reduceMotion) { arriving.setValue(1); return; }
     arriving.setValue(0);
     const ease = Animated.timing(arriving, {toValue: 1, duration: DURATION.environment, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER});
     ease.start();
-    return () => ease.stop();
+    return () => {
+      ease.stop();
+      arriving.setValue(1);
+    };
     // Only a switch, or what was switched to arriving, starts it: Reduce Motion changing midway lets the one under way finish.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown]);
