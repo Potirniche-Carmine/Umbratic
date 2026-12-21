@@ -24,7 +24,7 @@ function resolvedSeat(agent: Agent | undefined): Seat | null {
 
 /** A channel's team panel: lead, workers, reviewer, access, notes, and any active subagents. */
 export const TeamScreen = memo(function TeamScreen({
-  channel, providers, messages, tasks, activity, lastReviewer, onRememberReviewer, onSetTeam, onPickModel, onOpenNotes, onOpenTask,
+  channel, providers, messages, tasks, activity, lastReviewer, onRememberReviewer, access, onSetAccess, onSetTeam, onPickModel, onOpenNotes, onOpenTask,
 }: {
   channel: Channel;
   providers: Provider[];
@@ -33,6 +33,8 @@ export const TeamScreen = memo(function TeamScreen({
   activity: Record<string, Activity> | undefined;
   lastReviewer: Seat | null;
   onRememberReviewer: (seat: Seat) => void;
+  access: Access;
+  onSetAccess: (access: Access) => void;
   onSetTeam: (setup: TeamSetup) => void;
   onPickModel: (props: ModelSelectProps) => void;
   onOpenNotes: () => void;
@@ -153,9 +155,9 @@ export const TeamScreen = memo(function TeamScreen({
   };
 
   const pickAccess = () => {
-    const options = [...ACCESS.map(item => (item.id === team.access ? `${item.label} ✓` : item.label)), 'Cancel'];
+    const options = [...ACCESS.map(item => (item.id === access ? `${item.label} ✓` : item.label)), 'Cancel'];
     ActionSheetIOS.showActionSheetWithOptions({title: 'Access', options, cancelButtonIndex: ACCESS.length}, index => {
-      if (index < ACCESS.length) commit({...teamSetup(team, effectiveLastReviewer), access: ACCESS[index].id as Access});
+      if (index < ACCESS.length) onSetAccess(ACCESS[index].id as Access);
     });
   };
 
@@ -182,7 +184,7 @@ export const TeamScreen = memo(function TeamScreen({
     </View>;
   };
 
-  const accessLabel = ACCESS.find(item => item.id === team.access)?.label ?? team.access;
+  const accessLabel = ACCESS.find(item => item.id === access)?.label ?? access;
   const notesPreview = channel.notes.trim().split(/\r?\n/)[0]?.trim() || '';
 
   return <View style={styles.screen}>

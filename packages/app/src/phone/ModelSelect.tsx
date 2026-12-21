@@ -4,9 +4,10 @@ import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-na
 import {Icon} from '../Icon';
 import type {Model, Provider, Seat} from '../protocol';
 import {ProviderMark} from '../ProviderMark';
-import {autoMatches, effortLabel, modelLabel, modelsMatching, pickModel, resolvedModel} from '../team';
+import {autoMatches, DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel, resolvedModel} from '../team';
 import {themed, useTheme} from '../theme';
 import {useBack} from './Stack';
+import {modelEffortOptions} from './teamHelpers';
 import {Bar, GlyphButton, Heading, Row, TARGET} from './ui';
 
 export type ModelAction = {label: string; danger?: boolean; onPress: () => void};
@@ -83,8 +84,8 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
     <ScrollView contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       {showTuning && selected && activeModel ? <View style={styles.tuning}>
         {activeModel.efforts.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
-          {activeModel.efforts.map(effort => {
-            const on = selected.effort === effort || (!selected.effort && effort === 'default');
+          {modelEffortOptions(activeModel.efforts).map(effort => {
+            const on = selected.effort === effort || (!selected.effort && effort === DEFAULT);
             return <Pressable key={effort} accessibilityRole="button" accessibilityState={{selected: on}}
               onPress={() => commit({...selected, effort})}
               style={({pressed}) => [styles.chip, on ? {backgroundColor: colors.ink} : {backgroundColor: colors.fill}, pressed && styles.pressed]}>

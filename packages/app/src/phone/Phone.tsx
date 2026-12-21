@@ -16,7 +16,7 @@ import {parsePairInput, relayHost} from '../remote/pairing';
 import {onNotificationClick} from '../host';
 import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
-import {DEFAULT, effortKey} from '../team';
+import {DEFAULT, effortKey, teamSetup} from '../team';
 import {useEngine} from '../useEngine';
 import type {StepsSource} from '../Work';
 import {ChatScreen, TaskScreen} from './ChatScreen';
@@ -422,8 +422,11 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'team') {
       const target = channels?.find(item => item.id === screen.channelId);
       if (!target) return <View style={styles.center}><ActivityIndicator /></View>;
+      const globalTeam = snapshot?.team;
       return <TeamScreen channel={target} providers={providers} messages={api.messagesById[target.id]} tasks={api.tasksById[target.id]}
         activity={api.activityById[target.id]} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
+        access={globalTeam?.access ?? target.team?.access ?? 'auto'}
+        onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
         onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
         onOpenNotes={() => push({kind: 'notes', channelId: target.id})}
         onOpenTask={taskId => push({kind: 'task', channelId: target.id, taskId})} />;

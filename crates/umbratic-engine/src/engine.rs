@@ -517,6 +517,30 @@ struct ActiveReview {
     cancel: Arc<Notify>,
 }
 
+fn format_open_app_detail(command: &str, args: &[String], env: &HashMap<String, String>) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(command.trim().to_owned());
+    for arg in args {
+        if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+            parts.push(format!("{arg:?}"));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    let mut text = parts.join(" ");
+    if !env.is_empty() {
+        let mut keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        text.push_str(&format!(" (env: {})", keys.join(", ")));
+    }
+    if text.chars().count() > 300 {
+        let clipped: String = text.chars().take(299).collect();
+        format!("{clipped}…")
+    } else {
+        text
+    }
+}
+
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
 #[derive(Clone)]
 struct Context {
@@ -555,7 +579,7 @@ impl Context {
 
     /// Whether `id`'s agents on `access` get background computer-use tools (`umbratic_computer`).
     fn computer_for(&self, id: ProviderId, access: Access) -> bool {
-        self.computer.active_for(id) && !crate::sandbox::applies(id, access)
+        access != Access::Read && self.computer.active_for(id) && !crate::sandbox::applies(id, access)
     }
 }
 
@@ -564,6 +588,9 @@ struct ComputerGrant {
     lease_id: String,
     channel_id: String,
     handle: String,
+    agent_name: String,
+    access: Access,
+    asks: bool,
     cwd: PathBuf,
 }
 
@@ -1619,7 +1646,11 @@ impl Engine {
     /// A CLI asks the person whether it may use a tool, or questions of its own: shown over the message box until it is
     /// answered.
     fn asks_person(&self, channel_id: &str, agent: &Agent, asked: providers::Asked) {
-        held(&self.asks).entry(channel_id.to_owned()).or_default().push((agent.handle.clone(), agent.name.clone(), asked));
+        self.asks_person_named(channel_id, &agent.handle, &agent.name, asked);
+    }
+
+    fn asks_person_named(&self, channel_id: &str, handle: &str, agent_name: &str, asked: providers::Asked) {
+        held(&self.asks).entry(channel_id.to_owned()).or_default().push((handle.to_owned(), agent_name.to_owned(), asked));
         self.changed_channel(channel_id);
     }
 
@@ -1876,19 +1907,30 @@ impl Engine {
     }
 
     /// Creates a turn-scoped computer-use lease and loopback bearer token when Computer use is enabled for this turn.
-    async fn prepare_computer(self: &Arc<Self>, enabled: bool, channel_id: &str, handle: &str, cwd: &Path) -> Option<ComputerGrantGuard> {
-        if !enabled {
+    async fn prepare_computer(
+        self: &Arc<Self>,
+        enabled: bool,
+        channel_id: &str,
+        agent: &Agent,
+        access: Access,
+        asks: bool,
+        cwd: &Path,
+    ) -> Option<ComputerGrantGuard> {
+        if !enabled || access == Access::Read {
             return None;
         }
         let port = self.ensure_bridge_listener().await.ok()?;
-        let lease = self.computers.lease(&self.data_dir, channel_id, handle);
+        let lease = self.computers.lease(&self.data_dir, channel_id, &agent.handle);
         let token = crate::link::fresh_token();
         held(&self.computer_grants).insert(
             token.clone(),
             ComputerGrant {
                 lease_id: lease.id().to_owned(),
                 channel_id: channel_id.to_owned(),
-                handle: handle.to_owned(),
+                handle: agent.handle.clone(),
+                agent_name: agent.name.clone(),
+                access,
+                asks,
                 cwd: cwd.to_owned(),
             },
         );
@@ -5590,7 +5632,7 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, agent, access, true, cwd).await;
         let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let claude_mcp = if (browser.is_some() || computer.is_some()) && agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
@@ -6430,7 +6472,7 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, agent, access, true, cwd).await;
         let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let allow_subagents = !context.direct || self.local_subagents_allowed(agent);
         let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv {
@@ -6899,7 +6941,14 @@ impl Engine {
                 };
                 let response = match grant {
                     None => crate::mcp::BridgeResponse::err("Computer-use token is invalid, or the turn it was for has already ended."),
-                    Some(grant) => self.bridge_computer_call(grant, request).await,
+                    Some(grant) => {
+                        let call = self.bridge_computer_call(grant, request);
+                        tokio::pin!(call);
+                        tokio::select! {
+                            response = &mut call => response,
+                            () = Self::bridge_closed(&mut reader) => return,
+                        }
+                    }
                 };
                 if Self::write_bridge_reply(&mut write_half, &response).await.is_err() {
                     return;
@@ -6943,9 +6992,58 @@ impl Engine {
         }
     }
 
+    /// Prompts the person before `computer_open_app` launches an arbitrary host command under `Access::Auto`.
+    async fn approve_computer_open_app(
+        self: &Arc<Self>,
+        grant: &ComputerGrant,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        if !grant.asks {
+            return Err("Opening an app requires approval in Auto access.".to_owned());
+        }
+        struct UnaskGuard<'a> {
+            engine: &'a Engine,
+            channel_id: &'a str,
+            handle: &'a str,
+            ask_id: String,
+            armed: bool,
+        }
+        impl Drop for UnaskGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.engine.unasked(self.channel_id, self.handle, Some(&self.ask_id));
+                }
+            }
+        }
+        let ask_id = crate::link::fresh_token();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let detail = format_open_app_detail(command, args, env);
+        let asked = providers::Asked::by_computer(ask_id.clone(), "Open app".to_owned(), detail, tx);
+        let mut guard = UnaskGuard {
+            engine: self,
+            channel_id: &grant.channel_id,
+            handle: &grant.handle,
+            ask_id,
+            armed: true,
+        };
+        self.asks_person_named(&grant.channel_id, &grant.handle, &grant.agent_name, asked);
+        let allowed = rx.await.unwrap_or(false);
+        guard.armed = false;
+        if allowed {
+            Ok(())
+        } else {
+            Err("The person did not allow opening that app.".to_owned())
+        }
+    }
+
     /// Executes a background computer-use tool request (`umbratic_computer`) scoped to `grant`'s turn lease.
     async fn bridge_computer_call(self: &Arc<Self>, grant: ComputerGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::{BridgeRequest as Asked, BridgeResponse};
+        if grant.access == Access::Read {
+            return BridgeResponse::err("Computer use is not allowed in Read access.");
+        }
         let capture_reply = |label: &str, captured: crate::computer::CapturedWindow| -> BridgeResponse {
             let s = &captured.session;
             let meta = json!({
@@ -6966,11 +7064,19 @@ impl Engine {
             }
         };
         match request {
-            Asked::ComputerListWindows { .. } => match self.computers.list_windows().await {
+            Asked::ComputerListWindows { .. } => match self.computers.list_windows(&grant.lease_id).await {
                 Ok(windows) => BridgeResponse::ok(serde_json::to_string_pretty(&windows).unwrap_or_else(|_| "[]".to_owned())),
                 Err(error) => BridgeResponse::err(error),
             },
             Asked::ComputerOpenApp { command, args, app, cwd, env, width, height, .. } => {
+                if command.trim().is_empty() {
+                    return BridgeResponse::err("`command` is required to launch an application.");
+                }
+                if grant.access == Access::Auto {
+                    if let Err(error) = self.approve_computer_open_app(&grant, &command, &args, &env).await {
+                        return BridgeResponse::err(error);
+                    }
+                }
                 let cwd = cwd.map(PathBuf::from).or_else(|| Some(grant.cwd.clone()));
                 match self
                     .computers
@@ -6987,33 +7093,33 @@ impl Engine {
                     Err(error) => BridgeResponse::err(error),
                 }
             }
-            Asked::ComputerScreenshot { session_id, .. } => match self.computers.screenshot(&session_id).await {
+            Asked::ComputerScreenshot { session_id, .. } => match self.computers.screenshot(&grant.lease_id, &session_id).await {
                 Ok(captured) => capture_reply("Captured window screenshot.", captured),
                 Err(error) => BridgeResponse::err(error),
             },
             Asked::ComputerClick { session_id, x, y, button, clicks, screenshot, .. } => {
-                action_reply(&format!("Clicked ({x}, {y})."), self.computers.click(&session_id, x, y, button, clicks, screenshot).await)
+                action_reply(&format!("Clicked ({x}, {y})."), self.computers.click(&grant.lease_id, &session_id, x, y, button, clicks, screenshot).await)
             }
             Asked::ComputerMove { session_id, x, y, screenshot, .. } => {
-                action_reply(&format!("Moved cursor to ({x}, {y})."), self.computers.move_cursor(&session_id, x, y, screenshot).await)
+                action_reply(&format!("Moved cursor to ({x}, {y})."), self.computers.move_cursor(&grant.lease_id, &session_id, x, y, screenshot).await)
             }
             Asked::ComputerDrag { session_id, x1, y1, x2, y2, screenshot, .. } => {
-                action_reply(&format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."), self.computers.drag(&session_id, x1, y1, x2, y2, screenshot).await)
+                action_reply(&format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."), self.computers.drag(&grant.lease_id, &session_id, x1, y1, x2, y2, screenshot).await)
             }
             Asked::ComputerScroll { session_id, x, y, delta_x, delta_y, screenshot, .. } => {
-                action_reply(&format!("Scrolled ({delta_x}, {delta_y}) at ({x}, {y})."), self.computers.scroll(&session_id, x, y, delta_x, delta_y, screenshot).await)
+                action_reply(&format!("Scrolled ({delta_x}, {delta_y}) at ({x}, {y})."), self.computers.scroll(&grant.lease_id, &session_id, x, y, delta_x, delta_y, screenshot).await)
             }
             Asked::ComputerType { session_id, text, screenshot, .. } => {
-                action_reply("Typed text.", self.computers.type_text(&session_id, text, screenshot).await)
+                action_reply("Typed text.", self.computers.type_text(&grant.lease_id, &session_id, text, screenshot).await)
             }
             Asked::ComputerPressKey { session_id, key, screenshot, .. } => {
-                action_reply(&format!("Pressed `{key}`."), self.computers.press_key(&session_id, key, screenshot).await)
+                action_reply(&format!("Pressed `{key}`."), self.computers.press_key(&grant.lease_id, &session_id, key, screenshot).await)
             }
-            Asked::ComputerWait { session_id, ms, .. } => match self.computers.wait(&session_id, ms).await {
+            Asked::ComputerWait { session_id, ms, .. } => match self.computers.wait(&grant.lease_id, &session_id, ms).await {
                 Ok(captured) => capture_reply(&format!("Waited {ms}ms."), captured),
                 Err(error) => BridgeResponse::err(error),
             },
-            Asked::ComputerClose { session_id, .. } => match self.computers.close_session(&session_id) {
+            Asked::ComputerClose { session_id, .. } => match self.computers.close_session(&grant.lease_id, &session_id) {
                 Ok(app) => BridgeResponse::ok(format!("Closed {app} window session `{session_id}`.")),
                 Err(error) => BridgeResponse::err(error),
             },
@@ -7703,7 +7809,7 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent.handle, cwd).await;
+        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent, access, true, cwd).await;
         let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let brief = team::with_computer(team::with_browser(brief, browser.is_some()), computer.is_some());
         let writes = writable(cwd, &context.extra_folders, access);
@@ -10631,6 +10737,101 @@ mod tests {
         for forbidden in ["haiku", "gpt missing", "isn't signed in", "which should run it"] {
             assert!(!peer_list.contains(forbidden), "`{forbidden}` leaked into peer list:\n{peer_list}");
         }
+    }
+
+    #[tokio::test]
+    async fn computer_use_denied_in_read_access_and_requires_host_approval_in_auto() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use crate::model::Access;
+        use super::ComputerGrant;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let engine = Engine::start(scratch.path(), false).unwrap();
+        let folder = scratch.path().join("proj");
+        std::fs::create_dir_all(&folder).unwrap();
+        let ch = engine.call("channels.create", &json!({"name": "cua", "folder": folder.to_string_lossy()})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let stored = engine.store.channel(&ch).unwrap();
+        let mut settings = engine.settings().unwrap();
+        settings.computer.claude = true;
+        settings.computer.codex = true;
+        let ctx = engine.context(stored, folder.clone(), &settings, "run-cua".to_owned());
+
+        // Access::Read must never grant computer use.
+        assert!(!ctx.computer_for(ProviderId::Claude, Access::Read));
+        assert!(!ctx.computer_for(ProviderId::Codex, Access::Read));
+        assert!(ctx.computer_for(ProviderId::Claude, Access::Auto));
+        assert!(ctx.computer_for(ProviderId::Claude, Access::Full));
+
+        // Defense in depth: even a Read grant passed to bridge_computer_call is rejected.
+        let read_grant = ComputerGrant {
+            lease_id: "lease-read".to_owned(),
+            channel_id: ch.clone(),
+            handle: LEAD.to_owned(),
+            agent_name: "Lead".to_owned(),
+            access: Access::Read,
+            asks: true,
+            cwd: folder.clone(),
+        };
+        let denied = engine
+            .bridge_computer_call(
+                read_grant,
+                crate::mcp::BridgeRequest::ComputerOpenApp {
+                    token: "t".to_owned(),
+                    command: "true".to_owned(),
+                    args: vec![],
+                    app: None,
+                    cwd: None,
+                    env: HashMap::new(),
+                    width: None,
+                    height: None,
+                },
+            )
+            .await;
+        assert!(!denied.ok && denied.text.contains("Read access"), "{}", denied.text);
+
+        // In Access::Auto, computer_open_app must ask the person and respect denial without launching.
+        let auto_grant = ComputerGrant {
+            lease_id: "lease-auto".to_owned(),
+            channel_id: ch.clone(),
+            handle: LEAD.to_owned(),
+            agent_name: "Lead".to_owned(),
+            access: Access::Auto,
+            asks: true,
+            cwd: folder.clone(),
+        };
+        let mut env = HashMap::new();
+        env.insert("FOO".to_owned(), "bar".to_owned());
+        let eng = Arc::clone(&engine);
+        let call = tokio::spawn(async move {
+            eng.bridge_computer_call(
+                auto_grant,
+                crate::mcp::BridgeRequest::ComputerOpenApp {
+                    token: "t".to_owned(),
+                    command: "/bin/echo".to_owned(),
+                    args: vec!["hello world".to_owned()],
+                    app: None,
+                    cwd: None,
+                    env,
+                    width: None,
+                    height: None,
+                },
+            )
+            .await
+        });
+
+        let asking = loop {
+            if let Some(a) = engine.pending_for(&ch).asking {
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(asking.tool, "Open app");
+        assert!(asking.detail.contains("/bin/echo") && asking.detail.contains("hello world") && asking.detail.contains("FOO"), "{}", asking.detail);
+        engine.allow(&ch, &asking.id, false, None);
+        let resp = call.await.unwrap();
+        assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
+        assert!(engine.pending_for(&ch).asking.is_none());
     }
 
 }

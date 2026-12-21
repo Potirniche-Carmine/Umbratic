@@ -1,7 +1,7 @@
 /** Pure helpers for the iPhone app's team editor, DM model list, folders, and usage limits. */
 import {dmModels} from '../dms';
 import type {Channel, Provider, ProviderId, Seat, TeamSetup} from '../protocol';
-import {MOST_WORKERS} from '../team';
+import {DEFAULT, MOST_WORKERS} from '../team';
 
 /** From this percentage upward, a usage limit ring and bar turn red. */
 export const LIMIT_NEARLY_USED = 90;
@@ -64,6 +64,11 @@ export function knownFolders(channels: Channel[]): string[] {
     const baseB = b.split(/[\\/]+/).filter(Boolean).pop() ?? b;
     return baseA.localeCompare(baseB) || a.localeCompare(b);
   });
+}
+
+/** Effort choices shown in the iPhone model picker: `Default` first, matching desktop `ModelPicker`. */
+export function modelEffortOptions(efforts: string[]): string[] {
+  return efforts.length ? [DEFAULT, ...efforts.filter(effort => effort !== DEFAULT)] : [];
 }
 
 /** Whether any provider should show a usage limit ring on the phone. */

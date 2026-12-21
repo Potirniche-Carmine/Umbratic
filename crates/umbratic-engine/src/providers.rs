@@ -1333,6 +1333,11 @@ impl Asked {
         Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
     }
 
+    /// Host-enforced approval for launching an app via `umbratic_computer` (`computer_open_app`) in `Access::Auto`.
+    pub(crate) fn by_computer(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
+    }
+
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
     /// allowed, the questions are dismissed. False when its turn is over.
     pub fn answer(self, allow: bool, answers: Option<&HashMap<String, String>>) -> bool {
@@ -2033,6 +2038,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
     let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
     let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
     let prompt_text = if turn.prompt.trim().is_empty() && !turn.images.is_empty() { "See attached image(s)." } else { turn.prompt };
+    let computer_allowed = turn.computer.is_some() && turn.access != Access::Read;
     match turn.provider {
         ProviderId::Claude => {
             // A lead reads and runs only what needs no yes, edits nothing, and uses Umbratic's tools to hand out work:
@@ -2083,10 +2089,18 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if !denied.is_empty() {
                 add(&["--disallowedTools", &denied.join(",")]);
             }
+            let mut allowed_tools = Vec::new();
             if lead {
-                add(&["--allowedTools", &format!("mcp__{UMBRATIC_MCP_NAME}")]);
+                allowed_tools.push(format!("mcp__{UMBRATIC_MCP_NAME}"));
             }
-            if turn.browser.is_some() || turn.bridge.is_some() || turn.computer.is_some() {
+            if computer_allowed {
+                // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` on Auto.
+                allowed_tools.push(format!("mcp__{COMPUTER_MCP_NAME}"));
+            }
+            if !allowed_tools.is_empty() {
+                add(&["--allowedTools", &allowed_tools.join(",")]);
+            }
+            if turn.browser.is_some() || turn.bridge.is_some() || computer_allowed {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
                     add(&["--mcp-config", config]);
                 }
@@ -2162,7 +2176,8 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 let approve_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.default_tools_approval_mode=\"approve\"");
                 add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
             }
-            if turn.computer.is_some() {
+            if computer_allowed {
+                // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
                 let binary = toml_escape(&bridge_binary()?);
                 let cmd_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.command=\"{binary}\"");
                 let args_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.args=[\"--mcp-computer\"]");
@@ -2325,7 +2340,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             mode_candidates,
             session_meta,
             browser: turn.browser,
-            computer: turn.computer,
+            computer: turn.computer.filter(|_| turn.access != Access::Read),
             bridge: turn.bridge,
             asks,
             sandboxed_commands: turn.provider == ProviderId::Antigravity && turn.access == Access::Auto,
@@ -3725,7 +3740,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             .env_remove(crate::mcp::ENV_TOKEN)
             .env_remove(crate::mcp::ENV_TOOLS);
     }
-    if let Some(computer) = turn.computer {
+    if let Some(computer) = turn.computer.filter(|_| turn.access != Access::Read) {
         command
             .env(crate::mcp::ENV_COMPUTER_PORT, computer.port.to_string())
             .env(crate::mcp::ENV_COMPUTER_TOKEN, computer.token);
@@ -6900,5 +6915,45 @@ cat > /dev/null
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["github".to_owned()])), ["mirai/qwen4"]);
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["opencode".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free"]);
         assert_eq!(ids(opencode_allowed(mixed, &["opencode".to_owned(), "opencode-go".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free", "opencode-go/kimi-k3"]);
+    }
+
+    #[test]
+    fn computer_mcp_is_never_attached_in_read_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_cfg = dir.path().join("computer-mcp.json");
+        let computer = Some(ComputerEnv { port: 4321, token: "secret" });
+        let make = |provider, access| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            fast: false,
+            access,
+            folder: dir.path(),
+            extra_folders: &[],
+            session: None,
+            prompt: "hi",
+            images: &[],
+            browser: None,
+            browser_mcp_config: Some(mcp_cfg.as_path()),
+            bridge: None,
+            computer,
+            live: None,
+            teammates: false,
+            system: None,
+            apart: false,
+            asks: true,
+            sandbox: None,
+        };
+
+        let codex_read = arguments(&make(ProviderId::Codex, Access::Read)).unwrap().0.join(" ");
+        assert!(!codex_read.contains(COMPUTER_MCP_NAME), "{codex_read}");
+        let codex_auto = arguments(&make(ProviderId::Codex, Access::Auto)).unwrap().0.join(" ");
+        assert!(codex_auto.contains(&format!("mcp_servers.{COMPUTER_MCP_NAME}.command=")), "{codex_auto}");
+
+        let claude_read = arguments(&make(ProviderId::Claude, Access::Read)).unwrap().0.join(" ");
+        assert!(!claude_read.contains(COMPUTER_MCP_NAME) && !claude_read.contains("--mcp-config"), "{claude_read}");
+        let claude_auto = arguments(&make(ProviderId::Claude, Access::Auto)).unwrap().0.join(" ");
+        assert!(claude_auto.contains(&format!("--allowedTools mcp__{COMPUTER_MCP_NAME}")), "{claude_auto}");
+        assert!(claude_auto.contains("--mcp-config"), "{claude_auto}");
     }
 }

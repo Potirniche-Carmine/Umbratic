@@ -8,6 +8,7 @@ import {
   knownFolders,
   LIMIT_NEARLY_USED,
   limitRingColor,
+  modelEffortOptions,
   removeDmModel,
   removeWorkerSeat,
   setAllWorkersSeat,
@@ -112,4 +113,10 @@ test('limitRingColor returns brand or text ink below threshold and danger at/abo
   assert.equal(limitRingColor('codex', 40, palette), palette.text);
   assert.equal(limitRingColor('claude', LIMIT_NEARLY_USED, palette), palette.danger);
   assert.equal(limitRingColor('codex', 100, palette), palette.danger);
+});
+
+test('modelEffortOptions prepends Default once when a model exposes efforts', () => {
+  assert.deepEqual(modelEffortOptions([]), []);
+  assert.deepEqual(modelEffortOptions(['low', 'high']), ['default', 'low', 'high']);
+  assert.deepEqual(modelEffortOptions(['default', 'medium', 'high']), ['default', 'medium', 'high']);
 });

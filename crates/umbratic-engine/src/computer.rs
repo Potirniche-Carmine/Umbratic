@@ -350,10 +350,9 @@ impl Computers {
         }
     }
 
-    /// Lists currently open desktop windows plus any active background computer-use sessions.
-    pub async fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
-        let active: Vec<WindowInfo> = self
-            .list()
+    /// Lists currently open desktop windows plus active background computer-use sessions owned by `lease_id`.
+    pub async fn list_windows(&self, lease_id: &str) -> Result<Vec<WindowInfo>, String> {
+        let active: Vec<WindowInfo> = self.list_for_lease(lease_id)
             .into_iter()
             .map(|session| WindowInfo {
                 id: session.id,
@@ -372,6 +371,18 @@ impl Computers {
         let mut combined = active;
         combined.extend(desktop);
         Ok(combined)
+    }
+
+    fn list_for_lease(&self, lease_id: &str) -> Vec<ComputerSession> {
+        let state = held(&self.inner.state);
+        let mut list: Vec<ComputerSession> = state
+            .sessions
+            .values()
+            .filter(|entry| entry.lease_id == lease_id)
+            .map(|entry| entry.snapshot())
+            .collect();
+        list.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+        list
     }
 
     /// Launches an app/command in an isolated background window and returns its session + initial screenshot.
@@ -434,9 +445,9 @@ impl Computers {
         app: Option<String>,
         title: Option<String>,
     ) -> Result<CapturedWindow, String> {
-        // If `window_id` already matches an active session id, return a fresh screenshot of it.
+        // If `window_id` already matches an active session owned by this lease, return a fresh screenshot of it.
         if let Some(ref wanted_id) = window_id {
-            if let Some(existing) = self.session(wanted_id) {
+            if let Some(existing) = self.session_for_lease(lease_id, wanted_id) {
                 return self.capture_entry(&existing).await;
             }
         }
@@ -455,13 +466,14 @@ impl Computers {
         self.capture_entry(&entry).await
     }
 
-    pub async fn screenshot(&self, session_id: &str) -> Result<CapturedWindow, String> {
-        let entry = self.require_session(session_id)?;
+    pub async fn screenshot(&self, lease_id: &str, session_id: &str) -> Result<CapturedWindow, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         self.capture_entry(&entry).await
     }
 
-    pub async fn click(&self, session_id: &str, x: i32, y: i32, button: MouseButton, clicks: u8, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    #[allow(clippy::too_many_arguments)]
+    pub async fn click(&self, lease_id: &str, session_id: &str, x: i32, y: i32, button: MouseButton, clicks: u8, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).click(x, y, button, clicks.clamp(1, 3)))
             .await
@@ -470,8 +482,8 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn move_cursor(&self, session_id: &str, x: i32, y: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    pub async fn move_cursor(&self, lease_id: &str, session_id: &str, x: i32, y: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).move_cursor(x, y))
             .await
@@ -480,8 +492,9 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn drag(&self, session_id: &str, x1: i32, y1: i32, x2: i32, y2: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drag(&self, lease_id: &str, session_id: &str, x1: i32, y1: i32, x2: i32, y2: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).drag(x1, y1, x2, y2))
             .await
@@ -490,8 +503,9 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn scroll(&self, session_id: &str, x: i32, y: i32, delta_x: i32, delta_y: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    #[allow(clippy::too_many_arguments)]
+    pub async fn scroll(&self, lease_id: &str, session_id: &str, x: i32, y: i32, delta_x: i32, delta_y: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).scroll(x, y, delta_x, delta_y))
             .await
@@ -500,8 +514,8 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn type_text(&self, session_id: &str, text: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    pub async fn type_text(&self, lease_id: &str, session_id: &str, text: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).type_text(&text))
             .await
@@ -510,8 +524,8 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn press_key(&self, session_id: &str, key: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(session_id)?;
+    pub async fn press_key(&self, lease_id: &str, session_id: &str, key: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         let target = Arc::clone(&entry);
         tokio::task::spawn_blocking(move || held(&target.backend).press_key(&key))
             .await
@@ -520,16 +534,20 @@ impl Computers {
         if capture { Ok(Some(self.capture_entry(&entry).await?)) } else { self.refresh_if_watched(&entry).await; Ok(None) }
     }
 
-    pub async fn wait(&self, session_id: &str, ms: u64) -> Result<CapturedWindow, String> {
-        let entry = self.require_session(session_id)?;
+    pub async fn wait(&self, lease_id: &str, session_id: &str, ms: u64) -> Result<CapturedWindow, String> {
+        let entry = self.require_session(lease_id, session_id)?;
         tokio::time::sleep(Duration::from_millis(ms.min(MAX_WAIT_MS))).await;
         self.capture_entry(&entry).await
     }
 
-    pub fn close_session(&self, session_id: &str) -> Result<String, String> {
+    pub fn close_session(&self, lease_id: &str, session_id: &str) -> Result<String, String> {
         let removed = {
             let mut state = held(&self.inner.state);
-            state.sessions.remove(session_id)
+            if state.sessions.get(session_id).is_some_and(|entry| entry.lease_id == lease_id) {
+                state.sessions.remove(session_id)
+            } else {
+                None
+            }
         };
         let Some(entry) = removed else {
             return Err(format!("No active computer-use session `{session_id}`."));
@@ -541,12 +559,17 @@ impl Computers {
         Ok(app)
     }
 
-    fn session(&self, id: &str) -> Option<Arc<SessionEntry>> {
-        held(&self.inner.state).sessions.get(id).cloned()
+    fn session_for_lease(&self, lease_id: &str, id: &str) -> Option<Arc<SessionEntry>> {
+        held(&self.inner.state)
+            .sessions
+            .get(id)
+            .filter(|entry| entry.lease_id == lease_id)
+            .cloned()
     }
 
-    fn require_session(&self, id: &str) -> Result<Arc<SessionEntry>, String> {
-        self.session(id).ok_or_else(|| format!("No active computer-use session `{id}`. Call `computer_open_app` or `computer_attach_window` first."))
+    fn require_session(&self, lease_id: &str, id: &str) -> Result<Arc<SessionEntry>, String> {
+        self.session_for_lease(lease_id, id)
+            .ok_or_else(|| format!("No active computer-use session `{id}`. Call `computer_open_app` or `computer_attach_window` first."))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -802,6 +825,277 @@ pub fn parse_key_chord(spec: &str) -> (Vec<String>, String) {
     (mods, key.to_owned())
 }
 
+#[cfg(unix)]
+fn kill_process_group(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: `child` was spawned with `.process_group(0)`, so `-pid` targets only its own process group.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            if !reaped && matches!(child.try_wait(), Ok(Some(_))) {
+                reaped = true;
+            }
+            if reaped {
+                // SAFETY: `kill(-pid, 0)` checks whether any descendant remains in the process group.
+                let group_alive = unsafe { libc::kill(-pid, 0) == 0 };
+                if !group_alive {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // SAFETY: Force-kill any surviving processes in the group.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+        if reaped {
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Maps a normalized key name from `parse_key_chord` to a macOS virtual keycode and whether Shift is implied.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mac_keycode(key: &str) -> Option<(u16, bool)> {
+    match key {
+        "Return" => return Some((36, false)),
+        "Tab" => return Some((48, false)),
+        "space" => return Some((49, false)),
+        "BackSpace" => return Some((51, false)),
+        "Escape" => return Some((53, false)),
+        "Delete" => return Some((117, false)),
+        "Home" => return Some((115, false)),
+        "End" => return Some((119, false)),
+        "Prior" => return Some((116, false)),
+        "Next" => return Some((121, false)),
+        "Left" => return Some((123, false)),
+        "Right" => return Some((124, false)),
+        "Down" => return Some((125, false)),
+        "Up" => return Some((126, false)),
+        _ => {}
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "f1" => return Some((122, false)),
+        "f2" => return Some((120, false)),
+        "f3" => return Some((99, false)),
+        "f4" => return Some((118, false)),
+        "f5" => return Some((96, false)),
+        "f6" => return Some((97, false)),
+        "f7" => return Some((98, false)),
+        "f8" => return Some((100, false)),
+        "f9" => return Some((101, false)),
+        "f10" => return Some((109, false)),
+        "f11" => return Some((103, false)),
+        "f12" => return Some((111, false)),
+        _ => {}
+    }
+    let mut chars = key.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    let shifted = ch.is_ascii_uppercase();
+    let code = match ch.to_ascii_lowercase() {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' => 18,
+        '2' => 19,
+        '3' => 20,
+        '4' => 21,
+        '6' => 22,
+        '5' => 23,
+        '=' => 24,
+        '9' => 25,
+        '7' => 26,
+        '-' => 27,
+        '8' => 28,
+        '0' => 29,
+        ']' => 30,
+        'o' => 31,
+        'u' => 32,
+        '[' => 33,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        '\'' => 39,
+        'k' => 40,
+        ';' => 41,
+        '\\' => 42,
+        ',' => 43,
+        '/' => 44,
+        'n' => 45,
+        'm' => 46,
+        '.' => 47,
+        '`' => 50,
+        '!' => return Some((18, true)),
+        '@' => return Some((19, true)),
+        '#' => return Some((20, true)),
+        '$' => return Some((21, true)),
+        '%' => return Some((23, true)),
+        '^' => return Some((22, true)),
+        '&' => return Some((26, true)),
+        '*' => return Some((28, true)),
+        '(' => return Some((25, true)),
+        ')' => return Some((29, true)),
+        '_' => return Some((27, true)),
+        '+' => return Some((24, true)),
+        '{' => return Some((33, true)),
+        '}' => return Some((30, true)),
+        '|' => return Some((42, true)),
+        ':' => return Some((41, true)),
+        '"' => return Some((39, true)),
+        '<' => return Some((43, true)),
+        '>' => return Some((47, true)),
+        '?' => return Some((44, true)),
+        '~' => return Some((50, true)),
+        _ => return None,
+    };
+    Some((code, shifted))
+}
+
+/// Maps a normalized key name from `parse_key_chord` to a Windows virtual-key code, `(vk, extended, needs_shift)`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_vk(key: &str) -> Option<(u16, bool, bool)> {
+    match key {
+        "Return" => return Some((0x0D, false, false)),
+        "Tab" => return Some((0x09, false, false)),
+        "Escape" => return Some((0x1B, false, false)),
+        "space" => return Some((0x20, false, false)),
+        "BackSpace" => return Some((0x08, false, false)),
+        "Delete" => return Some((0x2E, true, false)),
+        "Left" => return Some((0x25, true, false)),
+        "Up" => return Some((0x26, true, false)),
+        "Right" => return Some((0x27, true, false)),
+        "Down" => return Some((0x28, true, false)),
+        "Home" => return Some((0x24, true, false)),
+        "End" => return Some((0x23, true, false)),
+        "Prior" => return Some((0x21, true, false)),
+        "Next" => return Some((0x22, true, false)),
+        _ => {}
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "f1" => return Some((0x70, false, false)),
+        "f2" => return Some((0x71, false, false)),
+        "f3" => return Some((0x72, false, false)),
+        "f4" => return Some((0x73, false, false)),
+        "f5" => return Some((0x74, false, false)),
+        "f6" => return Some((0x75, false, false)),
+        "f7" => return Some((0x76, false, false)),
+        "f8" => return Some((0x77, false, false)),
+        "f9" => return Some((0x78, false, false)),
+        "f10" => return Some((0x79, false, false)),
+        "f11" => return Some((0x7A, false, false)),
+        "f12" => return Some((0x7B, false, false)),
+        _ => {}
+    }
+    let mut chars = key.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if ch.is_ascii_alphabetic() {
+        return Some((ch.to_ascii_uppercase() as u16, false, ch.is_ascii_uppercase()));
+    }
+    if ch.is_ascii_digit() {
+        return Some((ch as u16, false, false));
+    }
+    let (vk, shifted) = match ch {
+        ';' => (0xBA, false),
+        ':' => (0xBA, true),
+        '=' => (0xBB, false),
+        '+' => (0xBB, true),
+        ',' => (0xBC, false),
+        '<' => (0xBC, true),
+        '-' => (0xBD, false),
+        '_' => (0xBD, true),
+        '.' => (0xBE, false),
+        '>' => (0xBE, true),
+        '/' => (0xBF, false),
+        '?' => (0xBF, true),
+        '`' => (0xC0, false),
+        '~' => (0xC0, true),
+        '[' => (0xDB, false),
+        '{' => (0xDB, true),
+        '\\' => (0xDC, false),
+        '|' => (0xDC, true),
+        ']' => (0xDD, false),
+        '}' => (0xDD, true),
+        '\'' => (0xDE, false),
+        '"' => (0xDE, true),
+        '!' => (0x31, true),
+        '@' => (0x32, true),
+        '#' => (0x33, true),
+        '$' => (0x34, true),
+        '%' => (0x35, true),
+        '^' => (0x36, true),
+        '&' => (0x37, true),
+        '*' => (0x38, true),
+        '(' => (0x39, true),
+        ')' => (0x30, true),
+        _ => return None,
+    };
+    Some((vk, false, shifted))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_modifier_vk(modifier: &str) -> Option<(u16, bool)> {
+    match modifier {
+        "ctrl" => Some((0x11, false)),
+        "shift" => Some((0x10, false)),
+        "alt" => Some((0x12, false)),
+        "logo" => Some((0x5B, true)),
+        _ => None,
+    }
+}
+
+/// Converts pixel scroll delta into Win32 `WHEEL_DELTA` (120) multiples.
+/// When `invert` is true (vertical scroll), positive pixel deltas (scroll down) map to negative wheel deltas.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_wheel_delta(delta: i32, invert: bool) -> i16 {
+    const WHEEL_DELTA: i32 = 120;
+    if delta == 0 {
+        return 0;
+    }
+    let detents = (delta.abs() / 100).clamp(1, 20);
+    let signed = if (delta > 0) ^ invert { detents * WHEEL_DELTA } else { -(detents * WHEEL_DELTA) };
+    signed.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_key_lparam(scancode: u32, extended: bool, alt_down: bool, key_up: bool) -> isize {
+    let mut lp: u32 = 1 | ((scancode & 0xff) << 16);
+    if extended {
+        lp |= 1 << 24;
+    }
+    if alt_down {
+        lp |= 1 << 29;
+    }
+    if key_up {
+        lp |= (1 << 30) | (1 << 31);
+    }
+    lp as usize as isize
+}
+
 // ---------------------------------------------------------------------------
 // Platform backends
 // ---------------------------------------------------------------------------
@@ -817,6 +1111,8 @@ enum Backend {
     WinWindow(platform::WinWindow),
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     Unsupported,
+    #[cfg(test)]
+    Dummy,
 }
 
 impl Backend {
@@ -832,6 +1128,8 @@ impl Backend {
             Backend::WinWindow(_) => true,
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => false,
+            #[cfg(test)]
+            Backend::Dummy => true,
         }
     }
 
@@ -847,6 +1145,8 @@ impl Backend {
             Backend::WinWindow(w) => w.capture(),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(RawCapture { jpeg: vec![0xff, 0xd8, 0xff, 0xd9], width: 800, height: 600, title: None }),
         }
     }
 
@@ -862,6 +1162,8 @@ impl Backend {
             Backend::WinWindow(w) => w.click(x, y, button, clicks),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -877,6 +1179,8 @@ impl Backend {
             Backend::WinWindow(w) => w.move_cursor(x, y),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -892,6 +1196,8 @@ impl Backend {
             Backend::WinWindow(w) => w.drag(x1, y1, x2, y2),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -907,6 +1213,8 @@ impl Backend {
             Backend::WinWindow(w) => w.scroll(x, y, delta_x, delta_y),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -922,6 +1230,8 @@ impl Backend {
             Backend::WinWindow(w) => w.type_text(text),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -937,6 +1247,8 @@ impl Backend {
             Backend::WinWindow(w) => w.press_key(key),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
+            #[cfg(test)]
+            Backend::Dummy => Ok(()),
         }
     }
 
@@ -952,6 +1264,8 @@ impl Backend {
             Backend::WinWindow(w) => w.cleanup(),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
             Backend::Unsupported => {}
+            #[cfg(test)]
+            Backend::Dummy => {}
         }
     }
 }
@@ -1375,8 +1689,7 @@ mod platform {
         pub(super) fn cleanup(&mut self) {
             self.pointer = None;
             if let Some(mut app) = self.app.take() {
-                let _ = app.kill();
-                let _ = app.wait();
+                kill_process_group(&mut app);
             }
             if let Some(mut comp) = self.compositor.take() {
                 let _ = self.sway_ipc(&["exit"]);
@@ -1767,8 +2080,11 @@ mod platform {
         // see `WL_SEAT_CAPABILITY_POINTER` immediately on startup.
         let pointer = VirtualPointer::connect(&session_dir.join(&wayland_display)).ok();
 
+        use std::os::unix::process::CommandExt;
+
         let mut app_cmd = Command::new(command);
         app_cmd
+            .process_group(0)
             .args(args)
             .env("XDG_RUNTIME_DIR", session_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
@@ -1829,7 +2145,96 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::os::unix::process::CommandExt;
+
     use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    type CGEventRef = *mut std::ffi::c_void;
+    type CGEventSourceRef = *const std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+        fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, virtual_key: u16, key_down: bool) -> CGEventRef;
+        fn CGEventKeyboardSetUnicodeString(event: CGEventRef, string_length: usize, unicode_string: *const u16);
+        fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        fn CGEventPostToPid(pid: i32, event: CGEventRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    fn post_cg_event(pid: i32, event: CGEventRef) -> Result<(), String> {
+        if event.is_null() {
+            return Err("Could not create macOS CoreGraphics event (check Accessibility permission).".to_owned());
+        }
+        // SAFETY: `event` is a valid non-null `CGEventRef` owned by this caller; `CFRelease` frees it after posting.
+        unsafe {
+            CGEventPostToPid(pid, event);
+            CFRelease(event as *const std::ffi::c_void);
+        }
+        Ok(())
+    }
+
+    fn post_unicode_char(pid: i32, ch: char, flags: u64) -> Result<(), String> {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        for key_down in [true, false] {
+            // SAFETY: CoreGraphics copies the UTF-16 buffer during `CGEventKeyboardSetUnicodeString`.
+            let event = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 0, key_down) };
+            if event.is_null() {
+                return Err("Could not create macOS keyboard event (check Accessibility permission).".to_owned());
+            }
+            unsafe {
+                if flags != 0 {
+                    CGEventSetFlags(event, flags);
+                }
+                CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+            }
+            post_cg_event(pid, event)?;
+        }
+        Ok(())
+    }
+
+    fn post_keycode(pid: i32, keycode: u16, flags: u64) -> Result<(), String> {
+        for key_down in [true, false] {
+            // SAFETY: CoreGraphics allocates a new `CGEventRef` freed by `post_cg_event`.
+            let event = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), keycode, key_down) };
+            if event.is_null() {
+                return Err("Could not create macOS keyboard event (check Accessibility permission).".to_owned());
+            }
+            if flags != 0 {
+                unsafe {
+                    CGEventSetFlags(event, flags);
+                }
+            }
+            post_cg_event(pid, event)?;
+        }
+        Ok(())
+    }
 
     pub(super) struct MacWindow {
         window_id: u32,
@@ -1880,101 +2285,70 @@ mod platform {
 
         pub(super) fn click(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
             self.refresh();
-            let sx = self.x + x;
-            let sy = self.y + y;
+            let pt = CGPoint { x: (self.x + x) as f64, y: (self.y + y) as f64 };
             let (down, up, btn) = match button {
                 MouseButton::Left => (1, 2, 0),
                 MouseButton::Right => (3, 4, 1),
                 MouseButton::Middle => (25, 26, 2),
             };
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var pt = $.CGPointMake({sx}, {sy});\
-                 for (var i = 1; i <= {clicks}; i++) {{\
-                   var d = $.CGEventCreateMouseEvent(null, {down}, pt, {btn});\
-                   $.CGEventSetIntegerValueField(d, 1, i);\
-                   $.CGEventPostToPid({pid}, d);\
-                   var u = $.CGEventCreateMouseEvent(null, {up}, pt, {btn});\
-                   $.CGEventSetIntegerValueField(u, 1, i);\
-                   $.CGEventPostToPid({pid}, u);\
-                 }}",
-                pid = self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            for i in 1..=clicks {
+                let d = unsafe { CGEventCreateMouseEvent(std::ptr::null(), down, pt, btn) };
+                if !d.is_null() {
+                    unsafe { CGEventSetIntegerValueField(d, 1, i as i64) };
+                }
+                post_cg_event(self.pid, d)?;
+                let u = unsafe { CGEventCreateMouseEvent(std::ptr::null(), up, pt, btn) };
+                if !u.is_null() {
+                    unsafe { CGEventSetIntegerValueField(u, 1, i as i64) };
+                }
+                post_cg_event(self.pid, u)?;
+            }
+            Ok(())
         }
 
         pub(super) fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), String> {
             self.refresh();
-            let sx = self.x + x;
-            let sy = self.y + y;
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var m = $.CGEventCreateMouseEvent(null, 5, $.CGPointMake({sx}, {sy}), 0);\
-                 $.CGEventPostToPid({}, m);",
-                self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            let pt = CGPoint { x: (self.x + x) as f64, y: (self.y + y) as f64 };
+            let m = unsafe { CGEventCreateMouseEvent(std::ptr::null(), 5, pt, 0) };
+            post_cg_event(self.pid, m)
         }
 
         pub(super) fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
             self.refresh();
-            let (sx1, sy1, sx2, sy2) = (self.x + x1, self.y + y1, self.x + x2, self.y + y2);
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var d = $.CGEventCreateMouseEvent(null, 1, $.CGPointMake({sx1}, {sy1}), 0);\
-                 $.CGEventPostToPid({pid}, d);\
-                 var m = $.CGEventCreateMouseEvent(null, 6, $.CGPointMake({sx2}, {sy2}), 0);\
-                 $.CGEventPostToPid({pid}, m);\
-                 var u = $.CGEventCreateMouseEvent(null, 2, $.CGPointMake({sx2}, {sy2}), 0);\
-                 $.CGEventPostToPid({pid}, u);",
-                pid = self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            let pt1 = CGPoint { x: (self.x + x1) as f64, y: (self.y + y1) as f64 };
+            let pt2 = CGPoint { x: (self.x + x2) as f64, y: (self.y + y2) as f64 };
+            post_cg_event(self.pid, unsafe { CGEventCreateMouseEvent(std::ptr::null(), 1, pt1, 0) })?;
+            post_cg_event(self.pid, unsafe { CGEventCreateMouseEvent(std::ptr::null(), 6, pt2, 0) })?;
+            post_cg_event(self.pid, unsafe { CGEventCreateMouseEvent(std::ptr::null(), 2, pt2, 0) })
         }
 
         pub(super) fn scroll(&mut self, _x: i32, _y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var e = $.CGEventCreateScrollWheelEvent(null, 0, 2, {}, {});\
-                 $.CGEventPostToPid({}, e);",
-                -delta_y, -delta_x, self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            let e = unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 0, 2, -delta_y, -delta_x, 0) };
+            post_cg_event(self.pid, e)
         }
 
         pub(super) fn type_text(&mut self, text: &str) -> Result<(), String> {
-            let escaped = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned());
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var s = {escaped};\
-                 for (var i = 0; i < s.length; i++) {{\
-                   var ch = s.charCodeAt(i);\
-                   var d = $.CGEventCreateKeyboardEvent(null, 0, true);\
-                   $.CGEventKeyboardSetUnicodeString(d, 1, Ref().ref(ch));\
-                   $.CGEventPostToPid({pid}, d);\
-                   var u = $.CGEventCreateKeyboardEvent(null, 0, false);\
-                   $.CGEventKeyboardSetUnicodeString(u, 1, Ref().ref(ch));\
-                   $.CGEventPostToPid({pid}, u);\
-                 }}",
-                pid = self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '\r' {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    post_keycode(self.pid, 36, 0)?;
+                } else if ch == '\n' {
+                    post_keycode(self.pid, 36, 0)?;
+                } else {
+                    post_unicode_char(self.pid, ch, 0)?;
+                }
+            }
+            Ok(())
         }
 
         pub(super) fn press_key(&mut self, spec: &str) -> Result<(), String> {
             let (mods, key) = parse_key_chord(spec);
-            let keycode = match key.as_str() {
-                "Return" => 36,
-                "Tab" => 48,
-                "space" => 49,
-                "BackSpace" => 51,
-                "Escape" => 53,
-                "Left" => 123,
-                "Right" => 124,
-                "Down" => 125,
-                "Up" => 126,
-                _ => 36,
-            };
+            if key.is_empty() {
+                return Err("Key cannot be empty.".to_owned());
+            }
             let mut flags: u64 = 0;
             for m in mods {
                 match m.as_str() {
@@ -1985,23 +2359,22 @@ mod platform {
                     _ => {}
                 }
             }
-            let script = format!(
-                "ObjC.import('ApplicationServices');\
-                 var d = $.CGEventCreateKeyboardEvent(null, {keycode}, true);\
-                 $.CGEventSetFlags(d, {flags});\
-                 $.CGEventPostToPid({pid}, d);\
-                 var u = $.CGEventCreateKeyboardEvent(null, {keycode}, false);\
-                 $.CGEventSetFlags(u, {flags});\
-                 $.CGEventPostToPid({pid}, u);",
-                pid = self.pid
-            );
-            run_jxa(&script).map(|_| ())
+            if let Some((keycode, needs_shift)) = mac_keycode(&key) {
+                if needs_shift {
+                    flags |= 0x20000;
+                }
+                return post_keycode(self.pid, keycode, flags);
+            }
+            let mut chars = key.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                return post_unicode_char(self.pid, ch, flags);
+            }
+            Err(format!("Unsupported macOS key `{key}`."))
         }
 
         pub(super) fn cleanup(&mut self) {
             if let Some(mut child) = self.launched.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
             }
             if let (Some(root), Some(dir)) = (self.tmp_root.take(), self.session_dir.take()) {
                 crate::store::remove_own_folder(&root, &dir);
@@ -2024,7 +2397,7 @@ mod platform {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
-    pub(super) fn list_desktop_windows() -> Vec<WindowInfo> {
+    fn list_desktop_windows_with_pids() -> Vec<(WindowInfo, i32)> {
         let script = r#"
 ObjC.import('CoreGraphics');
 var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID)) || [];
@@ -2051,17 +2424,25 @@ JSON.stringify(out);
         let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw) else { return Vec::new() };
         items
             .into_iter()
-            .map(|w| WindowInfo {
-                id: w["id"].as_str().unwrap_or_default().to_owned(),
-                app: w["app"].as_str().unwrap_or("App").to_owned(),
-                title: w["title"].as_str().unwrap_or_default().to_owned(),
-                x: w["x"].as_i64().unwrap_or(0) as i32,
-                y: w["y"].as_i64().unwrap_or(0) as i32,
-                width: w["width"].as_u64().unwrap_or(0) as u32,
-                height: w["height"].as_u64().unwrap_or(0) as u32,
-                background: true,
+            .map(|w| {
+                let pid = w["pid"].as_i64().unwrap_or(0) as i32;
+                let info = WindowInfo {
+                    id: w["id"].as_str().unwrap_or_default().to_owned(),
+                    app: w["app"].as_str().unwrap_or("App").to_owned(),
+                    title: w["title"].as_str().unwrap_or_default().to_owned(),
+                    x: w["x"].as_i64().unwrap_or(0) as i32,
+                    y: w["y"].as_i64().unwrap_or(0) as i32,
+                    width: w["width"].as_u64().unwrap_or(0) as u32,
+                    height: w["height"].as_u64().unwrap_or(0) as u32,
+                    background: true,
+                };
+                (info, pid)
             })
             .collect()
+    }
+
+    pub(super) fn list_desktop_windows() -> Vec<WindowInfo> {
+        list_desktop_windows_with_pids().into_iter().map(|(info, _)| info).collect()
     }
 
     fn pid_for_window(window_id: u32) -> i32 {
@@ -2104,9 +2485,13 @@ JSON.stringify(out);
         _width: u32,
         _height: u32,
     ) -> Result<Backend, String> {
-        let launched = if Path::new(command).exists() && !command.ends_with(".app") {
+        let mut launched = if Path::new(command).exists() && !command.ends_with(".app") {
             let mut cmd = Command::new(command);
-            cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.process_group(0)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
             }
@@ -2126,10 +2511,17 @@ JSON.stringify(out);
             }
             None
         };
+        let launched_pid = launched.as_ref().map(|child| child.id() as i32);
         let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
         while Instant::now() < deadline {
-            let windows = list_desktop_windows();
-            if let Some(found) = match_window(&windows, None, Some(app_name), None) {
+            let windows = list_desktop_windows_with_pids();
+            let found = if let Some(pid) = launched_pid {
+                windows.into_iter().find(|(_, p)| *p == pid).map(|(w, _)| w)
+            } else {
+                let plain: Vec<WindowInfo> = windows.into_iter().map(|(w, _)| w).collect();
+                match_window(&plain, None, Some(app_name), None)
+            };
+            if let Some(found) = found {
                 let mut b = attach_desktop_window(&found)?;
                 if let Backend::MacWindow(ref mut m) = b {
                     m.launched = launched;
@@ -2140,13 +2532,318 @@ JSON.stringify(out);
             }
             std::thread::sleep(Duration::from_millis(150));
         }
+        if let Some(ref mut child) = launched {
+            kill_process_group(child);
+        }
+        crate::store::remove_own_folder(tmp_root, session_dir);
         Err(format!("Launched `{command}`, but no window appeared within {}s.", WINDOW_APPEAR_TIMEOUT.as_secs()))
     }
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
     use super::*;
+
+    type HWND = *mut std::ffi::c_void;
+    type HDC = *mut std::ffi::c_void;
+    type HBITMAP = *mut std::ffi::c_void;
+    type HGDIOBJ = *mut std::ffi::c_void;
+    type HANDLE = *mut std::ffi::c_void;
+    type HGLOBAL = *mut std::ffi::c_void;
+    type BOOL = i32;
+
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: BOOL,
+        suppress_external_codecs: BOOL,
+    }
+
+    #[repr(C)]
+    struct EncoderParameter {
+        guid: GUID,
+        number_of_values: u32,
+        value_type: u32,
+        value: *const std::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct EncoderParameters {
+        count: u32,
+        parameter: [EncoderParameter; 1],
+    }
+
+    const JPEG_ENCODER_CLSID: GUID = GUID {
+        data1: 0x557C_F401,
+        data2: 0x1A04,
+        data3: 0x11D3,
+        data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+    };
+
+    const ENCODER_QUALITY_GUID: GUID = GUID {
+        data1: 0x1D5B_E4B5,
+        data2: 0xFA4A,
+        data3: 0x452D,
+        data4: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB],
+    };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(lp_enum_func: unsafe extern "system" fn(HWND, isize) -> BOOL, lparam: isize) -> BOOL;
+        fn IsWindow(hwnd: HWND) -> BOOL;
+        fn IsWindowVisible(hwnd: HWND) -> BOOL;
+        fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+        fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
+        fn ClientToScreen(hwnd: HWND, lp_point: *mut POINT) -> BOOL;
+        fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> BOOL;
+        fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> BOOL;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+        fn GetDC(hwnd: HWND) -> HDC;
+        fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: HDC) -> HDC;
+        fn DeleteDC(hdc: HDC) -> BOOL;
+        fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+        fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+        fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: BOOL, dw_process_id: u32) -> HANDLE;
+        fn QueryFullProcessImageNameW(h_process: HANDLE, dw_flags: u32, lp_exe_name: *mut u16, lpdw_size: *mut u32) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+        fn GlobalLock(h_mem: HGLOBAL) -> *const u8;
+        fn GlobalUnlock(h_mem: HGLOBAL) -> BOOL;
+        fn GlobalSize(h_mem: HGLOBAL) -> usize;
+        fn IsProcessInJob(process_handle: HANDLE, job_handle: HANDLE, result: *mut BOOL) -> BOOL;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CreateStreamOnHGlobal(h_global: HGLOBAL, f_delete_on_release: BOOL, ppstm: *mut *mut std::ffi::c_void) -> i32;
+        fn GetHGlobalFromStream(pstm: *mut std::ffi::c_void, phglobal: *mut HGLOBAL) -> i32;
+    }
+
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut std::ffi::c_void) -> i32;
+        fn GdipCreateBitmapFromHBITMAP(hbm: HBITMAP, hpal: HANDLE, bitmap: *mut *mut std::ffi::c_void) -> i32;
+        fn GdipSaveImageToStream(
+            image: *mut std::ffi::c_void,
+            stream: *mut std::ffi::c_void,
+            clsid_encoder: *const GUID,
+            encoder_params: *const EncoderParameters,
+        ) -> i32;
+        fn GdipDisposeImage(image: *mut std::ffi::c_void) -> i32;
+    }
+
+    static GDIPLUS: OnceLock<Result<(), String>> = OnceLock::new();
+
+    fn ensure_gdiplus() -> Result<(), String> {
+        GDIPLUS
+            .get_or_init(|| {
+                let mut token: usize = 0;
+                let input = GdiplusStartupInput {
+                    gdiplus_version: 1,
+                    debug_event_callback: 0,
+                    suppress_background_thread: 0,
+                    suppress_external_codecs: 0,
+                };
+                // SAFETY: Standard one-time GDI+ startup for the process lifetime.
+                let status = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("GDI+ initialization failed (status {status})."))
+                }
+            })
+            .clone()
+    }
+
+    unsafe fn com_release(obj: *mut std::ffi::c_void) {
+        if !obj.is_null() {
+            let vtable = *(obj as *const *const usize);
+            let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtable.add(2));
+            let _ = release(obj);
+        }
+    }
+
+    fn pack_coords(x: i32, y: i32) -> isize {
+        ((((y as u16) as usize) << 16) | ((x as u16) as usize)) as isize
+    }
+
+    fn post_msg(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+        let ok = unsafe { PostMessageW(hwnd as HWND, msg, wparam, lparam) };
+        if ok == 0 {
+            return Err("Could not post message to Windows target window (the window may have closed).".to_owned());
+        }
+        Ok(())
+    }
+
+    fn encode_hbitmap_jpeg(hbm: HBITMAP) -> Result<Vec<u8>, String> {
+        ensure_gdiplus()?;
+        let mut gp_bitmap: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `hbm` is a valid GDI bitmap handle while unselected from any DC.
+        let status = unsafe { GdipCreateBitmapFromHBITMAP(hbm, std::ptr::null_mut(), &mut gp_bitmap) };
+        if status != 0 || gp_bitmap.is_null() {
+            return Err(format!("GDI+ bitmap conversion failed (status {status})."));
+        }
+
+        let mut stream: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `fDeleteOnRelease = 1` frees the backing HGLOBAL when `stream` is released.
+        let hr = unsafe { CreateStreamOnHGlobal(std::ptr::null_mut(), 1, &mut stream) };
+        if hr < 0 || stream.is_null() {
+            unsafe { GdipDisposeImage(gp_bitmap) };
+            return Err(format!("Could not allocate capture stream (HRESULT {hr:#x})."));
+        }
+
+        let quality: u32 = JPEG_QUALITY as u32;
+        let params = EncoderParameters {
+            count: 1,
+            parameter: [EncoderParameter {
+                guid: ENCODER_QUALITY_GUID,
+                number_of_values: 1,
+                value_type: 4, // EncoderParameterValueTypeLong
+                value: (&quality as *const u32).cast(),
+            }],
+        };
+        let save_status = unsafe { GdipSaveImageToStream(gp_bitmap, stream, &JPEG_ENCODER_CLSID, &params) };
+        unsafe { GdipDisposeImage(gp_bitmap) };
+        if save_status != 0 {
+            unsafe { com_release(stream) };
+            return Err(format!("GDI+ JPEG encoding failed (status {save_status})."));
+        }
+
+        let mut hglobal: HGLOBAL = std::ptr::null_mut();
+        let hr = unsafe { GetHGlobalFromStream(stream, &mut hglobal) };
+        if hr < 0 || hglobal.is_null() {
+            unsafe { com_release(stream) };
+            return Err(format!("Could not read JPEG stream handle (HRESULT {hr:#x})."));
+        }
+
+        let size = unsafe { GlobalSize(hglobal) };
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() || size == 0 {
+            unsafe { com_release(stream) };
+            return Err("Encoded JPEG capture was empty.".to_owned());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+        unsafe {
+            GlobalUnlock(hglobal);
+            com_release(stream);
+        }
+        Ok(bytes)
+    }
+
+    struct WinJob(isize);
+
+    impl WinJob {
+        fn create_and_assign(child: &Child) -> Option<Self> {
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                    CloseHandle(job.cast());
+                    return None;
+                }
+                Some(Self(job as isize))
+            }
+        }
+
+        fn contains_pid(&self, pid: u32) -> bool {
+            unsafe {
+                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if proc.is_null() {
+                    return false;
+                }
+                let mut inside: BOOL = 0;
+                let ok = IsProcessInJob(proc, self.0 as HANDLE, &mut inside) != 0;
+                CloseHandle(proc);
+                ok && inside != 0
+            }
+        }
+
+        fn terminate(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0 as _, 1);
+                    CloseHandle(self.0 as HANDLE);
+                }
+                self.0 = 0;
+            }
+        }
+    }
+
+    impl Drop for WinJob {
+        fn drop(&mut self) {
+            self.terminate();
+        }
+    }
 
     pub(super) struct WinWindow {
         hwnd: isize,
@@ -2155,58 +2852,95 @@ mod platform {
         width: u32,
         height: u32,
         launched: Option<Child>,
+        job: Option<WinJob>,
     }
 
-    fn run_ps(script: &str) -> Result<String, String> {
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| format!("PowerShell failed: {error}"))?;
-        if !output.status.success() {
-            return Err(format!("Windows computer-use failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    fn window_title(hwnd: HWND) -> String {
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return String::new();
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let written = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if written <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..written as usize])
+    }
+
+    fn process_app_name(pid: u32) -> String {
+        unsafe {
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc.is_null() {
+                return "App".to_owned();
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut size) != 0;
+            CloseHandle(proc);
+            if !ok || size == 0 {
+                return "App".to_owned();
+            }
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            infer_app_name(&full)
+        }
     }
 
     impl WinWindow {
         pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
-            let script = format!(
-                r#"
-Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public struct RECT {{ public int Left, Top, Right, Bottom; }}
-public static class WinCap {{
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
-}}
-"@
-$h = [IntPtr]{hwnd}
-$r = New-Object RECT
-[WinCap]::GetWindowRect($h, [ref]$r) | Out-Null
-$w = [Math]::Max(1, $r.Right - $r.Left); $ht = [Math]::Max(1, $r.Bottom - $r.Top)
-$bmp = New-Object System.Drawing.Bitmap($w, $ht)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$hdc = $g.GetHdc()
-[WinCap]::PrintWindow($h, $hdc, 2) | Out-Null
-$g.ReleaseHdc($hdc); $g.Dispose()
-$ms = New-Object System.IO.MemoryStream
-$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-$bmp.Dispose()
-Write-Output "$w|$ht|$([Convert]::ToBase64String($ms.ToArray()))"
-"#,
-                hwnd = self.hwnd
-            );
-            let out = run_ps(&script)?;
-            let mut parts = out.splitn(3, '|');
-            let width: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(self.width).max(1);
-            let height: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(self.height).max(1);
-            let b64 = parts.next().unwrap_or_default();
-            let jpeg = BASE64.decode(b64.trim()).map_err(|error| format!("Invalid JPEG from PrintWindow: {error}"))?;
+            let hwnd = self.hwnd as HWND;
+            if unsafe { IsWindow(hwnd) } == 0 {
+                return Err("The target window is no longer open.".to_owned());
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                return Err("Could not read target window bounds.".to_owned());
+            }
+            let width = (rect.right - rect.left).max(1) as u32;
+            let height = (rect.bottom - rect.top).max(1) as u32;
+            let title = window_title(hwnd);
+            if !title.is_empty() {
+                self.title = title;
+            }
+
+            let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+            if screen_dc.is_null() {
+                return Err("Could not acquire screen device context.".to_owned());
+            }
+            let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+            let hbm = if mem_dc.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { CreateCompatibleBitmap(screen_dc, width as i32, height as i32) }
+            };
+            unsafe { ReleaseDC(std::ptr::null_mut(), screen_dc) };
+            if mem_dc.is_null() || hbm.is_null() {
+                if !hbm.is_null() {
+                    unsafe { DeleteObject(hbm) };
+                }
+                if !mem_dc.is_null() {
+                    unsafe { DeleteDC(mem_dc) };
+                }
+                return Err("Could not allocate offscreen bitmap for PrintWindow.".to_owned());
+            }
+
+            let prev = unsafe { SelectObject(mem_dc, hbm) };
+            let mut printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) };
+            if printed == 0 {
+                printed = unsafe { PrintWindow(hwnd, mem_dc, 0) };
+            }
+            // Deselect `hbm` before handing it to GDI+.
+            unsafe {
+                SelectObject(mem_dc, prev);
+                DeleteDC(mem_dc);
+            }
+            let result = if printed == 0 {
+                Err("PrintWindow failed for the target window.".to_owned())
+            } else {
+                encode_hbitmap_jpeg(hbm)
+            };
+            unsafe { DeleteObject(hbm) };
+            let jpeg = result?;
             self.width = width;
             self.height = height;
             Ok(RawCapture { jpeg, width, height, title: Some(self.title.clone()) })
@@ -2214,93 +2948,105 @@ Write-Output "$w|$ht|$([Convert]::ToBase64String($ms.ToArray()))"
 
         pub(super) fn click(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
             let (down, up, wparam) = match button {
-                MouseButton::Left => (0x0201u32, 0x0202u32, 0x0001u32),
-                MouseButton::Right => (0x0204u32, 0x0205u32, 0x0002u32),
-                MouseButton::Middle => (0x0207u32, 0x0208u32, 0x0010u32),
+                MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize),
+                MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize),
+                MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, 0x0010usize),
             };
-            let lparam = ((y & 0xffff) << 16) | (x & 0xffff);
-            let script = format!(
-                r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WinMsg {{
-  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
-}}
-"@
-$h = [IntPtr]{hwnd}
-for ($i = 0; $i -lt {clicks}; $i++) {{
-  [WinMsg]::PostMessageW($h, {down}, [IntPtr]{wparam}, [IntPtr]{lparam}) | Out-Null
-  [WinMsg]::PostMessageW($h, {up}, [IntPtr]0, [IntPtr]{lparam}) | Out-Null
-}}
-"#,
-                hwnd = self.hwnd
-            );
-            run_ps(&script).map(|_| ())
+            let lp = pack_coords(x, y);
+            for _ in 0..clicks {
+                post_msg(self.hwnd, down, wparam, lp)?;
+                post_msg(self.hwnd, up, 0, lp)?;
+            }
+            Ok(())
         }
 
         pub(super) fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), String> {
-            let lparam = ((y & 0xffff) << 16) | (x & 0xffff);
-            let script = format!(
-                r#"Add-Type 'using System; using System.Runtime.InteropServices; public static class WM {{ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }}'; [WM]::PostMessageW([IntPtr]{}, 0x0200, [IntPtr]0, [IntPtr]{lparam}) | Out-Null"#,
-                self.hwnd
-            );
-            run_ps(&script).map(|_| ())
+            post_msg(self.hwnd, WM_MOUSEMOVE, 0, pack_coords(x, y))
         }
 
         pub(super) fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
-            let lp1 = ((y1 & 0xffff) << 16) | (x1 & 0xffff);
-            let lp2 = ((y2 & 0xffff) << 16) | (x2 & 0xffff);
-            let script = format!(
-                r#"Add-Type 'using System; using System.Runtime.InteropServices; public static class WM {{ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }}'; $h=[IntPtr]{}; [WM]::PostMessageW($h,0x0201,[IntPtr]1,[IntPtr]{lp1}); [WM]::PostMessageW($h,0x0200,[IntPtr]1,[IntPtr]{lp2}); [WM]::PostMessageW($h,0x0202,[IntPtr]0,[IntPtr]{lp2}) | Out-Null"#,
-                self.hwnd
-            );
-            run_ps(&script).map(|_| ())
+            let lp1 = pack_coords(x1, y1);
+            let lp2 = pack_coords(x2, y2);
+            post_msg(self.hwnd, WM_LBUTTONDOWN, 0x0001, lp1)?;
+            post_msg(self.hwnd, WM_MOUSEMOVE, 0x0001, lp2)?;
+            post_msg(self.hwnd, WM_LBUTTONUP, 0, lp2)
         }
 
-        pub(super) fn scroll(&mut self, x: i32, y: i32, _delta_x: i32, delta_y: i32) -> Result<(), String> {
-            let lparam = ((y & 0xffff) << 16) | (x & 0xffff);
-            let wheel = (-delta_y) << 16;
-            let script = format!(
-                r#"Add-Type 'using System; using System.Runtime.InteropServices; public static class WM {{ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }}'; [WM]::PostMessageW([IntPtr]{}, 0x020A, [IntPtr]{wheel}, [IntPtr]{lparam}) | Out-Null"#,
-                self.hwnd
-            );
-            run_ps(&script).map(|_| ())
+        pub(super) fn scroll(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
+            let mut pt = POINT { x, y };
+            unsafe {
+                let _ = ClientToScreen(self.hwnd as HWND, &mut pt);
+            }
+            let lp = pack_coords(pt.x, pt.y);
+            let vy = win_wheel_delta(delta_y, true);
+            if vy != 0 {
+                let wp = ((vy as u16) as usize) << 16;
+                post_msg(self.hwnd, WM_MOUSEWHEEL, wp, lp)?;
+            }
+            let hx = win_wheel_delta(delta_x, false);
+            if hx != 0 {
+                let wp = ((hx as u16) as usize) << 16;
+                post_msg(self.hwnd, WM_MOUSEHWHEEL, wp, lp)?;
+            }
+            Ok(())
         }
 
         pub(super) fn type_text(&mut self, text: &str) -> Result<(), String> {
-            let codes: Vec<String> = text.encode_utf16().map(|c| c.to_string()).collect();
-            let script = format!(
-                r#"Add-Type 'using System; using System.Runtime.InteropServices; public static class WM {{ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }}'; $h=[IntPtr]{}; foreach ($c in @({})) {{ [WM]::PostMessageW($h, 0x0102, [IntPtr]$c, [IntPtr]0) | Out-Null }}"#,
-                self.hwnd,
-                codes.join(",")
-            );
-            run_ps(&script).map(|_| ())
+            for unit in text.encode_utf16() {
+                post_msg(self.hwnd, WM_CHAR, unit as usize, 1)?;
+            }
+            Ok(())
         }
 
         pub(super) fn press_key(&mut self, spec: &str) -> Result<(), String> {
-            let (_mods, key) = parse_key_chord(spec);
-            let vk: u32 = match key.as_str() {
-                "Return" => 0x0D,
-                "Tab" => 0x09,
-                "Escape" => 0x1B,
-                "space" => 0x20,
-                "BackSpace" => 0x08,
-                "Delete" => 0x2E,
-                "Left" => 0x25,
-                "Up" => 0x26,
-                "Right" => 0x27,
-                "Down" => 0x28,
-                other => other.chars().next().map(|c| c.to_ascii_uppercase() as u32).unwrap_or(0x0D),
-            };
-            let script = format!(
-                r#"Add-Type 'using System; using System.Runtime.InteropServices; public static class WM {{ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }}'; $h=[IntPtr]{}; [WM]::PostMessageW($h,0x0100,[IntPtr]{vk},[IntPtr]0); [WM]::PostMessageW($h,0x0101,[IntPtr]{vk},[IntPtr]0) | Out-Null"#,
-                self.hwnd
-            );
-            run_ps(&script).map(|_| ())
+            let (mods, key) = parse_key_chord(spec);
+            if key.is_empty() {
+                return Err("Key cannot be empty.".to_owned());
+            }
+            let (vk, extended, needs_shift) =
+                win_vk(&key).ok_or_else(|| format!("Unsupported Windows key `{key}`."))?;
+            let mut mod_vks: Vec<(u16, bool)> = Vec::new();
+            let mut has_shift = false;
+            let mut alt_down = false;
+            for m in &mods {
+                if let Some((mvk, mext)) = win_modifier_vk(m) {
+                    if m == "shift" {
+                        has_shift = true;
+                    }
+                    if m == "alt" {
+                        alt_down = true;
+                    }
+                    if !mod_vks.iter().any(|(v, _)| *v == mvk) {
+                        mod_vks.push((mvk, mext));
+                    }
+                }
+            }
+            if needs_shift && !has_shift {
+                mod_vks.push((0x10, false));
+            }
+            for &(mvk, mext) in &mod_vks {
+                let sc = unsafe { MapVirtualKeyW(mvk as u32, 0) };
+                let is_alt = mvk == 0x12;
+                let msg = if is_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, mext, is_alt, false))?;
+            }
+            let sc = unsafe { MapVirtualKeyW(vk as u32, 0) };
+            let (down_msg, up_msg) = if alt_down { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
+            post_msg(self.hwnd, down_msg, vk as usize, win_key_lparam(sc, extended, alt_down, false))?;
+            post_msg(self.hwnd, up_msg, vk as usize, win_key_lparam(sc, extended, alt_down, true))?;
+            for &(mvk, mext) in mod_vks.iter().rev() {
+                let sc = unsafe { MapVirtualKeyW(mvk as u32, 0) };
+                let is_alt = mvk == 0x12;
+                let msg = if is_alt { WM_SYSKEYUP } else { WM_KEYUP };
+                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, mext, false, true))?;
+            }
+            Ok(())
         }
 
         pub(super) fn cleanup(&mut self) {
+            if let Some(mut job) = self.job.take() {
+                job.terminate();
+            }
             if let Some(mut child) = self.launched.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2309,20 +3055,55 @@ for ($i = 0; $i -lt {clicks}; $i++) {{
         }
     }
 
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width < 40 || height < 40 {
+            return 1;
+        }
+        let title = window_title(hwnd);
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        let app = if pid != 0 { process_app_name(pid) } else { "App".to_owned() };
+        let list = &mut *(lparam as *mut Vec<(WindowInfo, u32)>);
+        list.push((
+            WindowInfo {
+                id: (hwnd as isize).to_string(),
+                app,
+                title,
+                x: rect.left,
+                y: rect.top,
+                width: width as u32,
+                height: height as u32,
+                background: true,
+            },
+            pid,
+        ));
+        1
+    }
+
+    fn list_desktop_windows_with_pids() -> Vec<(WindowInfo, u32)> {
+        let mut out: Vec<(WindowInfo, u32)> = Vec::new();
+        // SAFETY: `out` lives for the duration of the synchronous `EnumWindows` callback.
+        unsafe {
+            EnumWindows(enum_windows_cb, (&mut out as *mut Vec<(WindowInfo, u32)>) as isize);
+        }
+        out
+    }
+
     pub(super) fn list_desktop_windows() -> Vec<WindowInfo> {
-        let script = r#"
-Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle } | ForEach-Object {
-  [PSCustomObject]@{ id = "$($_.MainWindowHandle)"; app = $_.ProcessName; title = $_.MainWindowTitle; x = 0; y = 0; width = 1280; height = 820; background = $true }
-} | ConvertTo-Json -Compress
-"#;
-        let Ok(raw) = run_ps(script) else { return Vec::new() };
-        if raw.is_empty() {
-            return Vec::new();
-        }
-        if let Ok(list) = serde_json::from_str::<Vec<WindowInfo>>(&raw) {
-            return list;
-        }
-        serde_json::from_str::<WindowInfo>(&raw).into_iter().collect()
+        list_desktop_windows_with_pids()
+            .into_iter()
+            .filter(|(w, _)| !w.title.is_empty())
+            .map(|(w, _)| w)
+            .collect()
     }
 
     pub(super) fn attach_desktop_window(info: &WindowInfo) -> Result<Backend, String> {
@@ -2334,6 +3115,7 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
             width: info.width.max(1),
             height: info.height.max(1),
             launched: None,
+            job: None,
         }))
     }
 
@@ -2344,7 +3126,7 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
         _session_dir: &Path,
         command: &str,
         args: &[String],
-        app_name: &str,
+        _app_name: &str,
         cwd: Option<&Path>,
         extra_env: &HashMap<String, String>,
         _width: u32,
@@ -2358,19 +3140,31 @@ Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let launched = cmd.spawn().map_err(|error| format!("Could not launch `{command}`: {error}"))?;
+        let mut launched = cmd.spawn().map_err(|error| format!("Could not launch `{command}`: {error}"))?;
+        let launched_pid = launched.id();
+        let mut job = WinJob::create_and_assign(&launched);
         let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
         while Instant::now() < deadline {
-            let windows = list_desktop_windows();
-            if let Some(found) = match_window(&windows, None, Some(app_name), None) {
+            let windows = list_desktop_windows_with_pids();
+            let found = windows
+                .into_iter()
+                .find(|(_, pid)| *pid == launched_pid || job.as_ref().is_some_and(|j| j.contains_pid(*pid)))
+                .map(|(w, _)| w);
+            if let Some(found) = found {
                 let mut b = attach_desktop_window(&found)?;
                 if let Backend::WinWindow(ref mut w) = b {
                     w.launched = Some(launched);
+                    w.job = job;
                 }
                 return Ok(b);
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(120));
         }
+        if let Some(ref mut j) = job {
+            j.terminate();
+        }
+        let _ = launched.kill();
+        let _ = launched.wait();
         Err(format!("Launched `{command}`, but no window appeared within {}s.", WINDOW_APPEAR_TIMEOUT.as_secs()))
     }
 }
@@ -2461,5 +3255,137 @@ mod tests {
         assert_eq!(computers.inner.watcher_count("s1"), 1);
         g2.set(None);
         assert_eq!(computers.inner.watcher_count("s1"), 0);
+    }
+
+    #[test]
+    fn sessions_are_isolated_per_lease() {
+        let computers = Computers::default();
+        let make_entry = |id: &str, lease_id: &str, channel_id: &str| {
+            Arc::new(SessionEntry {
+                id: id.to_owned(),
+                lease_id: lease_id.to_owned(),
+                channel_id: channel_id.to_owned(),
+                handle: "lead".to_owned(),
+                started_at: 1,
+                background: true,
+                meta: Mutex::new(SessionMeta {
+                    app: "TestApp".to_owned(),
+                    title: id.to_owned(),
+                    width: 800,
+                    height: 600,
+                    last_frame: None,
+                }),
+                backend: Mutex::new(Backend::Dummy),
+                cancel: Arc::new(Notify::new()),
+                watch: Arc::new(Notify::new()),
+                task: Mutex::new(None),
+            })
+        };
+        {
+            let mut state = held(&computers.inner.state);
+            state.sessions.insert("s-a".to_owned(), make_entry("s-a", "lease-a", "ch-a"));
+            state.sessions.insert("s-b".to_owned(), make_entry("s-b", "lease-b", "ch-b"));
+        }
+
+        let a_list = computers.list_for_lease("lease-a");
+        assert_eq!(a_list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["s-a"]);
+        assert!(computers.require_session("lease-a", "s-a").is_ok());
+        assert!(computers.require_session("lease-a", "s-b").is_err());
+        assert!(computers.close_session("lease-a", "s-b").is_err());
+        // `s-b` must still be alive after cross-lease close attempt.
+        assert!(computers.require_session("lease-b", "s-b").is_ok());
+        assert!(computers.close_session("lease-b", "s-b").is_ok());
+        assert!(computers.require_session("lease-b", "s-b").is_err());
+    }
+
+    #[test]
+    fn mac_keycodes_cover_letters_digits_punctuation_and_named_keys() {
+        assert_eq!(mac_keycode("Return"), Some((36, false)));
+        assert_eq!(mac_keycode("Delete"), Some((117, false)));
+        assert_eq!(mac_keycode("k"), Some((40, false)));
+        assert_eq!(mac_keycode("K"), Some((40, true)));
+        assert_eq!(mac_keycode("c"), Some((8, false)));
+        assert_eq!(mac_keycode("0"), Some((29, false)));
+        assert_eq!(mac_keycode("f12"), Some((111, false)));
+        assert_eq!(mac_keycode("UnknownKeyName"), None);
+    }
+
+    #[test]
+    fn win_key_and_scroll_mappings_handle_modifiers_and_wheel_delta() {
+        assert_eq!(win_vk("Delete"), Some((0x2E, true, false)));
+        assert_eq!(win_vk("k"), Some((0x4B, false, false)));
+        assert_eq!(win_vk("K"), Some((0x4B, false, true)));
+        assert_eq!(win_vk("F5"), Some((0x74, false, false)));
+        assert_eq!(win_modifier_vk("ctrl"), Some((0x11, false)));
+        assert_eq!(win_modifier_vk("alt"), Some((0x12, false)));
+        assert_eq!(win_modifier_vk("logo"), Some((0x5B, true)));
+        // Vertical scroll down (+delta_y) produces negative WHEEL_DELTA multiples.
+        assert_eq!(win_wheel_delta(0, true), 0);
+        assert_eq!(win_wheel_delta(1, true), -120);
+        assert_eq!(win_wheel_delta(300, true), -360);
+        assert_eq!(win_wheel_delta(-200, true), 240);
+        // Horizontal scroll right (+delta_x) produces positive WHEEL_DELTA multiples.
+        assert_eq!(win_wheel_delta(200, false), 240);
+        assert_eq!(win_wheel_delta(-100, false), -120);
+        // Key-up lParam sets repeat count + transition/previous state bits.
+        let up = win_key_lparam(0x1E, false, true, true) as usize;
+        assert_eq!(up & 0xffff, 1);
+        assert_ne!(up & (1 << 29), 0);
+        assert_ne!(up & (1 << 30), 0);
+        assert_ne!(up & (1 << 31), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_group_terminates_grandchild_processes() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("sh")
+            .process_group(0)
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = [0u8; 32];
+        let mut line = String::new();
+        while !line.contains('\n') {
+            let n = stdout.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            line.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        let grandchild: libc::pid_t = line.trim().parse().expect("grandchild pid");
+        assert_eq!(unsafe { libc::kill(grandchild, 0) }, 0, "grandchild should be alive before cleanup");
+
+        kill_process_group(&mut child);
+
+        // Once the grandchild exits, the kernel closes its inherited stdout fd even in container PID
+        // namespaces where PID 1 leaves reparented children as zombies.
+        let mut tail = Vec::new();
+        let _ = stdout.read_to_end(&mut tail);
+
+        let is_dead = |pid: libc::pid_t| -> bool {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                return status.lines().any(|line| line.starts_with("State:") && line.contains('Z'));
+            }
+            false
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if is_dead(grandchild) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(is_dead(grandchild), "grandchild process {grandchild} survived process-group cleanup");
     }
 }
