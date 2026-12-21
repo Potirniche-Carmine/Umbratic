@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, desktopConnectionView, deviceName, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -41,6 +41,10 @@ test('another computer is asked only what it lets a phone ask, unless full compu
   assert.equal(canCall(true, 'channels.read'), true);
   assert.equal(canCall(true, 'tasks.diff'), true);
   assert.equal(canCall(true, 'tasks.apply'), false);
+  assert.equal(canCall(true, 'skills.list'), true);
+  assert.equal(canCall(true, 'skills.get'), true);
+  assert.equal(canCall(true, 'skills.save'), false);
+  assert.equal(canCall(true, 'skills.remove'), false);
   // Full desktop computer control allows CLIs, channels, team, settings, files and git, but keeps pairing/mic local.
   assert.equal(canCall(true, 'providers.install', true), true);
   assert.equal(canCall(true, 'providers.signIn', true), true);
@@ -96,6 +100,15 @@ test('environment presence maps link states to green/red/connecting sidebar dots
   assert.equal(environmentPresence({kind: 'offline'}), 'offline');
   assert.equal(environmentPresence({kind: 'paused'}), 'offline');
   assert.equal(environmentPresence({kind: 'unpaired'}), 'offline');
+});
+
+test('environment loading label reflects connecting vs ready status', () => {
+  assert.equal(environmentLoadingLabel('Mini', undefined, 'connecting'), 'Connecting to Mini…');
+  assert.equal(environmentLoadingLabel('Mini', {kind: 'connecting'}, 'connecting'), 'Connecting to Mini…');
+  assert.equal(environmentLoadingLabel('Mini', {kind: 'ready'}, 'connecting'), 'Loading Mini…');
+  assert.equal(environmentLoadingLabel('Mini', undefined, 'open'), 'Loading Mini…');
+  assert.equal(environmentLoadingLabel('   ', undefined, 'connecting'), 'Connecting to computer…');
+  assert.equal(environmentLoadingLabel('', {kind: 'ready'}, 'open'), 'Loading computer…');
 });
 
 test('a port given apart goes after the server', () => {

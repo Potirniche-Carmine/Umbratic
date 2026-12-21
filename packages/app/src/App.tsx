@@ -19,7 +19,7 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, desktopConnectionView, deviceName, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
 import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
@@ -42,6 +42,7 @@ import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {queuedMessagePreview} from './schedules';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
+import {SkillDialog} from './SkillsPage';
 import type {ServerUpdater} from './UpdateSettings';
 import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
@@ -570,10 +571,13 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
-    status, snapshot: rawSnapshot, home: homeChosen, channel,
-    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, browsers, actions,
+    status: rawStatus, snapshot: rawSnapshot, home: rawHomeChosen, channel: rawChannel,
+    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, skills, browsers, actions,
   } = api;
+  const status = elsewhere?.pending ? 'connecting' : rawStatus;
   const snapshot = elsewhere?.pending ? null : rawSnapshot;
+  const homeChosen = elsewhere?.pending ? false : rawHomeChosen;
+  const channel = elsewhere?.pending ? null : rawChannel;
   const away = !!elsewhere;
   const fullControl = !!elsewhere?.fullControl;
   const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
@@ -616,6 +620,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [composerHeld, setComposerHeld] = useState(false);
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
+  const [openSkillName, setOpenSkillName] = useState<string | null>(null);
   const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
   // Reset per-environment ephemeral overlays & history when switching between environments without unmounting the shell.
   useEffect(() => {
@@ -625,6 +630,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setEditingAutomation(null);
     setFileRef(null);
     setSkillFile(null);
+    setOpenSkillName(null);
     setOpenBrowser(null);
     setPanelView(ROSTER_VIEW);
     setNav({entries: [], index: -1});
@@ -642,7 +648,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   // when a computer still connecting has its own to show. Before paint, so the new screen is never seen whole first;
   // the Environments rows, where the switch was made, stay still.
   const arriving = useRef(new Animated.Value(1)).current;
-  const shown = `${envKey}:${api.snapshot ? 'here' : 'coming'}`;
+  const hasReadySnapshot = Boolean(snapshot && (snapshot.looked || snapshot.providers.length > 0));
+  const shown = `${envKey}:${hasReadySnapshot ? 'here' : 'coming'}`;
   const shownEnv = useRef(shown);
   // Switched to a computer that had nothing to show yet: its first screen eases in too.
   const awaited = useRef(false);
@@ -651,11 +658,12 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (before === shown) return;
     shownEnv.current = shown;
     if (!before.startsWith(`${envKey}:`)) {
-      awaited.current = !api.snapshot;
-    } else if (awaited.current && api.snapshot) {
+      awaited.current = !hasReadySnapshot;
+    } else if (awaited.current && hasReadySnapshot) {
       awaited.current = false;
     } else {
-      // Launch, or the same computer losing its link and getting it back: nothing moves.
+      // Launch, or the same computer losing its link and getting it back: stay visible without animating.
+      arriving.setValue(1);
       return;
     }
     if (reduceMotion) { arriving.setValue(1); return; }
@@ -1319,6 +1327,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     onRemove: item => setDialog({kind: 'removeEnvironment', environment: item}),
   } : undefined), [environments]);
 
+  const onOpenSkill = useCallback((name: string) => { setOpenSkillName(name); }, []);
+  const canOpenSkill = can('skills.get');
+  const canEditSkill = can('skills.save');
+  const canRemoveSkill = can('skills.remove');
+
   let body: React.ReactNode;
   if (connectionView && connectionView.kind === 'error') {
     const open = environments?.list.find(item => item.id === environments.open);
@@ -1330,15 +1343,19 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       : null;
     body = <Centered action={actionsRow}>{connectionView.message}</Centered>;
   } else if (connectionView && connectionView.kind === 'connecting') {
-    body = <LoadingSpinner label={connectionView.label} text={connectionView.label} />;
-  } else if (!snapshot || unlooked) body = <LoadingSpinner label={status === 'reconnecting' ? 'Reconnecting' : 'Loading'} />;
-  else if (connect) {
+    const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : connectionView.label;
+    body = <LoadingSpinner label={label} text={label} />;
+  } else if (!snapshot || unlooked) {
+    const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : (status === 'reconnecting' ? 'Reconnecting' : 'Loading');
+    body = <LoadingSpinner label={label} text={elsewhere ? label : undefined} />;
+  } else if (connect) {
     body = <Connect providers={snapshot.providers} computer={away ? elsewhere?.name : undefined} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
     body = <View style={styles.main}>
-      <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} agents={snapshot.team.agents} providers={snapshot.providers}
+      <Board channels={snapshot.channels} tasksById={tasksById} automations={automations} skills={skills} agents={snapshot.team.agents} providers={snapshot.providers}
         paused={settingsPaused} workers={settings.boardWorkers} onWorkers={onBoardWorkers} hours={settings.boardHours} onHours={onBoardHours} onOpen={onOpenChannel} onOpenTask={onOpenBoardTask}
-        onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined} />
+        onNewChannel={can('channels.create') ? onNewChannel : undefined} automationActions={can('automations.set') ? automationActions : undefined}
+        onOpenSkill={canOpenSkill ? onOpenSkill : undefined} />
       {feedbackLink ? <View style={styles.boardFeedback}>{feedbackLink}</View> : null}
     </View>;
   } else {
@@ -1361,6 +1378,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
+            onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
           </ShellRunnerContext.Provider>
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
@@ -1420,7 +1438,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
         onRemove={can('channels.remove') ? onRemoveChannel : undefined}
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
-        environments={sidebarEnvironments} arriving={listsArriving} />}
+        environments={sidebarEnvironments} arriving={listsArriving} loading={away && (!snapshot || unlooked)} />}
       <Animated.View style={[styles.main, arrivingStyle, dimmed && styles.dimmed]}>{body}</Animated.View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
@@ -1439,6 +1457,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             awayUpdates={awayUpdates}
             serverUpdates={away && awayServer ? elsewhere?.serverUpdate : undefined}
             extensionsByProvider={extensionsByProvider}
+            skills={skills}
+            automations={automations}
+            onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
+            onRemoveSkill={canRemoveSkill ? actions.removeSkill : undefined}
             onAskLimits={actions.askLimits}
             onOpenSkillFile={onOpenSkillFile}
             settings={settings}
@@ -1484,8 +1506,14 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       body={environments.list.find(item => item.id === dialog.environment.id)?.ssh
         ? 'This computer forgets it. Umbratic, its teams and messages stay on the server.'
         : 'This computer forgets the pairing. To use it again, pair it again.'} onConfirm={() => environments.remove(dialog.environment.id)} />}
-    {editingAutomation ? <AutomationDialog automation={editingAutomation} providers={snapshot?.providers ?? []} onClose={() => setEditingAutomation(null)}
+    {editingAutomation ? <AutomationDialog automation={editingAutomation} providers={snapshot?.providers ?? []} skills={skills}
+      onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
+      onClose={() => setEditingAutomation(null)}
       onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
+    {openSkillName ? <SkillDialog name={openSkillName} load={actions.getSkill}
+      onSave={canEditSkill ? actions.saveSkill : undefined}
+      onRemove={canRemoveSkill ? actions.removeSkill : undefined}
+      onClose={() => setOpenSkillName(null)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
       load={actions.readFile} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}

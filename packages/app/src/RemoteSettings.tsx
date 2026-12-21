@@ -2,6 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle, Path} from 'react-native-svg';
 import {since} from './attention';
+import {useNow} from './Chat';
 import {brandColors, lightColors} from './colors';
 import {Button, CommandBox, Switch} from './controls';
 import {ConfirmDialog, Dialog, DialogSheet, SingleLineInput} from './Dialog';
@@ -62,7 +63,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   const [removing, setRemoving] = useState<RemotePhone | null>(null);
   const [forgetting, setForgetting] = useState(false);
   const [asking, setAsking] = useState<Way | null>(null);
-  const [now, setNow] = useState(Date.now());
+  const now = useNow(!!remote?.pairing?.expiresAt);
 
   useEffect(() => {
     let current = true;
@@ -70,10 +71,6 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     const off = actions.listen(setRemote);
     return () => { current = false; off(); };
   }, [actions]);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(timer);
-  }, []);
   // The dialog closes itself once the pairing is over: the phone paired, or the time ran out.
   useEffect(() => { if (pairing && remote && !remote.pairing) setPairing(false); }, [pairing, remote]);
 

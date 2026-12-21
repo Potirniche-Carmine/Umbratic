@@ -2132,6 +2132,43 @@ impl Engine {
                 let paths = self.ready().await;
                 return answer(finder::find(paths, Path::new(&folder), query, most).await);
             }
+            "skills.list" => {
+                let folder = self.skills_folder();
+                let listed = tokio::task::spawn_blocking(move || skills::list(&folder))
+                    .await
+                    .map_err(|_| "Skills list stopped unexpectedly.".to_owned())?;
+                return Ok(Self::skills_json(&listed));
+            }
+            "skills.get" => {
+                let name: String = given(params, "name")?;
+                let folder = self.skills_folder();
+                let skill = tokio::task::spawn_blocking(move || skills::get(&folder, &name))
+                    .await
+                    .map_err(|_| "Skill reader stopped unexpectedly.".to_owned())??;
+                return Ok(Self::skill_text_json(&skill));
+            }
+            "skills.save" => {
+                let name: String = given(params, "name")?;
+                let description: String = given(params, "description")?;
+                let body: String = given(params, "body")?;
+                let folder = self.skills_folder();
+                let saved = tokio::task::spawn_blocking(move || skills::save(&folder, &name, &description, &body))
+                    .await
+                    .map_err(|_| "Skill writer stopped unexpectedly.".to_owned())??;
+                self.skills_changed();
+                return Ok(Self::skill_text_json(&saved));
+            }
+            "skills.remove" => {
+                let name: String = given(params, "name")?;
+                let folder = self.skills_folder();
+                let removed = tokio::task::spawn_blocking(move || skills::remove(&folder, &name))
+                    .await
+                    .map_err(|_| "Skill removal stopped unexpectedly.".to_owned())??;
+                if removed {
+                    self.skills_changed();
+                }
+                return answer(removed);
+            }
             "skills.read" => {
                 let path: String = given(params, "path")?;
                 let allowed: Vec<String> = held(&self.extensions)
@@ -4575,10 +4612,25 @@ impl Engine {
         skills::folder(&self.data_dir)
     }
 
+    fn skills_json(all: &[crate::model::UmbraticSkill]) -> Value {
+        Value::Array(all.iter().map(|skill| json!({ "name": skill.name, "description": skill.description })).collect())
+    }
+
+    fn skill_text_json(skill: &SkillText) -> Value {
+        json!({ "name": skill.name, "description": skill.description, "body": skill.body })
+    }
+
+    /// Tells every window what saved skills there are now.
+    fn skills_changed(&self) {
+        let all = skills::list(&self.skills_folder());
+        self.emit("skills", &Self::skills_json(&all));
+    }
+
     /// The lead keeps a skill, in place of the one of its name if there is one, and the channel shows a quiet line
     /// saying so.
     fn lead_saves_skill(&self, context: &Context, name: &str, description: &str, body: &str) -> Answer<String> {
         let saved = skills::save(&self.skills_folder(), name, description, body)?;
+        self.skills_changed();
         self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Skill, true, &saved.name, None, false);
         Ok(format!("Saved skill {}.", saved.name))
     }
@@ -5450,6 +5502,15 @@ impl Engine {
         };
         let never = Notify::new();
         let reply = self.agent_turn(&context.channel_id, &task_run(task_id), agent, turn, &never).await;
+        // A session the CLI no longer has cannot be continued: retry fresh unless it hit auth or a usage limit.
+        let reply = match reply {
+            Err(error) if session.is_some() && !providers::is_auth_error(&error) && self.hit_limit(agent.provider, &error).is_none() => {
+                let fresh_prompt = team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet));
+                let fresh_turn = Turn { session: None, prompt: &fresh_prompt, ..turn };
+                self.agent_turn(&context.channel_id, &task_run(task_id), agent, fresh_turn, &never).await.map_err(|_| error)
+            }
+            other => other,
+        };
         if let Err(error) = &reply {
             self.recheck_signed_in(agent.provider, error);
         }
@@ -6381,8 +6442,8 @@ impl Engine {
         let mut fresh = session.is_none();
         let reply = match attempt(session.clone()).await {
             // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
-            // the first failure is the one to report.
-            Err(error) if session.is_some() => {
+            // or if it failed for auth or a usage limit, the first failure is the one to report.
+            Err(error) if session.is_some() && !providers::is_auth_error(&error) && self.hit_limit(agent.provider, &error).is_none() => {
                 self.resumes(context, false);
                 fresh = true;
                 attempt(None).await.map_err(|_| error)
@@ -9575,6 +9636,53 @@ mod tests {
         assert!(brief.contains("Follow the skill triage-bug:\nReproduce it first."), "{brief}");
         assert!(brief.contains("Task:\nFix it."), "{brief}");
         engine.stop(&id, false).await;
+    }
+
+    /// Saved skills can be listed, read, saved, and removed over engine RPC, and every change emits a `skills` event.
+    #[tokio::test]
+    async fn skills_rpc_and_events() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let settings = engine.settings().unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
+        let mut events = engine.events();
+        let next_skills_event = |events: &mut tokio::sync::broadcast::Receiver<crate::engine::BroadcastEvent>| {
+            while let Ok(event) = events.try_recv() {
+                if event.name == "skills" {
+                    let parsed: Value = serde_json::from_str(&event.line).unwrap();
+                    return Some(parsed["data"].clone());
+                }
+            }
+            None
+        };
+
+        assert_eq!(engine.call("skills.list", &json!({})).await.unwrap(), json!([]));
+
+        // Saving via RPC emits a `skills` event and returns SkillText.
+        let saved = engine.call("skills.save", &json!({"name": "release-notes", "description": "Write release notes", "body": "Summarize commits."})).await.unwrap();
+        assert_eq!(saved, json!({"name": "release-notes", "description": "Write release notes", "body": "Summarize commits."}));
+        assert_eq!(next_skills_event(&mut events), Some(json!([{"name": "release-notes", "description": "Write release notes"}])));
+
+        // `skills.list` and `skills.get` reflect it.
+        assert_eq!(engine.call("skills.list", &json!({})).await.unwrap(), json!([{"name": "release-notes", "description": "Write release notes"}]));
+        assert_eq!(engine.call("skills.get", &json!({"name": "release-notes"})).await.unwrap(), saved);
+
+        // `lead_saves_skill` also emits a `skills` event.
+        engine.lead_saves_skill(&context, "triage-bug", "Triage a bug report", "Reproduce it first.").unwrap();
+        assert_eq!(
+            next_skills_event(&mut events),
+            Some(json!([
+                {"name": "release-notes", "description": "Write release notes"},
+                {"name": "triage-bug", "description": "Triage a bug report"},
+            ]))
+        );
+
+        // Removing an existing skill returns true and emits `skills`; removing again returns false without emitting.
+        assert_eq!(engine.call("skills.remove", &json!({"name": "release-notes"})).await.unwrap(), json!(true));
+        assert_eq!(next_skills_event(&mut events), Some(json!([{"name": "triage-bug", "description": "Triage a bug report"}])));
+        assert_eq!(engine.call("skills.remove", &json!({"name": "release-notes"})).await.unwrap(), json!(false));
+        assert_eq!(next_skills_event(&mut events), None);
+        assert!(engine.call("skills.get", &json!({"name": "release-notes"})).await.is_err());
     }
 
     /// An engine whose automations run by a clock the test sets.

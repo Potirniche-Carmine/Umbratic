@@ -724,10 +724,13 @@ async fn a_phone_drives_the_engine_through_the_relay() {
         ("environments.list", json!({})),
         ("environments.add", json!({"name": "Mallory", "pairing": {"pairingId": "AAAAAAAAAAAAAAAAAAAAAA", "relay": "https://evil.example.com"}})),
         ("environments.remove", json!({"id": "AAAAAAAAAAAAAAAAAAAAAA"})),
+        ("skills.save", json!({"name": "phone-skill", "description": "x", "body": "y"})),
+        ("skills.remove", json!({"name": "phone-skill"})),
     ] {
         let refused = phone.ask(method, params).await;
         assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from another device.")), "{method}");
     }
+    assert_eq!(phone.ask("skills.list", json!({})).await["ok"], true);
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;
     assert_eq!(opened["error"], "Not available from another device.");
     assert_eq!(call(&engine, "snapshot", json!({})).await["settings"]["localInternet"], false);
@@ -953,6 +956,8 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     laptop.handshake(noise::HELLO_SESSION, None).await;
     assert_eq!(laptop.ask("board", json!({})).await["ok"], true);
     assert_eq!(laptop.ask("browse", json!({"path": data.display().to_string()})).await["ok"], true);
+    assert_eq!(laptop.ask("skills.save", json!({"name": "remote-skill", "description": "Saved remotely", "body": "Follow steps."})).await["ok"], true);
+    assert_eq!(laptop.ask("skills.remove", json!({"name": "remote-skill"})).await["ok"], true);
     laptop.close().await;
 
     let stopped = call(&engine, "remote.forget", json!({})).await;

@@ -320,6 +320,9 @@ export type Skill = {
   kind?: 'skill' | 'command';
 };
 
+export type UmbraticSkill = {name: string; description: string};
+export type SkillText = {name: string; description: string; body: string};
+
 /**
  * What a CLI has beyond its own tools, as the CLI itself lists it. Asked for at startup, every five hours, and on
  * manual refresh, and never written down: all of it lives in the CLI's own files.
@@ -995,6 +998,10 @@ export type Methods = {
   'channels.git': {params: {id: string}; result: GitState | null};
   /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
+  'skills.list': {params: Record<string, never>; result: UmbraticSkill[]};
+  'skills.get': {params: {name: string}; result: SkillText};
+  'skills.save': {params: {name: string; description: string; body: string}; result: SkillText};
+  'skills.remove': {params: {name: string}; result: boolean};
   /** What the Board shows: every channel's tasks that are not over, and those over in the last 7 days. The `task`
    * event keeps it current. */
   'board': {params: {}; result: {tasks: Task[]}};
@@ -1172,6 +1179,7 @@ export type Events = {
   task: Task;
   /** Every automation as it is now, after one was made, changed, ran or removed. */
   automations: Automation[];
+  skills: UmbraticSkill[];
   /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
   local: LocalModels;
   /** What the dictation that is going has written so far, as it grows; and with `done`, all of it as it ends. */

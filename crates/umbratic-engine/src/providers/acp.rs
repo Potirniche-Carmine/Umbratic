@@ -397,8 +397,11 @@ where
                 }
             }
         } else if let Some(models) = session_res.get("models").filter(|v| v.is_object()) {
+            let Some(resolved_model) = pick_available_model(models, wanted_model, launch.effort.as_deref()) else {
+                return Err(format!("{} model catalog unavailable on startup.", launch.name));
+            };
             let current = text_of(&models["currentModelId"]);
-            if current.as_deref() != Some(wanted_model) {
+            if current.as_deref() != Some(resolved_model.as_str()) {
                 let req_id = alloc_id();
                 send(
                     &write_tx,
@@ -406,14 +409,16 @@ where
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "method": "session/set_model",
-                        "params": {"sessionId": &session_id, "modelId": wanted_model}
+                        "params": {"sessionId": &session_id, "modelId": &resolved_model}
                     }),
                 )?;
                 match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
-                    Ok(_) => crate::log_info!("acp", "{}: set model -> `{}`", launch.name, wanted_model),
-                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, wanted_model),
+                    Ok(_) => crate::log_info!("acp", "{}: set model -> `{}`", launch.name, resolved_model),
+                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, resolved_model),
                 }
             }
+        } else if launch.name == "Antigravity" && (launch.session.is_none() || caps.resume_session) {
+            return Err(format!("{} model catalog unavailable on startup.", launch.name));
         }
     }
 
@@ -481,9 +486,14 @@ where
     const STREAM_INTERVAL: Duration = Duration::from_millis(100);
     // Only lead/DM turns (which carry the MCP bridge) display live streamed text; skip cloning cumulative text for workers/subagents.
     let emit_streams = launch.bridge.is_some();
-    let mut speed_tick = tokio::time::interval(Duration::from_secs(1));
-    speed_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    speed_tick.tick().await;
+    let mut speed_tick = if launch.local.is_some() {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        Some(tick)
+    } else {
+        None
+    };
 
     loop {
         if prompt_done {
@@ -497,7 +507,13 @@ where
                 Ok(_) => LoopEvent::Line,
             },
             (idx, answer) = wait_any_permission(&mut pending_perms), if !pending_perms.is_empty() => LoopEvent::Answered(idx, answer),
-            _ = speed_tick.tick(), if launch.local.is_some() => LoopEvent::SpeedTick,
+            _ = async {
+                if let Some(tick) = speed_tick.as_mut() {
+                    tick.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if speed_tick.is_some() => LoopEvent::SpeedTick,
         };
 
         match next_event {
@@ -927,6 +943,33 @@ fn config_current_value(config_options: &[Value], config_id: &str) -> Option<Str
         .and_then(|opt| text_of(&opt["currentValue"]))
 }
 
+/// Picks the best matching model ID from `session_res["models"]["availableModels"]`.
+/// Returns `None` if `availableModels` is an empty array (`[]`), signaling a missing/failed catalog on startup.
+fn pick_available_model(models: &Value, wanted_model: &str, wanted_effort: Option<&str>) -> Option<String> {
+    let Some(list) = models["availableModels"].as_array() else {
+        return Some(wanted_model.to_owned());
+    };
+    if list.is_empty() {
+        return None;
+    }
+    let ids: Vec<String> = list.iter().filter_map(|m| text_of(&m["modelId"])).collect();
+    if let Some(eff) = wanted_effort.filter(|e| !e.trim().is_empty()) {
+        let with_effort = format!("{wanted_model}-{eff}");
+        if let Some(found) = ids.iter().find(|id| id.eq_ignore_ascii_case(&with_effort)) {
+            return Some(found.clone());
+        }
+    }
+    if let Some(found) = ids.iter().find(|id| id.eq_ignore_ascii_case(wanted_model)) {
+        return Some(found.clone());
+    }
+    let prefix = format!("{wanted_model}-");
+    let prefix_lower = prefix.to_ascii_lowercase();
+    if let Some(found) = ids.iter().find(|id| id.to_ascii_lowercase().starts_with(&prefix_lower)) {
+        return Some(found.clone());
+    }
+    Some(wanted_model.to_owned())
+}
+
 fn find_config_choice(
     config_options: &[Value],
     category: &str,
@@ -1008,7 +1051,9 @@ fn handle_permission_request(
     let (auto_decision, prefer_always) = if is_bridge_tool || launch.access == Access::Full {
         (Some(true), true)
     } else if launch.access == Access::Read {
-        (Some(is_read_only), false)
+        let allow = is_read_only
+            || (launch.sandboxed_commands && kind == "execute" && is_read_only_command(raw_input));
+        (Some(allow), false)
     } else if launch.access == Access::Auto {
         let auto_allow = is_browser_tool
             || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
@@ -1164,6 +1209,90 @@ fn is_workspace_edit(kind: &str, raw_input: &Value, tc: &Value, prior: Option<&T
     !paths.is_empty() && paths.iter().all(|p| path_in_workspace(p, launch))
 }
 
+/// Whether a shell command in `Access::Read` is strictly a read-only sandboxed inspection command.
+fn is_read_only_command(raw_input: &Value) -> bool {
+    if raw_input["BypassSandbox"].as_bool() == Some(true)
+        || raw_input["bypassSandbox"].as_bool() == Some(true)
+        || raw_input["bypass_sandbox"].as_bool() == Some(true)
+        || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
+    {
+        return false;
+    }
+    let Some(cmd) = command_in(raw_input) else {
+        return false;
+    };
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('>')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<(")
+    {
+        return false;
+    }
+    for segment in trimmed
+        .split([';', '\n'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+        .flat_map(|s| s.split('|'))
+    {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(&first) = tokens.first() else { continue };
+        let args = &tokens[1..];
+        let ok = match first {
+            "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "nl" | "stat" | "file" | "tree"
+            | "which" | "whereis" | "dirname" | "basename" | "realpath" | "readlink" | "grep"
+            | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "fd" | "fdfind" | "sort" | "uniq"
+            | "cut" | "tr" | "diff" | "cmp" | "comm" | "echo" | "printf" => true,
+            "find" => !args.iter().any(|arg| {
+                matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
+                    || arg.starts_with("-fprint")
+                    || arg.starts_with("-fls")
+            }),
+            "sed" => !args.iter().any(|arg| {
+                matches!(*arg, "-i" | "--in-place" | "-f" | "--file") || arg.starts_with("-i")
+            }),
+            "git" => {
+                let Some(sub_idx) = args.iter().position(|t| !t.starts_with('-')) else {
+                    return false;
+                };
+                let sub = args[sub_idx];
+                let rest = &args[sub_idx + 1..];
+                match sub {
+                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+                    | "blame" | "shortlog" | "describe" | "merge-base" | "cat-file" | "grep"
+                    | "reflog" => true,
+                    "branch" => rest.iter().all(|a| {
+                        a.starts_with('-')
+                            && !matches!(
+                                *a,
+                                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"
+                                    | "--delete" | "--move" | "--copy" | "--force"
+                            )
+                            && !(!a.starts_with("--")
+                                && a[1..]
+                                    .chars()
+                                    .any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f')))
+                    }),
+                    "tag" => rest.is_empty() || rest.iter().all(|a| matches!(*a, "-l" | "--list")),
+                    "remote" => rest.is_empty() || rest.iter().all(|a| matches!(*a, "-v" | "--verbose")),
+                    "stash" => matches!(rest.first().copied(), Some("list" | "show")),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether a shell command in `Access::Auto` is a routine sandboxed workspace command rather than a sandbox escape
 /// or an irreversible/destructive action (like `git push`, `sudo`, `rm -rf`, or piping a download to a shell).
 fn is_safe_auto_command(raw_input: &Value) -> bool {
@@ -1229,6 +1358,7 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
         "umbratic_list_providers",
         "umbratic_spawn_agents",
         "umbratic_name_chat",
+        "umbratic_add_server",
         "umbratic_list_peers",
         "umbratic_read_peer",
         "umbratic_message_peer",
@@ -2018,7 +2148,8 @@ mod tests {
                     }
                 }
             });
-            let launch = test_launch(dir.path());
+            let mut launch = test_launch(dir.path());
+            launch.model = None;
             let (mut said, mut texts) = (Vec::new(), Vec::new());
             let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |heard| match heard {
                 Heard::Said(text) => said.push(text),
@@ -2146,6 +2277,8 @@ mod tests {
     fn recognizes_umbratic_bridge_tools_including_antigravity_call_mcp_tool() {
         let agy_input = json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_name_chat", "Arguments": {"title": "Hi"}});
         assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_name_chat", &agy_input));
+        assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_add_server", &json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_add_server"})));
+        assert!(is_umbratic_tool("umbratic_add_server", "", &Value::Null));
         assert!(is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic", "ToolName": "start_task"})));
         assert!(is_umbratic_tool("mcp__umbratic__read_skill", "", &Value::Null));
         // Browser MCP or third-party servers must NOT be auto-approved as bridge tools.
@@ -2358,6 +2491,140 @@ mod tests {
         assert_eq!(applied, [("model".to_owned(), "gemini-4-neon".to_owned()), ("variant".to_owned(), "low".to_owned())]);
     }
 
+    #[test]
+    fn read_only_command_allows_inspection_and_rejects_mutations_or_escapes() {
+        let cmd = |s: &str| json!({"CommandLine": s});
+        // Allowed inspection commands and pipelines.
+        for ok in [
+            "ls -la",
+            "pwd",
+            "rg -n foo src/ | head -n 20",
+            "grep -rn bar crates/ && wc -l Cargo.toml",
+            "find crates -name '*.rs' | sort | uniq",
+            "sed -n '1,20p' README.md",
+            "git status",
+            "git diff --stat",
+            "git log -n 5 --oneline",
+            "git branch -a",
+            "git branch --show-current",
+            "git tag -l",
+            "git remote -v",
+            "git stash list",
+            "git stash show",
+            "echo hello",
+        ] {
+            assert!(is_read_only_command(&cmd(ok)), "expected allowed: {ok}");
+        }
+        // Rejected mutations, redirections, substitutions, escalations, and unsafe subcommands.
+        for bad in [
+            "",
+            "   ",
+            "ls > out.txt",
+            "echo hi >> out.txt",
+            "cat $(which ls)",
+            "echo `pwd`",
+            "diff <(ls a) <(ls b)",
+            "ls | tee out.txt",
+            "find . -name '*.tmp' | xargs rm",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} ;",
+            "find . -fprint out.txt",
+            "sed -i 's/a/b/' file.txt",
+            "sed -i.bak 's/a/b/' file.txt",
+            "sed --in-place 's/a/b/' file.txt",
+            "sed -f script.sed file.txt",
+            "rm file.txt",
+            "cargo test",
+            "git push",
+            "git commit -m hi",
+            "git branch new-branch",
+            "git branch -D old",
+            "git branch -aD old",
+            "git tag v1.0",
+            "git remote add origin url",
+            "git stash pop",
+            "git -c core.pager=sh diff",
+        ] {
+            assert!(!is_read_only_command(&cmd(bad)), "expected rejected: {bad}");
+        }
+        assert!(!is_read_only_command(&json!({"CommandLine": "ls", "BypassSandbox": true})));
+        assert!(!is_read_only_command(&json!({"CommandLine": "ls", "sandbox_permissions": "require_escalated"})));
+    }
+
+    #[test]
+    fn pick_available_model_prefers_effort_then_exact_then_prefix_and_rejects_empty() {
+        let models = json!({
+            "currentModelId": "other",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-low"},
+                {"modelId": "gemini-4-neon-high"},
+                {"modelId": "gemini-4-flash"},
+                {"modelId": "claude-sonnet-4-thinking"}
+            ]
+        });
+        assert_eq!(pick_available_model(&models, "gemini-4-neon", Some("high")).as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(pick_available_model(&models, "gemini-4-neon", Some("HIGH")).as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(pick_available_model(&models, "gemini-4-flash", Some("high")).as_deref(), Some("gemini-4-flash"));
+        assert_eq!(pick_available_model(&models, "claude-sonnet-4", None).as_deref(), Some("claude-sonnet-4-thinking"));
+        assert_eq!(pick_available_model(&models, "unknown-model", None).as_deref(), Some("unknown-model"));
+        assert_eq!(pick_available_model(&json!({}), "gemini-4-neon", None).as_deref(), Some("gemini-4-neon"));
+        assert_eq!(pick_available_model(&json!({"availableModels": []}), "gemini-4-neon", Some("high")), None);
+    }
+
+    #[tokio::test]
+    async fn empty_model_catalog_on_startup_fails_before_prompt() {
+        for session_result in [
+            json!({"sessionId": "s-empty", "models": {"availableModels": []}}),
+            json!({"sessionId": "s-missing"}),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+            let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_in).lines();
+                let mut writer = server_out;
+                let mut saw_prompt = false;
+                while let Some(line) = reader.next_line().await.unwrap() {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    let id = msg.get("id").cloned();
+                    match msg["method"].as_str() {
+                        Some("initialize") => {
+                            let r = json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}});
+                            writer.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                        }
+                        Some("session/new") => {
+                            let r = json!({"jsonrpc": "2.0", "id": id, "result": session_result});
+                            writer.write_all(format!("{r}\n").as_bytes()).await.unwrap();
+                        }
+                        Some("session/prompt") => {
+                            saw_prompt = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                saw_prompt
+            });
+
+            let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+            let _writer_task = tokio::spawn(async move {
+                let mut w = client_out;
+                while let Some(line) = write_rx.recv().await {
+                    if w.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let launch = test_launch(dir.path());
+            let err = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err, "Antigravity model catalog unavailable on startup.");
+            assert!(!server.await.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn text_before_trailing_tool_call_is_returned_as_reply() {
         let dir = tempfile::tempdir().unwrap();
@@ -2400,6 +2667,7 @@ mod tests {
             }
         });
         let mut launch = test_launch(dir.path());
+        launch.model = None;
         launch.access = Access::Read;
         let mut text_steps = Vec::new();
         let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |heard| {
