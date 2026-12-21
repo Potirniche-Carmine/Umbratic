@@ -1982,6 +1982,8 @@ impl Steering {
 #[derive(Debug, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
+    /// Each individual answer of a multi-result turn that was not already told as a status message.
+    pub answers: Vec<String>,
     pub session: Option<String>,
     /// The tokens a second a model of this computer's wrote the turn at (`Lease::speed`).
     pub speed: Option<f64>,
@@ -3948,14 +3950,17 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     }
     // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
     if turn.apart && (said_apart || !progress.answers.is_empty()) {
-        let answers: Vec<&String> = progress.answers.iter().filter(|answer| progress.untold(answer)).collect();
-        let text = answers.iter().map(|answer| answer.as_str()).collect::<Vec<_>>().join("\n\n");
-        return Ok(Reply { text, session: progress.session, speed: None });
+        let answers: Vec<String> = progress.answers.iter().filter(|answer| progress.untold(answer)).cloned().collect();
+        let text = answers.join("\n\n");
+        return Ok(Reply { text, answers, session: progress.session, speed: None });
     }
+    let answers: Vec<String> = progress.answers.iter().filter(|answer| progress.untold(answer)).cloned().collect();
     match progress.text {
-        Some(text) if !text.trim().is_empty() && progress.untold(&text) => Ok(Reply { text: text.trim().to_owned(), session: progress.session, speed: None }),
+        Some(text) if !text.trim().is_empty() && progress.untold(&text) => {
+            Ok(Reply { text: text.trim().to_owned(), answers, session: progress.session, speed: None })
+        }
         // Its status said what it had to say.
-        _ if progress.status_told.is_some() => Ok(Reply { text: String::new(), session: progress.session, speed: None }),
+        _ if progress.status_told.is_some() => Ok(Reply { text: String::new(), answers: Vec::new(), session: progress.session, speed: None }),
         _ if status.success() => Err(format!("{} ended its turn without an answer.", facts.name)),
         _ => Err(format!("{} could not run: {}", facts.name, clip_end(&complaints))),
     }
@@ -5561,6 +5566,21 @@ cat > /dev/null
         read(ProviderId::Claude, &again[1], &mut progress);
         assert_eq!(progress.apart(true), ["Built it."]);
         assert!(progress.answers.is_empty() && progress.apart(false).is_empty());
+
+        // Multiple `result` events in one live turn keep each individual answer in order so a caller can filter
+        // `NOTHING` per answer without concatenating `NOTHING\n\nNOTHING` into `NOTHING`.
+        let nothing_then_real = [
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "NOTHING", "session_id": "s-2"}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "All done.", "session_id": "s-2"}),
+        ];
+        let (progress, _) = feed(ProviderId::Claude, &nothing_then_real);
+        assert_eq!(progress.answers, ["NOTHING", "All done."]);
+        let nothing_twice = [
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "NOTHING", "session_id": "s-3"}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "NOTHING", "session_id": "s-3"}),
+        ];
+        let (progress, _) = feed(ProviderId::Claude, &nothing_twice);
+        assert_eq!(progress.answers, ["NOTHING", "NOTHING"]);
     }
 
     #[test]

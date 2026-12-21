@@ -20,25 +20,25 @@ export function gitActionsReady(chat: GitChat): boolean {
 /** The buttons that apply to a chat on the branch `git` describes, in the order shown. */
 export function gitActions(git: GitState | null, chat: GitChat): GitAction[] {
   if (!git || !gitActionsReady(chat) || !git.remote) return [];
-  const {branch, base} = git;
+  const {base} = git;
   const actions: GitAction[] = [];
   if (git.dirty || git.ahead > 0) {
     actions.push({
       label: 'Commit and push',
-      tip: git.dirty ? `Commits your changes and pushes ${branch}` : `Pushes the commits on ${branch}`,
-      message: `Commit any uncommitted changes on \`${branch}\` and push \`${branch}\`.`,
+      tip: git.dirty ? 'Commits your changes and pushes them' : 'Pushes your commits',
+      message: 'Commit any uncommitted changes and push them.',
     });
   }
   if (base && git.unmerged > 0) {
     actions.push({
       label: 'Create PR',
-      tip: `Opens a pull request from ${branch} into ${base}`,
-      message: `Push \`${branch}\` if needed, then create a pull request from \`${branch}\` into \`${base}\`.`,
+      tip: `Opens a pull request into ${base}`,
+      message: `Push this work if needed, then open a pull request for it into \`${base}\`.`,
     });
     actions.push({
       label: 'Merge and push',
-      tip: `Merges ${branch} into ${base} and pushes ${base}`,
-      message: `Merge \`${branch}\` into \`${base}\` and push \`${base}\`.`,
+      tip: `Merges this work into ${base} and pushes it`,
+      message: `Merge this work into \`${base}\` and push it.`,
     });
   }
   return actions;

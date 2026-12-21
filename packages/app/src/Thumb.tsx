@@ -79,13 +79,17 @@ export function PicturePlaceholder({bounds}: {bounds: PictureBounds}) {
   return <View style={[styles.picture, fitPicture(null, bounds)]} />;
 }
 
-/** How the browser reads a picture the engine keeps, which it cannot open from disk: as a `data:` URL. */
+/** How a picture the engine keeps is read when it cannot be opened from disk here, in the browser or from another
+ * computer's engine: as a `data:` URL. */
 let readKept: ((path: string) => Promise<string>) | null = null;
+/** Whether the open engine's pictures are on this computer's disk, so a host draws them from their files. */
+let keptHere = true;
 
-/** Tells the pictures the engine keeps how to read one in the browser, or that they cannot be read now. The engine's
- * hook sets it while it is connected. */
-export function readKeptPicturesWith(read: ((path: string) => Promise<string>) | null) {
+/** Tells the pictures the engine keeps how to read one, or that they cannot be read now, and whether that engine is on
+ * this computer. The engine's hook sets it while it is connected. */
+export function readKeptPicturesWith(read: ((path: string) => Promise<string>) | null, here = true) {
   readKept = read;
+  keptHere = here;
 }
 
 const webImageCache = new Map<string, string>();
@@ -125,20 +129,22 @@ export type ImagePreview = {uri: string; suggestedName: string};
 
 /**
  * A picture the engine keeps on disk, a message's or a step's, drawn within `bounds`: pressed, it opens larger
- * (`onPreview`); a secondary click opens its menu. A host draws it from its file, the browser asks the engine for it.
+ * (`onPreview`); a secondary click opens its menu. A host draws it from its file, the browser, or a host showing another
+ * computer's engine, asks the engine for it.
  * One that cannot be read, its file gone, is not drawn at all.
  */
 export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPreview}: {
   image: MessageImage; bounds: PictureBounds; label: string; onPreview?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
-  const [uri, setUri] = useState<string | null>(() => (web ? (getWebImage(image.path) ?? null) : fileUri(image.path)));
+  const fromDisk = !web && keptHere;
+  const [uri, setUri] = useState<string | null>(() => (fromDisk ? fileUri(image.path) : (getWebImage(image.path) ?? null)));
   const [failed, setFailed] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
   const thumbRef = useRef<View>(null);
   useEffect(() => {
     setFailed(false);
-    if (!web) { setUri(fileUri(image.path)); return; }
+    if (fromDisk) { setUri(fileUri(image.path)); return; }
     const cached = getWebImage(image.path);
     if (cached) { setUri(cached); return; }
     if (!readKept) return;
@@ -148,7 +154,7 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
       if (!cancelled) setUri(dataUrl);
     }, () => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
-  }, [image.path]);
+  }, [image.path, fromDisk]);
   const suggestedName = suggestedImageName(image.path);
   const openPreview = useCallback(() => { if (uri) onPreview?.({uri, suggestedName}); }, [uri, suggestedName, onPreview]);
   const openMenu = useCallback(() => {

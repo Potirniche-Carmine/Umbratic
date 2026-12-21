@@ -155,6 +155,7 @@ impl Local {
     /// Turns dictation with the model off: its download and its server stop, and its files leave this computer.
     /// llama.cpp leaves with them where only dictation runs in it; where the local models do, it stays.
     pub async fn dictation_remove(&self) {
+        let was_ready = self.dictation_ready();
         self.cancel(DICTATION);
         if let Some(listening) = self.listening.lock().await.take() {
             self.dictation_stopped(listening).await;
@@ -165,7 +166,7 @@ impl Local {
             crate::store::remove_own_folder(&self.root.join("engines"), &engine);
         }
         self.held().failed.remove(DICTATION);
-        self.tell(false);
+        self.tell(was_ready);
     }
 
     /// Whether the dictation model server is currently loaded and responding.

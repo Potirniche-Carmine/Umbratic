@@ -413,7 +413,7 @@ type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
 ```
 
 `environments.list`, `environments.add {name, pairing}` or `{name, ssh}`, `environments.update {id, name?, pairing?}`,
-`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.disconnect {id}`.
+`environments.remove {id}`, `environments.resolve {host}`, `environments.connect {id}`, `environments.serverUpdate {id}`, `environments.disconnect {id}`.
 
 `environments.resolve {host}` resolves a Tailscale IPv4 or MagicDNS hostname to `{ip: string | null}` (an IPv4 address
 in `100.64.0.0/10`, checking OS lookup and `tailscale status --json`, plus `127.0.0.1` in debug builds). The client uses
@@ -486,3 +486,10 @@ every checkout (`.gitattributes`): bash on the server reads a carriage return as
 Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
 keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is
 ready or why it is not.
+
+To reach an SSH server from an iPhone, open the server under **Environments** on the desktop, go to its
+**Settings › Remote**, turn on **Remote control**, choose Tailscale or a relay on the server, and pair the iPhone as
+with any computer. Because the desktop connects over SSH as `Role::Window`, it can configure Remote and create pairings
+for the server, while paired phones remain limited to `Role::Phone` and can never call `remote.*`. Once paired, the
+phone connects directly to the server over Tailscale or the relay (even when the desktop is off) and lists it by the
+server's hostname.

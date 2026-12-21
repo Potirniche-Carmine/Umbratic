@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {chatGroups, chatsOf, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats, phoneDmModels} from '../../packages/app/src/dms.ts';
+import {automationTargetChannel, chatGroups, chatsOf, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats, phoneDmModels} from '../../packages/app/src/dms.ts';
 
 const provider = (id, signedIn, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn,
   models: models.map(model => ({id: model, label: model, efforts: [], fast: false})),
@@ -106,4 +106,22 @@ test('the phone lists the sidebar\'s models, then each other model a chat is wit
   assert.deepEqual(phoneDmModels([], providers, chats), [seat('claude', 'opus'), seat('codex', 'gpt-6.2-sol'), seat('grok', 'grok-5'), seat('claude', 'haiku')]);
   assert.deepEqual(phoneDmModels([seat('claude', 'haiku')], providers, chats), [seat('claude', 'haiku'), seat('grok', 'grok-5'), seat('claude', 'opus')]);
   assert.deepEqual(chatsOf(chats, seat('claude', 'haiku')).map(chat => chat.id), ['b', 'd']);
+});
+
+test('automationTargetChannel opens lastChannelId when live, else falls back to the team channel', () => {
+  const haiku = seat('claude', 'haiku');
+  const channels = [
+    {...dm('team', haiku), kind: 'channel', model: null},
+    dm('dm-ran', haiku, {createdAt: 1, repliedAt: 2}),
+    dm('dm-newer-unrelated', haiku, {createdAt: 10, repliedAt: 20}),
+    dm('dm-archived', haiku, {createdAt: 5, archived: true}),
+  ];
+  // Opens the exact DM it last ran in, not a newer unrelated DM with the same model.
+  assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-ran'}, channels), 'dm-ran');
+  // Never ran or fell back to the team -> opens the team channel.
+  assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: null}, channels), 'team');
+  assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: undefined}, channels), 'team');
+  // Last DM archived or deleted -> opens the team channel.
+  assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-archived'}, channels), 'team');
+  assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-gone'}, channels), 'team');
 });

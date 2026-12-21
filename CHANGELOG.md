@@ -8,6 +8,28 @@
 - In **Edit automation**, the schedule time, date, hour interval, and weekly day buttons are now centered.
 - Servers reached over **SSH** now run the engine in `--server` low-memory mode with fewer worker threads and a compact SQLite cache for Raspberry Pi and small Linux hosts. On the desktop, SQLite caches and worker threads are trimmed, idle remote timers are omitted, and relative-time clocks across the chat, **Board**, usage rings, and **Settings** share one timer that pauses when the window is in the background.
 
+## [0.3.11](docs/releases/0.3.11.md)
+
+- When you open another computer under **Environments**, such as one with no microphone, the microphone in the message box and in question cards now dictates with this computer's microphone, with **Cohere Transcribe** or your system's dictation, and writes into that computer's chat.
+- On the iPhone, the microphone in the message box shows only when your computer has **Cohere Transcribe** turned on. Otherwise type, or use the microphone on the iPhone keyboard. Update Umbratic on your computer as well.
+- A task under a message in the chat now shows just the worker, what it does, its replies and where it stands. Its model is in the sidebar, and **View**, **Undo**, **Push** and **Open PR** are in the task's thread.
+- On the iPhone, after you scan a computer's code and tap **Pair**, a spinner shows while it connects, instead of the app seeming stuck.
+- Commands in a reply have **Run** beside **Copy**: click it to run the command on that computer, see its output under it, type into it, and **Stop** it. Code blocks also look tidier.
+- A channel shows it's working while its workers are, even after the lead has replied.
+- The **Board** no longer shows how many lines a task changed.
+- A worker's question for the lead no longer shows as **Needs you**.
+- Coming back to a chat no longer makes the message box jump as it grows back to fit your unsent message.
+- Choose who runs an automation: **Runs with** in **Edit automation** picks **Team**, or one model from your signed-in coding agents, which runs it in its own chat under **Direct Messages**. When you ask the lead for an automation, it asks you which. If that agent isn't signed in or installed, the team runs it instead and a note appears in the channel.
+- The chat follows new replies to the bottom again, and stops following once you scroll up to read.
+- A server you reach over SSH under **Environments** now shows its version in **Settings › Updates**, with **Update** if it differs from this computer's (asking first if a team is working), and updates to your version when it connects or reconnects, unless its agents are working; then **Update** shows until you choose it.
+- To use a server you reach over SSH from your iPhone, open it under **Environments**, then **Settings › Remote**, and pair your iPhone with it as with any computer.
+- Connecting to another computer under **Environments** shows it connecting, and losing the connection keeps your screen with **Reconnecting…** instead of going blank, on the desktop and the iPhone.
+- Changing a channel's reviewer or workers takes effect for the next review or task, even while the lead is working, and Antigravity can finish a review that calls a tool after writing its answer.
+- **Commit and push**, **Create PR** and **Merge and push** over the message box now send a plain request, such as "Merge this work into `main` and push it.", instead of naming the team's own working branch.
+- Pictures you put in a message now show in the chat when you're working on another computer under **Environments**, including a server you reach over SSH, and on the iPhone. Before, they showed only in the message box.
+- Workers' tasks show under a message in the chat only while they're under way, or when their changes wait on you. Once the lead is done with a task, its row goes away; it stays on the **Board**. Old tasks no longer pile up under the newest message.
+- The lead's `NOTHING` no longer shows in the chat when it falls between other things the lead said.
+
 ## [0.3.10](docs/releases/0.3.10.md)
 
 - The iPhone app now notifies you when an agent asks you something, when a task is waiting, done or failed, when an agent finishes its reply, and when an automation posts. It does this while the app is open, and for about half a minute after you leave it. Nothing arrives once the app is closed. The first time you open a computer, iPhone asks whether Umbratic may send notifications; tap **Allow**. Tap a notification to open its chat or task.

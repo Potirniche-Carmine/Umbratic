@@ -43,6 +43,8 @@ export function useDictation(onFeed: Feed | undefined, connected: boolean, onSai
   const sending = useRef<Sending | null>(null);
   const starting = useRef(false);
   const mounted = useRef(true);
+  const feedRef = useRef(onFeed);
+  feedRef.current = onFeed;
   const said = useRef(onSaid);
   said.current = onSaid;
   useEffect(() => {
@@ -52,6 +54,16 @@ export function useDictation(onFeed: Feed | undefined, connected: boolean, onSai
       if (sending.current) { sending.current.cancel(); void cancelRecording(); }
     };
   }, []);
+  useEffect(() => {
+    if (onFeed) return;
+    const now = sending.current;
+    if (!now) return;
+    now.cancel();
+    void cancelRecording();
+    sending.current = null;
+    setHeard('');
+    setState('idle');
+  }, [onFeed]);
   const over = (now: Sending) => {
     if (sending.current !== now) return false;
     sending.current = null;
@@ -77,9 +89,9 @@ export function useDictation(onFeed: Feed | undefined, connected: boolean, onSai
     starting.current = true;
     startRecording().then(() => {
       starting.current = false;
-      if (!mounted.current) { void cancelRecording(); return; }
+      if (!mounted.current || !feedRef.current) { void cancelRecording(); return; }
       let shown = '';
-      const now = sendDictation({take: takeRecording, rest: stopRecording, feed: onFeed, heard: dictated => {
+      const now = sendDictation({take: takeRecording, rest: stopRecording, feed: feedRef.current, heard: dictated => {
         if (sending.current !== now) return;
         shown = steadySpeech(shown, dictated.text);
         setHeard(shown);

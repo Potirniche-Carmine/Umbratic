@@ -9,7 +9,7 @@ import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {dictating, finishDictating, onDictated, onDictating, startDictating, stopDictating} from './dictating';
-import {draftImagesOf, draftOf, flushDrafts, keepDraft, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
+import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, stillCurrent, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
 import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
 import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
@@ -28,6 +28,14 @@ const MIN_HEIGHT = LINE * 2 + 4;
 const MAX_LINES = 8;
 const MAX_HEIGHT = LINE * MAX_LINES + 4;
 
+function initialDraftHeight(channelId: string, text: string): number {
+  if (!text) return MIN_HEIGHT;
+  const saved = draftHeightOf(channelId);
+  if (saved !== undefined) return Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, saved));
+  const lines = text.split('\n').length;
+  return Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, lines * LINE + 4));
+}
+
 /** What the shortcuts do to the composer from outside it. */
 export type ComposerHandle = {
   focus: () => void;
@@ -36,7 +44,7 @@ export type ComposerHandle = {
 };
 
 /** One queued message shown in the bar above the composer. */
-export type PendingMessageItem = {id: string; preview: string};
+export type PendingMessageItem = {id: string; preview: string; readOnly?: boolean};
 
 export type ComposerProps = {
   channelId: string; working: boolean; sendWithEnter: boolean;
@@ -96,6 +104,8 @@ export type ComposerProps = {
   /** Another computer's chat: no files or folder of its to pick, its Access stays as it is, and only pictures held in
    * the message itself (pasted, as `data:` URLs) go to it. */
   remote?: boolean;
+  /** Disables sending while the connection is down, showing this reason in the placeholder. */
+  disconnected?: string | null;
 };
 
 const EMPTY_IMAGES: (ImageAttachment & {id: number})[] = [];
@@ -461,7 +471,7 @@ function DictationMenu({anchor, controls, devices, onClose}: {
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
   queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, disconnected,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -470,7 +480,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [webBoxWidth, setWebBoxWidth] = useState(0);
   const [wideEnoughToResizeX, setWideEnoughToResizeX] = useState(true);
   const [draft, setDraft] = useState(() => draftOf(channelId));
-  const [height, setHeight] = useState(MIN_HEIGHT);
+  const [height, setHeight] = useState(() => initialDraftHeight(channelId, draftOf(channelId)));
   const [selection, setSelection] = useState<{start: number; end: number} | undefined>(undefined);
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
@@ -561,6 +571,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (draft.length === 0 || (draft.length <= safeChars && heightRef.current === MIN_HEIGHT)) {
         if (node.style.height !== `${MIN_HEIGHT}px`) node.style.height = `${MIN_HEIGHT}px`;
         if (node.style.overflowY !== 'hidden') node.style.overflowY = 'hidden';
+        if (activeChannelRef.current === channelId && draftRef.current === draft) {
+          keepDraftHeight(channelId, undefined);
+        }
         setHeight(prev => (prev === MIN_HEIGHT ? prev : MIN_HEIGHT));
         return;
       }
@@ -571,6 +584,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const next = Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, measured));
     node.style.height = `${next}px`;
     node.style.overflowY = measured > MAX_HEIGHT ? 'auto' : 'hidden';
+    if (activeChannelRef.current === channelId && draftRef.current === draft) {
+      keepDraftHeight(channelId, next > MIN_HEIGHT ? next : undefined);
+    }
     if (measured > MAX_HEIGHT && typeof node.scrollTop === 'number') node.scrollTop = prevScroll;
     if (pendingWebCursorRef.current !== null) {
       const cursor = pendingWebCursorRef.current;
@@ -592,7 +608,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
     }
     setHeight(prev => (prev === next ? prev : next));
-  }, [draft, preferredWidth, webBoxWidth]);
+  }, [channelId, draft, preferredWidth, webBoxWidth]);
 
   // After a list continued at a new line commits to macOS NSTextView, reveal the caret line.
   useEffect(() => {
@@ -689,17 +705,18 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const panRight = useMemo(() => makeSidePan('right'), []);
 
   // Keep the composer mounted across channel switches: save the active draft, flush the previous channel on switch,
-  // and hydrate the newly opened channel's draft without tearing down native TextInput or PanResponder instances.
+  // and hydrate the newly opened channel's draft synchronously before paint without tearing down native TextInput or
+  // PanResponder instances.
   useEffect(() => {
-    if (activeChannelRef.current === channelId) keepDraft(channelId, draft);
+    if (stillCurrent(activeChannelRef.current, channelId, draftRef.current, draft)) keepDraft(channelId, draft);
   }, [channelId, draft]);
   // The pictures go with the text: kept for the channel at once, saved shortly after.
   useEffect(() => {
-    if (activeChannelRef.current === channelId) {
+    if (stillCurrent(activeChannelRef.current, channelId, imagesRef.current, images)) {
       keepDraftImages(channelId, images.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri})));
     }
   }, [channelId, images]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (activeChannelRef.current === channelId) return;
     const prevId = activeChannelRef.current;
     activeChannelRef.current = channelId;
@@ -710,7 +727,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     stopDictationRef.current = null;
     setSystemOn(false);
     const nextDraft = draftOf(channelId);
+    const nextHeight = initialDraftHeight(channelId, nextDraft);
     draftRef.current = nextDraft;
+    heightRef.current = nextHeight;
     caretRef.current = nextDraft.length;
     selectionRef.current = {start: nextDraft.length, end: nextDraft.length};
     pendingWebCursorRef.current = null;
@@ -721,7 +740,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setOnListLine(isMarkdownListLine(nextDraft, nextDraft.length));
     setImages(prev => (nextImages.length ? nextImages : prev.length ? EMPTY_IMAGES : prev));
     setSelection(undefined);
-    setHeight(MIN_HEIGHT);
+    setHeight(nextHeight);
     setPlusAnchor(null);
     setAccessAnchor(null);
     setMentionAnchor(null);
@@ -950,6 +969,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
 
   /** `opposite`: sent the other way than Queue messages says, while the team works. */
   const send = (opposite = false) => {
+    if (disconnected) return;
     const body = normalizeMarkdownLists(draftRef.current.replace(/\r\n?/g, '\n')).trim();
     const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
     if (!body && attached.length === 0) return;
@@ -1236,7 +1256,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
           </Hoverable>
         </Tip> : null}
-        {onEditQueued ? <Tip text="Edit queued message">
+        {onEditQueued && !latestItem.readOnly ? <Tip text="Edit queued message">
           <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
             style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
@@ -1266,7 +1286,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       )}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
-          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
+          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : disconnected ? disconnected : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
@@ -1352,10 +1372,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             </View>
           ) : null}
         </View>
-        <Tip text={sendTip}>
+        <Tip text={disconnected || sendTip}>
           <Hoverable accessibilityRole="button" accessibilityLabel={working ? (isDirect ? `Send to ${leadName}` : 'Send to lead') : 'Send'}
-            accessibilityState={{disabled: empty}} disabled={empty} hitSlop={6} onPress={() => send()}
-            style={({hovered, pressed}) => [styles.send, empty && styles.sendDisabled, hovered && !empty && {opacity: 0.88}, pressed && !empty && {opacity: 0.72}]}>
+            accessibilityState={{disabled: empty || !!disconnected}} disabled={empty || !!disconnected} hitSlop={6} onPress={() => send()}
+            style={({hovered, pressed}) => [styles.send, (empty || !!disconnected) && styles.sendDisabled, hovered && !empty && !disconnected && {opacity: 0.88}, pressed && !empty && !disconnected && {opacity: 0.72}]}>
             <CircleFill size={28} fill={colors.ink}>
               <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
             </CircleFill>

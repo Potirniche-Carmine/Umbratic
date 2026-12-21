@@ -265,10 +265,11 @@ type Migration = fn(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>;
 
 /// The steps after the baseline, in order: the first brings v29 to v30, the next v30 to v31. Only ever append. Before
 /// any of them runs on a database that has data, it is copied whole to `backups/`.
-const MIGRATIONS: &[Migration] = &[|tx| {
-    // v30: widen tasks.status check constraint to include Queued (6) and Reviewing (7) and refresh partial indexes.
-    tx.execute_batch(
-        "create table tasks_new (
+const MIGRATIONS: &[Migration] = &[
+    |tx| {
+        // v30: widen tasks.status check constraint to include Queued (6) and Reviewing (7) and refresh partial indexes.
+        tx.execute_batch(
+            "create table tasks_new (
            channel_id text not null references channels(id) on delete cascade,
            id integer not null,
            handle text not null,
@@ -300,8 +301,17 @@ const MIGRATIONS: &[Migration] = &[|tx| {
          create index tasks_board_open on tasks (updated_at desc) where status in (0, 1, 5, 6, 7);
          create index tasks_board_done on tasks (updated_at desc) where status in (2, 3, 4);
          create index tasks_by_status on tasks (status) where status in (0, 5, 6, 7);",
-    )
-}];
+        )
+    },
+    |tx| {
+        // v31: optional single-model runner for automations (null = channel's team).
+        tx.execute_batch("alter table automations add column model text;")
+    },
+    |tx| {
+        // v32: the DM channel id an automation last ran in (null = team channel or never ran).
+        tx.execute_batch("alter table automations add column last_channel_id text;")
+    },
+];
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
@@ -2411,6 +2421,29 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
+    /// Whether a channel has any task paused at a usage limit.
+    pub fn channel_has_paused_task(&self, channel_id: &str) -> Result<bool> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select 1 from tasks where channel_id = ?1 and status = 5 limit 1")
+            .map_err(failed)?;
+        Ok(query.exists([channel_id]).map_err(failed)?)
+    }
+
+    /// Every channel that has a task paused at a usage limit.
+    pub fn paused_task_channels(&self) -> Result<HashSet<String>> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select distinct channel_id from tasks where status = 5")
+            .map_err(failed)?;
+        let mut rows = query.query([]).map_err(failed)?;
+        let mut out = HashSet::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            out.insert(row.get(0).map_err(failed)?);
+        }
+        Ok(out)
+    }
+
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(None);
@@ -2426,8 +2459,15 @@ impl Store {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(());
         };
+        // Clear a stale blocked landing when the task moves on (working, reviewing, or ended) so a later
+        // question for the lead is not mistaken for needing the person. Leave applied/pushed/undone intact.
+        let sql = if matches!(status, TaskStatus::Waiting | TaskStatus::Paused) {
+            "update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2"
+        } else {
+            "update tasks set status = ?3, resumes_at = null, landing = case when json_extract(landing, '$.status') = 'blocked' then null else landing end, updated_at = ?4 where channel_id = ?1 and id = ?2"
+        };
         self.lock()
-            .prepare_cached("update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2")
+            .prepare_cached(sql)
             .map_err(failed)?
             .execute(params![channel_id, task_id, task_status_code(status), now()])
             .map_err(failed)?;
@@ -3533,13 +3573,14 @@ impl Store {
     // ---- Automations
 
     const AUTOMATIONS_ALL: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations order by created_at, rowid";
+        "select id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at from automations order by created_at, rowid";
     const AUTOMATION_ONE: &'static str =
-        "select id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at from automations where id = ?1";
+        "select id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at from automations where id = ?1";
 
     fn automation_row(row: &Row) -> rusqlite::Result<Automation> {
         let schedule = col_str(row, 4)?;
         let skills = col_str(row, 5)?;
+        let model: Option<String> = row.get(6)?;
         Ok(Automation {
             id: row.get(0)?,
             channel_id: row.get(1)?,
@@ -3548,10 +3589,12 @@ impl Store {
             schedule: serde_json::from_str(schedule)
                 .map_err(|error| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error)))?,
             skills: serde_json::from_str(skills).unwrap_or_default(),
-            next_run: row.get(6)?,
-            last_run: row.get(7)?,
-            paused: row.get(8)?,
-            created_at: row.get(9)?,
+            model: model.and_then(|json| serde_json::from_str(&json).ok()),
+            last_channel_id: row.get(7)?,
+            next_run: row.get(8)?,
+            last_run: row.get(9)?,
+            paused: row.get(10)?,
+            created_at: row.get(11)?,
         })
     }
 
@@ -3573,12 +3616,14 @@ impl Store {
     pub fn put_automation(&self, automation: &Automation) -> Result<()> {
         let schedule = serde_json::to_string(&automation.schedule).map_err(|error| error.to_string())?;
         let skills = serde_json::to_string(&automation.skills).map_err(|error| error.to_string())?;
+        let model = automation.model.as_ref().map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
         self.lock()
             .prepare_cached(
-                "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, last_run, paused, created_at)
-                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "insert into automations (id, channel_id, title, prompt, schedule, skills, model, last_channel_id, next_run, last_run, paused, created_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  on conflict (id) do update set title = excluded.title, prompt = excluded.prompt, schedule = excluded.schedule,
-                   skills = excluded.skills, next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
+                   skills = excluded.skills, model = excluded.model, last_channel_id = excluded.last_channel_id,
+                   next_run = excluded.next_run, last_run = excluded.last_run, paused = excluded.paused",
             )
             .map_err(failed)?
             .execute(params![
@@ -3588,6 +3633,8 @@ impl Store {
                 automation.prompt,
                 schedule,
                 skills,
+                model,
+                automation.last_channel_id,
                 automation.next_run,
                 automation.last_run,
                 automation.paused,
@@ -5187,5 +5234,39 @@ mod tests {
         assert!(parse_meminfo_kib(desktop_meminfo).unwrap() > LOW_MEMORY_THRESHOLD_KIB);
 
         assert_eq!(parse_meminfo_kib("MemFree: 1000 kB\n"), None);
+    }
+
+    #[test]
+    fn paused_task_channels_track_paused_tasks_only() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let a = store.add_channel(ChannelKind::Channel, "a", None, None, true).unwrap();
+        let b = store.add_channel(ChannelKind::Channel, "b", None, None, true).unwrap();
+        let c = store.add_channel(ChannelKind::Channel, "c", None, None, true).unwrap();
+        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+
+        // Channel a: a task waiting on the lead is not paused.
+        let t_a = store.add_task(&a.id, "worker-1", "Ask lead", true, "Need choice", &author, 1, &[]).unwrap();
+        store.set_task_status(&a.id, &t_a.task.id, TaskStatus::Waiting).unwrap();
+
+        // Channel b: a task paused at a usage limit.
+        let t_b = store.add_task(&b.id, "worker-1", "Paused task", true, "Wait", &author, 1, &[]).unwrap();
+        store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Paused).unwrap();
+
+        // Channel c: working, queued, reviewing and done are not paused.
+        let t_c = store.add_task(&c.id, "worker-1", "Done", false, "Read", &author, 1, &[]).unwrap();
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Done).unwrap();
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Working).unwrap();
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Queued).unwrap();
+        store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Reviewing).unwrap();
+
+        assert!(!store.channel_has_paused_task(&a.id).unwrap());
+        assert!(store.channel_has_paused_task(&b.id).unwrap());
+        assert!(!store.channel_has_paused_task(&c.id).unwrap());
+
+        let paused = store.paused_task_channels().unwrap();
+        assert!(!paused.contains(&a.id));
+        assert!(paused.contains(&b.id));
+        assert!(!paused.contains(&c.id));
     }
 }

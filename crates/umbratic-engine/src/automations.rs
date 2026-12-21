@@ -7,7 +7,7 @@
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 
-use crate::model::Automation;
+use crate::model::{Automation, Seat};
 
 /// When an automation runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,11 +214,40 @@ where
     }
 }
 
-/// An automation in one line, as the lead reads it: its id, title, schedule and next run.
+/// Reads a model runner (`Seat`) written by a person or a model, or returns `None` for the channel's team.
+pub fn read_model(value: serde_json::Value) -> Result<Option<Seat>, String> {
+    let value = match value {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::String(text) if text.trim().is_empty() => return Ok(None),
+        serde_json::Value::String(text) => serde_json::from_str(&text)
+            .map_err(|_| "That model cannot be read. Use {\"provider\":\"claude\",\"model\":\"...\"} with an optional \"effort\".".to_owned())?,
+        value => value,
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mut seat: Seat = serde_json::from_value(value)
+        .map_err(|_| "That model cannot be read. Use {\"provider\":\"claude\",\"model\":\"...\"} with an optional \"effort\".".to_owned())?;
+    seat.model = seat.model.trim().to_owned();
+    if seat.model.is_empty() {
+        return Err("Choose a model id.".to_owned());
+    }
+    seat.effort = seat.effort.trim().to_owned();
+    if seat.effort.is_empty() {
+        seat.effort = crate::model::DEFAULT.to_owned();
+    }
+    Ok(Some(seat))
+}
+
+/// An automation in one line, as the lead reads it: its id, title, schedule, runner and next run.
 pub fn line(automation: &Automation) -> String {
     let next = if automation.paused { "paused".to_owned() } else { format!("next {}", when_in(automation.next_run, &Local)) };
     let skills = if automation.skills.is_empty() { String::new() } else { format!(", with the skills {}", automation.skills.join(", ")) };
-    format!("{} '{}': {}, {next}{skills}", automation.id, automation.title, words_in(&automation.schedule, &Local))
+    let runner = match &automation.model {
+        Some(seat) => format!(", on {} {}", seat.provider.as_str(), seat.model),
+        None => String::new(),
+    };
+    format!("{} '{}': {}, {next}{runner}{skills}", automation.id, automation.title, words_in(&automation.schedule, &Local))
 }
 
 #[cfg(test)]
@@ -332,5 +361,35 @@ mod tests {
         assert_eq!(words_in(&Schedule::Every { minutes: 90 }, &zone), "Every 90 minutes");
         assert_eq!(words_in(&Schedule::Once { at: local(&zone, "2026-12-19 15:00") }, &zone), "Once, Dec 19 at 3:00 PM");
         assert_eq!(when_in(local(&zone, "2026-12-18 09:00"), &zone), "Fri, Dec 18 at 9:00 AM");
+    }
+
+    #[test]
+    fn model_runner_is_read_and_shown_in_line() {
+        assert_eq!(read_model(json!(null)).unwrap(), None);
+        assert_eq!(read_model(json!("")).unwrap(), None);
+        let seat = read_model(json!({"provider": "claude", "model": "claude-sonnet-4-5", "effort": "high"})).unwrap().unwrap();
+        assert_eq!(seat.provider, crate::model::ProviderId::Claude);
+        assert_eq!(seat.model, "claude-sonnet-4-5");
+        assert_eq!(seat.effort, "high");
+        assert!(read_model(json!({"provider": "claude", "model": "  "})).is_err());
+        assert!(read_model(json!({"provider": "bogus", "model": "m"})).is_err());
+        let from_str = read_model(json!("{\"provider\":\"codex\",\"model\":\"gpt-5\"}")).unwrap().unwrap();
+        assert_eq!(from_str.provider, crate::model::ProviderId::Codex);
+        assert_eq!(from_str.effort, crate::model::DEFAULT);
+        let auto = Automation {
+            id: "a1".into(),
+            channel_id: "c1".into(),
+            title: "Check".into(),
+            prompt: "Run.".into(),
+            schedule: Schedule::Daily { time: "07:00".into() },
+            skills: Vec::new(),
+            model: Some(seat),
+            last_channel_id: None,
+            next_run: 0,
+            last_run: None,
+            paused: false,
+            created_at: 0,
+        };
+        assert!(line(&auto).contains("on claude claude-sonnet-4-5"), "{}", line(&auto));
     }
 }

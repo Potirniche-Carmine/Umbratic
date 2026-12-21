@@ -19,6 +19,7 @@ export type DraftImageStore = {
 };
 
 const drafts = new Map<string, string>();
+const heights = new Map<string, number>();
 const persisted = new Map<string, string>();
 const dirty = new Set<string>();
 const listeners = new Set<() => void>();
@@ -113,6 +114,7 @@ export function hydrateDrafts(serverDrafts: Record<string, string> | undefined, 
     if (!liveIds.has(id)) {
       if (hasDraft(id)) changed = true;
       drafts.delete(id);
+      heights.delete(id);
       persisted.delete(id);
       dirty.delete(id);
     }
@@ -131,7 +133,10 @@ export function hydrateDrafts(serverDrafts: Record<string, string> | undefined, 
       else persisted.delete(id);
       const had = hasDraft(id);
       if (serverValue) drafts.set(id, serverValue);
-      else drafts.delete(id);
+      else {
+        drafts.delete(id);
+        heights.delete(id);
+      }
       if (had !== hasDraft(id)) changed = true;
     }
   }
@@ -166,8 +171,27 @@ export function hydrateDraftImages(serverIds: string[] | undefined, liveIds: Set
   if (changed) notify();
 }
 
+/**
+ * Whether what an effect saw is still the open channel's: a channel switch hydrates the next channel's draft before
+ * the effects of the last render run, so an effect holding the previous channel's text or pictures must not save them.
+ */
+export function stillCurrent<T>(activeId: string | null, id: string, current: T, seen: T): boolean {
+  return activeId === id && current === seen;
+}
+
 export function draftOf(id: string): string {
   return drafts.get(id) ?? '';
+}
+
+/** The last measured height (in points/px) of a channel's message box while it holds a draft. */
+export function draftHeightOf(id: string): number | undefined {
+  return heights.get(id);
+}
+
+/** Remembers (or clears) a channel's measured message-box height so returning to it does not jump. */
+export function keepDraftHeight(id: string, height: number | undefined) {
+  if (height === undefined || !(height > 0)) heights.delete(id);
+  else heights.set(id, height);
 }
 
 /** The images of a channel's draft known here: none while they are still to be loaded (see `loadDraftImages`). */
@@ -183,7 +207,10 @@ export function hasDraft(id: string): boolean {
 export function keepDraft(id: string, text: string) {
   const had = hasDraft(id);
   if (text) drafts.set(id, text);
-  else drafts.delete(id);
+  else {
+    drafts.delete(id);
+    heights.delete(id);
+  }
 
   const normalized = normalizedDraft(text);
   if (normalized === (persisted.get(id) ?? '')) {
@@ -244,6 +271,7 @@ export function loadDraftImages(id: string): Promise<ImageAttachment[]> {
 export function markDraftCleared(id: string) {
   const had = hasDraft(id);
   drafts.delete(id);
+  heights.delete(id);
   persisted.delete(id);
   dirty.delete(id);
   if (dirty.size === 0) clearSaveTimer();

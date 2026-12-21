@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {anyBrowser, browserChoices, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored} from '../../packages/app/src/settings.ts';
+import {anyBrowser, browserChoices, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections} from '../../packages/app/src/settings.ts';
 
 test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and deduplicate cleanly', () => {
   assert.deepEqual(parseCopyIgnored('.env, .env.local , , .env.development\n.env, config/local.json'), [
@@ -75,4 +75,26 @@ test('Browser access asks to download Chromium only when it turns on or picks Ch
   assert.equal(needsDownload(on, {...on, chosen: 'chromium'}, state('chrome', ['chrome'])), true);
   assert.equal(needsDownload({...on, chosen: 'chromium'}, {...on, chosen: 'chrome'}, state('chromium', ['chrome'])), false);
   assert.equal(needsDownload(on, {...on, chosen: 'chromium'}, state('chrome', ['chrome'], true)), false);
+});
+
+test('settingsSections shows Remote for this computer and SSH servers, but not for paired computers', () => {
+  assert.deepEqual(
+    settingsSections({hasLocal: true, hasRemote: true, hasUpdates: true}),
+    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'],
+  );
+  // SSH server: remote is wired, so Remote appears.
+  assert.deepEqual(
+    settingsSections({awayName: 'prod', hasLocal: true, hasRemote: true, hasUpdates: true}),
+    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'updates'],
+  );
+  // Paired computer over Tailscale or relay: remote is not wired, so Remote is hidden.
+  assert.deepEqual(
+    settingsSections({awayName: 'Mini PC', hasLocal: true, hasRemote: false, hasUpdates: true}),
+    ['general', 'dms', 'skills', 'connections', 'local', 'updates'],
+  );
+  // Without optional local/updates props.
+  assert.deepEqual(
+    settingsSections({awayName: 'Mini PC', hasLocal: false, hasRemote: false, hasUpdates: false}),
+    ['general', 'dms', 'skills', 'connections'],
+  );
 });

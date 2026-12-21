@@ -10,15 +10,29 @@ use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
 
-/// What a lead's reply says to the person: all of it but a last line of only `NOTHING`, which is not shown.
-pub fn spoken(reply: &str) -> &str {
-    let reply = reply.trim();
-    let (before, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
-    if last.trim().trim_matches(['*', '`', '_', '.']) == NOTHING {
-        before.trim_end()
-    } else {
-        reply
+/// What a lead's reply says to the person: all of it but its lines of only `NOTHING` (outside code blocks), which are
+/// not shown, wherever in the reply they fall.
+pub fn spoken(reply: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in reply.trim().lines() {
+        let bare = line.trim();
+        if bare.starts_with("```") || bare.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        if !fenced && bare.trim_matches(['*', '`', '_', '.']) == NOTHING {
+            continue;
+        }
+        // One blank line between paragraphs, even where a `NOTHING` stood between two.
+        if bare.is_empty() && !fenced && out.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
     }
+    while out.last().is_some_and(|last| last.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 /// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
@@ -161,7 +175,8 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Ask {person} only what you cannot decide yourself. Channel Notes below are high-level instructions written by {person} that apply to this whole channel.\n\n\
          Skills are Umbratic's instructions for recurring work, and any worker can follow them: name the ones a task needs in `start_task`'s `skills`, \
          and read one with `read_skill`. When {person} asks you to remember how to do something, or you did a job that will come again, save how with `save_skill`.\n\n\
-         You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`.\n\n\
+         You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`. \
+         Before calling `schedule`, call `schedule_models` and ask {person} which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team.\n\n\
          {PEER_COMMS}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team, offline),
@@ -464,6 +479,12 @@ pub fn from_person(person: &str, channel: &str, body: &str) -> String {
 /// What an automation asks of the lead when it runs, as the lead reads it: the skills it names go to the task it starts.
 pub fn from_automation(title: &str, channel: &str, prompt: &str, skills: &[String]) -> String {
     let skills = if skills.is_empty() { String::new() } else { format!("\n\nGive its task the skills {}.", skills.join(", ")) };
+    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
+}
+
+/// What a single-model automation asks of its model when it runs: its prompt with any skill instructions inlined.
+pub fn automation_model_prompt(title: &str, channel: &str, prompt: &str, skills: &[SkillText]) -> String {
+    let skills = skills.iter().map(|skill| format!("\n\nFollow the skill {}:\n{}", skill.name, skill.body.trim())).collect::<String>();
     format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
 }
 
@@ -990,14 +1011,19 @@ mod tests {
         assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
     }
 
-    /// A lead's `NOTHING` is never shown, alone or as the last line of what it wrote.
+    /// A lead's `NOTHING` is never shown, alone or as lines anywhere in what it wrote.
     #[test]
     fn nothing_is_not_spoken() {
         assert_eq!(spoken(" NOTHING\n"), "");
         assert_eq!(spoken("**NOTHING.**"), "");
+        assert_eq!(spoken("NOTHING\n\nNOTHING"), "");
         assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
+        assert_eq!(spoken("Tasks 1 and 2 are back. Starting 3.\n\nNOTHING\n\nNOTHING"), "Tasks 1 and 2 are back. Starting 3.");
         assert_eq!(spoken("Nothing failed."), "Nothing failed.");
         assert_eq!(spoken("I found NOTHING wrong."), "I found NOTHING wrong.");
+        assert_eq!(spoken("Running.\n\nNOTHING\n\nStill running.\n\nNOTHING\n\nDone."), "Running.\n\nStill running.\n\nDone.");
+        assert_eq!(spoken("NOTHING\n\nDone."), "Done.");
+        assert_eq!(spoken("Run:\n\n```\nNOTHING\n```"), "Run:\n\n```\nNOTHING\n```");
     }
 
     /// Once the last task is back, the lead is told what the person asked, to answer it from what the tasks found; while

@@ -48,7 +48,7 @@ const METHODS: &[(&str, &[&str])] = &[
 const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream", "cleared"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "recovered", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
@@ -58,7 +58,8 @@ const PROVIDER_KEPT: &[&str] = &[
 ];
 const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 
-/// Methods reserved for a window on this computer itself: never allowed from another paired computer.
+/// Methods reserved for a window on this computer itself (and a desktop reaching a server over SSH, which connects to
+/// the engine's WebSocket door as `Role::Window` in `server.rs`): never allowed from another paired computer or phone.
 const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
 const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report"];
 /// Events that stay on the host computer alone.
@@ -317,6 +318,7 @@ mod tests {
             current: None,
             settings: Settings::default(),
             browser: BrowserState { current: Browser::Chromium, installed: Vec::new(), downloaded: false, download: Download::default(), megabytes: 0 },
+            dictation: true,
             drafts: BTreeMap::from([("c1".to_owned(), "my unsent password idea".to_owned())]),
             draft_images: vec!["c1".to_owned()],
             recovered: false,
@@ -353,6 +355,7 @@ mod tests {
         }
         assert_eq!(redacted["drafts"], json!({}));
         assert_eq!(redacted["draftImages"], json!([]));
+        assert_eq!(redacted["dictation"], json!(true));
         assert_eq!(redacted["providers"][0]["busy"], "signingIn");
         assert_eq!(keys(&redacted), keys(&whole));
         // A field nobody decided on is left out.
@@ -374,7 +377,7 @@ mod tests {
     fn a_phone_hears_only_its_events() {
         // As the engine writes them: the event's name first.
         let line = |name: &str, data: Value| format!(r#"{{"event":"{name}","data":{data}}}"#);
-        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "remote", "somethingNew"] {
+        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "shell", "remote", "somethingNew"] {
             assert!(event(&line(name, json!({}))).is_none(), "{name}");
         }
         assert!(event(&line("settings", json!({"userName": "Ada"}))).is_some());
@@ -391,7 +394,7 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.revoke", "remote.set", "browser.watch", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
+        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
         assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
@@ -414,7 +417,7 @@ mod tests {
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.
     #[tokio::test]
     async fn other_computers_are_kept_from_a_device() {
-        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.resolve"] {
+        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.resolve", "environments.serverUpdate"] {
             assert!(!allowed(method), "{method}");
             assert!(!computer_allowed(method), "{method}");
         }
@@ -431,10 +434,10 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "skills.list", "skills.get", "skills.save", "skills.remove"] {
+        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop", "skills.list", "skills.get", "skills.save", "skills.remove"] {
             assert!(computer_allowed(ok), "{ok}");
         }
-        for denied in ["remote.get", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
+        for denied in ["remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
             assert!(!computer_allowed(denied), "{denied}");
         }
         assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));

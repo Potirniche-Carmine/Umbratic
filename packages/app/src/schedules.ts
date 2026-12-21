@@ -1,4 +1,4 @@
-import type {Automation, Message, Schedule} from './protocol';
+import type {Automation, Message, Schedule, Seat} from './protocol';
 
 /** The days a weekly schedule names, Monday first, as the engine keeps them. */
 export const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
@@ -60,17 +60,34 @@ export function nextRunWords(automation: Pick<Automation, 'nextRun' | 'paused'>,
 }
 
 /** What an automation's run in the chat says: its message's body. */
-export type AutomationRun = {id: string; title: string; prompt: string; skills: string[]};
+export type AutomationRun = {id: string; title: string; prompt: string; skills: string[]; model?: Seat | null};
 
 /** An `automation` message's run, or null for any other message. */
 export function automationRun(message: Pick<Message, 'kind' | 'body'>): AutomationRun | null {
   if (message.kind !== 'automation') return null;
   try {
     const run = JSON.parse(message.body) as Partial<AutomationRun>;
-    return {id: run.id ?? '', title: run.title || 'Automation', prompt: run.prompt ?? '', skills: run.skills ?? []};
+    return {id: run.id ?? '', title: run.title || 'Automation', prompt: run.prompt ?? '', skills: run.skills ?? [], model: run.model ?? null};
   } catch {
     return {id: '', title: 'Automation', prompt: message.body, skills: []};
   }
+}
+
+/** How one queued message appears in the composer's queue bar: automations show their title read-only, while a
+ * person's message shows its first line (or image count) and can be pulled back into the composer to edit. */
+export function queuedMessagePreview(
+  id: string,
+  message: Pick<Message, 'kind' | 'body' | 'images'> | undefined,
+): {id: string; preview: string; readOnly?: boolean} {
+  if (!message) return {id, preview: ''};
+  if (message.kind === 'automation') {
+    const run = automationRun(message);
+    return {id, preview: run?.title || 'Automation', readOnly: true};
+  }
+  const line = message.body.replace(/\s+/g, ' ').trim();
+  if (line) return {id, preview: line};
+  const count = message.images?.length ?? 0;
+  return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
 }
 
 /** The automation a `scheduled` line says the lead made, by id and title, or null for any other message. */

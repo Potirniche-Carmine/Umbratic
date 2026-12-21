@@ -431,18 +431,22 @@ pub struct SkillText {
     pub body: String,
 }
 
-/// Work a channel's lead is given on a schedule (`automations.rs`).
+/// Work a channel's lead (or a single model) is given on a schedule (`automations.rs`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Automation {
     pub id: String,
     pub channel_id: String,
     pub title: String,
-    /// What the lead is asked each time it runs.
+    /// What the lead (or the chosen model) is asked each time it runs.
     pub prompt: String,
     pub schedule: Schedule,
-    /// Umbratic's skills the lead gives the task it starts for it.
+    /// Umbratic's skills the lead gives the task it starts for it, or the chosen model reads.
     pub skills: Vec<String>,
+    /// The single model that runs this automation; `None` runs it through the channel's team (lead + workers).
+    pub model: Option<Seat>,
+    /// The DM channel id where this automation last ran; `None` when it last ran with the team or has not run yet.
+    pub last_channel_id: Option<String>,
     /// When it runs next, in milliseconds since 1970.
     pub next_run: i64,
     pub last_run: Option<i64>,
@@ -731,6 +735,9 @@ pub struct Channel {
     pub paused_until: Option<i64>,
     /// The CLIs whose limits paused it.
     pub paused_by: Vec<ProviderId>,
+    /// Whether any task in this channel is paused at a usage limit (display-only; does not set `working`).
+    #[serde(default)]
+    pub tasks_paused: bool,
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,
@@ -1041,6 +1048,8 @@ pub struct Snapshot {
     pub settings: Settings,
     /// The browser agents use with Browser access, and whether it is ready.
     pub browser: BrowserState,
+    /// Whether the dictation model (Cohere Transcribe) is on this computer and ready.
+    pub dictation: bool,
     pub drafts: BTreeMap<String, String>,
     /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
     #[serde(rename = "draftImages")]

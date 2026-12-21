@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, REMOTE_METHODS, remoteWords, serverSetup, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -55,6 +55,7 @@ test('another computer is asked only what it lets a phone ask, unless full compu
   assert.equal(canCall(true, 'local.download', true), true);
   assert.equal(canCall(true, 'remote.pair', true), false);
   assert.equal(canCall(true, 'environments.add', true), false);
+  assert.equal(canCall(true, 'environments.serverUpdate', true), false);
   assert.equal(canCall(true, 'dictation.start', true), false);
 });
 
@@ -138,4 +139,55 @@ test('a CLI busy there waits, and one the server does not know is done', () => {
   const here = [cli('claude'), cli('grok')];
   assert.deepEqual(serverSetup(here, [cli('claude', {installed: false, busy: 'installing'})]), {install: [], done: ['grok']});
   assert.deepEqual(serverSetup(here, [cli('claude', {installed: false})], ['grok']), {install: ['claude'], done: ['grok', 'claude']});
+});
+
+test('serverVersionDiffers compares normalized versions', () => {
+  assert.equal(serverVersionDiffers('0.3.11', '0.3.11'), false);
+  assert.equal(serverVersionDiffers('v0.3.11', '0.3.11'), false);
+  assert.equal(serverVersionDiffers('0.3.10', '0.3.11'), true);
+  assert.equal(serverVersionDiffers('v0.3.10', ' 0.3.11 '), true);
+  assert.equal(serverVersionDiffers('0.3.12', '0.3.11'), true);
+  assert.equal(serverVersionDiffers('', '0.3.11'), false);
+  assert.equal(serverVersionDiffers(undefined, '0.3.11'), false);
+  assert.equal(serverVersionDiffers('0.3.10', ''), false);
+});
+
+test('desktopConnectionView before snapshot shows connecting label or error with actions', () => {
+  assert.equal(RECONNECT_RETRY_MS, 30_000);
+  assert.deepEqual(desktopConnectionView(undefined, 'mini-pc', false), {kind: 'connecting', label: 'Connecting to mini-pc…'});
+  assert.deepEqual(desktopConnectionView({kind: 'connecting'}, 'mini-pc', false), {kind: 'connecting', label: 'Connecting to mini-pc…'});
+  assert.deepEqual(desktopConnectionView({kind: 'connecting'}, '  ', false), {kind: 'connecting', label: 'Connecting…'});
+  assert.deepEqual(desktopConnectionView({kind: 'failed', message: 'SSH refused'}, 'mini-pc', false, {server: true}), {
+    kind: 'error', message: 'SSH refused', retryLabel: 'Try again', canRemove: true,
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'failed', message: 'Refused'}, 'mini-pc', false), {
+    kind: 'error', message: 'Refused', retryLabel: null, canRemove: true,
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'paused'}, 'mini-pc', false), {
+    kind: 'error', message: 'Paused · Click to go on', retryLabel: 'Go on', canRemove: false,
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'connecting', unreachable: true}, 'mini-pc', false, {retryElapsed: true}), {
+    kind: 'error', message: "Can't reach mini-pc", retryLabel: 'Try again', canRemove: false,
+  });
+});
+
+test('desktopConnectionView with snapshot keeps screen dimmed and offers Try again after retryElapsed', () => {
+  assert.deepEqual(desktopConnectionView({kind: 'ready'}, 'mini-pc', true), {
+    kind: 'ready', dimmed: false, notice: null, retry: false, retryLabel: null, composerReason: null,
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'connecting'}, 'mini-pc', true), {
+    kind: 'ready', dimmed: true, notice: 'Reconnecting…', retry: false, retryLabel: null, composerReason: 'Reconnecting…',
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'connecting'}, 'mini-pc', true, {retryElapsed: true}), {
+    kind: 'ready', dimmed: true, notice: 'Reconnecting…', retry: true, retryLabel: 'Try again', composerReason: 'Reconnecting…',
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'offline'}, 'mini-pc', true, {retryElapsed: true}), {
+    kind: 'ready', dimmed: true, notice: 'mini-pc is offline', retry: true, retryLabel: 'Try again', composerReason: 'mini-pc is offline',
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'paused'}, 'mini-pc', true), {
+    kind: 'ready', dimmed: true, notice: 'Paused · Click to go on', retry: true, retryLabel: 'Go on', composerReason: 'Paused · Click to go on',
+  });
+  assert.deepEqual(desktopConnectionView({kind: 'failed', message: 'Dropped'}, 'mini-pc', true, {server: true}), {
+    kind: 'ready', dimmed: true, notice: 'Dropped', retry: true, retryLabel: 'Try again', composerReason: 'Dropped',
+  });
 });

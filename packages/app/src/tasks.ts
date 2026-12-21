@@ -9,11 +9,14 @@ function byNumber(a: Task, b: Task): number {
 /**
  * Which message of the main chat each task's row hangs under, by message id: the lead's message whose `seq` is the
  * task's `rootSeq`; failing that, the newest lead message at or before it; failing that (the lead has said nothing
- * yet), the newest message of the chat. `main` is the main chat, oldest first.
+ * yet, or that message is not loaded), the newest message of the chat. `main` is the main chat, oldest first. Only a
+ * task still under way, or one whose changes wait on the person, has a row: once the lead is done with it, it has none.
  */
-export function placeTasks(main: Message[], tasks: Task[]): Record<string, Task[]> {
+export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
-  if (!tasks.length || !main.length) return out;
+  if (!all.length || !main.length) return out;
+  const tasks = all.filter(task => taskOpen(task) || taskNeedsYou(task));
+  if (!tasks.length) return out;
   const leads: Message[] = [];
   for (let i = 0; i < main.length; i++) {
     if (main[i].from === 'lead') leads.push(main[i]);
@@ -82,9 +85,12 @@ export function clockTime(ms: number, now = Date.now()): string {
   return new Date(now).toDateString() === at.toDateString() ? time : `${DAYS[at.getDay()]} ${time}`;
 }
 
-/** What a task's row and its thread say of where it stands: "Paused until 3:40 PM" for one paused at a usage limit. */
-export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt'>, now = Date.now()): string {
-  return task.status === 'paused' && task.resumesAt ? `Paused until ${clockTime(task.resumesAt, now)}` : statusWord(task.status);
+/** What a task's row and its thread say of where it stands: "Paused until 3:40 PM" for one paused at a usage limit, or
+ * "Waiting on lead" when it waits for the lead rather than the person. */
+export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt' | 'landing'>, now = Date.now()): string {
+  if (task.status === 'paused' && task.resumesAt) return `Paused until ${clockTime(task.resumesAt, now)}`;
+  if (task.status === 'waiting' && task.landing?.status !== 'blocked') return 'Waiting on lead';
+  return statusWord(task.status);
 }
 
 /** CLI names joined as a sentence says them: "Claude Code", "Claude Code and Codex", "Claude Code, Codex and Grok". */
@@ -130,9 +136,9 @@ export function replyPlaceholder(task: Pick<Task, 'status' | 'handle'>): string 
   return taskOpen(task) ? `Reply to ${roleLabel(task.handle)}…` : 'This task is over';
 }
 
-/** Whether a task waits on the person. */
-export function taskNeedsYou(task: Pick<Task, 'status'>): boolean {
-  return task.status === 'waiting';
+/** Whether a task waits on the person: git would not take its changes. */
+export function taskNeedsYou(task: Pick<Task, 'status' | 'landing'>): boolean {
+  return task.landing?.status === 'blocked';
 }
 
 /** Whether a channel waits on the person: its lead asked, its run stopped, one of its tasks waits, or an agent asks

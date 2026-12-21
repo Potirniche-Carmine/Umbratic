@@ -261,10 +261,12 @@ async fn whole_run() {
     let resumes = task(&opened, "Pinned part").unwrap()["resumesAt"].as_i64().unwrap();
     assert!((sent + 2) * 1000 <= resumes && resumes <= (seconds() + 4) * 1000, "{resumes}");
     assert_eq!(opened["channel"]["working"], false);
+    assert_eq!(opened["channel"]["tasksPaused"], true);
     std::fs::remove_file(state.join("codex-limited")).unwrap();
     let opened = until(&engine, &general, "the pinned task goes on and is done", |opened| status(opened, "Pinned part") == "done").await;
     assert!(seconds() * 1000 >= resumes - 1000);
     assert_eq!(task(&opened, "Pinned part").unwrap()["resumesAt"], Value::Null);
+    assert_eq!(opened["channel"]["tasksPaused"], false);
     let codex = read(&state, "prompts-codex");
     let resumed = codex.split("\n---\n").filter(|prompt| prompt.contains("Read the notes.")).collect::<Vec<_>>();
     assert_eq!(resumed.len(), 2, "{codex}");

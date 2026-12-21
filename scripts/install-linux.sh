@@ -11,10 +11,12 @@
 # For checks: UMBRATIC_INSTALL_PREFIX replaces ~/.local; UMBRATIC_INSTALL_URL with UMBRATIC_INSTALL_SHA256 installs
 # that archive instead of the latest release's.
 #
-# `--server vX.Y.Z` is how Umbratic on another computer uses this one over SSH (docs/remote.md, Servers over SSH): it
-# installs that version when it is not the one here, without menu entries, starts its engine in the background unless
-# it is running, with its own data in ~/.local/share/umbratic-server, and prints the engine's address and key as the
-# last line. The engine keeps running after SSH disconnects.
+# `--server vX.Y.Z [--replace]` is how Umbratic on another computer uses this one over SSH (docs/remote.md, Servers
+# over SSH): it installs that version when it is not the one here, without menu entries, starts its engine in the
+# background unless it is running, with its own data in ~/.local/share/umbratic-server, and prints the engine's address,
+# key and version as the last line. Without `--replace`, a running engine of another version is replaced only when it
+# reports its version (`engine.version`) and is idle (no `engine.working` marker, re-checked after downloading); with
+# `--replace`, it is always replaced. The engine keeps running after SSH disconnects.
 set -euo pipefail
 
 repository=Potirniche-Carmine/Umbratic
@@ -156,25 +158,63 @@ engine_running() {
 }
 
 serve() {
-  local wanted="${1:-}"
+  local wanted="${1:-}" replace="${2:-}"
   [[ "$wanted" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--server needs a version, such as v0.3.8."
+  if [[ -n "$replace" && "$replace" != "--replace" ]]; then
+    fail "Unknown option: $replace (use --server vX.Y.Z [--replace])"
+  fi
+  if [[ $# -gt 2 ]]; then
+    fail "Unknown option: $3 (use --server vX.Y.Z [--replace])"
+  fi
   local data="${XDG_DATA_HOME:-$HOME/.local/share}/umbratic-server"
   umask 077
   mkdir -p "$data"
-  local pids="$data/engine.pid" address="$data/engine.json"
-  if [[ "$(cat "$app/.version" 2> /dev/null || true)" != "$wanted" || ! -x "$app/umbratic-engine" ]]; then
-    # Install before stopping one that runs: a download that fails leaves it running.
-    (install_app "$wanted" server) >&2
+  local pids="$data/engine.pid" address="$data/engine.json" version_file="$data/engine.version" working_file="$data/engine.working"
+  local wanted_ver="${wanted#v}" installed_ver running=0 running_ver=""
+  installed_ver="$(cat "$app/.version" 2> /dev/null || true)"
+  if engine_running "$pids"; then
+    running=1
+    running_ver="$(cat "$version_file" 2> /dev/null || true)"
+    running_ver="$(printf '%s' "${running_ver#v}" | tr -d '[:space:]')"
+  fi
+  local need_install=0 need_restart=0
+  if [[ "$installed_ver" != "$wanted" || ! -x "$app/umbratic-engine" ]]; then
+    need_install=1
+  fi
+  if (( running )) && [[ "$running_ver" != "$wanted_ver" ]]; then
+    need_restart=1
+  fi
+  if (( running && (need_install || need_restart) )) && [[ -z "$replace" && ( -e "$working_file" || -z "$running_ver" ) ]]; then
+    if [[ -z "$running_ver" ]]; then
+      echo "Umbratic running engine does not report its version or activity; keeping it running until Update is chosen." >&2
+    else
+      echo "Umbratic $running_ver has active agents; keeping it running until idle or Update is chosen." >&2
+    fi
+  else
+    if (( need_install )); then
+      # Install before stopping one that runs: a download that fails leaves it running.
+      (install_app "$wanted" server) >&2
+      if (( running )); then need_restart=1; fi
+    fi
+    if (( running && need_restart )); then
+      # Re-check right before stopping in case agents started during the download.
+      if [[ -z "$replace" && -e "$working_file" ]]; then
+        echo "Umbratic ${running_ver:-running} became active during download; keeping it running until idle or Update is chosen." >&2
+      else
+        kill "$(cat "$pids")"
+        for _ in $(seq 50); do engine_running "$pids" || break; sleep 0.2; done
+        if engine_running "$pids"; then running=1; else running=0; fi
+      fi
+    fi
+  fi
+  if (( ! running )) || [[ ! -s "$address" ]]; then
     if engine_running "$pids"; then
       kill "$(cat "$pids")"
       for _ in $(seq 50); do engine_running "$pids" || break; sleep 0.2; done
     fi
-  fi
-  if ! engine_running "$pids" || [[ ! -s "$address" ]]; then
-    if engine_running "$pids"; then kill "$(cat "$pids")"; sleep 1; fi
     # One key for good, so a window that loses the SSH tunnel goes on with the same key once it is back.
     [[ -s "$data/engine.key" ]] || od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$data/engine.key"
-    rm -f "$address"
+    rm -f "$address" "$version_file"
     UMBRATIC_HOME="$data" UMBRATIC_ENGINE_KEY="$(cat "$data/engine.key")" \
       setsid "$app/umbratic-engine" --server > "$address" 2>> "$data/engine.log" < /dev/null &
     local started="$!"
@@ -182,15 +222,30 @@ serve() {
     # Until it says where it is. Only that it runs: for a moment it is still setsid, about to become the engine.
     for _ in $(seq 150); do [[ -s "$address" ]] && break; kill -0 "$started" 2> /dev/null || break; sleep 0.2; done
     [[ -s "$address" ]] || fail "The engine did not start. $(tail -n 3 "$data/engine.log" 2> /dev/null | tr '\n' ' ')"
+    running_ver="$(cat "$version_file" 2> /dev/null || true)"
+    running_ver="$(printf '%s' "${running_ver#v}" | tr -d '[:space:]')"
   fi
-  head -n 1 "$address"
+  local line
+  line="$(head -n 1 "$address")"
+  if [[ "$line" != *'"version"'* && "$line" == *'}' ]]; then
+    local reported_ver=""
+    if [[ "$running_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      reported_ver="$running_ver"
+    elif (( running )) && [[ -z "$running_ver" ]]; then
+      reported_ver="unknown"
+    fi
+    if [[ -n "$reported_ver" ]]; then
+      line="${line%\}},\"version\":\"$reported_ver\"}"
+    fi
+  fi
+  printf '%s\n' "$line"
 }
 
 main() {
   case "${1:-}" in
     "") install_app ;;
     --uninstall) uninstall_app ;;
-    --server) serve "${2:-}" ;;
+    --server) shift; serve "$@" ;;
     -h | --help) echo "Installs or updates Umbratic in ~/.local; --uninstall removes it (your teams and messages stay)." ;;
     *) fail "Unknown option: $1 (use --uninstall, or nothing to install or update)" ;;
   esac

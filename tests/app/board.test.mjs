@@ -23,6 +23,7 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
       task('3', 'a', {status: 'working', createdAt: NOW - 500}),
       task('4', 'a', {status: 'done', updatedAt: NOW - 300}),
       task('5', 'a', {status: 'failed', updatedAt: NOW - 200}),
+      task('6', 'a', {status: 'waiting', landing: landing({status: 'blocked', error: 'Landing failed'}), updatedAt: NOW - 20}),
     ],
     b: [
       task('1', 'b', {status: 'paused', resumesAt: NOW + 60000, createdAt: NOW - 400}),
@@ -33,8 +34,9 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
   };
   assert.deepEqual(ids(boardColumns(tasksById, channels, NOW)), [
     // A task git would not take waits on the person; a lead's question is a card of its own.
-    ['needs', ['a/2', 'b/question', 'a/1']],
-    ['working', ['b/1', 'a/3']],
+    // A task waiting on the lead (no blocked landing) stays in Working instead of Needs you.
+    ['needs', ['a/2', 'a/6', 'b/question']],
+    ['working', ['b/1', 'a/3', 'a/1']],
     ['scheduled', []],
     // Over a week ago drops off; tasks of DMs and of channels that are gone are left out, and a DM nobody wrote in has no card.
     ['done', ['a/5', 'a/4']],
@@ -62,8 +64,33 @@ test('a card says where its task stands in the chat’s words, and what it chang
   assert.equal(cardTitle(working.cards[0]), 'Task 1');
   assert.equal(cardTitle({kind: 'question', channel: channel('a', {waiting: 'question'})}), 'Question');
   assert.equal(cardChanges(null), null);
-  assert.equal(cardChanges(landing()), '3 files · +17 −2');
-  assert.equal(cardChanges(landing({status: 'blocked', filesChanged: 1, insertions: 4, deletions: 0})), 'Not applied · 1 file · +4');
+  assert.equal(cardChanges(landing()), null);
+  assert.equal(cardChanges(landing({status: 'blocked', filesChanged: 1, insertions: 4, deletions: 0})), 'Not applied');
+});
+
+test('a channel with a permission request or AskUserQuestion in asking appears in Needs you', () => {
+  const perm = channel('perm', {
+    repliedAt: NOW - 100,
+    asking: {id: 'r-1', agent: 'Worker 1', tool: 'Bash', detail: 'npm test'},
+  });
+  const asked = channel('asked', {
+    repliedAt: NOW - 50,
+    asking: {id: 'r-2', agent: 'Worker 2', tool: 'AskUserQuestion', detail: '', questions: [{question: 'Which env?', header: 'Env', options: [], multiSelect: false}]},
+  });
+  const both = channel('both', {
+    waiting: 'question',
+    question: 'Ship it?',
+    repliedAt: NOW - 20,
+    asking: {id: 'r-3', agent: 'Lead', tool: 'Bash', detail: 'git push'},
+  });
+  const [needs] = boardColumns({}, [perm, asked, both], NOW);
+  assert.deepEqual(needs.cards.map(card => card.key), ['both/question', 'asked/question', 'perm/question']);
+  assert.equal(cardTitle(needs.cards[0]), 'Ship it?');
+  assert.equal(cardStatus(needs.cards[0], NOW), 'Question');
+  assert.equal(cardTitle(needs.cards[1]), 'Which env?');
+  assert.equal(cardStatus(needs.cards[1], NOW), 'Question');
+  assert.equal(cardTitle(needs.cards[2]), 'npm test');
+  assert.equal(cardStatus(needs.cards[2], NOW), 'Approval');
 });
 
 test('tasks the Board is sent join those the interface knows', () => {
@@ -139,12 +166,12 @@ test('an archived chat is no card, whatever it is doing', () => {
   assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
 });
 
-test('without workers a task has a card only while it needs the person', () => {
+test('without workers a task has a card only while it needs the person, not while it waits on the lead', () => {
   const channels = [channel('a', {waiting: 'question', question: 'Which?', repliedAt: NOW - 50}), chat('c', {working: true, repliedAt: NOW - 5})];
   const tasksById = {a: [task('1', 'a', {status: 'waiting', updatedAt: NOW - 100}), task('2', 'a'), task('3', 'a', {status: 'done'}),
     task('4', 'a', {status: 'done', landing: landing({status: 'blocked'}), updatedAt: NOW - 200})]};
   assert.deepEqual(ids(boardColumns(tasksById, channels, NOW, [], false)), [
-    ['needs', ['a/question', 'a/1', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
+    ['needs', ['a/question', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
   ]);
 });
 
@@ -157,7 +184,7 @@ test('the hours chosen cut Done only: what needs the person, works or is schedul
   ]};
   const channels = [channel('a'), chat('c', {repliedAt: NOW - 20 * HOUR})];
   const at = hours => ids(boardColumns(tasksById, channels, NOW, [], true, hours));
-  const kept = [['needs', ['a/4']], ['working', ['a/5']], ['scheduled', []]];
+  const kept = [['needs', []], ['working', ['a/4', 'a/5']], ['scheduled', []]];
   assert.deepEqual(at(12), [...kept, ['done', ['a/1']]]);
   assert.deepEqual(at(24), [...kept, ['done', ['a/1', 'a/2', 'c/chat']]]);
   assert.deepEqual(at(168), [...kept, ['done', ['a/1', 'a/2', 'c/chat', 'a/3']]]);

@@ -6,18 +6,18 @@ const idle = {folder: '/Users/you/Projects/app', working: false, pausedUntil: nu
 const feature = {branch: 'feature/x', base: 'main', dirty: true, ahead: 1, unmerged: 2, remote: true};
 const labels = (actions) => actions.map(action => action.label);
 
-test('a branch with changes and work main lacks offers all three, naming its branches', () => {
+test('a branch with changes and work main lacks offers all three, naming only the branch it goes into', () => {
   const actions = gitActions(feature, idle);
   assert.deepEqual(labels(actions), ['Commit and push', 'Create PR', 'Merge and push']);
   assert.deepEqual(actions.map(action => action.tip), [
-    'Commits your changes and pushes feature/x',
-    'Opens a pull request from feature/x into main',
-    'Merges feature/x into main and pushes main',
+    'Commits your changes and pushes them',
+    'Opens a pull request into main',
+    'Merges this work into main and pushes it',
   ]);
   assert.deepEqual(actions.map(action => action.message), [
-    'Commit any uncommitted changes on `feature/x` and push `feature/x`.',
-    'Push `feature/x` if needed, then create a pull request from `feature/x` into `main`.',
-    'Merge `feature/x` into `main` and push `main`.',
+    'Commit any uncommitted changes and push them.',
+    'Push this work if needed, then open a pull request for it into `main`.',
+    'Merge this work into `main` and push it.',
   ]);
 });
 
@@ -27,7 +27,7 @@ test('commit and push shows for uncommitted changes or commits not yet pushed', 
   assert.deepEqual(labels(gitActions({...onMain, dirty: true}, idle)), ['Commit and push']);
   const pushOnly = gitActions({...onMain, ahead: 3}, idle);
   assert.deepEqual(labels(pushOnly), ['Commit and push']);
-  assert.equal(pushOnly[0].tip, 'Pushes the commits on main');
+  assert.equal(pushOnly[0].tip, 'Pushes your commits');
 });
 
 test('a branch main already has, or one without a base, offers no pull request or merge', () => {

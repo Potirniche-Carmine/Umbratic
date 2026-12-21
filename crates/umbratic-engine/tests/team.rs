@@ -24,6 +24,7 @@ tool() {
   printf '%s %s\n' "$1" "$said" >> "$UMBRATIC_STAND_IN/tools"
 }
 status=
+keep_open=
 case "$prompt" in
   *'Verify a finished task against its request.'*)
     case "$(cat part_one.txt 2>/dev/null)" in
@@ -60,6 +61,10 @@ case "$prompt" in
     tool start_task '{"title":"Map part A","prompt":"Map part A.","writes":false}'
     tool start_task '{"title":"Map part B","prompt":"Map part B.","writes":false}'
     status='Splitting this in two: part A and part B.'; reply=NOTHING ;;
+  *'(in #general): Quiet then real'*) keep_open=1; reply=NOTHING ;;
+  *'(in #general): Finish quiet then real'*) reply='@You All done.' ;;
+  *'(in #general): Quiet twice'*) keep_open=1; reply=NOTHING ;;
+  *'(in #general): Finish quiet twice'*) reply=NOTHING ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
     printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about|could not go on with) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard"
@@ -262,21 +267,48 @@ session=claude-$$
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
 if [ -n "$streamed" ]; then
   # Written to as it runs, it is given its prompt as one line of JSON, and more lines after it.
-  IFS= read -r line
-  prompt=$(printf '%s\n' "$line" | perl -ne 'if (/"text":"((?:[^"\\]|\\.)*)"/) { $s = $1; $s =~ s/\\(.)/$1 eq "n" ? "\n" : $1 eq "t" ? "\t" : $1/ge; print $s }')
+  turn=0
+  while IFS= read -r line; do
+    prompt=$(printf '%s\n' "$line" | perl -ne 'if (/"text":"((?:[^"\\]|\\.)*)"/) { $s = $1; $s =~ s/\\(.)/$1 eq "n" ? "\n" : $1 eq "t" ? "\t" : $1/ge; print $s }')
+    turn=$((turn + 1))
+    printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+    . "$UMBRATIC_STAND_IN/brain"
+    if [ "$turn" -eq 1 ]; then
+      printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+      printf '{"type":"user","isReplay":true,"message":{"role":"user","content":[]}}\n'
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
+      printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_0","name":"Read","input":{"file_path":"%s/src/app.ts"}}]}}\n' "$(cat "$UMBRATIC_STAND_IN/folder")"
+      printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_0","type":"tool_result","content":"1\\texport {}"}]}}\n'
+      printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}\n'
+      printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok. 3 passed","is_error":false}]}}\n'
+    else
+      printf '{"type":"user","isReplay":true,"message":{"role":"user","content":[]}}\n'
+      if [ -z "$keep_open" ]; then
+        printf '{"type":"system","subtype":"background_tasks_changed","tasks":[]}\n'
+      fi
+    fi
+    if [ -n "$keep_open" ]; then
+      printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"stand-in"}]}\n'
+    fi
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
+    if [ -n "$keep_open" ]; then
+      printf '%s\n' "$turn" > "$UMBRATIC_STAND_IN/live.ready"
+    fi
+  done
 else
   prompt=$(cat)
+  printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
+  . "$UMBRATIC_STAND_IN/brain"
+  printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
+  printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_0","name":"Read","input":{"file_path":"%s/src/app.ts"}}]}}\n' "$(cat "$UMBRATIC_STAND_IN/folder")"
+  printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_0","type":"tool_result","content":"1\\texport {}"}]}}\n'
+  printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}\n'
+  printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok. 3 passed","is_error":false}]}}\n'
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
 fi
-printf '%s\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
-. "$UMBRATIC_STAND_IN/brain"
-printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
-printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":1900000000}}}}\n'
-printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_0","name":"Read","input":{"file_path":"%s/src/app.ts"}}]}}\n' "$(cat "$UMBRATIC_STAND_IN/folder")"
-printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_0","type":"tool_result","content":"1\\texport {}"}]}}\n'
-printf '{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}\n'
-printf '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"test result: ok. 3 passed","is_error":false}]}}\n'
-printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$reply"
-printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","session_id":"%s"}\n' "$reply" "$session"
 "#;
 
 const CODEX: &str = r#"#!/bin/sh
@@ -993,7 +1025,7 @@ async fn whole_run() {
             statuses.push(event["data"]["status"].clone());
         }
     }
-    assert_eq!(statuses, ["working", "waiting", "working", "done"]);
+    assert_eq!(statuses, ["working", "waiting", "working", "waiting", "done"]);
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
     assert!(told.contains("lead wrote to you about your task:\n\nUse JSON for part five."), "{told}");
 
@@ -1349,6 +1381,59 @@ async fn whole_run() {
         assert_eq!((&mapped["status"], &mapped["rootSeq"]), (&json!("done"), &status["seq"]), "{mapped}");
     }
 
+    // A live Claude lead turn that emits `result` "NOTHING" and reads a later wake via stdin in the same turn
+    // hides the `NOTHING` and shows only the real reply once; two `NOTHING` results in one turn post nothing at all.
+    let claude_lead = json!({
+        "lead": {"provider": "claude", "model": "default"},
+        "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "high"}],
+        "reviewer": null,
+        "review": false,
+        "access": "auto",
+    });
+    assert_eq!(seats(&ask(&engine, "team.set", claude_lead).await), ["lead claude default default", "worker-1 codex gpt-stand-in high"]);
+    let claude_calls = |state: &Path| {
+        std::fs::read_to_string(state.join("calls")).unwrap().lines().filter(|line| line.starts_with("claude ")).count()
+    };
+    let live_ready = state.join("live.ready");
+
+    let before = claude_calls(&state);
+    let _ = std::fs::remove_file(&live_ready);
+    ask(&engine, "send", json!({"channelId": channel, "body": "Quiet then real"})).await;
+    for _ in 0..200 {
+        if live_ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(live_ready.exists(), "live Claude lead did not emit its first result");
+    ask(&engine, "send", json!({"channelId": channel, "body": "Finish quiet then real"})).await;
+    let messages = settle(&engine, &channel).await;
+    let asked = messages.iter().rposition(|message| message["body"] == "Quiet then real").unwrap();
+    let lead_said: Vec<&str> =
+        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    assert_eq!(lead_said, ["@You All done."]);
+    assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
+    assert_eq!(claude_calls(&state), before + 1, "expected both results in one live Claude turn");
+
+    let before = claude_calls(&state);
+    let _ = std::fs::remove_file(&live_ready);
+    ask(&engine, "send", json!({"channelId": channel, "body": "Quiet twice"})).await;
+    for _ in 0..200 {
+        if live_ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(live_ready.exists(), "live Claude lead did not emit its first result");
+    ask(&engine, "send", json!({"channelId": channel, "body": "Finish quiet twice"})).await;
+    let messages = settle(&engine, &channel).await;
+    let asked = messages.iter().rposition(|message| message["body"] == "Quiet twice").unwrap();
+    let lead_said: Vec<&str> =
+        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    assert!(lead_said.is_empty(), "{lead_said:?}");
+    assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
+    assert_eq!(claude_calls(&state), before + 1, "expected both results in one live Claude turn");
+
     // These are the CLIs' own folders in the person's home, written here by the stand-ins and by this test, and
     // OpenCode's, which Umbratic makes before a sandboxed turn on a Mac: OpenCode would make them, and may not in its
     // sandbox.
@@ -1362,7 +1447,7 @@ async fn whole_run() {
 
     // Everything Umbratic keeps is in its data folder; the sandboxed turns' temporary folders are gone with them.
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp"), "{kept:?}");
+    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp" || name == "umbratic-mcp.json" || name == "engine.version"), "{kept:?}");
     assert!(!data.join("tmp").exists() || std::fs::read_dir(data.join("tmp")).unwrap().next().is_none());
     let mut leftover = Vec::new();
     let mut stack = vec![home.clone()];

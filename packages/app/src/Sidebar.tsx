@@ -28,7 +28,7 @@ const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', work
 export type SidebarEnvironments = {
   /** This computer's row: This Mac, This PC or This computer. */
   here: string;
-  list: {id: string; name: string; status?: EnvironmentPresence; disconnected?: boolean}[];
+  list: {id: string; name: string; status?: EnvironmentPresence; disconnected?: boolean; outdated?: boolean}[];
   /** The other computer on screen, or null for this one. */
   open: string | null;
   onOpen: (id: string | null) => void;
@@ -65,8 +65,8 @@ function PresenceDot({status, paused = false}: {status: EnvironmentPresence; pau
 }
 
 /** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot. */
-const Row = memo(function Row({label, icon, provider, state, presence, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
-  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
+const Row = memo(function Row({label, icon, provider, state, presence, outdated, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
+  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; outdated?: boolean; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
   onPress?: () => void;
   channelId?: string; onOpenChannel?: (id: string) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
   seat?: Seat; onOpenDm?: (seat: Seat) => void;
@@ -91,7 +91,7 @@ const Row = memo(function Row({label, icon, provider, state, presence, bold, dra
   }, [menuAt, onPress, channelId, onOpenChannel, seat, onOpenDm]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${draft ? ', draft' : ''}`}
+    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${outdated ? ', update available' : ''}${draft ? ', draft' : ''}`}
       accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menuAt)}
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
@@ -101,6 +101,7 @@ const Row = memo(function Row({label, icon, provider, state, presence, bold, dra
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.secondary} size={14} /> : null}
+        {outdated ? <CircleDot size={7} color={colors.unread} /> : null}
         {state ? <StatusDot state={state} paused={paused} /> : presence ? <PresenceDot status={presence} paused={paused} /> : null}
       </View>
     </Pressable>
@@ -307,7 +308,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
           <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
         </SectionHeader>
         <Row label={environments.here} icon="monitor" state={null} bold={false} selected={!environments.open} onPress={() => environments.onOpen(null)} />
-        {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} bold={false}
+        {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} outdated={item.outdated} bold={false}
           selected={environments.open === item.id} open={environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
       </View> : null}

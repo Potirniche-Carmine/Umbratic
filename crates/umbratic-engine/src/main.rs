@@ -86,7 +86,7 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     umbratic_engine::log_info!("main", "listening on 127.0.0.1:{port} (owned={owned})");
-    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme()}));
+    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme(), "version": env!("CARGO_PKG_VERSION")}));
     // Only for a person who started it: an app (the Linux one runs it `--owned --web`) may keep what it prints in a log.
     if web.is_some() && !owned {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());

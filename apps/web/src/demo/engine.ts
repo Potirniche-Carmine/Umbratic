@@ -174,7 +174,7 @@ export class Engine {
 
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, looked: true, channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
-      settings: {...this.settings}, browser: this.browser(), drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+      settings: {...this.settings}, browser: this.browser(), dictation: false, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
   }
 
   private browser(): BrowserState {
@@ -753,6 +753,17 @@ export class Engine {
       }
       case 'dictation.stop': return {text: this.dictated?.id === (params as Methods['dictation.stop']['params']).id ? this.stopDictation() : ''};
       case 'dictation.devices': return [{id: 'Built-in Microphone', name: 'Built-in Microphone', default: true}];
+      case 'shell.run': {
+        const {command} = params as Methods['shell.run']['params'];
+        const id = `demo-sh-${Date.now()}`;
+        setTimeout(() => {
+          this.emit('shell', {id, output: `$ ${command}\n(demo preview)\n`});
+          this.emit('shell', {id, exit: 0});
+        }, 80);
+        return {id};
+      }
+      case 'shell.write': return null;
+      case 'shell.stop': return null;
       case 'dictation.transcribe': return {text: 'This is a demo transcription from Remote Control.'};
       case 'dictation.feed': {
         const fed = params as Methods['dictation.feed']['params'];

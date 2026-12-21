@@ -4,11 +4,40 @@
  * chat is open. One goes at a time; the mic of any box ends it.
  */
 import {draftOf, keepDraft} from './drafts';
-import type {Dictated} from './protocol';
+import type {Dictated, DictationDevice, DictationEngine, Settings} from './protocol';
 import {joinSpeech, steadySpeech} from './speech';
 
 /** The model that takes dictation (`Speech` in `Composer.tsx`). */
 type Speech = {start(): Promise<number>; stop(id: number): Promise<string>; listen(heard: (dictated: Dictated) => void): () => void};
+
+/** This computer's dictation actions and settings, used regardless of which computer is open. */
+export type HomeDictation = {
+  actions: {
+    startDictation: () => Promise<number>;
+    stopDictation: (id: number) => Promise<string>;
+    onDictation: (heard: (dictated: Dictated) => void) => () => void;
+    dictationDevices: () => Promise<DictationDevice[]>;
+    setSettings: (change: Partial<Settings>) => void;
+  };
+  settings: Pick<Settings, 'dictationEngine' | 'dictationDevice'>;
+};
+
+/** Builds the message box's dictation controls and speech hooks solely from this computer's engine. */
+export function homeDictation(home: HomeDictation, localReady: boolean) {
+  const {actions, settings} = home;
+  const controls = {
+    engine: settings.dictationEngine,
+    device: settings.dictationDevice,
+    localReady,
+    onEngine: (dictationEngine: DictationEngine) => actions.setSettings({dictationEngine}),
+    onDevice: (dictationDevice: string | null) => actions.setSettings({dictationDevice}),
+    loadDevices: actions.dictationDevices,
+  };
+  const speech: Speech | undefined = localReady && settings.dictationEngine === 'local'
+    ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation}
+    : undefined;
+  return {controls, speech};
+}
 
 /** The dictation that goes: the chat it writes into, whether its microphone is still opening, and whether the model is
  * still being loaded. */

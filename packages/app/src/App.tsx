@@ -11,6 +11,7 @@ import {ServerPromptDialog} from './ServerPrompt';
 import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
+import {homeDictation} from './dictating';
 import {dmModels, latestDm, nextChat} from './dms';
 import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
@@ -18,13 +19,14 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, remoteWords, serverSetup, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
 import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
+import {ShellRunnerContext, type ShellRunner} from './Markdown';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {channelFolders, splitFolders} from './folders';
 import {FoldersDialog, NewChannelDialog} from './NewChannel';
@@ -33,13 +35,15 @@ import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, DictationEngine, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
+import {queuedMessagePreview} from './schedules';
 import {SettingsPage, type Recording, type SettingsSection} from './SettingsPage';
 import {SkillDialog} from './SkillsPage';
+import type {ServerUpdater} from './UpdateSettings';
 import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
@@ -94,8 +98,8 @@ function Centered({children, detail, action, onPress}: {children: string; detail
   </View>;
 }
 
-/** Shown while the window waits for the local engine's first snapshot: a clean arc spinner with no text clutter. */
-function LoadingSpinner({label}: {label: string}) {
+/** Shown while the window waits for an engine's first snapshot: a clean arc spinner, optionally naming the computer. */
+function LoadingSpinner({label, text}: {label: string; text?: string}) {
   const {colors} = useTheme(); const styles = useStyles();
   const opacity = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -104,7 +108,7 @@ function LoadingSpinner({label}: {label: string}) {
     return () => fade.stop();
   }, [opacity]);
   return <View style={styles.centered} accessibilityRole="progressbar" accessibilityLabel={label}>
-    <Animated.View style={{opacity}}>
+    <Animated.View style={[styles.spinnerWrap, {opacity}]}>
       <Spin active style={styles.spinner}>
         <Svg width={SPINNER_SIZE} height={SPINNER_SIZE}>
           <Circle cx={SPINNER_SIZE / 2} cy={SPINNER_SIZE / 2} r={SPINNER_RADIUS} stroke={colors.hairline} strokeWidth={SPINNER_STROKE} fill="none" />
@@ -112,6 +116,7 @@ function LoadingSpinner({label}: {label: string}) {
             fill="none" strokeLinecap="round" strokeDasharray={`${SPINNER_AROUND * 0.28} ${SPINNER_AROUND}`} />
         </Svg>
       </Spin>
+      {text ? <Text style={styles.quiet}>{text}</Text> : null}
     </Animated.View>
   </View>;
 }
@@ -182,18 +187,18 @@ function Frame({children}: {children: React.ReactNode}) {
  * (null: this one), and the ways to switch, add (giving why it could not, or null), resolve a Tailscale host, rename,
  * disconnect from or connect to again, and remove. */
 type Switcher = {
-  list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; open: string | null; onOpen: (id: string | null) => void;
+  list: Environment[]; connected: string[]; presence: Record<string, EnvironmentPresence | undefined>; outdated: Record<string, boolean | undefined>; open: string | null; onOpen: (id: string | null) => void;
   add: (pairing: Pairing, name: string) => Promise<string | null>; addServer: (ssh: string, name: string, identity: string) => Promise<string | null>;
   resolveHost: (host: string) => Promise<string | null>; browse: (path?: string, files?: boolean) => Promise<Browse>;
   rename: (id: string, name: string) => void; connect: (id: string, on: boolean) => void; remove: (id: string) => void;
 };
 
 /** Another computer on screen: how its link stands, its name, this computer's settings as last seen, full control flag,
- * and Go on (for a server over SSH, also Try again once it could not be reached). */
-type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number};
+ * and Go on (for a server over SSH, also Try again once it could not be reached, and its update action). */
+type Elsewhere = {state: RemoteState; name: string; here: Settings | null; fullControl?: boolean; resume: () => void; server?: boolean; setup?: number; serverUpdate?: ServerUpdater; pending?: boolean};
 
 /** State reported upward by each mounted `<WarmEnvironment />` so switching back to a connected environment is instantaneous. */
-type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number};
+type WarmEntry = {api: EngineApi; state: RemoteState; resume: () => void; setup?: number; serverUpdate?: ServerUpdater};
 
 function failure(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -206,7 +211,7 @@ function failure(cause: unknown): string {
  */
 function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}) {
   // The website's demo, which has no Settings, has no other computers either.
-  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost,
+  const {environments, questions, answerQuestion, addEnvironment, addServer, connectServer, updateServer, disconnectServer, updateEnvironment, removeEnvironment, resolveEnvironmentHost,
     browse: browseHere} = useEnvironments(hasSettings ? engine : undefined);
   const [openId, setOpenId] = useState<string | null>(null);
   // The environments connected in this session, by id: none at launch.
@@ -277,7 +282,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
         return rest;
       }
       const existing = prev[id];
-      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume && existing.setup === entry.setup) return prev;
+      if (existing && existing.api === entry.api && existing.state === entry.state && existing.resume === entry.resume && existing.setup === entry.setup && existing.serverUpdate === entry.serverUpdate) return prev;
       return {...prev, [id]: entry};
     });
   }, []);
@@ -315,35 +320,51 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     for (const item of environments) {
       const entry = warmEntries[item.id];
       if (entry) out[item.id] = environmentPresence(entry.state);
+      else if (warmedIds.includes(item.id)) out[item.id] = 'connecting';
     }
     return out;
-  }, [environments, warmEntries]);
+  }, [environments, warmedIds, warmEntries]);
+
+  const localVersion = localApi.snapshot?.version ?? '';
+  const outdated = useMemo<Record<string, boolean | undefined>>(() => {
+    const out: Record<string, boolean | undefined> = {};
+    for (const item of environments) {
+      if (!item.ssh) continue;
+      const entry = warmEntries[item.id];
+      if (entry?.state.kind === 'ready' && serverVersionDiffers(entry.api.snapshot?.version, localVersion)) {
+        out[item.id] = true;
+      }
+    }
+    return out;
+  }, [environments, warmEntries, localVersion]);
 
   const switcher = useMemo<Switcher>(() => ({
-    list: environments, connected: warmedIds, presence, open: activeTarget?.id ?? null, onOpen: openEnvironment, add, addServer: addServerEnvironment,
+    list: environments, connected: warmedIds, presence, outdated, open: activeTarget?.id ?? null, onOpen: openEnvironment, add, addServer: addServerEnvironment,
     resolveHost: resolveEnvironmentHost, browse: browseHere,
     rename: (id, name) => { updateEnvironment(id, {name}).catch(() => undefined); },
     connect,
     remove: id => { removeEnvironment(id).catch(() => undefined); },
-  }), [environments, warmedIds, presence, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
+  }), [environments, warmedIds, presence, outdated, activeTarget?.id, openEnvironment, add, addServerEnvironment, resolveEnvironmentHost, browseHere, updateEnvironment, connect, removeEnvironment]);
 
   const activeWarm = activeTarget ? warmEntries[activeTarget.id] : undefined;
-  const switching = Boolean(activeTarget && !activeWarm);
+  const activePending = !!activeTarget && !activeWarm;
   const fullControl = activeWarm?.state.computer?.role === 'computer';
   const noopResume = useCallback(() => undefined, []);
   const elsewhere = useMemo<Elsewhere | undefined>(
     () => (activeTarget
       ? {
-        state: activeWarm?.state ?? {kind: 'connecting'},
-        name: activeTarget.name,
-        here,
-        fullControl,
-        resume: activeWarm?.resume ?? noopResume,
-        server: !!activeTarget.ssh,
-        setup: activeWarm?.setup,
-      }
+          state: activeWarm?.state ?? {kind: 'connecting'},
+          name: activeTarget.name,
+          here,
+          fullControl,
+          resume: activeWarm?.resume ?? noopResume,
+          server: !!activeTarget.ssh,
+          setup: activeWarm?.setup,
+          serverUpdate: activeWarm?.serverUpdate,
+          pending: activePending,
+        }
       : undefined),
-    [activeTarget, activeWarm, here, fullControl, noopResume],
+    [activeTarget, activeWarm, activePending, here, fullControl, noopResume],
   );
   const shownApi = activeTarget && activeWarm ? activeWarm.api : localApi;
   const mine = localApi.snapshot?.looked ? localApi.snapshot.providers : undefined;
@@ -364,7 +385,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       environment={environment}
       active={activeTarget?.id === environment.id}
       mine={mine}
+      localVersion={localVersion}
       connect={connectServer}
+      updateServer={updateServer}
       disconnect={disconnectServer}
       update={updateEnvironment}
       onReport={onWarmReport}
@@ -372,7 +395,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     <Screens
       envKey={activeTarget?.id ?? 'local'}
       api={shownApi}
-      switching={switching}
+      homeApi={localApi}
       hasSettings={activeTarget ? fullControl : hasSettings}
       environments={hasSettings ? switcher : undefined}
       elsewhere={elsewhere}
@@ -415,7 +438,10 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
   const api = useEngine(useMemo(() => ({link}), [link]), active);
-  const resume = useCallback(() => link.resume(), [link]);
+  const resume = useCallback(() => {
+    if (link.state.kind === 'paused' || link.state.kind === 'replaced') link.resume();
+    else link.wake();
+  }, [link]);
   useEffect(() => {
     onReportRef.current(id, {api, state, resume});
   }, [id, api, state, resume]);
@@ -424,11 +450,12 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
 
 /** Headless link to a server over SSH: has this computer's engine set it up and open the tunnel, then talks to the
  * server's engine through it as to this computer's own. Closing it closes the tunnel; the server's agents go on. */
-function ServerEnvironment({environment, active, mine, connect, disconnect, update, onReport}: {
+function ServerEnvironment({environment, active, mine, localVersion, connect, updateServer, disconnect, update, onReport}: {
   environment: Environment; active: boolean;
   /** The CLIs on this computer, once its engine has looked. */
   mine: Provider[] | undefined;
-  connect: EnvironmentsApi['connectServer']; disconnect: EnvironmentsApi['disconnectServer'];
+  localVersion: string;
+  connect: EnvironmentsApi['connectServer']; updateServer: EnvironmentsApi['updateServer']; disconnect: EnvironmentsApi['disconnectServer'];
   update: EnvironmentsApi['updateEnvironment'];
   onReport: (id: string, entry: WarmEntry | null) => void;
 }) {
@@ -438,6 +465,13 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
   const [reached, setReached] = useState<{url: string; key: string} | null>(null);
   const [why, setWhy] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [updating, setUpdating] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const liveRef = useRef(true);
+  useEffect(() => {
+    liveRef.current = true;
+    return () => { liveRef.current = false; };
+  }, []);
   useEffect(() => {
     let live = true;
     setWhy(null);
@@ -450,12 +484,37 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
   const [status, setStatus] = useState<EngineStatus>('connecting');
   useEffect(() => (link ? link.onStatus(setStatus) : undefined), [link]);
   const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active);
+  const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
-    if (why) return {kind: 'failed', message: `${why} · Click to try again`};
-    if (link && status === 'open') return {kind: 'ready', computer: {name: environment.name, version: '', role: 'computer'}};
+    if (why) return {kind: 'failed', message: why};
+    if (link && status === 'open') return {kind: 'ready', computer: {name: environment.name, version: serverVersion, role: 'computer'}};
     return {kind: 'connecting'};
-  }, [why, link, status, environment.name]);
+  }, [why, link, status, environment.name, serverVersion]);
   const resume = useCallback(() => setAttempt(count => count + 1), []);
+  const runUpdate = useCallback(() => {
+    setUpdating(true);
+    setUpdateError('');
+    updateServer(id).then(
+      found => {
+        if (!liveRef.current) return;
+        setWhy(null);
+        setReached(found);
+        setUpdating(false);
+      },
+      cause => {
+        if (!liveRef.current) return;
+        setUpdateError(failure(cause));
+        setUpdating(false);
+      },
+    );
+  }, [updateServer, id]);
+  const serverUpdate = useMemo<ServerUpdater>(() => ({
+    version: serverVersion,
+    localVersion,
+    updating,
+    error: updateError,
+    onUpdate: runUpdate,
+  }), [serverVersion, localVersion, updating, updateError, runUpdate]);
   // Once both engines have looked: installs there the CLIs signed in here that were never set up there, and keeps
   // which are, in this computer's record of the server. How many times it started installs, so the window shows them.
   const [setup, setSetup] = useState(0);
@@ -475,8 +534,8 @@ function ServerEnvironment({environment, active, mine, connect, disconnect, upda
     if (plan.done.length !== (clis?.length ?? 0)) update(id, {clis: plan.done}).catch(() => undefined);
   }, [mine, theirs, clis, installProvider, update, id]);
   useEffect(() => {
-    onReportRef.current(id, {api, state, resume, setup});
-  }, [id, api, state, resume, setup]);
+    onReportRef.current(id, {api, state, resume, setup, serverUpdate});
+  }, [id, api, state, resume, setup, serverUpdate]);
   return null;
 }
 
@@ -505,23 +564,27 @@ function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name, auto: false};
 }
 
-function Screens({envKey, api, switching = false, hasSettings, environments, elsewhere}: {
-  envKey: string; api: ReturnType<typeof useEngine>; switching?: boolean; hasSettings: boolean; environments?: Switcher;
+function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
+  envKey: string; api: ReturnType<typeof useEngine>; homeApi: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
   /** Another computer is on screen: full control or phone-only according to `elsewhere.fullControl` (`environments.ts`). */
   elsewhere?: Elsewhere;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
-    status: apiStatus, snapshot: apiSnapshot, home: apiHomeChosen, channel: apiChannel,
+    status: rawStatus, snapshot: rawSnapshot, home: rawHomeChosen, channel: rawChannel,
     messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, skills, browsers, actions,
   } = api;
-  const status = switching ? 'connecting' : apiStatus;
-  const snapshot = switching ? null : apiSnapshot;
-  const homeChosen = switching ? false : apiHomeChosen;
-  const channel = switching ? null : apiChannel;
+  const status = elsewhere?.pending ? 'connecting' : rawStatus;
+  const snapshot = elsewhere?.pending ? null : rawSnapshot;
+  const homeChosen = elsewhere?.pending ? false : rawHomeChosen;
+  const channel = elsewhere?.pending ? null : rawChannel;
   const away = !!elsewhere;
   const fullControl = !!elsewhere?.fullControl;
   const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
+  const shellRunner = useMemo<ShellRunner | null>(() => {
+    if (!channel || !can('shell.run')) return null;
+    return {channelId: channel.id, run: actions.shellRun, write: actions.shellWrite, stop: actions.shellStop, onShell: actions.onShell};
+  }, [channel, can, actions]);
   // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
   const [viewed, setViewed] = useState<Partial<Settings>>({});
   const here = elsewhere?.here;
@@ -753,6 +816,9 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   // Whether the model that takes dictation is on this computer: the message box's mic then writes with it.
   const [dictationModel, setDictationModel] = useState(false);
   const connected = !!snapshot;
+  const homeActions = homeApi.actions;
+  const homeConnected = !!homeApi.snapshot;
+  const homeSettings = homeApi.settings;
   useEffect(() => {
     if (!connected || away) return;
     let heard = false;
@@ -761,19 +827,17 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
     actions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
     return off;
   }, [actions, connected, away]);
-  const dictationControls = useMemo(() => ({
-    engine: settings.dictationEngine,
-    device: settings.dictationDevice,
-    localReady: dictationModel,
-    onEngine: (dictationEngine: DictationEngine) => actions.setSettings({dictationEngine}),
-    onDevice: (dictationDevice: string | null) => actions.setSettings({dictationDevice}),
-    loadDevices: actions.dictationDevices,
-  }), [settings.dictationEngine, settings.dictationDevice, dictationModel, actions]);
-  const speech = useMemo(
-    () => (dictationModel && settings.dictationEngine === 'local'
-      ? {start: actions.startDictation, stop: actions.stopDictation, listen: actions.onDictation}
-      : undefined),
-    [actions, dictationModel, settings.dictationEngine],
+  useEffect(() => {
+    if (!away || !homeConnected) return;
+    let heard = false;
+    const stands = (local: LocalModels) => setDictationModel(local.dictation.state === 'ready');
+    const off = homeActions.onLocal(local => { heard = true; stands(local); });
+    homeActions.localModels().then(local => { if (!heard) stands(local); }, () => undefined);
+    return off;
+  }, [away, homeActions, homeConnected]);
+  const {controls: dictationControls, speech} = useMemo(
+    () => homeDictation({actions: homeActions, settings: homeSettings}, dictationModel),
+    [homeActions, homeSettings.dictationEngine, homeSettings.dictationDevice, dictationModel],
   );
   const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
@@ -782,9 +846,24 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
   // Another computer's link while it is not up, said once: over its last snapshot in the title bar, in the window before one.
-  const remoteNotice = elsewhere ? remoteWords(elsewhere.state, elsewhere.name) : null;
-  const resumable = elsewhere?.state.kind === 'paused' || elsewhere?.state.kind === 'replaced' || (!!elsewhere?.server && elsewhere.state.kind === 'failed');
-  const notice = elsewhere ? (snapshot ? remoteNotice : null)
+  const disconnectedNow = elsewhere ? elsewhere.state.kind !== 'ready' : status === 'reconnecting';
+  const [retryElapsed, setRetryElapsed] = useState(false);
+  useEffect(() => {
+    if (!disconnectedNow) { setRetryElapsed(false); return; }
+    setRetryElapsed(false);
+    const timer = setTimeout(() => setRetryElapsed(true), RECONNECT_RETRY_MS);
+    return () => clearTimeout(timer);
+  }, [disconnectedNow, envKey]);
+  const connectionView = elsewhere ? desktopConnectionView(elsewhere.state, elsewhere.name, !!snapshot, {server: elsewhere.server, retryElapsed}) : null;
+  const dimmed = connectionView?.kind === 'ready' ? connectionView.dimmed : (!elsewhere && !!snapshot && status === 'reconnecting');
+  const composerDisconnected = connectionView?.kind === 'ready' ? connectionView.composerReason : (!elsewhere && status === 'reconnecting' ? 'Reconnecting…' : null);
+  const canRetryNotice = connectionView?.kind === 'ready' && connectionView.retry;
+  const notice = connectionView
+    ? (connectionView.kind === 'ready' && connectionView.notice
+        ? (connectionView.retry && connectionView.retryLabel && elsewhere?.state.kind !== 'paused' && elsewhere?.state.kind !== 'replaced'
+            ? `${connectionView.notice} · ${connectionView.retryLabel}`
+            : connectionView.notice)
+        : null)
     : status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
@@ -1045,10 +1124,10 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   // A question to the person in its own words takes that place too, as a card of its options.
   const askRow = useMemo(() => {
     if (!asking || !channelId) return null;
-    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={away ? undefined : speech}
+    if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={speech}
       onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
     return <AskRow asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
-  }, [asking, channelId, actions, away, speech]);
+  }, [asking, channelId, actions, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
   const cancelQueued = useCallback((messageId: string) => {
@@ -1056,24 +1135,18 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   }, [actions, channelId]);
   const editQueued = useCallback((messageId: string) => {
     if (!channelId) return;
+    const msg = messages.find(item => item.id === messageId);
+    if (msg?.kind === 'automation') return;
     void actions.cancelQueued(channelId, messageId).then(body => {
       if (typeof body === 'string') composer.current?.putDraft(body);
     });
-  }, [actions, channelId]);
+  }, [actions, channelId, messages]);
   const pendingComposer = useMemo(() => {
     if (!channel?.queued.length) return {queued: undefined};
     const byId = new Map<string, Message>();
     for (const msg of messages) byId.set(msg.id, msg);
-    const previewOf = (id: string): PendingMessageItem => {
-      const msg = byId.get(id);
-      if (!msg) return {id, preview: ''};
-      const line = msg.body.replace(/\s+/g, ' ').trim();
-      if (line) return {id, preview: line};
-      const count = msg.images?.length ?? 0;
-      return {id, preview: count === 1 ? 'Image' : count > 1 ? `${count} images` : ''};
-    };
     return {
-      queued: channel.queued.map(previewOf),
+      queued: channel.queued.map((id): PendingMessageItem => queuedMessagePreview(id, byId.get(id))),
     };
   }, [channel?.queued, messages]);
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
@@ -1245,7 +1318,7 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
 
   const sidebarEnvironments = useMemo<SidebarEnvironments | undefined>(() => (environments ? {
     here: thisComputer({macos, windows}),
-    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id], disconnected: !environments.connected.includes(item.id)})),
+    list: environments.list.map(item => ({id: item.id, name: item.name, status: environments.presence[item.id], outdated: environments.outdated[item.id], disconnected: !environments.connected.includes(item.id)})),
     open: environments.open,
     onOpen: id => { if (id !== environments.open) environments.onOpen(id); },
     onAdd: () => setDialog({kind: 'addEnvironment'}),
@@ -1260,16 +1333,21 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   const canRemoveSkill = can('skills.remove');
 
   let body: React.ReactNode;
-  if (!snapshot && elsewhere && remoteNotice && (elsewhere.state.kind !== 'connecting' || elsewhere.state.unreachable)) {
-    const gone = elsewhere.state.kind === 'unpaired' || elsewhere.state.kind === 'failed';
+  if (connectionView && connectionView.kind === 'error') {
     const open = environments?.list.find(item => item.id === environments.open);
-    body = <Centered onPress={resumable ? elsewhere.resume : undefined}
-      action={gone && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}>{remoteNotice}</Centered>;
+    const actionsRow = (connectionView.retryLabel && elsewhere) || (connectionView.canRemove && open)
+      ? <View style={styles.actionRow}>
+          {connectionView.retryLabel && elsewhere ? <Button label={connectionView.retryLabel} onPress={elsewhere.resume} /> : null}
+          {connectionView.canRemove && open ? <Button label="Remove…" onPress={() => setDialog({kind: 'removeEnvironment', environment: open})} /> : null}
+        </View>
+      : null;
+    body = <Centered action={actionsRow}>{connectionView.message}</Centered>;
+  } else if (connectionView && connectionView.kind === 'connecting') {
+    const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : connectionView.label;
+    body = <LoadingSpinner label={label} text={label} />;
   } else if (!snapshot || unlooked) {
-    const loadingLabel = elsewhere
-      ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status)
-      : (status === 'reconnecting' ? 'Reconnecting' : 'Loading');
-    body = <LoadingSpinner label={loadingLabel} />;
+    const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : (status === 'reconnecting' ? 'Reconnecting' : 'Loading');
+    body = <LoadingSpinner label={label} text={elsewhere ? label : undefined} />;
   } else if (connect) {
     body = <Connect providers={snapshot.providers} computer={away ? elsewhere?.name : undefined} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (atHome || !channel) {
@@ -1294,13 +1372,15 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
             onFolders={can('channels.setFolder') ? onFolders : undefined} onNotes={can('channels.setNotes') ? onToggleNotes : undefined} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
+          <ShellRunnerContext.Provider value={shellRunner}>
           <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
-            landing={channel.landing} changes={dm ? undefined : changes} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
+            landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
             onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
+          </ShellRunnerContext.Provider>
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers}
             onOpenBrowser={onOpenBrowser} onOpenAgent={openAgent} onOpenTask={openTask} />
@@ -1319,8 +1399,8 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={composerAbove} speech={away ? undefined : speech} dictation={away ? undefined : dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} />
+          above={composerAbove} speech={speech} dictation={dictationControls}
+          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} disconnected={composerDisconnected} />
       </View>
       <ThreadsPanel open={panelOpen} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
@@ -1340,7 +1420,7 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
   const navShown = !!snapshot && !connect && !unlooked;
 
   return <View style={styles.root}>
-    <TitleBar crumbs={crumbs} notice={notice} onNotice={resumable && elsewhere ? elsewhere.resume : undefined}
+    <TitleBar crumbs={crumbs} notice={notice} onNotice={canRetryNotice && elsewhere ? elsewhere.resume : undefined}
       sidebarOpen={sidebarOpen}
       onToggleSidebar={navShown && !settingsAt ? onToggleSidebar : undefined}
       canBack={canBack} canForward={canForward}
@@ -1359,7 +1439,7 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
         onAskLimits={can('providers.limits') ? actions.askLimits : undefined} onOpenProvider={onOpenProvider} onProfile={can('settings.set') ? onEditProfile : undefined}
         onSettings={hasSettings ? onToggleSettings : undefined} onDmSettings={hasSettings ? onDmSettings : undefined} onMenu={setMenuOpen}
         environments={sidebarEnvironments} arriving={listsArriving} loading={away && (!snapshot || unlooked)} />}
-      <Animated.View style={[styles.main, arrivingStyle]}>{body}</Animated.View>
+      <Animated.View style={[styles.main, arrivingStyle, dimmed && styles.dimmed]}>{body}</Animated.View>
       {snapshot && settingsShown ? (
         <Animated.View pointerEvents={settingsOpen ? 'auto' : 'none'}
           accessibilityElementsHidden={!settingsOpen}
@@ -1372,9 +1452,10 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
             onProvider={setProviderAt}
             extensions={extensions}
             local={local}
-            remote={away ? undefined : remoteControl}
+            remote={away && !awayServer ? undefined : remoteControl}
             awayName={away ? elsewhere?.name : undefined}
             awayUpdates={awayUpdates}
+            serverUpdates={away && awayServer ? elsewhere?.serverUpdate : undefined}
             extensionsByProvider={extensionsByProvider}
             skills={skills}
             automations={automations}
@@ -1425,7 +1506,7 @@ function Screens({envKey, api, switching = false, hasSettings, environments, els
       body={environments.list.find(item => item.id === dialog.environment.id)?.ssh
         ? 'This computer forgets it. Umbratic, its teams and messages stay on the server.'
         : 'This computer forgets the pairing. To use it again, pair it again.'} onConfirm={() => environments.remove(dialog.environment.id)} />}
-    {editingAutomation ? <AutomationDialog automation={editingAutomation} skills={skills}
+    {editingAutomation ? <AutomationDialog automation={editingAutomation} providers={snapshot?.providers ?? []} skills={skills}
       onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
       onClose={() => setEditingAutomation(null)}
       onSave={change => actions.setAutomation(editingAutomation.id, change)} /> : null}
@@ -1453,7 +1534,10 @@ const useStyles = themed(colors => StyleSheet.create({
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8},
   // Why the engine did not start, in the host's words: small, and no wider than a paragraph.
   detail: {maxWidth: 520, fontSize: 12, lineHeight: 17, color: colors.muted, textAlign: 'center'},
+  spinnerWrap: {alignItems: 'center', gap: 12},
   spinner: {width: SPINNER_SIZE, height: SPINNER_SIZE, alignItems: 'center', justifyContent: 'center'},
+  dimmed: {opacity: 0.72},
+  actionRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4},
   quiet: {fontSize: 15, color: colors.muted, textAlign: 'center'},
   errorRow: {height: 0, zIndex: 1},
   errorPlace: {position: 'absolute', left: 16, right: 16, bottom: 8, alignItems: 'center'},

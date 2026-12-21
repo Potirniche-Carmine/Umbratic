@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dictating, finishDictating, onDictated, startDictating, stopDictating} from '../../packages/app/src/dictating.ts';
+import {dictating, finishDictating, homeDictation, onDictated, startDictating, stopDictating} from '../../packages/app/src/dictating.ts';
 import {draftOf, keepDraft} from '../../packages/app/src/drafts.ts';
 
 /** The model as the message box has it: `say` tells what it heard so far, `stop` gives all of it. */
@@ -57,4 +57,76 @@ test('stopped before the microphone opened, it closes it again and writes nothin
   assert.equal(dictating(), null);
   assert.equal(closed, 1);
   assert.equal(draftOf('c'), '');
+});
+
+test('homeDictation uses only this computer’s actions and hides speech when not ready or on system dictation', async () => {
+  const makeActions = (tag) => {
+    const calls = [];
+    const actions = {
+      startDictation: () => { calls.push(`${tag}:start`); return Promise.resolve(7); },
+      stopDictation: id => { calls.push(`${tag}:stop:${id}`); return Promise.resolve(`${tag}-said`); },
+      onDictation: () => { calls.push(`${tag}:listen`); return () => {}; },
+      dictationDevices: () => { calls.push(`${tag}:devices`); return Promise.resolve([]); },
+      setSettings: change => { calls.push([`${tag}:set`, change]); },
+    };
+    return {actions, calls};
+  };
+  const home = makeActions('home');
+  const shown = makeActions('shown');
+  const homeEnv = {actions: home.actions, settings: {dictationEngine: 'local', dictationDevice: 'mic-1'}};
+  const {controls, speech} = homeDictation(homeEnv, true);
+
+  assert.equal(controls.engine, 'local');
+  assert.equal(controls.device, 'mic-1');
+  assert.equal(controls.localReady, true);
+  assert.ok(speech);
+
+  assert.equal(await speech.start(), 7);
+  assert.equal(await speech.stop(7), 'home-said');
+  speech.listen(() => {});
+  controls.onEngine('system');
+  controls.onDevice('mic-2');
+  await controls.loadDevices();
+
+  assert.deepEqual(home.calls, [
+    'home:start',
+    'home:stop:7',
+    'home:listen',
+    ['home:set', {dictationEngine: 'system'}],
+    ['home:set', {dictationDevice: 'mic-2'}],
+    'home:devices',
+  ]);
+  assert.deepEqual(shown.calls, []);
+
+  assert.equal(homeDictation(homeEnv, false).speech, undefined);
+  assert.equal(homeDictation({actions: home.actions, settings: {dictationEngine: 'system', dictationDevice: null}}, true).speech, undefined);
+});
+
+test('dictation started in a remote chat keeps writing into it across an environment switch and finishes cleanly', async () => {
+  const {speech, say} = model();
+  keepDraft('remote-chat', 'From laptop:');
+  keepDraft('other-env-chat', 'Other computer');
+  const wrote = [];
+  const off = onDictated((id, text) => wrote.push([id, text]));
+
+  startDictating(speech, 'remote-chat');
+  await tick();
+  assert.equal(dictating()?.channelId, 'remote-chat');
+
+  // Switch to another environment and open a different chat there while dictating.
+  say('Hello from home mic');
+  assert.equal(draftOf('remote-chat'), 'From laptop: Hello from home mic');
+  assert.equal(draftOf('other-env-chat'), 'Other computer');
+
+  finishDictating();
+  await tick();
+  assert.equal(dictating(), null);
+  assert.equal(draftOf('remote-chat'), 'From laptop: Hello there, world.');
+  assert.equal(draftOf('other-env-chat'), 'Other computer');
+  assert.deepEqual(wrote.at(-1), ['remote-chat', 'From laptop: Hello there, world.']);
+
+  off();
+  stopDictating();
+  keepDraft('remote-chat', '');
+  keepDraft('other-env-chat', '');
 });

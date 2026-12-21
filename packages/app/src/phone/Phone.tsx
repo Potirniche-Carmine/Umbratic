@@ -4,12 +4,13 @@
  * the remote link. One computer is open at a time; the others wait under Environments.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActionSheetIOS, ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
+import {ActionSheetIOS, ActivityIndicator, Alert, Animated, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
 import type {Channel, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
-import {latestDm, phoneDmModels} from '../dms';
+import {EASE_OUT, useReducedMotion} from '../motion';
+import {automationTargetChannel, latestDm, phoneDmModels} from '../dms';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {onNotificationClick} from '../host';
@@ -24,6 +25,7 @@ import {addComputer, type Computer, computerName, type Computers, openComputer, 
 import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
+import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
 import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
@@ -52,8 +54,11 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   const {dark} = useTheme(); const styles = useStyles();
   const [kept, setKept] = useState<Kept>({kind: 'reading'});
   const [error, setError] = useState<string | null>(randomError);
+  const [pairingNow, setPairingNow] = useState(false);
   // Null until the Keychain was read: nothing is written over what it holds before then.
   const computersRef = useRef<Computers | null>(null);
+  const pairTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (pairTimerRef.current) clearTimeout(pairTimerRef.current); }, []);
 
   const read = useCallback(() => {
     setKept({kind: 'reading'});
@@ -85,9 +90,20 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
       {text: 'Pair', onPress: () => {
         if (randomError) { setError(randomError); return; }
         if (!computersRef.current) { Alert.alert('Unlock Umbratic, then pair again'); return; }
-        let pairing: StoredPairing;
-        try { pairing = newPairing(link); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return; }
-        change(computers => addComputer(computers, pairing), () => setError(null));
+        // Let the spinner paint before key generation, Keychain write and the first claim/handshake.
+        setPairingNow(true);
+        if (pairTimerRef.current) clearTimeout(pairTimerRef.current);
+        pairTimerRef.current = setTimeout(() => {
+          pairTimerRef.current = null;
+          let pairing: StoredPairing;
+          try { pairing = newPairing(link); } catch (cause) {
+            setPairingNow(false);
+            setError(cause instanceof Error ? cause.message : String(cause));
+            return;
+          }
+          change(computers => addComputer(computers, pairing), () => setError(null));
+          setPairingNow(false);
+        }, 0);
       }},
     ]);
     return null;
@@ -125,6 +141,7 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   const open = kept.kind === 'kept' ? openComputer(kept.computers) : null;
   let body: React.ReactNode;
   if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
+  else if (pairingNow) body = <View style={styles.center}><ActivityIndicator size="large" /><Text style={styles.why}>Pairing…</Text></View>;
   else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
     {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
     <WideButton label="Unlock" onPress={read} />
@@ -166,6 +183,8 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 }) {
   const styles = useStyles();
   const pairing = open.pairing;
+  // Captured on mount so the label does not flip from Pairing… to Connecting… right before the first snapshot arrives.
+  const firstPairingRef = useRef(isFirstPairing(pairing));
   const keptRef = useRef({onKept, onRevoked});
   keptRef.current = {onKept, onRevoked};
   // One link for this pairing; what it changes of the pairing is kept, but does not make another.
@@ -205,6 +224,17 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 
   const api = useEngine(useMemo(() => ({link}), [link]));
   const {snapshot, actions, settings} = api;
+  const [waitElapsed, setWaitElapsed] = useState(false);
+  const [waitHadError, setWaitHadError] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setWaitElapsed(true), PAIRING_WAIT_MAX_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (api.error || state.retrying || state.unreachable || state.kind === 'failed' || state.kind === 'unpaired') {
+      setWaitHadError(true);
+    }
+  }, [api.error, state.retrying, state.unreachable, state.kind]);
   const [screens, setScreens] = useState<Screen[]>([]);
   // The list is the first screen: nothing is open, so nothing is read by being looked at.
   useEffect(() => { actions.goHome(); }, [actions]);
@@ -230,7 +260,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   }, [tapped, snapshot, actions]);
 
   const computer = open.name ?? state.computer?.name ?? computerName(open);
-  const words = stateWords(state, computer);
+  const words = stateWords(state, computer, !!snapshot);
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
@@ -239,9 +269,9 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   const openChannel = useCallback((target: Channel) => { actions.open(target.id); push({kind: 'chat'}); }, [actions, push]);
   const openCard = useCallback((card: BoardCard) => {
     if (card.kind === 'task') { actions.open(card.task.channelId); push({kind: 'chat'}); push({kind: 'task', channelId: card.task.channelId, taskId: card.task.id}); return; }
-    actions.open(card.kind === 'automation' ? card.automation.channelId : card.channel.id);
+    actions.open(card.kind === 'automation' ? automationTargetChannel(card.automation, channels ?? []) : card.channel.id);
     push({kind: 'chat'});
-  }, [actions, push]);
+  }, [actions, channels, push]);
   /** A model at the effort last chosen for it, as on the desktop. */
   const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: settings.efforts[effortKey(seat)] ?? seat.effort}), [settings.efforts]);
   const startChat = useCallback((seat: Seat) => {
@@ -282,6 +312,19 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     </View>;
   }
 
+  const waitLabel = pairingWaitLabel(firstPairingRef.current, state, !!snapshot, {
+    hasError: waitHadError || !!api.error,
+    retried: !!state.retrying,
+    elapsed: waitElapsed,
+  });
+  if (waitLabel) {
+    const label = waitLabel === 'Pairing…' ? 'Pairing…' : phoneConnectingLabel(firstPairingRef.current, computer);
+    return <View style={styles.center}>
+      <ActivityIndicator size="large" />
+      <Text style={styles.why}>{label}</Text>
+    </View>;
+  }
+
   const render = (screen: Screen): React.ReactNode => {
     if (screen.kind === 'board') {
       return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
@@ -309,7 +352,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
-      onFeed={actions.feedDictation} loadGit={actions.gitState}
+      onFeed={snapshot?.dictation !== false ? actions.feedDictation : undefined} loadGit={actions.gitState}
       onPickModel={channel.kind === 'dm' ? pickModel : undefined} onEffort={channel.kind === 'dm' ? setEffort : undefined}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
@@ -319,15 +362,53 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})}
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
-  const waiting = state.kind === 'paused' || state.kind === 'replaced';
+  const banner = phoneConnectionBanner(state, words, !!snapshot, api.error);
   return <View style={styles.fill}>
-    {words ? <Pressable accessibilityRole={waiting ? 'button' : undefined} disabled={!waiting} onPress={() => link.resume()}
-      style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
-      {state.kind === 'connecting' ? <ActivityIndicator size="small" /> : null}
-      <Text accessibilityRole="alert" style={styles.bannerText}>{words}</Text>
-    </Pressable> : null}
     <Stack screens={stacked} onPop={pop} />
+    <ConnectionBanner banner={banner} onResume={() => link.resume()} />
   </View>;
+}
+
+/** Animated status banner overlaid at the top so the screen underneath never jumps. */
+function ConnectionBanner({banner, onResume}: {banner: PhoneBanner | null; onResume: () => void}) {
+  const styles = useStyles();
+  const reduce = useReducedMotion();
+  const shown = useRef(new Animated.Value(banner ? 1 : 0)).current;
+  const [rendered, setRendered] = useState<PhoneBanner | null>(banner);
+
+  useEffect(() => {
+    if (banner) {
+      setRendered(banner);
+      const enter = Animated.timing(shown, {
+        toValue: 1,
+        duration: reduce ? 120 : 180,
+        easing: EASE_OUT,
+        useNativeDriver: true,
+      });
+      enter.start();
+      return () => enter.stop();
+    }
+    const exit = Animated.timing(shown, {
+      toValue: 0,
+      duration: reduce ? 100 : 160,
+      easing: EASE_OUT,
+      useNativeDriver: true,
+    });
+    exit.start(({finished}) => {
+      if (finished) setRendered(null);
+    });
+    return () => exit.stop();
+  }, [banner, reduce, shown]);
+
+  if (!rendered) return null;
+  const translateY = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [-8, 0]});
+  return <Animated.View pointerEvents={banner ? 'auto' : 'none'} style={[styles.bannerOverlay, {opacity: shown, transform: [{translateY}]}]}>
+    <Pressable accessibilityRole={rendered.tappable ? 'button' : undefined} disabled={!rendered.tappable} onPress={onResume}
+      style={({pressed}) => [styles.banner, pressed && styles.pressed]}>
+      {rendered.spinning ? <ActivityIndicator size="small" /> : null}
+      <Text accessibilityRole="alert" style={styles.bannerText}>{rendered.text}</Text>
+    </Pressable>
+  </Animated.View>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -337,6 +418,7 @@ const useStyles = themed(colors => StyleSheet.create({
   padded: {paddingHorizontal: 24, alignItems: 'stretch'},
   why: {fontSize: 15, color: colors.secondary, textAlign: 'center'},
   big: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center'},
+  bannerOverlay: {position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10},
   banner: {minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
   bannerText: {fontSize: 14, color: colors.secondary, textAlign: 'center'},
   pressed: {opacity: 0.6},

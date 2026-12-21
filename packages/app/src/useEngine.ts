@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -226,6 +226,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.createdAt === b.createdAt
     && a.notes === b.notes
     && a.pausedUntil === b.pausedUntil
+    && a.tasksPaused === b.tasksPaused
     && a.archived === b.archived
     && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)
@@ -388,7 +389,7 @@ function sameBrowserState(a: Snapshot['browser'], b: Snapshot['browser']): boole
   );
 }
 
-function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
+export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   if (!prev) return next;
   let sameList = prev.channels.length === next.channels.length;
   const byId = new Map<string, Channel>();
@@ -417,6 +418,7 @@ function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
     && drafts === prev.drafts
     && draftImages === prev.draftImages
     && prev.current === next.current
+    && prev.dictation === next.dictation
     && prev.home === next.home
     && prev.data === next.data
     && prev.version === next.version
@@ -818,7 +820,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
 
   useEffect(() => {
     if (!engine || !active) return;
-    readKeptPicturesWith(path => engine.call('images.read', {path}));
+    // Another computer's pictures are on its disk, not this one's: they come through its engine.
+    readKeptPicturesWith(path => engine.call('images.read', {path}), engine !== remote);
     clearLiveContexts();
     return () => { readKeptPicturesWith(null); };
   }, [engine, active]);
@@ -1296,6 +1299,18 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     stopDictation(id: number): Promise<string> { return call('dictation.stop', {id}).then(said => said.text); },
     /** Lists microphone input devices available on this computer. */
     dictationDevices(): Promise<DictationDevice[]> { return call('dictation.devices', {}); },
+    /** Starts a shell command from a code block in a channel's folder. */
+    shellRun(channelId: string, command: string, lang?: string): Promise<{id: string}> {
+      return call('shell.run', lang ? {channelId, command, lang} : {channelId, command});
+    },
+    /** Writes text to stdin of a running shell command. */
+    shellWrite(id: string, text: string): Promise<null> { return call('shell.write', {id, text}); },
+    /** Stops a running shell command and its process group. */
+    shellStop(id: string): Promise<null> { return call('shell.stop', {id}); },
+    /** Calls `heard` with output chunks and the final exit status from `shell.run`. Returns what stops it. */
+    onShell(heard: (event: ShellEvent) => void): () => void {
+      return engine ? engine.on('shell', heard) : () => undefined;
+    },
     /** Sends the next piece of a phone's dictation to the paired computer's dictation model, and gives the words so far. */
     feedDictation(id: number | null, audio: string, end: boolean): Promise<Dictated> { return call('dictation.feed', {id, audio, end}); },
     /** Calls `heard` with what a dictation has written so far as it grows, and with all of it as it ends: why, when
@@ -1355,7 +1370,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
-    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string}) { return call('automations.set', {id, ...change}); },
+    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
     removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
@@ -1470,6 +1485,8 @@ export function useEnvironments(props: EngineProps | undefined) {
       browse: (path?: string, files?: boolean) => (engine ? engine.call('browse', {path, files}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Sets up a server over SSH and opens the tunnel to it: its engine's address and key. */
       connectServer: (id: string) => (engine ? engine.call('environments.connect', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
+      /** Re-runs setup for a server over SSH at this computer's version and opens a fresh tunnel to it. */
+      updateServer: (id: string) => (engine ? engine.call('environments.serverUpdate', {id}) : Promise.reject(new Error('The engine is not reachable.'))),
       /** Closes the tunnel to a server over SSH. */
       disconnectServer: (id: string) => { engine?.call('environments.disconnect', {id}).catch(() => undefined); },
       /** Renames an environment, keeps what its link changed of its pairing, or the CLIs set up on a server. */

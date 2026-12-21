@@ -21,6 +21,7 @@ pub mod providers;
 pub mod remote;
 pub mod sandbox;
 pub mod server;
+pub mod shell;
 pub mod skills;
 pub mod store;
 pub mod team;
