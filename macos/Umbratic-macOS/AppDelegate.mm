@@ -35,8 +35,8 @@ static const CGFloat UmbraticTitleBarHeight = 40;
 static const CGFloat UmbraticTrafficLightInset = 16;
 static const NSSize UmbraticWindowSize = {1028, 636};
 static const NSSize UmbraticWindowMinimumSize = {720, 480};
-// How long the engine has to print its address.
-static const NSTimeInterval UmbraticEngineTimeout = 10;
+// How long the engine has to print its address; moving older data over at the first start can take a while.
+static const NSTimeInterval UmbraticEngineTimeout = 30;
 // An engine that stops unexpectedly is started again after 1, 2, 4 … (at most 30) seconds; after this many stops
 // within UmbraticEngineStopWindow it is left stopped and the interface says so, with a way to try again.
 static const NSUInteger UmbraticEngineRestarts = 5;

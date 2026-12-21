@@ -93,7 +93,7 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null,
     notifications: {questions: true, tasks: true, automations: true, sound: true}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
@@ -902,6 +902,13 @@ export class Engine {
         kept.extraFolders = distinctExtraFolders(kept.folder, extraFolders ?? []);
         this.changed();
         return this.view(kept);
+      }
+      case 'channels.reorder': {
+        const {ids} = params as Methods['channels.reorder']['params'];
+        const at = new Map(ids.map((id, index) => [id, index]));
+        this.channels = this.channels.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
+        this.changed();
+        return null;
       }
       case 'channels.rename': {
         const {id, name} = params as Methods['channels.rename']['params'];

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {detectLanguage, namesFile, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
+import {detectLanguage, linkAddress, namesFile, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
 
 test('parseFileRef extracts path, line, and line range while keeping Windows drive letters', () => {
   assert.deepEqual(parseFileRef('src/engine.rs:120'), {path: 'src/engine.rs', line: 120});
@@ -118,3 +118,23 @@ test('namesFile rejects folders, globs, flags, and non-file inline code', () => 
   assert.equal(namesFile('127.0.0.1'), false);
 });
 
+
+test('namesFile knows documents, with spaces and accents where they cannot be a command', () => {
+  for (const name of ['deck.pptx', 'out/report.docx', 'a.xlsx', 'b.odt', 'c.ods', 'd.odp', 'data.tsv', '/home/ada/My Reports/Q3 plan.pdf',
+    '~/Documents/final deck.pptx', './out/my chart.svg', 'Quarterly Report (final).docx', '2026 budget.xlsx', 'annual report.pdf', 'my chart.svg', 'C:\\Users\\Ada\\My Files\\a.pdf', 'résumé.pdf']) {
+    assert.equal(namesFile(name), true, name);
+  }
+  for (const code of ['open report.pdf', 'cat docs/a.md', 'pdftoppm -png a.pdf', 'Open /tmp/a.pdf', 'python make report.csv', 'cp ./a.pdf ./b.pdf', 'My notes.rs', '*.pdf', 'Save as PDF']) {
+    assert.equal(namesFile(code), false, code);
+  }
+});
+
+test('linkAddress takes a document path whole and leaves titles and web addresses alone', () => {
+  assert.equal(linkAddress('/tmp/My Deck.pptx'), '/tmp/My Deck.pptx');
+  assert.equal(linkAddress('<out/My Deck.pptx>'), 'out/My Deck.pptx');
+  assert.equal(linkAddress('out/My%20Deck.pptx'), 'out/My Deck.pptx');
+  assert.equal(linkAddress('file:///tmp/a%20b.pdf'), '/tmp/a b.pdf');
+  assert.equal(linkAddress('src/a.rs "The engine"'), 'src/a.rs');
+  assert.equal(linkAddress('docs/a.md "Read me.md"'), 'docs/a.md');
+  assert.equal(linkAddress('https://example.com/a%20b.pdf'), 'https://example.com/a%20b.pdf');
+});

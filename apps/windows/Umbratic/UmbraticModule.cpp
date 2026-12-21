@@ -86,6 +86,9 @@ static std::string PercentDecode(std::string_view input) {
   return out;
 }
 
+// Below, with the other WIC code.
+static bool ClipboardPicture(std::vector<uint8_t> const& bytes, HGLOBAL& png, HGLOBAL& dib);
+
 static bool ReadImageSource(std::string const& uriOrPath, std::vector<uint8_t>& outBytes, std::string& outExt) {
   outBytes.clear();
   outExt = "png";
@@ -337,25 +340,24 @@ void UmbraticWindowModule::CopyImage(std::string uriOrPath, ReactPromise<bool> p
     return;
   }
   context.UIDispatcher().Post([bytes = std::move(bytes), promise]() {
-    if (!OpenClipboard(mainWindow)) {
+    // Made before the clipboard is emptied, so a picture that cannot be read leaves what was copied in place.
+    HGLOBAL png{}, dib{};
+    if (!ClipboardPicture(bytes, png, dib)) {
       promise.Resolve(false);
       return;
     }
-    EmptyClipboard();
-    UINT pngFmt = RegisterClipboardFormatW(L"PNG");
-    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
-    bool ok = false;
-    if (mem) {
-      void* dst = GlobalLock(mem);
-      if (dst) {
-        memcpy(dst, bytes.data(), bytes.size());
-        GlobalUnlock(mem);
-        ok = SetClipboardData(pngFmt, mem) != nullptr;
+    bool pngTaken = false, dibTaken = false;
+    if (OpenClipboard(mainWindow)) {
+      if (EmptyClipboard()) {
+        pngTaken = SetClipboardData(RegisterClipboardFormatW(L"PNG"), png) != nullptr;
+        dibTaken = SetClipboardData(CF_DIBV5, dib) != nullptr;
       }
-      if (!ok) GlobalFree(mem);
+      CloseClipboard();
     }
-    CloseClipboard();
-    promise.Resolve(ok);
+    // The clipboard owns what it took; the rest is still ours to free.
+    if (!pngTaken) GlobalFree(png);
+    if (!dibTaken) GlobalFree(dib);
+    promise.Resolve(pngTaken && dibTaken);
   });
 }
 
@@ -595,20 +597,17 @@ static size_t PngLength(uint8_t const* bytes, size_t size) {
   return 0;
 }
 
-// A bitmap of the clipboard as a PNG file's bytes: what a screenshot is there as.
-static std::vector<uint8_t> PngFromBitmap(HBITMAP bitmap) {
+// A picture WIC holds as a PNG file's bytes; empty when it cannot be encoded.
+static std::vector<uint8_t> EncodePng(IWICImagingFactory* factory, IWICBitmapSource* source) {
   std::vector<uint8_t> out;
   com_ptr<IStream> stream;
   stream.attach(SHCreateMemStream(nullptr, 0));
-  com_ptr<IWICImagingFactory> factory;
-  com_ptr<IWICBitmap> source;
   com_ptr<IWICBitmapEncoder> encoder;
   com_ptr<IWICBitmapFrameEncode> frame;
-  if (!bitmap || !stream || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return out;
-  if (FAILED(factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapIgnoreAlpha, source.put()))) return out;
+  if (!stream) return out;
   if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) || FAILED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache))) return out;
   if (FAILED(encoder->CreateNewFrame(frame.put(), nullptr)) || FAILED(frame->Initialize(nullptr))) return out;
-  if (FAILED(frame->WriteSource(source.get(), nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return out;
+  if (FAILED(frame->WriteSource(source, nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit())) return out;
   STATSTG stat{};
   LARGE_INTEGER start{};
   if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || !stat.cbSize.QuadPart || FAILED(stream->Seek(start, STREAM_SEEK_SET, nullptr))) return out;
@@ -616,6 +615,90 @@ static std::vector<uint8_t> PngFromBitmap(HBITMAP bitmap) {
   ULONG read{};
   if (FAILED(stream->Read(out.data(), static_cast<ULONG>(out.size()), &read)) || read != out.size()) out.clear();
   return out;
+}
+
+// A bitmap of the clipboard as a PNG file's bytes: what a screenshot is there as.
+static std::vector<uint8_t> PngFromBitmap(HBITMAP bitmap) {
+  com_ptr<IWICImagingFactory> factory;
+  com_ptr<IWICBitmap> source;
+  if (!bitmap || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return {};
+  if (FAILED(factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapIgnoreAlpha, source.put()))) return {};
+  return EncodePng(factory.get(), source.get());
+}
+
+// A memory block the clipboard can take, holding these bytes.
+static HGLOBAL GlobalCopy(void const* bytes, size_t size) {
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+  if (!memory) return nullptr;
+  void* target = GlobalLock(memory);
+  if (!target) {
+    GlobalFree(memory);
+    return nullptr;
+  }
+  memcpy(target, bytes, size);
+  GlobalUnlock(memory);
+  return memory;
+}
+
+// An image file of any kind WIC reads (the first picture of an animation) in the two forms other apps paste: a real
+// PNG, and a 32-bit bitmap for those that know no PNG. False when it cannot be decoded; on true the caller owns both.
+static bool ClipboardPicture(std::vector<uint8_t> const& bytes, HGLOBAL& png, HGLOBAL& dib) {
+  if (bytes.empty() || bytes.size() > 0x7FFFFFFF) return false;
+  com_ptr<IStream> stream;
+  stream.attach(SHCreateMemStream(bytes.data(), static_cast<UINT>(bytes.size())));
+  com_ptr<IWICImagingFactory> factory;
+  com_ptr<IWICBitmapDecoder> decoder;
+  com_ptr<IWICBitmapFrameDecode> frame;
+  com_ptr<IWICFormatConverter> converter;
+  if (!stream || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return false;
+  if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.put()))) return false;
+  if (FAILED(decoder->GetFrame(0, frame.put())) || FAILED(factory->CreateFormatConverter(converter.put()))) return false;
+  if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+  UINT width{}, height{};
+  if (FAILED(converter->GetSize(&width, &height)) || !width || !height) return false;
+  uint64_t stride = static_cast<uint64_t>(width) * 4;
+  if (stride > 0x7FFFFFFF || height > 0x7FFFFFFF / stride) return false;
+  size_t size = static_cast<size_t>(stride * height);
+  std::vector<uint8_t> pixels(size);
+  if (FAILED(converter->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(size), pixels.data()))) return false;
+
+  // A file that already is a PNG goes over as it is.
+  std::vector<uint8_t> encoded;
+  size_t length = PngLength(bytes.data(), bytes.size());
+  if (!length) {
+    encoded = EncodePng(factory.get(), converter.get());
+    if (encoded.empty()) return false;
+  }
+
+  // CF_DIBV5: its header, then the rows from the bottom one up.
+  BITMAPV5HEADER header{};
+  header.bV5Size = sizeof(header);
+  header.bV5Width = static_cast<LONG>(width);
+  header.bV5Height = static_cast<LONG>(height);
+  header.bV5Planes = 1;
+  header.bV5BitCount = 32;
+  header.bV5Compression = BI_RGB;
+  header.bV5SizeImage = static_cast<DWORD>(size);
+  header.bV5RedMask = 0x00FF0000;
+  header.bV5GreenMask = 0x0000FF00;
+  header.bV5BlueMask = 0x000000FF;
+  header.bV5AlphaMask = 0xFF000000;
+  header.bV5CSType = LCS_sRGB;
+  header.bV5Intent = LCS_GM_IMAGES;
+  std::vector<uint8_t> packed(sizeof(header) + size);
+  memcpy(packed.data(), &header, sizeof(header));
+  size_t row = static_cast<size_t>(stride);
+  for (UINT line = 0; line < height; ++line) {
+    memcpy(packed.data() + sizeof(header) + static_cast<size_t>(height - 1 - line) * row, pixels.data() + static_cast<size_t>(line) * row, row);
+  }
+
+  png = length ? GlobalCopy(bytes.data(), length) : GlobalCopy(encoded.data(), encoded.size());
+  dib = GlobalCopy(packed.data(), packed.size());
+  if (png && dib) return true;
+  if (png) GlobalFree(png);
+  if (dib) GlobalFree(dib);
+  png = dib = nullptr;
+  return false;
 }
 
 // The images on the clipboard, each as the message box attaches one: a picture as a PNG in a data URL, and an image

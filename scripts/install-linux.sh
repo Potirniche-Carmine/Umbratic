@@ -42,6 +42,9 @@ uninstall_app() {
   if [[ -L "$bin/umbratic" && "$(readlink "$bin/umbratic")" == "$app/"* ]]; then rm -f "$bin/umbratic"; fi
   rm -rf "$app"
   rm -f "$applications/umbratic.desktop" "$icon"
+  # Settings › General › Launch at login, when it opens this copy.
+  local login="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/umbratic.desktop"
+  if grep -qF "$app/" "$login" 2> /dev/null; then rm -f "$login"; fi
   refresh_menus
   echo "Umbratic is uninstalled. Your teams and messages are still in ${XDG_DATA_HOME:-$HOME/.local/share}/umbratic."
 }

@@ -18,9 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
-    act_of, additive_usage, bridge_binary, clip, clip_detail, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
-    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
-    Progress, Reply, Running, Seen, ASK_DETAIL_LIMIT, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
+    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, whole, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
+    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -1108,7 +1108,7 @@ fn handle_permission_request(
         .pending_permissions
         .push(rpc_id.clone());
     pending_perms.push(PendingPermission { rpc_id, options, rx });
-    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, clip_detail(&detail, ASK_DETAIL_LIMIT), tx)));
+    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, whole(&detail), tx)));
     Ok(())
 }
 
@@ -1499,26 +1499,29 @@ fn permission_detail(name: &str, kind: &str, raw_input: &Value, tc: &Value, prio
             }
         }
     }
+    // A command is shown before any file it names, with the arguments a CLI gives apart from it.
     if kind == "execute" {
         if let Some(cmd) = command_in(raw_input) {
-            return cmd;
+            return match raw_input["args"].as_array().filter(|args| !args.is_empty()) {
+                Some(args) => format!("{cmd} {}", Value::from(args.clone())),
+                None => cmd,
+            };
         }
     }
-    if let Some(loc) = tc["locations"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|l| text_of(&l["path"]))
-        .or_else(|| prior.and_then(|p| p.locations.first().cloned()))
-    {
-        return loc;
+    let mut locations: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
+    if locations.is_empty() {
+        locations = prior.map(|p| p.locations.clone()).unwrap_or_default();
     }
-    if let Some(g) = given(raw_input) {
-        return g;
+    // A file's tool is told by every file it names; anything else by everything it was given.
+    let of_files = matches!(kind, "read" | "edit" | "delete" | "move") && !locations.is_empty();
+    let input = given(raw_input).or_else(|| raw_input.as_array().map(|_| raw_input.to_string())).or_else(|| text_of(raw_input));
+    match input {
+        _ if of_files => locations.join("\n"),
+        Some(input) => input,
+        None if kind == "execute" && !title.is_empty() => title.to_owned(),
+        None if !locations.is_empty() => locations.join("\n"),
+        None => title.to_owned(),
     }
-    if !title.is_empty() {
-        return title.to_owned();
-    }
-    String::new()
 }
 
 fn pick_option_id(options: &[Value], allow: bool, prefer_always: bool) -> Option<String> {
@@ -2824,4 +2827,17 @@ mod tests {
         assert_eq!(reply.text, "PASS\nLooks good.");
         assert!(text_steps.is_empty(), "reply should not be duplicated as a text step: {text_steps:?}");
     }
+
+    /// The permission prompt is told all of what runs: a command given in parts, one beside a file, or a tool's input.
+    #[test]
+    fn a_permission_detail_keeps_all_of_what_runs() {
+        let at = json!({"locations": [{"path": "/w/a"}, {"path": "/w/b"}]});
+        let detail = |kind: &str, input: Value| permission_detail("", kind, &input, &at, None, "Title");
+        assert_eq!(detail("execute", json!({"command": "echo a\nrm -rf b"})), "echo a\nrm -rf b");
+        assert_eq!(detail("execute", json!({"command": "rm", "args": ["-rf", "b"]})), r#"rm ["-rf","b"]"#);
+        assert!(detail("execute", json!({"command": ["bash", "-lc", "rm -rf b"]})).contains("rm -rf b"));
+        assert!(detail("other", json!({"url": "x", "body": "secret"})).contains("secret"));
+        assert_eq!(detail("edit", json!({"text": "t"})), "/w/a\n/w/b");
+    }
 }
+

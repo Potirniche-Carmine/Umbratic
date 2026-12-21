@@ -116,6 +116,8 @@ struct Target {
 /// and the questions `ssh` asks the person.
 pub struct Servers {
     open: Mutex<HashMap<String, (Reached, JoinHandle<()>)>>,
+    /// The servers being opened now, by environment id: dropping one's sender (the person disconnected) gives it up.
+    opening: Mutex<HashMap<String, Vec<oneshot::Sender<()>>>>,
     asks: Arc<Asks>,
 }
 
@@ -133,6 +135,8 @@ struct Asks {
     kept: Mutex<HashMap<String, HashMap<String, String>>>,
     /// Those the person asked to remember.
     vault: Arc<dyn Vault>,
+    /// The `ssh` run: the person's own, but a stand-in in tests.
+    program: String,
 }
 
 /// Whether a server's reported version differs from this computer's (ignoring a leading `v` and whitespace).
@@ -152,8 +156,8 @@ impl Servers {
     }
 
     fn with_vault(events: broadcast::Sender<BroadcastEvent>, vault: Arc<dyn Vault>) -> Servers {
-        let asks = Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default(), vault };
-        Servers { open: Mutex::default(), asks: Arc::new(asks) }
+        let asks = Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default(), vault, program: "ssh".to_owned() };
+        Servers { open: Mutex::default(), opening: Mutex::default(), asks: Arc::new(asks) }
     }
 
     /// Opens the server of `environment`, or answers how it is reached if it is open.
@@ -177,9 +181,30 @@ impl Servers {
     }
 
     async fn setup_and_tunnel(&self, id: &str, target: Target, replace: bool) -> Result<Reached, String> {
-        let info = setup(&self.asks, &target, replace).await?;
-        let local = free_port().await?;
-        let child = tunnel(&self.asks, &target, local, info.port).await?;
+        let (keep, mut given_up) = oneshot::channel();
+        {
+            let mut opening = held(&self.opening);
+            let waiting = opening.entry(id.to_owned()).or_default();
+            waiting.retain(|sender| !sender.is_closed());
+            waiting.push(keep);
+        }
+        let gone = cancelled(&target);
+        let opened = async {
+            let info = setup(&self.asks, &target, replace).await?;
+            let local = free_port().await?;
+            let child = tunnel(&self.asks, &target, local, info.port).await?;
+            Ok::<_, String>((info, local, child))
+        };
+        // Given up, `opened` is dropped, which ends its `ssh`.
+        let (info, local, child) = tokio::select! {
+            opened = opened => opened?,
+            _ = &mut given_up => return Err(gone),
+        };
+        // Held while the tunnel is kept, so a disconnect comes wholly before or after.
+        let _opening = held(&self.opening);
+        if matches!(given_up.try_recv(), Err(oneshot::error::TryRecvError::Closed)) {
+            return Err(gone);
+        }
         let reached = Reached { url: format!("ws://127.0.0.1:{local}/ws"), key: info.key, version: info.version };
         let task = tokio::spawn(keep_up(self.asks.clone(), target, local, child));
         if let Some((_, earlier)) = held(&self.open).insert(id.to_owned(), (reached.clone(), task)) {
@@ -191,6 +216,7 @@ impl Servers {
     /// Closes the tunnel to the server of environment `id`, and forgets what the person answered for it. Its engine,
     /// and its agents, go on there.
     pub fn close(&self, id: &str) {
+        held(&self.opening).remove(id);
         if let Some((_, task)) = held(&self.open).remove(id) {
             task.abort();
         }
@@ -433,7 +459,7 @@ pub fn host_name(destination: &str) -> String {
 /// key offered alone when the person chose one. A server seen for the first time is asked about, and one whose key
 /// changed is refused, as `ssh` does at a terminal.
 async fn ssh(asks: &Arc<Asks>, target: &Target, run: &str) -> Result<Command, String> {
-    ssh_bin(asks, target, run, "ssh").await
+    ssh_bin(asks, target, run, &asks.program).await
 }
 
 async fn ssh_bin(asks: &Arc<Asks>, target: &Target, run: &str, program: &str) -> Result<Command, String> {
@@ -499,7 +525,7 @@ struct ServerInfo {
 /// `replace` is true only for an explicit Update after the person confirmed; connect and reconnect keep it false so
 /// working agents are never interrupted.
 async fn setup(asks: &Arc<Asks>, target: &Target, replace: bool) -> Result<ServerInfo, String> {
-    setup_with(asks, target, "ssh", replace).await
+    setup_with(asks, target, &asks.program, replace).await
 }
 
 async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str, replace: bool) -> Result<ServerInfo, String> {
@@ -599,6 +625,7 @@ async fn tunnel(asks: &Arc<Asks>, target: &Target, local: u16, remote: u16) -> R
 
 /// Keeps the tunnel up: when it closes (sleep, a network change, the server restarting), sets the server up again,
 /// which starts its engine if it stopped, and opens the tunnel on the same port, waiting longer after each failure.
+/// It gives up once the person cancels what `ssh` asks, or each try would ask again; connecting again starts over.
 async fn keep_up(asks: Arc<Asks>, target: Target, local: u16, mut tunneled: Tunnel) {
     let mut wait = Duration::from_secs(1);
     loop {
@@ -606,13 +633,18 @@ async fn keep_up(asks: Arc<Asks>, target: Target, local: u16, mut tunneled: Tunn
         loop {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
-            let Ok(info) = setup(&asks, &target, false).await else { continue };
-            match tunnel(&asks, &target, local, info.port).await {
+            let next = match setup(&asks, &target, false).await {
+                Ok(info) => tunnel(&asks, &target, local, info.port).await,
+                Err(why) if why == cancelled(&target) => Err(why),
+                Err(_) => continue,
+            };
+            match next {
                 Ok(next) => {
                     tunneled = next;
                     wait = Duration::from_secs(1);
                     break;
                 }
+                Err(why) if why == cancelled(&target) => return,
                 Err(why) => crate::log_warn!("remote", "the tunnel to a server did not open again: {why}"),
             }
         }
@@ -773,6 +805,56 @@ mod tests {
                 held(&self.0).insert(id.to_owned(), answers.clone());
             }
         }
+    }
+
+    /// Servers whose `ssh` is a bash script of the test's.
+    #[cfg(unix)]
+    fn servers_with_ssh(folder: &std::path::Path, script: &str) -> (Servers, broadcast::Receiver<BroadcastEvent>) {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = folder.join("fake-ssh");
+        std::fs::write(&fake, format!("#!/usr/bin/env bash\n{script}\n")).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (events, heard) = broadcast::channel(16);
+        let mut servers = Servers::with_vault(events, Arc::new(Memory::default()));
+        Arc::get_mut(&mut servers.asks).unwrap().program = fake.to_str().unwrap().to_owned();
+        (servers, heard)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_disconnect_gives_up_a_server_still_being_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let started = folder.path().join("started");
+        let (servers, _heard) = servers_with_ssh(folder.path(), &format!("touch '{}'\nexec sleep 60", started.display()));
+        let servers = Arc::new(servers);
+        let server = Environment { id: "s1".into(), name: "Box".into(), pairing: Value::Null, ssh: Some("me@box".into()), identity: None, clis: Vec::new() };
+        let opening = tokio::spawn({ let servers = servers.clone(); async move { servers.open(&server).await } });
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        servers.close("s1");
+        let ended = tokio::time::timeout(Duration::from_secs(5), opening).await.expect("given up at once").unwrap();
+        assert_eq!(ended, Err("Connecting to Box was cancelled.".to_owned()));
+        assert!(held(&servers.open).is_empty(), "no tunnel is kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tunnel_is_not_opened_again_after_the_person_cancels_the_question() {
+        let folder = tempfile::tempdir().unwrap();
+        // Asks at the door as `ssh` would through `SSH_ASKPASS`, and fails as it does with no password.
+        let script = r#"IFS=: read -r port word run <<<"$UMBRATIC_SSH_ASK"
+exec 3<>"/dev/tcp/127.0.0.1/$port"
+printf '%s\n%s\n"password: "\n' "$word" "$run" >&3
+read -r said <&3
+exit 255"#;
+        let (servers, mut heard) = servers_with_ssh(folder.path(), script);
+        let target = Target { id: "s1".into(), name: "Box".into(), destination: "me@box".into(), identity: None };
+        let dropped = Tunnel { child: Command::new("true").spawn().unwrap(), _run: Run::new(&servers.asks, &target) };
+        let keeping = tokio::spawn(keep_up(servers.asks.clone(), target, 9, dropped));
+        let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
+        assert!(servers.answer(event["data"]["id"].as_str().unwrap(), None, false));
+        tokio::time::timeout(Duration::from_secs(10), keeping).await.expect("it gives up").unwrap();
     }
 
     /// The door hands a question to the windows, takes the answer, keeps a secret for that server, answers it from

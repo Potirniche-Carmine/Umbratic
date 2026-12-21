@@ -8,11 +8,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long the engine has to print its address.
-const ANSWER: Duration = Duration::from_secs(10);
-/// An engine that stops on its own is started again after 1, 2, 4 … (at most 30) seconds; after this many stops
-/// within `STOP_WINDOW` it is left stopped, and the interface says it lost the engine.
-const RESTARTS: usize = 5;
+/// How long the engine has to print its address; moving older data over at the first start can take a while.
+const ANSWER: Duration = Duration::from_secs(30);
+/// An engine that stops on its own is started again after 1, 2, 4 … (at most 30) seconds, counting the stops within
+/// `STOP_WINDOW`, for as long as Umbratic is open: the interface has no other way to get it back.
 const STOP_WINDOW: Duration = Duration::from_secs(180);
 
 /// Where Umbratic keeps its data, as the engine finds it: `UMBRATIC_HOME`, else `$XDG_DATA_HOME/umbratic`
@@ -137,11 +136,7 @@ impl Engine {
             eprintln!("Umbratic: the engine stopped unexpectedly.");
             stops.retain(|stop| stop.elapsed() < STOP_WINDOW);
             stops.push(Instant::now());
-            if stops.len() >= RESTARTS {
-                eprintln!("Umbratic: the engine stopped {} times in a few minutes; it is left stopped.", stops.len());
-                return;
-            }
-            thread::sleep(Duration::from_secs((1u64 << (stops.len() - 1)).min(30)));
+            thread::sleep(Duration::from_secs((1u64 << (stops.len() - 1).min(5)).min(30)));
             if self.stopping.load(Ordering::SeqCst) {
                 return;
             }

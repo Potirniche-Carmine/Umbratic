@@ -1,6 +1,6 @@
 import React, {memo, useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View} from 'react-native';
-import {askDetail, askHead, askIsClipped, askLine} from './asking';
+import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {askDetail, askHead, askIsClipped, askLine, askLines, moreBelow} from './asking';
 import {mono} from './colors';
 import {Hoverable, Tip} from './controls';
 import {noFocusRing} from './host';
@@ -9,6 +9,23 @@ import type {Asking} from './protocol';
 import {themed, useTheme} from './theme';
 
 const GAP = 6;
+
+/** For a ScrollView of a permission's detail: its handlers, and whether some of it is still below what shows. */
+export function useMoreBelow() {
+  const [at, setAt] = useState({offset: 0, view: 0, content: 0});
+  return {
+    more: moreBelow(at.offset, at.view, at.content),
+    scroll: {
+      scrollEventThrottle: 16,
+      onLayout: (event: LayoutChangeEvent) => { const view = event.nativeEvent.layout.height; setAt(before => ({...before, view, offset: 0})); },  // Laid out anew, it shows its top.
+      onContentSizeChange: (_: number, content: number) => setAt(before => ({...before, content})),
+      onScroll: (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+        const offset = event.nativeEvent.contentOffset.y;
+        setAt(before => ({...before, offset}));
+      },
+    },
+  };
+}
 
 /**
  * What an agent's CLI asks before it uses a tool, over the message box where the git buttons sit while nothing runs:
@@ -27,6 +44,8 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
   const head = askHead(asking);
   const detail = askDetail(asking);
   const line = askLine(asking);
+  const lines = askLines(asking);
+  const below = useMoreBelow();
   const maxChipWidth = rowWidth > 0 && buttonsWidth > 0 ? Math.max(0, rowWidth - buttonsWidth - GAP) : 0;
   const expandable = askIsClipped(asking, chipWidth, maxChipWidth);
 
@@ -45,15 +64,17 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
           style={({hovered, pressed}) => [styles.cardToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           <Icon name="chevronDown" color={colors.secondary} size={13} stroke={1.9} />
           <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.cardTitle}>{head}</Text>
+          {lines ? <Text selectable={false} numberOfLines={1} style={styles.count}>{lines}</Text> : null}
         </Hoverable>
         <View style={styles.buttons}>
           {button("Don't allow", false)}
           {button('Allow', true)}
         </View>
       </View>
-      <ScrollView style={styles.detailScroll} contentContainerStyle={styles.detailInside}>
+      <ScrollView {...below.scroll} persistentScrollbar style={styles.detailScroll} contentContainerStyle={styles.detailInside}>
         <Text selectable {...noFocusRing} style={styles.detailText}>{detail}</Text>
       </ScrollView>
+      {below.more ? <Text selectable={false} style={[styles.count, styles.more]}>Scroll for more</Text> : null}
     </View>;
   }
 
@@ -72,6 +93,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
             style={({hovered, pressed}) => [styles.chip, styles.question, styles.questionButton,
               hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.asks}>{line}</Text>
+            {lines ? <Text selectable={false} numberOfLines={1} style={styles.count}>{lines}</Text> : null}
             <Icon name="chevronRight" color={colors.secondary} size={13} stroke={1.9} />
           </Hoverable>
         ) : (
@@ -101,6 +123,9 @@ const useStyles = themed(colors => StyleSheet.create({
   question: {flexShrink: 1, minWidth: 0, height: 26, justifyContent: 'center', paddingHorizontal: 8},
   questionButton: {flexDirection: 'row', alignItems: 'center', gap: 5, paddingRight: 6},
   asks: {flexShrink: 1, minWidth: 0, fontSize: 12.5, color: colors.text},
+  // Never cut off: it says there is more than the line shows.
+  count: {flexShrink: 0, fontSize: 12, color: colors.secondary},
+  more: {textAlign: 'center'},
   press: {height: 26, justifyContent: 'center', paddingHorizontal: 9, borderRadius: 7},
   label: {fontSize: 12.5, fontWeight: '500'},
   // Expanded card matches QuestionCard's surface and sits directly over the message box.

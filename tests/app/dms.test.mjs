@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationTargetChannel, chatGroups, chatsOf, dmModels, latestDm, modelDot, modelDots, nextChat, pastChats, phoneDmModels} from '../../packages/app/src/dms.ts';
+import {automationTargetChannel, chatGroups, chatsOf, dmModels, latestDm, modelChat, modelDot, modelDots, nextChat, pastChats, phoneDmModels} from '../../packages/app/src/dms.ts';
 
 const provider = (id, signedIn, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn,
   models: models.map(model => ({id: model, label: model, efforts: [], fast: false})),
@@ -43,6 +43,14 @@ test('a model\'s row opens its newest chat, and shows the dot of its most recent
   for (const seen of [opus, seat('claude', 'haiku'), seat('grok', 'grok-4.7')]) {
     assert.equal(all.get(`${seen.provider}/${seen.model}`) ?? null, modelDot(chats, seen));
   }
+});
+
+test('a model\'s row never opens a chat an automation made', () => {
+  const opus = seat('claude', 'opus');
+  const chats = [dm('mine', opus, {createdAt: 1}), dm('nightly', opus, {createdAt: 9, automation: true})];
+  assert.equal(latestDm(chats, opus).id, 'mine');
+  assert.equal(latestDm([chats[1]], opus), null);
+  assert.equal(nextChat(chats, chats[0], new Set()), null);
 });
 
 test('past chats group by folder, newest folder and newest chat first', () => {
@@ -124,4 +132,20 @@ test('automationTargetChannel opens lastChannelId when live, else falls back to 
   // Last DM archived or deleted -> opens the team channel.
   assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-archived'}, channels), 'team');
   assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-gone'}, channels), 'team');
+});
+
+test('a model\'s row opens the chat last open with it, while that chat is still one it may open', () => {
+  const opus = seat('claude', 'opus');
+  const chats = [
+    dm('last', opus, {createdAt: 1}),
+    dm('newest', opus, {createdAt: 9, repliedAt: 10}),
+    dm('put-away', opus, {createdAt: 2, archived: true}),
+    dm('nightly', opus, {createdAt: 3, automation: true}),
+    dm('moved', seat('claude', 'haiku'), {createdAt: 4}),
+  ];
+  assert.equal(modelChat(chats, opus, {'claude/opus': 'last'}).id, 'last');
+  for (const id of ['gone', 'put-away', 'nightly', 'moved']) assert.equal(modelChat(chats, opus, {'claude/opus': id}).id, 'newest', id);
+  assert.equal(modelChat(chats, opus, {}).id, 'newest');
+  assert.equal(modelChat(chats, opus, undefined).id, 'newest');
+  assert.equal(modelChat([], opus, {'claude/opus': 'last'}), null);
 });

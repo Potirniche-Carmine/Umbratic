@@ -179,6 +179,9 @@ export const brandColors = {
   badgeLight: '#ffffff',
   badgeDark: '#000000',
   onBrand: '#ffffff',
+  /** A document's page, white in both themes, and words on it. */
+  paper: '#ffffff',
+  paperInk: '#6e6e73',
 } as const;
 
 /** What words are set in, for where it has to be named inside code. */

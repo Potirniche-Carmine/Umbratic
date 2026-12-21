@@ -741,6 +741,9 @@ pub struct Channel {
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,
+    /// A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automation: bool,
     pub created_at: i64,
 }
 
@@ -904,6 +907,8 @@ pub struct Settings {
     pub queue_messages: bool,
     /// The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at.
     pub efforts: BTreeMap<String, String>,
+    /// The DM chat last open with a model, by `provider/model`: the one its row opens.
+    pub last_chats: BTreeMap<String, String>,
     /// The models the person keeps in the list of DMs.
     pub dm_models: Vec<Seat>,
     /// Agents on local models may use the internet. Without it their sandbox lets them reach only their model and
@@ -935,6 +940,7 @@ impl Settings {
     const MOST_SHORTCUTS: usize = 64;
     const MOST_EFFORTS: usize = 256;
     const MOST_DM_MODELS: usize = 64;
+    const MOST_LAST_CHATS: usize = 1024;
     const MOST_LOCAL_MODELS: usize = 256;
     const LONGEST_MODEL: usize = 160;
     const LONGEST_CHORD: usize = 40;
@@ -976,6 +982,9 @@ impl Settings {
         let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
         if self.efforts.len() > Self::MOST_EFFORTS || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD)) {
             return Err("Those efforts cannot be kept.".to_owned());
+        }
+        if self.last_chats.len() > Self::MOST_LAST_CHATS || !self.last_chats.iter().all(|(model, chat)| named(model, Self::LONGEST_MODEL) && named(chat, Self::LONGEST_NAME)) {
+            return Err("Those chats cannot be kept.".to_owned());
         }
         if self.dm_models.len() > Self::MOST_DM_MODELS
             || !self.dm_models.iter().all(|seat| named(&seat.model, Self::LONGEST_MODEL) && named(&seat.effort, Self::LONGEST_CHORD))
@@ -1028,6 +1037,7 @@ impl Default for Settings {
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,
             efforts: BTreeMap::new(),
+            last_chats: BTreeMap::new(),
             dm_models: Vec::new(),
             local_internet: false,
             local_models: BTreeMap::new(),
@@ -1385,6 +1395,75 @@ pub struct FileView {
     pub truncated: bool,
     pub binary: bool,
     pub size: u64,
+    /// How to show a file that is not text: a PDF, a picture or an Office file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentView>,
+}
+
+/// `kind` is `pdf` (pages drawn by `files.page`), `image`, `slides`, `document` or `sheets` (content read from the
+/// file), or `none`, with `message` saying why.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentView {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageSize>,
+    /// The pages the file has, which may be more than are listed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub page_total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<DocumentSection>,
+    /// Whether some of the content was left out for being too much.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// A page's size in points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PageSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+/// A slide, a sheet, or a whole text document.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DocumentSection {
+    pub title: Option<String>,
+    pub blocks: Vec<DocumentBlock>,
+}
+
+/// `kind` is `heading`, `text`, `item` (a list line, `level` deep), `table` or `image`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct DocumentBlock {
+    pub kind: String,
+    #[serde(skip_serializing_if = "is_zero_level")]
+    pub level: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+fn is_zero_level(n: &u32) -> bool {
+    *n == 0
+}
+
+/// One page as a PNG `data:` URL, with its size in pixels.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PageImage {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A file or folder in a channel's folder that `files.find` found, its path relative to the folder.

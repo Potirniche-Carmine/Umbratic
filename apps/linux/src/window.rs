@@ -1,28 +1,42 @@
 //! The one window: its size kept in `window.json` in the data folder, one per data folder, links and folders opened
-//! by the system, and a few requests from the interface through `window.ipc` (`packages/app/src/host.ts`).
+//! by the system, and a few requests from the interface through `window.ipc` (`packages/app/src/host.ts`). Closing it
+//! hides it while the tray shows Umbratic's icon, and quits where there is no tray.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::unix::{EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{Window, WindowBuilder};
-use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix};
+use webkit2gtk::WebViewExt;
+use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use crate::engine::{data_folder, Engine};
+use crate::install;
+use crate::tray::Tray;
 
 const MINIMUM: LogicalSize<f64> = LogicalSize::new(720.0, 480.0);
 const FIRST: LogicalSize<f64> = LogicalSize::new(1280.0, 820.0);
 
-enum Asked {
-    /// Another launch of Umbratic on the same data folder: this window comes forward instead.
+pub enum Asked {
+    /// Another launch of Umbratic on the same data folder, or the tray: this window comes forward.
     Focus,
+    /// Quit, from the tray.
+    Quit,
+    /// A hidden window is shown if no tray has Umbratic's icon to open it from.
+    LookForTray,
+    /// An answer to a request of the interface, as the script that hands it over.
+    Answer(String),
+    /// An update is in place: quit, and start the new version.
+    Restart,
 }
 
 pub fn run() {
@@ -35,9 +49,14 @@ pub fn run() {
         eprintln!("Umbratic cannot use its data folder {}: {error}.", data.display());
         std::process::exit(1);
     }
+    let exe = install::executable();
+    // Started at login: in the tray, without the window.
+    let hidden = std::env::args().any(|argument| argument == "--hidden");
     let door = data.join("umbratic.sock");
     if let Ok(mut running) = UnixStream::connect(&door) {
-        let _ = running.write_all(b"focus\n");
+        if !hidden {
+            let _ = running.write_all(b"focus\n");
+        }
         return;
     }
     let _ = std::fs::remove_file(&door);
@@ -48,8 +67,9 @@ pub fn run() {
         let proxy = event_loop.create_proxy();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let _ = stream.read(&mut [0u8; 16]);
-                let _ = proxy.send_event(Asked::Focus);
+                if stream.read(&mut [0u8; 16]).is_ok_and(|read| read > 0) {
+                    let _ = proxy.send_event(Asked::Focus);
+                }
             }
         });
     }
@@ -61,6 +81,7 @@ pub fn run() {
     let saved = Saved::read(&data);
     let mut builder = WindowBuilder::new()
         .with_title("Umbratic")
+        .with_visible(!hidden)
         .with_min_inner_size(MINIMUM)
         .with_inner_size(saved.as_ref().map_or(FIRST, |saved| saved.size))
         // A tiling compositor draws no title bars, so the one GTK would draw is left out.
@@ -87,7 +108,10 @@ pub fn run() {
             open_outside(&url);
             NewWindowResponse::Deny
         })
-        .with_ipc_handler(|request| asked(request.body()));
+        .with_ipc_handler({
+            let (window, exe) = (event_loop.create_proxy(), exe.clone());
+            move |request| asked(request.body(), &window, &exe)
+        });
     if dark {
         webview = webview.with_background_color((0x1c, 0x1c, 0x1e, 0xff));
     }
@@ -100,22 +124,59 @@ pub fn run() {
     };
     let vbox = window.default_vbox().expect("tao gives its window a box");
     let webview = webview.build_gtk(vbox).expect("Umbratic could not show its interface");
+    // The process that draws the page can end on its own, out of memory for one, and leaves an empty window: the page
+    // is loaded again, but not over and over.
+    if let Ok(answer) = &started {
+        let (page, last) = (engine.page(answer.port), std::cell::Cell::new(None::<Instant>));
+        webview.webview().connect_web_process_terminated(move |view, reason| {
+            eprintln!("Umbratic: the page's process ended ({reason:?}).");
+            if last.replace(Some(Instant::now())).is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {
+                view.load_uri(&page);
+            }
+        });
+    }
+    let tray = Tray::new(event_loop.create_proxy());
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _ = &webview;
+        let quit = || {
+            if window.is_visible() {
+                Saved::write(&data, &window);
+                window.set_visible(false);
+            }
+            keep_awake(false);
+            engine.stop();
+            let _ = std::fs::remove_file(&door);
+        };
         match event {
             Event::UserEvent(Asked::Focus) => {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            Event::UserEvent(Asked::LookForTray) => {
+                if !tray.shown() && !window.is_visible() {
+                    window.set_visible(true);
+                }
+            }
+            Event::UserEvent(Asked::Answer(script)) => {
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if tray.shown() => {
                 Saved::write(&data, &window);
                 window.set_visible(false);
-                keep_awake(false);
-                engine.stop();
-                let _ = std::fs::remove_file(&door);
+            }
+            Event::UserEvent(end @ (Asked::Quit | Asked::Restart)) => {
+                quit();
+                if matches!(end, Asked::Restart) {
+                    // In this process's place, so what started Umbratic (a session's scope) still holds it.
+                    let error = Command::new(&exe).exec();
+                    eprintln!("Umbratic could not start again: {error}.");
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                quit();
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
@@ -131,6 +192,27 @@ fn tiling() -> bool {
         .any(|desktop| matches!(desktop.to_ascii_lowercase().as_str(), "hyprland" | "sway" | "niri" | "river"))
 }
 
+/// Starts a helper that is not waited for here: a thread does, so none is left behind as a dead process.
+fn start(command: &mut Command) {
+    if let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+/// The files the interface may open in the person's own app: documents, never something that would run.
+const DOCUMENTS: [&str; 23] = [
+    "pdf", "doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "tsv", "txt", "md", "html", "htm", "png", "jpg", "jpeg",
+    "gif", "webp", "zip",
+];
+
+fn open_document(path: &str) {
+    let file = Path::new(path);
+    let known = file.extension().is_some_and(|kind| DOCUMENTS.contains(&kind.to_string_lossy().to_ascii_lowercase().as_str()));
+    if file.is_absolute() && file.is_file() && known {
+        start(Command::new("xdg-open").arg(file));
+    }
+}
+
 /// Opens a link of the interface in the person's browser, or a folder in their file manager.
 fn open_outside(target: &str) {
     let link = ["https://", "http://", "mailto:"].iter().any(|scheme| target.starts_with(scheme));
@@ -138,7 +220,7 @@ fn open_outside(target: &str) {
     if !(link || folder) {
         return;
     }
-    let _ = Command::new("xdg-open").arg(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    start(Command::new("xdg-open").arg(target));
 }
 
 /// The lock that keeps the computer and its screen awake while it is held (Settings › General › Keep computer awake).
@@ -167,10 +249,35 @@ fn keep_awake(awake: bool) {
         .ok();
 }
 
-/// A request of the interface: `{"open": "<folder>"}`, `{"notify": {"title": …, "body": …, "sound": …}}` or
-/// `{"keepAwake": true}`.
-fn asked(body: &str) {
+/// A request of the interface: `{"open": "<folder>"}`, `{"openDocument": "<file>"}`,
+/// `{"notify": {"title": …, "body": …, "sound": …}}` or `{"keepAwake": true}`; or one with an `id`, which is answered
+/// (`answer`): `{"id": 1, "openAtLogin": true | false | null}`, null only asking, or `{"id": 1, "update": true}`.
+fn asked(body: &str, window: &EventLoopProxy<Asked>, exe: &Path) {
     let Ok(asked) = serde_json::from_str::<Value>(body) else { return };
+    if let Some(id) = asked.get("id").and_then(Value::as_u64) {
+        if let Some(wanted) = asked.get("openAtLogin") {
+            let entry = install::login_entry();
+            let set = match wanted.as_bool() {
+                Some(on) => install::open_at_login(&entry, exe, on).map_err(|error| format!("Could not change whether Umbratic opens at login: {error}.")),
+                None => Ok(()),
+            };
+            // A development build is not one to open at login.
+            answer(window, id, set.map(|()| if cfg!(debug_assertions) { Value::Null } else { json!(install::opens_at_login(&entry)) }));
+        } else if asked.get("update").is_some() {
+            let (window, exe) = (window.clone(), exe.to_owned());
+            std::thread::spawn(move || match install::update(&exe) {
+                Ok(true) => {
+                    let _ = window.send_event(Asked::Restart);
+                }
+                Ok(false) => answer(&window, id, Ok(json!("current"))),
+                Err(why) => answer(&window, id, Err(why)),
+            });
+        }
+        return;
+    }
+    if let Some(file) = asked.get("openDocument").and_then(Value::as_str) {
+        open_document(file);
+    }
     if let Some(awake) = asked.get("keepAwake").and_then(Value::as_bool) {
         keep_awake(awake);
     }
@@ -186,13 +293,17 @@ fn asked(body: &str) {
             args.push("--hint=boolean:suppress-sound:true".to_owned());
         }
         args.extend(["--".to_owned(), text("title"), text("body")]);
-        let _ = Command::new("notify-send")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        start(Command::new("notify-send").args(&args));
     }
+}
+
+/// Answers request `id` of the interface, which waits for it in `umbraticAnswer`.
+fn answer(window: &EventLoopProxy<Asked>, id: u64, said: Result<Value, String>) {
+    let said = match said {
+        Ok(result) => json!({"id": id, "result": result}),
+        Err(error) => json!({"id": id, "error": error}),
+    };
+    let _ = window.send_event(Asked::Answer(format!("window.umbraticAnswer?.({said})")));
 }
 
 /// The window's size, and where it was where the system says (X11; Wayland does not).

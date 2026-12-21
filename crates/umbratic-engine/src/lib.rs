@@ -8,6 +8,7 @@ pub mod automations;
 pub mod browser;
 pub mod computer;
 pub mod dictation;
+pub mod documents;
 pub mod engine;
 pub mod feedback;
 pub mod finder;

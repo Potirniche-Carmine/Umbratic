@@ -11,11 +11,12 @@ const task = (id, more = {}) => ({id, channelId: 'c', handle: 'worker-1', title:
 const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
   repliedAt: null, notes: '', createdAt: 0, ...more});
 
-test('a task hangs under the lead message it names, else the newest lead message before it, else the newest message', () => {
+test('a task hangs under the lead message it names, else the newest lead message before it, else the message it was started after', () => {
   const main = [message(1, 'user'), message(2, 'lead'), message(5, 'user'), message(7, 'lead')];
   const placed = placeTasks(main, [task('3', {rootSeq: 7}), task('1', {rootSeq: 2}), task('2', {rootSeq: 2}), task('4', {rootSeq: 6})]);
   assert.deepEqual(Object.fromEntries(Object.entries(placed).map(([id, list]) => [id, list.map(item => item.id)])), {m2: ['1', '2', '4'], m7: ['3']});
-  // Before the lead has said anything, its tasks hang under the newest message.
+  // Before the lead has said anything, its tasks stay under the message they were started after.
+  assert.deepEqual(Object.keys(placeTasks([message(1, 'user'), message(3, 'user')], [task('2', {rootSeq: 0})])), ['m1']);
   assert.deepEqual(Object.keys(placeTasks([message(1, 'user')], [task('1', {rootSeq: 0})])), ['m1']);
   assert.deepEqual(placeTasks([], [task('1')]), {});
   assert.deepEqual(placeTasks(main, []), {});
@@ -88,11 +89,11 @@ test("an agent's steps in a task go with the message they led to, and the rest w
   assert.deepEqual(reviewer.rest, []);
 });
 
-test('the working line names the lead first, else the one at work, else how many', () => {
+test('the working line names the lead while it works, else only its team', () => {
   assert.deepEqual(workingWho([]), {text: 'Lead', handle: 'lead'});
   assert.deepEqual(workingWho(['worker-1', 'lead']), {text: 'Lead', handle: 'lead'});
-  assert.deepEqual(workingWho(['worker-2']), {text: 'Worker 2', handle: 'worker-2'});
-  assert.deepEqual(workingWho(['worker-1', 'reviewer']), {text: '2 at work', handle: null});
+  assert.deepEqual(workingWho(['worker-2']), {text: 'Team', handle: null});
+  assert.deepEqual(workingWho(['worker-1', 'reviewer']), {text: 'Team', handle: null});
 });
 
 test('the Notes count shows only once they are near the most they hold', () => {

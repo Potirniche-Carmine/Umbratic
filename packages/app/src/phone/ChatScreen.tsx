@@ -1,7 +1,8 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ActionSheetIOS, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, nextUnanswered, ready} from '../asking';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLines, nextUnanswered, ready} from '../asking';
+import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
 import {useGitActions} from '../GitActions';
@@ -152,20 +153,25 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
   const detail = askDetail(asking);
   const line = askLine(asking);
   const expandable = askIsLong(asking);
+  const lines = askLines(asking);
+  const below = useMoreBelow();
   return <View accessibilityRole="alert" style={styles.ask}>
     {expanded && detail ? <>
       <Pressable accessibilityRole="button" accessibilityLabel={`Hide full command: ${head}`} accessibilityState={{expanded: true}}
         onPress={() => setExpanded(false)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
         <Icon name="chevronDown" size={15} color={colors.secondary} />
         <Text numberOfLines={2} style={[styles.askLine, styles.askLineFlex, styles.askHeadText]}>{head}</Text>
+        {lines ? <Text style={styles.askCount}>{lines}</Text> : null}
       </Pressable>
-      <ScrollView style={styles.askDetailScroll} contentContainerStyle={styles.askDetailInside}>
+      <ScrollView {...below.scroll} style={styles.askDetailScroll} contentContainerStyle={styles.askDetailInside}>
         <SelectableText style={styles.askDetailText}>{detail}</SelectableText>
       </ScrollView>
+      {below.more ? <Text style={[styles.askCount, styles.askMore]}>Scroll for more</Text> : null}
     </> : expandable ? (
       <Pressable accessibilityRole="button" accessibilityLabel={`Show full command: ${line}`} accessibilityState={{expanded: false}}
         onPress={() => setExpanded(true)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
         <Text numberOfLines={3} ellipsizeMode="tail" style={[styles.askLine, styles.askLineFlex]}>{line}</Text>
+        {lines ? <Text style={styles.askCount}>{lines}</Text> : null}
         <Icon name="chevronRight" size={15} color={colors.secondary} />
       </Pressable>
     ) : (
@@ -390,6 +396,8 @@ const useStyles = themed(colors => StyleSheet.create({
   askToggle: {flexDirection: 'row', alignItems: 'center', gap: 6},
   askLine: {fontSize: 15, color: colors.text},
   askLineFlex: {flex: 1},
+  askCount: {flexShrink: 0, fontSize: 13, color: colors.secondary},
+  askMore: {textAlign: 'center'},
   askHeadText: {fontWeight: '500'},
   askDetailScroll: {maxHeight: 220, borderRadius: 10, backgroundColor: colors.code},
   askDetailInside: {padding: 10},

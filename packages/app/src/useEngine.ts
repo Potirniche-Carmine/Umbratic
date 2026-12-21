@@ -21,7 +21,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
 
@@ -273,6 +273,9 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || a.localModels[key]?.subagents !== b.localModels[key]?.subagents)) return false;
   const ae = Object.keys(a.efforts), be = Object.keys(b.efforts);
   if (ae.length !== be.length || ae.some(key => a.efforts[key] !== b.efforts[key])) return false;
+  // An older engine keeps none.
+  const ar = a.lastChats ?? {}, br = b.lastChats ?? {};
+  if (Object.keys(ar).length !== Object.keys(br).length || Object.keys(ar).some(key => ar[key] !== br[key])) return false;
   const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
   if (ak.length !== bk.length) return false;
   for (let i = 0; i < ak.length; i++) {
@@ -326,7 +329,8 @@ function sameAutomations(a: Automation[], b: Automation[]): boolean {
     if (left.id !== right.id || left.channelId !== right.channelId || left.title !== right.title
       || left.prompt !== right.prompt || left.nextRun !== right.nextRun || left.lastRun !== right.lastRun
       || left.paused !== right.paused || left.createdAt !== right.createdAt
-      || !sameSchedule(left.schedule, right.schedule) || !sameStrings(left.skills, right.skills)) {
+      || !sameSchedule(left.schedule, right.schedule) || !sameStrings(left.skills, right.skills)
+      || !sameSeat(left.model, right.model) || left.lastChannelId !== right.lastChannelId) {
       return false;
     }
   }
@@ -1417,6 +1421,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
     /** Reads a file in a channel's folder for the in-app file viewer. */
     readFile(channelId: string, path: string) { return call('files.read', {channelId, path}); },
+    /** One page of a PDF or a document, drawn for the file viewer. */
+    readPage(channelId: string, path: string, page: number, width: number) { return call('files.page', {channelId, path, page, width}); },
     /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. */
     findFiles(channelId: string, query: string, most: number) { return call('files.find', {channelId, query, most}); },
     /** The git branch a chat's model works on, for the buttons over the message box; null where there is none. */
@@ -1438,6 +1444,18 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
     setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
     removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
+    /** Puts the channels in this order, on screen at once. */
+    reorderChannels(ids: string[]) {
+      const current = snapshotRef.current;
+      if (current) {
+        const at = new Map(ids.map((id, index) => [id, index]));
+        const channels = current.channels.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
+        const next = {...current, channels};
+        snapshotRef.current = next;
+        setSnapshot(next);
+      }
+      call('channels.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
+    },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
     /**

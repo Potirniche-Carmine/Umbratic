@@ -29,7 +29,7 @@ On Linux (x86_64 / aarch64), made for Omarchy and Arch, install it with:
 curl -fsSL https://umbratic.ai/install.sh | bash
 ```
 
-The same command again updates it; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
+**Settings › Updates** updates it, as does the same command again; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
 
 You need at least one of the five CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 

@@ -12,6 +12,7 @@ import {automationTargetChannel, folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
+import {ProviderMark} from './ProviderMark';
 import type {Agent, Automation, Channel, Provider, Schedule, Seat, Task, UmbraticSkill} from './protocol';
 import {scheduleWords} from './schedules';
 import {automationRunnerLabel} from './team';
@@ -90,7 +91,7 @@ export type AutomationActions = {
   remove: (id: string) => void;
 };
 
-/** An automation's card: its title, when it runs in words, its channel and its next run. Its ⋯ or a right-click opens
+/** An automation's card: its title, when it runs in words, who runs it with its mark, its channel and its next run. Its ⋯ or a right-click opens
  * what can be done with it; a click opens its DM (when it runs with one model and that DM exists) or its channel. */
 const AutomationCard = memo(function AutomationCard({automation, channel, targetId, providers, now, onOpen, onOpenSkill, onMenu}: {
   automation: Automation; channel: Channel; targetId: string; providers: Provider[]; now: number; onOpen: (channelId: string) => void;
@@ -103,16 +104,18 @@ const AutomationCard = memo(function AutomationCard({automation, channel, target
   const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(automation, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
   const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
-  const schedule = automation.model
-    ? `${scheduleWords(automation.schedule)} · ${automationRunnerLabel(automation.model, providers)}`
-    : scheduleWords(automation.schedule);
   return <View ref={ref} collapsable={false} {...hover}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(targetId)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
         <View style={styles.lineIcon}><Icon name="clock" color={colors.secondary} size={15} /></View>
-        <Text selectable={false} numberOfLines={1} style={styles.who}>{schedule}</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.who}>{scheduleWords(automation.schedule)}</Text>
+      </View>
+      <View style={styles.line}>
+        <View style={styles.lineIcon}>{automation.model ? <ProviderMark provider={automation.model.provider} size={15} />
+          : <Icon name="users" color={colors.secondary} size={15} />}</View>
+        <Text selectable={false} numberOfLines={1} style={styles.who}>{automationRunnerLabel(automation.model, providers)}</Text>
       </View>
       {automation.skills.length > 0 ? (onOpenSkill
         ? <Hoverable accessibilityRole="button" accessibilityLabel={`Open skill ${automation.skills[0]}`}

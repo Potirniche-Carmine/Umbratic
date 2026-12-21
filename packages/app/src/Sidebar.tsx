@@ -4,6 +4,7 @@ import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, summary, type Dot} from './attention';
 import {Pulse} from './Chat';
 import {Hoverable, Tip} from './controls';
+import {DragList} from './DragList';
 import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import type {EnvironmentPresence} from './environments';
@@ -143,7 +144,8 @@ function SectionHeader({title, children}: {title: string; children?: React.React
  * the pointer as it is dragged; a double-click there puts it back to 240.
  */
 export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving, loading}: {
+  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving, loading,
+  onReorderChannels, onReorderDms}: {
   channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
   newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
@@ -157,6 +159,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   onSettings?: () => void;
   /** Opens Settings › Direct Messages, where the models listed are chosen. Absent with Settings. */
   onDmSettings?: () => void;
+  /** Dragging a row among the channels, or among the models, puts them in that order. Absent where it cannot. */
+  onReorderChannels?: (ids: string[]) => void; onReorderDms?: (keys: string[]) => void;
   /** Told when a channel's menu opens and closes. */
   onMenu: (open: boolean) => void;
   /** Absent in the website's demo. */
@@ -258,6 +262,8 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
   }, []);
 
   const listed = useMemo(() => channels.filter(item => item.kind === 'channel'), [channels]);
+  const channelIds = useMemo(() => listed.map(item => item.id), [listed]);
+  const dmKeys = useMemo(() => dms.map(seat => `${seat.provider}/${seat.model}`), [dms]);
   const current = useMemo(() => (currentId ? channels.find(item => item.id === currentId) ?? null : null), [channels, currentId]);
   const homeDot = useMemo(() => summary(channels), [channels]);
   const dmDotMap = useMemo(() => modelDots(channels), [channels]);
@@ -289,18 +295,21 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
       <SectionHeader title="Channels">
         {onCreate ? <Tip text={newTip}><SideButton icon="plus" label="New channel" size={16} box={26} onPress={onCreate} /></Tip> : null}
       </SectionHeader>
-      {listed.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
-        draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
-        paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={editable || readable(item) ? openChannelMenu : undefined} />)}
+      <DragList keys={channelIds} gap={1} lifted={styles.lifted} onReorder={onReorderChannels}>{index => {
+        const item = listed[index];
+        return <Row channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
+          draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
+          paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={editable || readable(item) ? openChannelMenu : undefined} />;
+      }}</DragList>
       <SectionHeader title="Direct Messages">
         {onDmSettings ? <Tip text="Direct Messages settings"><SideButton icon="settings" label="Direct Messages settings" size={15} box={26} onPress={onDmSettings} /></Tip> : null}
       </SectionHeader>
-      {dms.map((seat, index) => {
-        const key = `${seat.provider}/${seat.model}`;
-        const state = dmDotMap.get(key) ?? null;
-        return <Row key={key} seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
+      <DragList keys={dmKeys} gap={1} lifted={styles.lifted} onReorder={onReorderDms}>{index => {
+        const seat = dms[index];
+        const state = dmDotMap.get(dmKeys[index]) ?? null;
+        return <Row seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
           selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
-      })}
+      }}</DragList>
       </>}
       </Animated.View>
       {environments ? <View style={styles.places}>
@@ -368,6 +377,8 @@ const useStyles = themed(colors => StyleSheet.create({
   icon: {width: 20, height: 20, alignItems: 'center', justifyContent: 'center'},
   name: {flex: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
   bold: {fontWeight: '600'},
+  // The row being dragged, over the others.
+  lifted: {zIndex: 1, borderRadius: 8, backgroundColor: colors.panel, opacity: 0.95},
   status: {flexDirection: 'row', alignItems: 'center', gap: 7},
   hidden: {opacity: 0},
   more: {position: 'absolute', top: 5, right: 5},

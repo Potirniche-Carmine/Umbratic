@@ -27,9 +27,14 @@ export interface EngineLink {
 export type EngineOptions = {
   /** Restrict server-pushed events on this socket to the listed event names (omitted = all events). */
   events?: readonly string[];
+  /** How long a connection may take to be answered, for tests. */
+  answerWithinMs?: number;
 };
 
 const EVENT_BATCH_MS = 16;
+/** The longest a connection may take to be answered. A tunnel to a computer that went away takes the connection and
+ * never answers it: without a limit the link would wait on it for good. */
+const ANSWER_WITHIN_MS = 10_000;
 
 export class Engine implements EngineLink {
   private socket: WebSocket | null = null;
@@ -45,6 +50,7 @@ export class Engine implements EngineLink {
   private queuedEvents: {event: keyof Events; data: unknown}[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private retry: ReturnType<typeof setTimeout> | null = null;
+  private waiting: ReturnType<typeof setTimeout> | null = null;
   private delay = 100;
   private closed = false;
   status: EngineStatus = 'connecting';
@@ -70,6 +76,13 @@ export class Engine implements EngineLink {
     this.sendChain = Promise.resolve();
     this.recvChain = Promise.resolve();
     let handshook = false;
+    this.stopWaiting();
+    this.waiting = setTimeout(() => {
+      this.waiting = null;
+      if (this.socket !== socket || this.ready) return;
+      this.drop(socket);
+      socket.close();
+    }, this.options?.answerWithinMs ?? ANSWER_WITHIN_MS);
     socket.onopen = () => { if (this.socket === socket) socket.send(seal.opening); };
     socket.onmessage = event => {
       if (this.socket !== socket) return;
@@ -120,6 +133,11 @@ export class Engine implements EngineLink {
     socket.onclose = () => this.drop(socket);
   }
 
+  private stopWaiting() {
+    if (this.waiting !== null) clearTimeout(this.waiting);
+    this.waiting = null;
+  }
+
   private flushEvents() {
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
@@ -139,6 +157,7 @@ export class Engine implements EngineLink {
     this.socket = null;
     this.seal = null;
     this.ready = false;
+    this.stopWaiting();
     this.flushEvents();
     this.pending.forEach(item => item.reject(new Error('The engine is not reachable.')));
     this.pending.clear();
@@ -222,6 +241,7 @@ export class Engine implements EngineLink {
     if (this.flushTimer !== null) { clearTimeout(this.flushTimer); this.flushTimer = null; }
     this.queuedEvents.length = 0;
     if (this.retry) clearTimeout(this.retry);
+    this.stopWaiting();
     const socket = this.socket;
     this.socket = null;
     socket?.close();

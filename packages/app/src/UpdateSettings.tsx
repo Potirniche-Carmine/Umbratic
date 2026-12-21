@@ -3,7 +3,7 @@ import {StyleSheet, Text, View} from 'react-native';
 import {Button} from './controls';
 import {ConfirmDialog} from './Dialog';
 import {serverVersionDiffers} from './environments';
-import {linux} from './host';
+import {linux, updateLinux} from './host';
 import {themed, useTheme} from './theme';
 import {installUpdate, selfUpdating, updates} from './updateHost';
 import {updatePresentation, type UpdateController, type UpdateSnapshot} from './updateFlow';
@@ -17,13 +17,42 @@ export function UpdateSettings({version, working, controller = updates}: {
   version: string; working: boolean; controller?: UpdateController;
 }) {
   const styles = useStyles();
+  if (linux && controller === updates) return <LinuxUpdates version={version} working={working} />;
   if (!selfUpdating && controller === updates) {
     return <View style={styles.plain}>
       <Text style={styles.title}>Umbratic {version}</Text>
-      <Text style={styles.status}>{linux ? 'Run the install command again to update.' : 'Updates come with the desktop app.'}</Text>
+      <Text style={styles.status}>Updates come with the desktop app.</Text>
     </View>;
   }
   return <LocalUpdates version={version} working={working} controller={controller} />;
+}
+
+/** On Linux, Update runs the install command again and starts Umbratic as the new version. */
+function LinuxUpdates({version, working}: {version: string; working: boolean}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [updating, setUpdating] = useState(false);
+  const [said, setSaid] = useState<{text: string; error: boolean} | null>(null);
+  const [asking, setAsking] = useState(false);
+  const update = () => {
+    setUpdating(true);
+    setSaid(null);
+    updateLinux().then(
+      () => { setUpdating(false); setSaid({text: 'No updates available.', error: false}); },
+      cause => { setUpdating(false); setSaid({text: cause instanceof Error ? cause.message : String(cause), error: true}); },
+    );
+  };
+  return <View style={styles.block}>
+    <View style={styles.row}>
+      <View style={styles.copy}>
+        <Text style={styles.title}>Umbratic {version}</Text>
+        {said ? <Text accessibilityRole={said.error ? 'alert' : undefined} accessibilityLiveRegion="polite"
+          style={[styles.status, said.error && {color: colors.danger}]}>{said.text}</Text> : null}
+      </View>
+      <Button label={updating ? 'Updating…' : 'Update'} primary disabled={updating} onPress={() => { if (working) setAsking(true); else update(); }} style={styles.action} />
+    </View>
+    {asking && <ConfirmDialog title="Update Umbratic?" body="A team is still working. Updating restarts Umbratic and stops it." confirm="Update"
+      onClose={() => setAsking(false)} onConfirm={update} />}
+  </View>;
 }
 
 function LocalUpdates({version, working, controller}: {version: string; working: boolean; controller: UpdateController}) {

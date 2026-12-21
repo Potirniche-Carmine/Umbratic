@@ -3,12 +3,14 @@ import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, ty
 import {mono} from './colors';
 import {Button, Hoverable} from './controls';
 import {useEscape} from './escape';
-import {copyText, noFocusRing, web} from './host';
+import {previewKind, parseDelimited, svgDataUrl} from './documents';
+import {HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView} from './DocumentViews';
+import {canOpenDocument, copyText, noFocusRing, openDocument, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
 import {Appear, EASE_OUT, FadeBackdrop, NATIVE_DRIVER, SPRING} from './motion';
 import {Portal, useViewport} from './Portal';
-import type {FileView} from './protocol';
+import type {FileView, PageImage} from './protocol';
 import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
@@ -77,6 +79,10 @@ type FileViewerProps = {
   channelId: string;
   reference: string;
   load: (channelId: string, path: string) => Promise<FileView>;
+  loadPage: (channelId: string, path: string, page: number, width: number) => Promise<PageImage>;
+  /** Whether the file is on this computer, where its own app can open it. */
+  here: boolean;
+  onOpenFile?: (path: string) => void;
   directFile?: FileView;
   onClose: () => void;
 };
@@ -221,7 +227,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   </ScrollView>;
 }
 
-function FileViewerSheet({channelId, reference, load, directFile, onClose}: FileViewerProps) {
+function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile, directFile, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
@@ -229,6 +235,8 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!directFile);
   const [wrap, setWrap] = useState(true);
+  // Preview or source, until another file is opened: a line in the reference means its source.
+  const [chosen, setChosen] = useState<{reference: string; source: boolean} | null>(null);
   const [copied, setCopied] = useState<'code' | 'path' | null>(null);
   const [bodySize, setBodySize] = useState<{width: number; height: number}>({width: 0, height: 0});
   const [noWrapScrollY, setNoWrapScrollY] = useState(0);
@@ -258,6 +266,19 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
     );
     return () => { active = false; };
   }, [channelId, parsed.path, load, directFile]);
+
+  const shown = file?.document;
+  const kind = file && !file.binary ? previewKind(file.name) : null;
+  // Only the web build can show a page or a drawing of SVG; a cut-off drawing shows nothing.
+  const hasPreview = !!kind && ((kind !== 'html' && kind !== 'svg') || (web && !(kind === 'svg' && file?.truncated)));
+  const showSource = chosen?.reference === reference ? chosen.source : !!parsed.line;
+  const preview = hasPreview && !showSource ? kind : null;
+  const isText = !!file && !file.binary && !shown;
+  const isSource = isText && !preview;
+  const table = useMemo(() => (file && (preview === 'csv' || preview === 'tsv') ? parseDelimited(file.content, preview) : null), [file, preview]);
+  const filePath = file?.path;
+  const drawPage = useCallback((page: number, width: number) => loadPage(channelId, filePath ?? parsed.path, page, width), [loadPage, channelId, filePath, parsed.path]);
+  useEffect(() => setNoWrapScrollY(0), [preview]);
 
   useEffect(() => {
     if (loading || !file || file.binary) {
@@ -309,7 +330,7 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
       if (!wrap) setNoWrapScrollY(offset);
     });
     return () => cancelAnimationFrame(frame);
-  }, [file, parsed.line, wrap, virtualized]);
+  }, [file, parsed.line, wrap, virtualized, showSource]);
 
   const flashCopied = (which: 'code' | 'path', value: string) => {
     copyText(value);
@@ -381,24 +402,34 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
               <View style={styles.titleLine}>
                 <Text selectable={false} numberOfLines={1} style={styles.fileName}>{titleName}</Text>
                 {lineBadge ? <View style={styles.lineTag}><Text selectable={false} style={styles.lineTagText}>{lineBadge}</Text></View> : null}
-                <View style={styles.langTag}><Text selectable={false} style={styles.langTagText}>{LANGUAGE_LABELS[lang]}</Text></View>
+                {file?.binary || shown ? null : <View style={styles.langTag}><Text selectable={false} style={styles.langTagText}>{LANGUAGE_LABELS[lang]}</Text></View>}
               </View>
               {showSubPath ? <Text selectable numberOfLines={1} {...noFocusRing} style={styles.filePath}>{relPath}</Text> : null}
             </View>
           </View>
           <View style={styles.headerRight}>
-            {file && !file.binary ? <Text selectable={false} style={styles.meta}>
-              {`${file.lines} ${file.lines === 1 ? 'line' : 'lines'} · ${formatBytes(file.size)}`}
+            {isSource ? <Text selectable={false} style={styles.meta}>
+              {`${file!.lines} ${file!.lines === 1 ? 'line' : 'lines'} · ${formatBytes(file!.size)}`}
+            </Text> : shown ? <Text selectable={false} style={styles.meta}>
+              {shown.kind === 'pdf' ? `${shown.pageTotal} ${shown.pageTotal === 1 ? 'page' : 'pages'} · ${formatBytes(file!.size)}` : formatBytes(file!.size)}
             </Text> : null}
-            {file && !file.binary ? <Hoverable press={0.96} accessibilityRole="button" accessibilityLabel={wrap ? 'Disable word wrap' : 'Enable word wrap'}
+            {hasPreview ? <View style={styles.modes}>
+              {([['Preview', false], ['Source', true]] as const).map(([label, source]) => <Hoverable key={label} accessibilityRole="button"
+                accessibilityLabel={label} accessibilityState={{selected: showSource === source}} onPress={() => setChosen({reference, source})}
+                style={({hovered}) => [styles.pillBtn, showSource === source && styles.pillBtnActive, hovered && showSource !== source && {backgroundColor: colors.fill}]}>
+                <Text selectable={false} style={[styles.pillBtnText, showSource === source && {color: colors.text}]}>{label}</Text>
+              </Hoverable>)}
+            </View> : null}
+            {isSource ? <Hoverable press={0.96} accessibilityRole="button" accessibilityLabel={wrap ? 'Disable word wrap' : 'Enable word wrap'}
               onPress={() => setWrap(current => !current)}
               style={({hovered, pressed}) => [styles.pillBtn, wrap && styles.pillBtnActive, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
               <Text selectable={false} style={[styles.pillBtnText, wrap && {color: colors.text}]}>Wrap</Text>
             </Hoverable> : null}
             <Button label={copied === 'path' ? 'Path copied' : 'Copy path'} icon={copied === 'path' ? 'check' : 'copy'} quiet
               onPress={() => flashCopied('path', relPath)} style={styles.actionBtn} />
-            {file && !file.binary ? <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'} quiet
-              onPress={() => flashCopied('code', file.content)} style={styles.actionBtn} /> : null}
+            {isText ? <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'} quiet
+              onPress={() => flashCopied('code', file!.content)} style={styles.actionBtn} /> : null}
+            {canOpenDocument && here && file && (shown || kind || /\.zip$/i.test(file.name)) ? <Button label="Open" quiet onPress={() => openDocument(file.path)} style={styles.actionBtn} /> : null}
             <Hoverable accessibilityRole="button" accessibilityLabel="Close file viewer" onPress={onClose} hitSlop={8}
               style={({hovered, pressed}) => [styles.closeBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
               {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={16} />}
@@ -406,6 +437,9 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
           </View>
         </View>
 
+        {shown?.cut || table?.cut ? <View style={styles.banner}>
+          <Text selectable={false} style={styles.bannerText}>Not all of this file is shown.</Text>
+        </View> : null}
         {file?.truncated ? <View style={styles.banner}>
           <Text selectable={false} style={styles.bannerText}>
             {`Showing the first ${formatBytes(file.content.length)} of ${formatBytes(file.size)}.`}
@@ -417,9 +451,20 @@ function FileViewerSheet({channelId, reference, load, directFile, onClose}: File
         </View> : error ? <View style={styles.stateBox}>
           <Icon name="circleAlert" color={colors.danger} size={18} />
           <Text selectable {...noFocusRing} style={[styles.stateText, {color: colors.danger}]}>{error}</Text>
+        </View> : shown && shown.kind !== 'none' ? <View key="document" style={styles.body} onLayout={onBodyLayout}>
+          {!bodySize.width ? null : shown.kind === 'pdf' ? <PdfPages key={file!.path} view={shown} size={bodySize} load={drawPage} />
+            : shown.kind === 'image' ? <PictureView uri={shown.url!} size={bodySize} />
+            : <SectionsView key={file!.path} view={shown} width={bodySize.width} />}
+        </View> : shown ? <View style={styles.stateBox}>
+          <Text selectable={false} style={styles.stateText}>{shown.message}</Text>
+        </View> : preview ? <View key="preview" style={styles.body} onLayout={onBodyLayout}>
+          {preview === 'markdown' ? <MarkdownPreview body={file!.content} onOpenFile={onOpenFile} />
+            : preview === 'html' ? <HtmlPreview key={file!.path} html={file!.content} title={titleName} />
+            : preview === 'svg' ? (bodySize.width ? <PictureView uri={svgDataUrl(file!.content)} size={bodySize} /> : null)
+            : <TableView rows={table!.rows} width={bodyWidth} />}
         </View> : file?.binary ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>
-        </View> : <View style={styles.body} onLayout={onBodyLayout}>
+        </View> : <View key="source" style={styles.body} onLayout={onBodyLayout}>
           {/* One hidden line of the code font, to learn its character width. */}
           <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.probe}>
             <Text selectable={false} style={styles.codeLine} onLayout={onProbeLayout}>{PROBE_TEXT}</Text>
@@ -486,6 +531,7 @@ const useStyles = themed(colors => StyleSheet.create({
   pillBtnActive: {backgroundColor: colors.tag, borderColor: colors.hairline},
   pillBtnText: {fontSize: 12, fontWeight: '500', color: colors.muted},
   actionBtn: {height: 26, paddingHorizontal: 8},
+  modes: {flexDirection: 'row', alignItems: 'center', gap: 2, marginRight: 4},
   closeBtn: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   banner: {backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, paddingHorizontal: 16, paddingVertical: 6},
   bannerText: {fontSize: 12, color: colors.muted},

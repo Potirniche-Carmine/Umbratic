@@ -6,7 +6,7 @@ import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable, SteadyText} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
-import {copyText, noFocusRing, onReturn, openLink} from './host';
+import {copyText, linux, noFocusRing, onReturn, openLink} from './host';
 import {Icon} from './Icon';
 import {Spin} from './motion';
 import {Portal} from './Portal';
@@ -152,7 +152,9 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
       ? <>
         {/* Signing in to a provider is optional for a CLI that runs free models without one: the dialog has its command. */}
         {provider.freeOnly && !error ? <Button label="Add a provider" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`Add a provider to ${provider.name}`} /> : null}
-        {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} /> : null}
+        {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} />
+          // On Linux an update is the installer run again, which the person can ask for at any time.
+          : linux ? <Button label="Update" quiet onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name}`} /> : null}
       </>
       : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
       : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />

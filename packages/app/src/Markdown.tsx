@@ -5,8 +5,9 @@ import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing,
 import {Icon} from './Icon';
 import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand,
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
+import {holdsPress, proseRuns} from './pressable';
 import type {ShellEvent} from './protocol';
-import {detectLanguage, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
+import {detectLanguage, linkAddress, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 
 /**
@@ -37,7 +38,7 @@ function trimOutput(text: string): string {
 const HAS_INLINE = /[`*_[@<&~\\]|:\/\//;
 // 1 escape, 2 code, 3 bold italic, 4 bold, 5 struck, 6 *italic*, 7 _italic_, 8 link or image, 9 address, 10 @handle,
 // 11 HTML pair (12 its tag), 13 <br>, 14 entity.
-const INLINE = /(\\[!-\/:-@\[-`{-~])|(``[^\n]+?``|`[^`\n]+`)|(\*\*\*[^*\s][^\n]*?\*\*\*)|(\*\*[^\n]+?\*\*|__[^_\s][^\n]*?__)|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(!?\[[^\]\n]*\]\([^)\s]+(?:\s+"[^"\n]*")?\))|(<https?:\/\/[^>\s]+>|https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_~])|(@[\p{L}][\p{L}\p{N}_-]*)|(<(kbd|code|b|strong|i|em|s|del)>[^\n]+?<\/\12>)|(<br\s*\/?>)|(&(?:amp|lt|gt|quot|apos|nbsp|#\d{1,6}|#[xX][0-9a-fA-F]{1,6});)/gu;
+const INLINE = /(\\[!-\/:-@\[-`{-~])|(``[^\n]+?``|`[^`\n]+`)|(\*\*\*[^*\s][^\n]*?\*\*\*)|(\*\*[^\n]+?\*\*|__[^_\s][^\n]*?__)|(~~[^~\n]+?~~)|(\*[^*\s][^*\n]*?\*)|(_[^_\s][^_\n]*?_)|(!?\[[^\]\n]*\]\((?:<[^>\n]*>|[^)\s]+(?:\s+"[^"\n]*")?|[^)\n"<>]+\.(?:pdf|pptx?|docx?|xlsx?|od[tps]|csv|tsv|png|jpe?g|gif|webp|svg|bmp|html?|md))\))|(<https?:\/\/[^>\s]+>|https?:\/\/[^\s<>]*[^\s<>.,;:!?'")\]*_~])|(@[\p{L}][\p{L}\p{N}_-]*)|(<(kbd|code|b|strong|i|em|s|del)>[^\n]+?<\/\12>)|(<br\s*\/?>)|(&(?:amp|lt|gt|quot|apos|nbsp|#\d{1,6}|#[xX][0-9a-fA-F]{1,6});)/gu;
 const WORD = /[\p{L}\p{N}_]/u;
 const ENTITIES: Record<string, string> = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '};
 const OPENS_IN_BROWSER = /^(?:https?|mailto):/i;
@@ -260,7 +261,7 @@ export function inline(
       const image = token.charCodeAt(0) === 33;
       const split = token.indexOf('](');
       const label = token.slice(image ? 2 : 1, split);
-      const address = token.slice(split + 2, -1).trim().split(/\s/)[0];
+      const address = linkAddress(token.slice(split + 2, -1));
       const opensFile = !OPENS_IN_BROWSER.test(address) && !!onFilePress && namesFile(address);
       if (OPENS_IN_BROWSER.test(address) || opensFile) {
         out.push(<LinkText key={id} target={address} styles={styles} onOpen={opensFile ? onFilePress! : openAddress}>
@@ -319,12 +320,13 @@ const tokenStyleFor = (kind: TokenKind, styles: ReturnType<typeof useStyles>): T
  * Native selectable text: on iOS uses a non-editable multiline `UITextView` (`TextInput editable={false} multiline
  * scrollEnabled={false}`) so double-tap word selection, drag selection handles, and multi-paragraph selection work
  * natively with the system Copy menu instead of React Native `<Text selectable>`'s whole-block long-press only.
+ * The field ignores a press on the text inside it, so content with a link, file or mention to tap stays a Text.
  */
 export function SelectableText({children, style, streaming = false}: {
   children: ReactNode; style?: StyleProp<TextStyle>; streaming?: boolean;
 }) {
   const styles = useStyles();
-  if (ios && !streaming) {
+  if (ios && !streaming && !holdsPress(children)) {
     return <TextInput editable={false} multiline scrollEnabled={false} contextMenuHidden={false} dataDetectorTypes="link"
       style={[style, styles.iosSelectable]}>
       {children}
@@ -618,18 +620,16 @@ function renderProseBlocks(
   style: StyleProp<TextStyle>,
   metrics: Metrics,
   press: Press,
-): ReactNode[] {
+): {nodes: ReactNode[]; heading: boolean}[] {
   const {person, onMentionPress, onFilePress} = press;
-  const children: ReactNode[] = [];
+  const drawn: {nodes: ReactNode[]; heading: boolean}[] = [];
   // A top heading is a step larger than the body, but no taller than the line it sits on, which a nested Text cannot change.
   const size = metrics.fontSize ?? 15;
   const headingSize = Math.max(size, Math.min(Math.round(size * 1.2), Math.floor((metrics.lineHeight ?? 22) / 1.25)));
   for (let index = 0; index < blocks.length; index++) {
     const block = blocks[index];
-    if (index > 0) {
-      const prev = blocks[index - 1];
-      children.push(prev.type === 'heading' ? '\n' : '\n\n');
-    }
+    const children: ReactNode[] = [];
+    drawn.push({nodes: children, heading: block.type === 'heading'});
     const prefix = `${sectionIndex}.${index}.`;
     if (block.type === 'paragraph') {
       const nodes = inline(block.text, styles, prefix, onMentionPress, person, onFilePress);
@@ -665,20 +665,26 @@ function renderProseBlocks(
       children.push(<Text key={`r${index}`} style={styles.rule}>{RULE}</Text>);
     }
   }
-  return children;
+  return drawn;
 }
 
 const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press, streaming = false}: {
   blocks: ProseBlock[]; sectionIndex: number; styles: Styles; style?: StyleProp<TextStyle>; marginTop?: number; metrics: Metrics; press: Press; streaming?: boolean;
 }) {
-  const children = useMemo(
-    () => renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press),
-    [blocks, sectionIndex, styles, style, metrics, press],
+  // Only the iPhone's finished text is a text field, so only there is it split around what can be tapped.
+  const runs = useMemo(
+    () => proseRuns(renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press), ios && !streaming),
+    [blocks, sectionIndex, styles, style, metrics, press, streaming],
   );
-  const textStyle = marginTop
-    ? [styles.proseText, style, {marginTop}]
-    : (style ? [styles.proseText, style] : styles.proseText);
-  return <SelectableText streaming={streaming} style={textStyle}>{children}</SelectableText>;
+  const textStyle = style ? [styles.proseText, style] : styles.proseText;
+  const top = marginTop ? {marginTop} : null;
+  if (runs.length === 1) {
+    return <SelectableText streaming={streaming} style={top ? [textStyle, top] : textStyle}>{runs[0].nodes}</SelectableText>;
+  }
+  return <View style={[styles.root, top]}>
+    {runs.map((run, i) => <SelectableText key={i} streaming={streaming}
+      style={i && !run.afterHeading ? [textStyle, {marginTop: metrics.lineHeight ?? 22}] : textStyle}>{run.nodes}</SelectableText>)}
+  </View>;
 });
 
 /** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */

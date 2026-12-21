@@ -520,10 +520,20 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
     tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
 }
 
-/// Brings a CLI up to date with its own `update` (OpenCode's `upgrade`), which knows how it was installed.
+/// Whether a CLI is brought up to date by running its maker's installer again: on Linux, when it is in the person's
+/// own folder, where those installers put it. One the system's package manager keeps is left to its own `update`.
+fn reinstalls(program: &Path, home: &Path) -> bool {
+    cfg!(target_os = "linux") && program.starts_with(home)
+}
+
+/// Brings a CLI up to date: with its maker's installer again (`reinstalls`), else with its own `update` (OpenCode's
+/// `upgrade`), which knows how it was installed.
 pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let facts = facts(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
+    if reinstalls(&program, &home()) {
+        return install(id, paths).await.map_err(|why| why.replacen("could not be installed", "could not be updated", 1));
+    }
     let mut command = paths.command(&program);
     command.arg(if id == ProviderId::OpenCode { "upgrade" } else { "update" });
     tend(command).await.map_err(|why| format!("{} could not be updated: {why}", facts.name))
@@ -1311,7 +1321,7 @@ impl Asked {
         Some(Asked {
             id: event["request_id"].as_str()?.to_owned(),
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
-            detail: clip_detail(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default(), ASK_DETAIL_LIMIT),
+            detail: whole(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default()),
             questions: None,
             to: Answers::Claude { input, to },
         })
@@ -1322,13 +1332,14 @@ impl Asked {
     pub(crate) fn by_codex(event: &Value, to: oneshot::Sender<bool>) -> Option<Asked> {
         let tool = event["tool_name"].as_str()?;
         let input = &event["tool_input"];
-        let command = text_of(&input["command"]);
-        let detail = command.clone().filter(|_| tool == "Bash").or_else(|| text_of(&input["description"])).or(command);
+        // Only a shell command or a patch is all of what is run; any other tool is shown everything it was given.
+        let command = text_of(&input["command"]).filter(|_| tool == "Bash" || tool == "apply_patch");
+        let detail = command.or_else(|| given(input));
         // Codex gives its questions no name of their own.
         Some(Asked {
             id: crate::link::fresh_token(),
             tool: tool.to_owned(),
-            detail: clip_detail(&detail.unwrap_or_default(), ASK_DETAIL_LIMIT),
+            detail: whole(&detail.unwrap_or_default()),
             questions: None,
             to: Answers::Hook(to),
         })
@@ -2836,9 +2847,6 @@ fn given(input: &Value) -> Option<String> {
     }
 }
 
-/// Generous cap for a permission prompt's detail so long or multi-line commands stay readable when expanded.
-pub(crate) const ASK_DETAIL_LIMIT: usize = 16_000;
-
 pub(crate) fn clip(text: &str, length: usize) -> String {
     let line = text.lines().next().unwrap_or_default().trim();
     if line.chars().count() <= length {
@@ -2848,13 +2856,27 @@ pub(crate) fn clip(text: &str, length: usize) -> String {
     }
 }
 
-/// Keeps a permission prompt's full detail (preserving newlines) up to `length` characters so the person can expand
-/// and inspect the entire command before allowing it.
-pub(crate) fn clip_detail(text: &str, length: usize) -> String {
-    let trimmed = text.trim();
-    let mut chars = trimmed.chars();
-    let head: String = chars.by_ref().take(length).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
+/// A permission prompt's detail: every line of it, never cut, so the person sees all of what they allow.
+pub(crate) fn whole(text: &str) -> String {
+    text.trim().to_owned()
+}
+
+/// Text of a permission prompt as it is shown: characters that would disguise it (controls, such as a lone carriage
+/// return, and the invisible marks that reorder or hide text) are written out instead of obeyed.
+pub(crate) fn visible(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let hides = (ch.is_control() && ch != '\n' && ch != '\t')
+            || matches!(ch, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}');
+        if hides {
+            shown.push_str(&format!("\\u{{{:04X}}}", ch as u32));
+        } else {
+            shown.push(ch);
+        }
+    }
+    shown
 }
 
 fn file_name(path: &Value) -> String {
@@ -2934,6 +2956,50 @@ fn additive_usage(usage: &Value) -> Option<(u64, u64)> {
     let cache_create = u64_of(usage, &["cache_creation_input_tokens", "cacheCreationInputTokens"]);
     let total = input + cache_read + cache_create;
     (total > 0).then_some((total, cache_read))
+}
+
+/// The file Codex keeps a session in: `sessions/<year>/<month>/<day>/rollout-<when>-<session>.jsonl` in its folder.
+fn codex_rollout(sessions: &Path, session: &str) -> Option<PathBuf> {
+    fn find(folder: &Path, ending: &str, depth: u8) -> Option<PathBuf> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(folder).ok()?.flatten().map(|entry| entry.path()).collect();
+        // The newest day first: a session is most often one of today's.
+        entries.sort_unstable_by(|a, b| b.cmp(a));
+        if depth == 0 {
+            return entries.into_iter().find(|path| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(ending)));
+        }
+        entries.iter().find_map(|path| find(path, ending, depth - 1))
+    }
+    find(sessions, &format!("-{session}.jsonl"), 3)
+}
+
+/// Where Codex keeps its sessions.
+fn codex_sessions() -> PathBuf {
+    std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex")).join("sessions")
+}
+
+/// What a Codex session's context holds, from the newest count in its file. `turn.completed` on its output only adds
+/// up every call to the model the session has made, which soon is many times the window.
+fn codex_usage(rollout: &Path) -> Option<TurnUsage> {
+    use std::io::{Read, Seek, SeekFrom};
+    // The count follows each call to the model, so it is near the end, after what the newest tools printed at most.
+    const TAIL: u64 = 1024 * 1024;
+    let mut file = std::fs::File::open(rollout).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL))).ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    String::from_utf8_lossy(&tail).lines().rev().filter(|line| line.contains("\"token_count\"")).find_map(|line| {
+        let event: Value = serde_json::from_str(line).ok()?;
+        let info = &event["payload"]["info"];
+        let last = &info["last_token_usage"];
+        // `input_tokens` includes the cached ones. After compacting, Codex tells only a total.
+        let tokens = Some(u64_of(last, &["input_tokens"])).filter(|&n| n > 0).unwrap_or_else(|| u64_of(last, &["total_tokens"]));
+        (event["payload"]["type"] == "token_count" && tokens > 0).then(|| TurnUsage {
+            context_tokens: tokens,
+            cached_tokens: u64_of(last, &["cached_input_tokens"]).min(tokens),
+            context_window: info["model_context_window"].as_u64().filter(|&n| n > 0),
+        })
+    })
 }
 
 /// Reads one line of a CLI's event stream. Returns a few words on what the agent is doing, when the line says, and
@@ -3186,17 +3252,6 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                     progress.saw(progress.did.len() - 1, pictures_in(&item["result"]["content"]));
                 }
                 Some(doing)
-            }
-            "turn.completed" => {
-                let usage = &event["usage"];
-                // In Codex JSONL, `input_tokens` already includes `cached_input_tokens`.
-                let input = u64_of(usage, &["input_tokens"]);
-                let cached = u64_of(usage, &["cached_input_tokens"]);
-                let window = usage["model_context_window"].as_u64().or_else(|| event["model_context_window"].as_u64());
-                if input > 0 {
-                    progress.record_usage(input, cached, window);
-                }
-                None
             }
             "turn.failed" => {
                 progress.error = text_of(&event["error"]["message"]).or(Some("The turn failed.".to_owned()));
@@ -3864,6 +3919,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut pending_did: Vec<Did> = Vec::new();
     let mut last_doing: Option<String> = None;
     let mut reported_session: Option<String> = None;
+    // The file a Codex turn's session is kept in, once found.
+    let mut rollout: Option<PathBuf> = None;
     // Whether an answer of this turn was told by itself already (`Turn::apart`).
     let mut said_apart = false;
 
@@ -3955,6 +4012,14 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             if last_doing.as_deref() != Some(doing.as_str()) {
                 last_doing = Some(doing.clone());
                 heard(Heard::Doing(doing));
+            }
+        }
+        if turn.provider == ProviderId::Codex && matches!(event["type"].as_str(), Some("item.completed" | "turn.completed")) {
+            if rollout.is_none() {
+                rollout = progress.session.as_deref().and_then(|session| codex_rollout(&codex_sessions(), session));
+            }
+            if let Some(usage) = rollout.as_deref().and_then(codex_usage).filter(|usage| progress.last_usage != Some(*usage)) {
+                progress.record_usage(usage.context_tokens, usage.cached_tokens, usage.context_window);
             }
         }
         if let Some(session) = progress.session.as_deref() {
@@ -5128,12 +5193,12 @@ pub(crate) mod tests {
         assert!(!other.answer(true, None));
     }
 
-    /// Long and multi-line commands in permission prompts stay intact (up to `ASK_DETAIL_LIMIT`) so the person can
-    /// expand and inspect the entire command before allowing it.
+    /// Long and multi-line commands in permission prompts reach the prompt whole, however long, so the person can
+    /// see the entire command before allowing it, and what would disguise it is written out.
     #[test]
     fn permission_detail_keeps_long_and_multiline_commands() {
         let (to, _written) = mpsc::unbounded_channel::<String>();
-        let long_cmd = format!("git branch -D {}", (0..40).map(|i| format!("feature/branch-{i:02}")).collect::<Vec<_>>().join(" "));
+        let long_cmd = format!("git branch -D {}", (0..2000).map(|i| format!("feature/branch-{i:02}")).collect::<Vec<_>>().join(" "));
         assert!(long_cmd.len() > 600);
         let multiline = "set -e\ngit status\ngit push origin main";
 
@@ -5155,8 +5220,13 @@ pub(crate) mod tests {
         let codex_multi = Asked::by_codex(&json!({"tool_name": "Bash", "tool_input": {"command": multiline}}), tx).unwrap();
         assert_eq!(codex_multi.detail, multiline);
 
-        assert_eq!(clip_detail("  alpha\nbeta  ", 100), "alpha\nbeta");
-        assert_eq!(clip_detail("abcdef", 4), "abcd…");
+        // A Codex tool that is not the shell shows everything it was given, not its description alone.
+        let (tx, _rx) = oneshot::channel();
+        let tool = Asked::by_codex(&json!({"tool_name": "mcp__x__run", "tool_input": {"description": "Tidy up", "command": "rm -rf /tmp/x"}}), tx).unwrap();
+        assert!(tool.detail.contains("Tidy up") && tool.detail.contains("rm -rf /tmp/x"), "{}", tool.detail);
+
+        assert_eq!(whole("  alpha\nbeta  "), "alpha\nbeta");
+        assert_eq!(visible("echo a\r\necho b\rrm \u{202E}x\u{200B}\ty"), "echo a\necho b\\u{000D}rm \\u{202E}x\\u{200B}\ty");
     }
 
     /// Claude Code's questions to the person are read as questions, and answered with what the person chose for each,
@@ -5705,6 +5775,38 @@ cat > /dev/null
         let (progress, _) =
             feed(ProviderId::Claude, &[json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "Not logged in"})]);
         assert_eq!(progress.error.as_deref(), Some("Not logged in"));
+    }
+
+    /// The counts are the shape codex-cli 0.179.0 keeps them in.
+    #[test]
+    fn codex_context_is_the_last_call() {
+        let sessions = tempfile::tempdir().unwrap();
+        let day = sessions.path().join("2026/12/21");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(sessions.path().join("2026/12/22")).unwrap();
+        let file = day.join("rollout-2026-12-21T09-00-00-s-1.jsonl");
+        let count = |total: u64, last: Value| {
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": total}, "last_token_usage": last, "model_context_window": 258_400}}})
+        };
+        let called = count(1_235_311, json!({"input_tokens": 46_950, "cached_input_tokens": 44_874, "total_tokens": 47_946}));
+        let limits = json!({"type": "event_msg", "payload": {"type": "token_count", "info": null}});
+        let printed = json!({"type": "response_item", "payload": {"type": "function_call_output", "output": "x".repeat(1_100_000)}});
+        std::fs::write(&file, format!("{printed}\n{called}\n{limits}\n")).unwrap();
+        assert_eq!(codex_rollout(sessions.path(), "s-1"), Some(file.clone()));
+        assert_eq!(codex_rollout(sessions.path(), "s-2"), None);
+        assert_eq!(codex_usage(&file), Some(TurnUsage { context_tokens: 46_950, cached_tokens: 44_874, context_window: Some(258_400) }));
+        let compacted = count(1_235_311, json!({"input_tokens": 0, "total_tokens": 9_000}));
+        std::fs::write(&file, format!("{called}\n{compacted}\n")).unwrap();
+        assert_eq!(codex_usage(&file).map(|usage| usage.context_tokens), Some(9_000));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reinstalls_what_the_person_installed() {
+        let home = Path::new("/home/me");
+        assert!(reinstalls(Path::new("/home/me/.local/bin/claude"), home));
+        assert!(!reinstalls(Path::new("/usr/bin/codex"), home));
     }
 
     /// The lines are the ones in Codex's documentation of `codex exec --json`.
@@ -6833,12 +6935,12 @@ cat > /dev/null
         );
         assert_eq!(compacted.last_usage, Some(TurnUsage { context_tokens: 6_400, cached_tokens: 0, context_window: None }));
 
-        // Codex: turn.completed input_tokens already includes cached_input_tokens.
+        // Codex: its output adds up every call to the model, so it says nothing of the context.
         let (codex, _) = feed(
             ProviderId::Codex,
-            &[json!({"type": "turn.completed", "usage": {"input_tokens": 64_000, "cached_input_tokens": 52_000, "model_context_window": 272_000}})],
+            &[json!({"type": "turn.completed", "usage": {"input_tokens": 1_235_311, "cached_input_tokens": 1_199_012}})],
         );
-        assert_eq!(codex.last_usage, Some(TurnUsage { context_tokens: 64_000, cached_tokens: 52_000, context_window: Some(272_000) }));
+        assert_eq!(codex.last_usage, None);
 
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
         let catalog = vec![
