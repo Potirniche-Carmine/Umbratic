@@ -6,7 +6,7 @@ import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -20,6 +20,7 @@ export type RemoteProps = {link: EngineLink};
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
   copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, dmModels: [], localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
@@ -261,6 +262,11 @@ function sameSettings(a: Settings, b: Settings): boolean {
     || ab.antigravity !== bb.antigravity || ab.grok !== bb.grok || ab.opencode !== bb.opencode || ab.chosen !== bb.chosen) {
     return false;
   }
+  const ac = a.computer ?? DEFAULT_SETTINGS.computer, bc = b.computer ?? DEFAULT_SETTINGS.computer;
+  if (ac.claude !== bc.claude || ac.codex !== bc.codex
+    || ac.antigravity !== bc.antigravity || ac.grok !== bc.grok || ac.opencode !== bc.opencode) {
+    return false;
+  }
   const al = Object.keys(a.localModels), bl = Object.keys(b.localModels);
   if (al.length !== bl.length || al.some(key => a.localModels[key]?.context !== b.localModels[key]?.context
     || a.localModels[key]?.kv !== b.localModels[key]?.kv
@@ -431,6 +437,7 @@ export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapsh
 const EMPTY_MESSAGES: Message[] = [];
 const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_BROWSERS: BrowserSession[] = [];
+const EMPTY_COMPUTERS: ComputerSession[] = [];
 const EMPTY_SKILLS: UmbraticSkill[] = [];
 
 /** The methods of remote control. */
@@ -467,6 +474,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const [skills, setSkills] = useState<UmbraticSkill[]>(EMPTY_SKILLS);
   /** Live Playwright browser sessions currently open across all chats. */
   const [browsers, setBrowsers] = useState<BrowserSession[]>(EMPTY_BROWSERS);
+  /** Live background computer-use window sessions currently open across all chats. */
+  const [computers, setComputers] = useState<ComputerSession[]>(EMPTY_COMPUTERS);
   const [error, setError] = useState<string | null>(null);
   /** Settings changed on screen that the engine has not confirmed yet, each with the change that set it. */
   const [pending, setPending] = useState<{values: Partial<Settings>; tickets: Partial<Record<keyof Settings, number>>}>({values: {}, tickets: {}});
@@ -504,6 +513,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const watchFlushScheduledRef = useRef(false);
   /** The browser session currently being streamed in this window, re-applied across reconnects. */
   const watchedBrowserRef = useRef<string | null>(null);
+  /** The computer-use session currently being streamed in this window, re-applied across reconnects. */
+  const watchedComputerRef = useRef<string | null>(null);
 
   const rememberMessages = useCallback((id: string, list: Message[]) => {
     const cache = messagesCacheRef.current;
@@ -854,8 +865,19 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     setExtensionsByProvider({});
     setPendingTeam(null);
     hasLoadedOnceRef.current = false;
+    let alive = true;
+    let snapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let snapshotRetryMs = 1000;
+    const clearSnapshotRetry = () => {
+      if (snapshotRetryTimer !== null) {
+        clearTimeout(snapshotRetryTimer);
+        snapshotRetryTimer = null;
+      }
+      snapshotRetryMs = 1000;
+    };
     /** Everything on screen again: after a reconnect, and when the engine says this window missed events. */
     const reload = () => {
+      clearSnapshotRetry();
       const shown = openRef.current;
       if (activeRef.current) clearLiveContexts();
       stepsCacheRef.current.clear();
@@ -878,22 +900,45 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       if (watchedBrowserRef.current) {
         engine.call('browser.watch', {id: watchedBrowserRef.current}).catch(() => undefined);
       }
-      engine.call('snapshot', {fast: true}).then(result => {
-        notices.seedChannels(result.channels);
-        accept(result);
-        if (shown && shown === openRef.current) loadChannel(shown);
-      }, fail);
+      if (watchedComputerRef.current) {
+        engine.call('computer.watch', {id: watchedComputerRef.current}).catch(() => undefined);
+      }
+      const fetchSnapshot = () => {
+        engine.call('snapshot', {fast: true}).then(result => {
+          if (!alive) return;
+          clearSnapshotRetry();
+          notices.seedChannels(result.channels);
+          accept(result);
+          if (shown && shown === openRef.current) loadChannel(shown);
+        }, cause => {
+          if (!alive) return;
+          fail(cause);
+          // Never leave an environment stuck on "Connecting…" if the initial snapshot call failed transiently.
+          if (!snapshotRef.current && engine.status === 'open') {
+            const delay = snapshotRetryMs;
+            snapshotRetryMs = Math.min(snapshotRetryMs * 2, 5000);
+            snapshotRetryTimer = setTimeout(() => {
+              snapshotRetryTimer = null;
+              if (alive && !snapshotRef.current && engine.status === 'open') fetchSnapshot();
+            }, delay);
+          }
+        });
+      };
+      fetchSnapshot();
       Promise.all([
         engine.call('board', {}),
         engine.call('automations.list', {}),
         engine.call('skills.list', {}).catch(() => EMPTY_SKILLS),
         phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
-      ]).then(([board, autoList, skillList, liveBrowsers]) => {
+        phone ? Promise.resolve(EMPTY_COMPUTERS) : engine.call('computer.list', {}).catch(() => EMPTY_COMPUTERS),
+      ]).then(([board, autoList, skillList, liveBrowsers, liveComputers]) => {
+        if (!alive) return;
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
         setAutomations(prev => (sameAutomations(prev, autoList) ? prev : autoList));
         setSkills(prev => (sameSkills(prev, skillList) ? prev : skillList));
         setBrowsers(prev => (prev.length === 0 && liveBrowsers.length === 0 ? prev : liveBrowsers));
+        setComputers(prev => (prev.length === 0 && liveComputers.length === 0 ? prev : liveComputers));
       }, fail);
     };
     const offs = [
@@ -902,13 +947,17 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (next === 'open') reload();
       }),
       engine.onBehind(reload),
-      engine.on('snapshot', accept),
+      engine.on('snapshot', next => {
+        clearSnapshotRetry();
+        accept(next);
+      }),
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
       engine.on('automations', list => setAutomations(prev => (sameAutomations(prev, list) ? prev : list))),
       engine.on('skills', list => setSkills(prev => (sameSkills(prev, list) ? prev : list))),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
+      engine.on('computers', list => setComputers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
       engine.on('stream', item => { if (activeRef.current) tellStream(item.channelId, item.handle, item.text); }),
       engine.on('message', message => {
         const id = message.channelId;
@@ -1016,9 +1065,12 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (activeRef.current) setLiveContext(channelId, context);
       }),
     ];
+    // Sync current status immediately: `Engine` / `RemoteEngine` connect during render and may already be `'open'`.
     setStatus(engine.status);
     if (engine.status === 'open') reload();
     return () => {
+      alive = false;
+      clearSnapshotRetry();
       offBlur();
       offReturn();
       offQuit();
@@ -1332,6 +1384,20 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     onBrowserFrame(heard: (frame: BrowserFrame) => void): () => void {
       return engine ? engine.on('browserframe', heard) : () => undefined;
     },
+    /** Streams live frames for one open background computer-use session until the returned function is called. */
+    watchComputer(id: string): () => void {
+      watchedComputerRef.current = id;
+      engine?.call('computer.watch', {id}).catch(() => undefined);
+      return () => {
+        if (watchedComputerRef.current !== id) return;
+        watchedComputerRef.current = null;
+        engine?.call('computer.watch', {id: null}).catch(() => undefined);
+      };
+    },
+    /** Calls `heard` with each live JPEG frame from the watched computer-use session. Returns what stops it. */
+    onComputerFrame(heard: (frame: ComputerFrame) => void): () => void {
+      return engine ? engine.on('computerframe', heard) : () => undefined;
+    },
     /** A CLI's plugins, connectors and skills, asked of the CLI itself. Whoever asks says what went wrong. */
     extensions(provider: ProviderId, refresh?: boolean) {
       return call('providers.extensions', refresh === undefined ? {provider} : {provider, refresh}).then(listed => {
@@ -1414,6 +1480,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     ...snapshot?.settings,
     ...pending.values,
     browser: {...DEFAULT_SETTINGS.browser, ...snapshot?.settings?.browser, ...pending.values.browser},
+    computer: {...DEFAULT_SETTINGS.computer, ...snapshot?.settings?.computer, ...pending.values.computer},
   }), [snapshot?.settings, pending.values]);
 
   // The same object until something in it changes: a warmed environment hands it up to the window, and a new one on
@@ -1434,6 +1501,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     automations,
     skills,
     browsers,
+    computers,
     error,
     teamError,
     settings,
@@ -1442,7 +1510,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     extensionsByProvider,
     actions,
   }), [hasEngine, status, effectiveSnapshot, home, channel, messagesById, hasMoreById, loadingEarlierById, loadingById, activityById,
-    tasksById, automations, skills, browsers, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions]);
+    tasksById, automations, skills, browsers, computers, error, teamError, settings, settingsError, reloads, extensionsByProvider, actions]);
 }
 
 /**
@@ -1465,6 +1533,7 @@ export function useEnvironments(props: EngineProps | undefined) {
         ? now.filter(item => item.id !== asked.id)
         : [...now.filter(item => item.id !== asked.id), asked]))),
     ];
+    if (engine.status === 'open') refresh();
     return () => { offs.forEach(off => off()); engine.close(); };
   }, [engine]);
   const actions = useMemo(() => {

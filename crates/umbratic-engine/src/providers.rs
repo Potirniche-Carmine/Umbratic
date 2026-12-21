@@ -1333,6 +1333,11 @@ impl Asked {
         Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
     }
 
+    /// Host-enforced approval for launching an app via `umbratic_computer` (`computer_open_app`) in `Access::Auto`.
+    pub(crate) fn by_computer(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
+    }
+
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
     /// allowed, the questions are dismissed. False when its turn is over.
     pub fn answer(self, allow: bool, answers: Option<&HashMap<String, String>>) -> bool {
@@ -1647,6 +1652,15 @@ pub async fn download_chromium(paths: &Paths, browsers: &Path, mut progress: imp
 
 /// MCP server name registered for Umbratic's built-in tools (a DM's subagents, a channel lead's tasks).
 pub const UMBRATIC_MCP_NAME: &str = crate::mcp::SERVER_NAME;
+/// MCP server name registered for Umbratic's background computer-use tools.
+pub const COMPUTER_MCP_NAME: &str = crate::mcp::COMPUTER_SERVER_NAME;
+
+/// Ephemeral loopback coordinates passed exclusively in child env vars when a turn has Computer use enabled.
+#[derive(Clone, Copy)]
+pub struct ComputerEnv<'a> {
+    pub port: u16,
+    pub token: &'a str,
+}
 
 /// Ephemeral loopback bridge coordinates passed exclusively in child env vars during a DM's or a channel lead's run.
 #[derive(Clone, Copy)]
@@ -1715,13 +1729,17 @@ fn codex_hook(binary: &str, windows: bool) -> (String, String) {
 }
 
 /// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
-/// combination of Umbratic-managed MCP servers (browser and/or Direct-mode subagent bridge).
-pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, umbratic: bool) -> Result<Option<PathBuf>, String> {
-    let filename = match (browser.is_some(), umbratic) {
-        (false, false) => return Ok(None),
-        (true, false) => "playwright-mcp.json",
-        (false, true) => "umbratic-mcp.json",
-        (true, true) => "direct-mcp.json",
+/// combination of Umbratic-managed MCP servers (browser, Direct/lead bridge, and/or background computer use).
+pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, umbratic: bool, computer: bool) -> Result<Option<PathBuf>, String> {
+    let filename = match (browser.is_some(), umbratic, computer) {
+        (false, false, false) => return Ok(None),
+        (true, false, false) => "playwright-mcp.json",
+        (false, true, false) => "umbratic-mcp.json",
+        (true, true, false) => "direct-mcp.json",
+        (false, false, true) => "computer-mcp.json",
+        (true, false, true) => "browser-computer-mcp.json",
+        (false, true, true) => "umbratic-computer-mcp.json",
+        (true, true, true) => "direct-computer-mcp.json",
     };
     let path = data_dir.join(filename);
     let mut servers = serde_json::Map::new();
@@ -1741,6 +1759,16 @@ pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, u
             json!({
                 "command": binary,
                 "args": ["--mcp-bridge"],
+            }),
+        );
+    }
+    if computer {
+        let binary = bridge_binary()?;
+        servers.insert(
+            COMPUTER_MCP_NAME.to_owned(),
+            json!({
+                "command": binary,
+                "args": ["--mcp-computer"],
             }),
         );
     }
@@ -1778,10 +1806,12 @@ pub struct Turn<'a> {
     /// The command that starts the Playwright MCP server, when this turn's CLI has browser access and its browser
     /// is ready.
     pub browser: Option<&'a McpCommand>,
-    /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser and/or subagent bridge).
+    /// Path to Umbratic's generated Claude `--mcp-config` inside `UMBRATIC_HOME` (browser, computer, and/or bridge).
     pub browser_mcp_config: Option<&'a Path>,
     /// Ephemeral bridge credentials for a DM's agent or a channel's lead; `None` for everyone else.
     pub bridge: Option<BridgeEnv<'a>>,
+    /// Ephemeral computer-use credentials when Computer use is enabled for this turn's CLI.
+    pub computer: Option<ComputerEnv<'a>>,
     /// Where the person writes to the turn while it runs, for a CLI that reads as it goes.
     pub live: Option<&'a Steering>,
     /// Whether the agent leads teammates it hands work to. A CLI with sub-agents of its own runs without them then:
@@ -2008,6 +2038,7 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
     let effort = (turn.effort != DEFAULT && plain(turn.effort)).then_some(turn.effort);
     let reasoning = effort.map(|effort| format!("model_reasoning_effort=\"{effort}\""));
     let prompt_text = if turn.prompt.trim().is_empty() && !turn.images.is_empty() { "See attached image(s)." } else { turn.prompt };
+    let computer_allowed = turn.computer.is_some() && turn.access != Access::Read;
     match turn.provider {
         ProviderId::Claude => {
             // A lead reads and runs only what needs no yes, edits nothing, and uses Umbratic's tools to hand out work:
@@ -2058,10 +2089,18 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
             if !denied.is_empty() {
                 add(&["--disallowedTools", &denied.join(",")]);
             }
+            let mut allowed_tools = Vec::new();
             if lead {
-                add(&["--allowedTools", &format!("mcp__{UMBRATIC_MCP_NAME}")]);
+                allowed_tools.push(format!("mcp__{UMBRATIC_MCP_NAME}"));
             }
-            if turn.browser.is_some() || turn.bridge.is_some() {
+            if computer_allowed {
+                // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` on Auto.
+                allowed_tools.push(format!("mcp__{COMPUTER_MCP_NAME}"));
+            }
+            if !allowed_tools.is_empty() {
+                add(&["--allowedTools", &allowed_tools.join(",")]);
+            }
+            if turn.browser.is_some() || turn.bridge.is_some() || computer_allowed {
                 if let Some(config) = turn.browser_mcp_config.and_then(|path| path.to_str()) {
                     add(&["--mcp-config", config]);
                 }
@@ -2135,6 +2174,20 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 let timeout_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.tool_timeout_sec={TOOL_TIMEOUT_SECS}");
                 // Without a full-access sandbox, `never` refuses a tool that would need a yes, as Umbratic's would.
                 let approve_override = format!("mcp_servers.{UMBRATIC_MCP_NAME}.default_tools_approval_mode=\"approve\"");
+                add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
+            }
+            if computer_allowed {
+                // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
+                let binary = toml_escape(&bridge_binary()?);
+                let cmd_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.command=\"{binary}\"");
+                let args_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.args=[\"--mcp-computer\"]");
+                let env_override = format!(
+                    "mcp_servers.{COMPUTER_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
+                    crate::mcp::ENV_COMPUTER_PORT,
+                    crate::mcp::ENV_COMPUTER_TOKEN,
+                );
+                let timeout_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.tool_timeout_sec={TOOL_TIMEOUT_SECS}");
+                let approve_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.default_tools_approval_mode=\"approve\"");
                 add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
             }
             if asks {
@@ -2287,6 +2340,7 @@ fn acp_launch<'a>(turn: &Turn<'a>, allow_empty_reply: bool) -> (Vec<String>, acp
             mode_candidates,
             session_meta,
             browser: turn.browser,
+            computer: turn.computer.filter(|_| turn.access != Access::Read),
             bridge: turn.bridge,
             asks,
             sandboxed_commands: turn.provider == ProviderId::Antigravity && matches!(turn.access, Access::Read | Access::Auto),
@@ -3648,6 +3702,8 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
                 .env_remove(crate::mcp::ENV_PORT)
                 .env_remove(crate::mcp::ENV_TOKEN)
                 .env_remove(crate::mcp::ENV_TOOLS)
+                .env_remove(crate::mcp::ENV_COMPUTER_PORT)
+                .env_remove(crate::mcp::ENV_COMPUTER_TOKEN)
                 .env_remove(crate::ask::ENV);
             if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
                 command.envs(crate::sandbox::private_folders(bounds.data, &home())?);
@@ -3723,6 +3779,15 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             .env_remove(crate::mcp::ENV_PORT)
             .env_remove(crate::mcp::ENV_TOKEN)
             .env_remove(crate::mcp::ENV_TOOLS);
+    }
+    if let Some(computer) = turn.computer.filter(|_| turn.access != Access::Read) {
+        command
+            .env(crate::mcp::ENV_COMPUTER_PORT, computer.port.to_string())
+            .env(crate::mcp::ENV_COMPUTER_TOKEN, computer.token);
+    } else {
+        command
+            .env_remove(crate::mcp::ENV_COMPUTER_PORT)
+            .env_remove(crate::mcp::ENV_COMPUTER_TOKEN);
     }
     // A CLI that asks the person through a hook is told the turn's door, where the hook asks (`ask.rs`).
     let asks = asks_person(&turn);
@@ -4002,6 +4067,7 @@ pub async fn compact(
                 browser: None,
                 browser_mcp_config: None,
                 bridge: None,
+                computer: None,
                 live: None,
                 teammates: false,
                 system: None,
@@ -4040,7 +4106,7 @@ pub async fn compact(
             })
         }
         ProviderId::Claude => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox: None };
+            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, computer: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox: None };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
             command
@@ -4163,7 +4229,7 @@ pub async fn compact(
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox };
+            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, computer: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -5181,6 +5247,7 @@ cat > /dev/null
                 browser: None,
                 browser_mcp_config: None,
                 bridge: None,
+                computer: None,
                 live: None,
                 teammates: false,
                 apart: false,
@@ -5238,6 +5305,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             apart: false,
@@ -5882,6 +5950,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6031,6 +6100,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6085,6 +6155,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: Some(&steering),
             teammates: false,
             system: None,
@@ -6276,7 +6347,7 @@ cat > /dev/null
     fn browser_mcp_arguments_and_config() {
         let dir = tempfile::tempdir().unwrap();
         let browser = browser_command(Browser::Chromium, &dir.path().join("chrome-headless-shell"), false);
-        let cfg = ensure_claude_mcp_config(dir.path(), Some(&browser), false).unwrap().unwrap();
+        let cfg = ensure_claude_mcp_config(dir.path(), Some(&browser), false, false).unwrap().unwrap();
         assert_eq!(cfg.file_name().unwrap(), "playwright-mcp.json");
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         let (expected_cmd, expected_args) = browser.clone();
@@ -6298,6 +6369,7 @@ cat > /dev/null
             browser: Some(&browser),
             browser_mcp_config: Some(&cfg),
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6323,6 +6395,7 @@ cat > /dev/null
             browser: Some(&browser),
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6342,9 +6415,9 @@ cat > /dev/null
     #[test]
     fn direct_bridge_mcp_arguments_and_configs() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(ensure_claude_mcp_config(dir.path(), None, false).unwrap(), None);
+        assert_eq!(ensure_claude_mcp_config(dir.path(), None, false, false).unwrap(), None);
 
-        let bridge_only = ensure_claude_mcp_config(dir.path(), None, true).unwrap().unwrap();
+        let bridge_only = ensure_claude_mcp_config(dir.path(), None, true, false).unwrap().unwrap();
         assert_eq!(bridge_only.file_name().unwrap(), "umbratic-mcp.json");
         let raw_only = std::fs::read_to_string(&bridge_only).unwrap();
         assert!(!raw_only.contains(crate::mcp::ENV_TOKEN));
@@ -6354,7 +6427,7 @@ cat > /dev/null
         assert_eq!(parsed_only["mcpServers"][UMBRATIC_MCP_NAME]["args"], json!(["--mcp-bridge"]));
 
         let browser = browser_command(Browser::Chrome, Path::new(""), false);
-        let both = ensure_claude_mcp_config(dir.path(), Some(&browser), true).unwrap().unwrap();
+        let both = ensure_claude_mcp_config(dir.path(), Some(&browser), true, false).unwrap().unwrap();
         assert_eq!(both.file_name().unwrap(), "direct-mcp.json");
         let parsed_both: Value = serde_json::from_str(&std::fs::read_to_string(&both).unwrap()).unwrap();
         assert!(parsed_both["mcpServers"].get(BROWSER_MCP_NAME).is_some());
@@ -6376,6 +6449,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: Some(&bridge_only),
             bridge,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6403,6 +6477,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6445,6 +6520,7 @@ cat > /dev/null
                 browser: None,
                 browser_mcp_config: None,
                 bridge,
+                computer: None,
                 live: None,
                 teammates: true,
                 system: None,
@@ -6483,6 +6559,7 @@ cat > /dev/null
                 browser: None,
                 browser_mcp_config: None,
                 bridge: lead,
+                computer: None,
                 live: None,
                 teammates: false,
                 system: None,
@@ -6516,6 +6593,7 @@ cat > /dev/null
                 browser: None,
                 browser_mcp_config: None,
                 bridge: None,
+                computer: None,
                 live: None,
                 teammates: false,
                 system: None,
@@ -6551,6 +6629,7 @@ cat > /dev/null
                     browser: None,
                     browser_mcp_config: None,
                     bridge: None,
+                    computer: None,
                     live: None,
                     teammates: false,
                     system: None,
@@ -6616,6 +6695,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6742,6 +6822,7 @@ cat > /dev/null
             browser: None,
             browser_mcp_config: None,
             bridge: None,
+            computer: None,
             live: None,
             teammates: false,
             system: None,
@@ -6887,5 +6968,45 @@ cat > /dev/null
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["github".to_owned()])), ["mirai/qwen4"]);
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["opencode".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free"]);
         assert_eq!(ids(opencode_allowed(mixed, &["opencode".to_owned(), "opencode-go".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free", "opencode-go/kimi-k3"]);
+    }
+
+    #[test]
+    fn computer_mcp_is_never_attached_in_read_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_cfg = dir.path().join("computer-mcp.json");
+        let computer = Some(ComputerEnv { port: 4321, token: "secret" });
+        let make = |provider, access| Turn {
+            provider,
+            model: "m",
+            effort: DEFAULT,
+            fast: false,
+            access,
+            folder: dir.path(),
+            extra_folders: &[],
+            session: None,
+            prompt: "hi",
+            images: &[],
+            browser: None,
+            browser_mcp_config: Some(mcp_cfg.as_path()),
+            bridge: None,
+            computer,
+            live: None,
+            teammates: false,
+            system: None,
+            apart: false,
+            asks: true,
+            sandbox: None,
+        };
+
+        let codex_read = arguments(&make(ProviderId::Codex, Access::Read)).unwrap().0.join(" ");
+        assert!(!codex_read.contains(COMPUTER_MCP_NAME), "{codex_read}");
+        let codex_auto = arguments(&make(ProviderId::Codex, Access::Auto)).unwrap().0.join(" ");
+        assert!(codex_auto.contains(&format!("mcp_servers.{COMPUTER_MCP_NAME}.command=")), "{codex_auto}");
+
+        let claude_read = arguments(&make(ProviderId::Claude, Access::Read)).unwrap().0.join(" ");
+        assert!(!claude_read.contains(COMPUTER_MCP_NAME) && !claude_read.contains("--mcp-config"), "{claude_read}");
+        let claude_auto = arguments(&make(ProviderId::Claude, Access::Auto)).unwrap().0.join(" ");
+        assert!(claude_auto.contains(&format!("--allowedTools mcp__{COMPUTER_MCP_NAME}")), "{claude_auto}");
+        assert!(claude_auto.contains("--mcp-config"), "{claude_auto}");
     }
 }

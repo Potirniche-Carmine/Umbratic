@@ -22,14 +22,22 @@ const METHODS: &[(&str, &[&str])] = &[
     ("channels.open", &["id", "includeLast", "afterSeq", "limit"]),
     ("channels.earlier", &["id", "beforeSeq", "limit"]),
     ("channels.read", &["id"]),
+    ("channels.create", &["name", "folder"]),
+    ("channels.rename", &["id", "name"]),
+    ("channels.remove", &["id"]),
+    ("channels.setNotes", &["id", "notes"]),
     // Where a chat's branch stands, for Commit and push, Create PR and Merge and push, which send a message.
     ("channels.git", &["id"]),
+    ("team.set", &["channelId", "lead", "workers", "reviewer", "review", "access"]),
+    ("providers.limits", &["provider"]),
     ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
     ("steps.watch", &["targets"]),
     ("dms.open", &["provider", "model", "effort", "fast", "folder"]),
     ("dms.newSession", &["id"]),
     ("dms.past", &["provider", "model"]),
     ("dms.setEffort", &["id", "effort", "fast"]),
+    ("dms.archive", &["ids"]),
+    ("dms.unarchive", &["ids"]),
     ("send", &["channelId", "body", "images", "threadId", "queue"]),
     ("send.now", &["channelId"]),
     ("send.cancel", &["channelId", "messageId"]),
@@ -39,9 +47,9 @@ const METHODS: &[(&str, &[&str])] = &[
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
     ("dictation.feed", &["id", "audio", "end"]),
-    // Only what the phone's Settings shows of the computer, and the effort last chosen for a model: nothing that reaches
-    // files, CLIs or the network.
-    ("settings.set", &["userName", "queueMessages", "keepAwake", "boardWorkers", "boardHours", "efforts"]),
+    // Only what the phone's Settings shows of the computer, its DM models, and the effort last chosen for a model:
+    // nothing that reaches files, CLIs or the network.
+    ("settings.set", &["userName", "queueMessages", "keepAwake", "boardWorkers", "boardHours", "efforts", "dmModels"]),
 ];
 
 /// The events a phone hears.
@@ -146,7 +154,7 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
             kept.insert("setCurrent".to_owned(), Value::Bool(false));
         }
         // Only a folder that a channel or chat already has.
-        "dms.open" => {
+        "dms.open" | "channels.create" => {
             if let Some(folder) = kept.get("folder") {
                 let folder = folder.as_str().ok_or(REFUSED)?;
                 let snapshot = engine.call("snapshot", &json!({"fast": true})).await?;
@@ -377,7 +385,7 @@ mod tests {
     fn a_phone_hears_only_its_events() {
         // As the engine writes them: the event's name first.
         let line = |name: &str, data: Value| format!(r#"{{"event":"{name}","data":{data}}}"#);
-        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "shell", "remote", "somethingNew"] {
+        for name in ["extensions", "local", "dictation", "browsers", "browserframe", "computers", "computerframe", "shell", "remote", "somethingNew"] {
             assert!(event(&line(name, json!({}))).is_none(), "{name}");
         }
         assert!(event(&line("settings", json!({"userName": "Ada"}))).is_some());
@@ -394,9 +402,10 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["team.set", "providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.remove", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
+        for method in ["providers.signIn", "providers.install", "browse", "files.read", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
+        assert!(allowed("team.set") && allowed("providers.limits") && allowed("channels.setNotes") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.archive") && allowed("dms.unarchive"));
         assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));

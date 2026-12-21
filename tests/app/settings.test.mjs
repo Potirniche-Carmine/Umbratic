@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {anyBrowser, browserChoices, browserRow, everyBrowser, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections} from '../../packages/app/src/settings.ts';
+import {anyBrowser, anyComputer, browserChoices, browserRow, everyBrowser, everyComputer, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections} from '../../packages/app/src/settings.ts';
 
 test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and deduplicate cleanly', () => {
   assert.deepEqual(parseCopyIgnored('.env, .env.local , , .env.development\n.env, config/local.json'), [
@@ -32,6 +32,19 @@ test('the Browser access switch turns it on only for installed CLIs, reflects on
 
 test('the browser chosen is not a CLI with browser access', () => {
   assert.equal(anyBrowser({...everyBrowser(false), chosen: 'chromium'}), false);
+});
+
+test('the Computer use switch in General turns installed CLIs on or off and reflects only them', () => {
+  assert.deepEqual(everyComputer(true), {claude: true, codex: true, antigravity: true, grok: true, opencode: true});
+  assert.equal(anyComputer(everyComputer(false)), false);
+  assert.equal(anyComputer({...everyComputer(false), grok: true}), true);
+  const installed = ['claude', 'codex'];
+  assert.deepEqual(everyComputer(true, installed), {claude: true, codex: true, antigravity: false, grok: false, opencode: false});
+  assert.deepEqual(everyComputer(false, installed), everyComputer(false));
+  assert.deepEqual(everyComputer(true, []), everyComputer(false));
+  assert.equal(anyComputer({...everyComputer(false), grok: true}, installed), false);
+  assert.equal(anyComputer({...everyComputer(false), codex: true}, installed), true);
+  assert.equal(anyComputer(everyComputer(true), []), false);
 });
 
 const state = (current, installed, downloaded = false, progress = null) => ({current, installed, downloaded, download: {progress, error: null}, megabytes: 110});

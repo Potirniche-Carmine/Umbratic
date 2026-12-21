@@ -124,6 +124,8 @@ const EXPIRED = 'This pairing has expired or was already used. Make a new one on
 const PING_EVERY = 25_000;
 const PONG_WITHIN = 10_000;
 const WAKE_PONG_WITHIN = 5_000;
+const JOIN_WITHIN = 15_000;
+const HANDSHAKE_WITHIN = 10_000;
 const FIRST_DELAY = 1000;
 const LAST_DELAY = 60_000;
 const NO_AD = new Uint8Array(0);
@@ -157,6 +159,8 @@ export class RemoteEngine implements EngineLink {
   private retry: unknown = null;
   private ping: unknown = null;
   private pong: unknown = null;
+  private joinTimer: unknown = null;
+  private handshakeTimer: unknown = null;
   private attempt = 0;
   private faults = 0;
   private drops = 0;
@@ -236,7 +240,8 @@ export class RemoteEngine implements EngineLink {
     this.connect();
   }
 
-  /** Wakes a desktop link after sleep or window focus: reconnects immediately if disconnected, or probes an open socket. */
+  /** Wakes a desktop link after sleep, window focus, or switching to this environment: reconnects immediately if
+   * disconnected or hung before joining, retries a stalled handshake, or probes an open socket. */
   wake() {
     if (this.stopped || this.held || !this.active) return;
     const until = this.state.kind === 'limited' ? this.state.until : null;
@@ -245,6 +250,17 @@ export class RemoteEngine implements EngineLink {
       this.attempt = 0;
       this.clearRetry();
       this.connect();
+      return;
+    }
+    if (this.socket && !this.joined) {
+      this.leave(1000);
+      this.attempt = 0;
+      this.clearRetry();
+      this.connect();
+      return;
+    }
+    if (this.socket && this.joined && this.session && !this.session.send) {
+      this.begin(this.socket);
       return;
     }
     if (this.socket && this.joined && this.pong === null) {
@@ -295,6 +311,15 @@ export class RemoteEngine implements EngineLink {
     socket.binaryType = 'arraybuffer';
     this.socket = socket;
     this.joined = false;
+    this.clearJoinTimer();
+    this.joinTimer = this.timers.set(() => {
+      if (this.socket !== socket || this.joined) return;
+      this.leave(1000);
+      this.drops++;
+      this.setState({kind: 'connecting', unreachable: true});
+      this.tryResolveDns();
+      this.schedule(this.backoff());
+    }, JOIN_WITHIN);
     socket.onmessage = event => { if (this.socket === socket) this.receive(socket, event.data); };
     socket.onclose = event => { if (this.socket === socket) this.closed(event.code, event.reason ?? ''); };
     socket.onerror = () => undefined;
@@ -392,6 +417,7 @@ export class RemoteEngine implements EngineLink {
       const signature = sign(fromBase64url(this.pairing.deviceKey)!, utf8(proof));
       socket.send(JSON.stringify({type: 'hello', signature: toBase64url(signature)}));
     } else if (said.type === 'joined') {
+      this.clearJoinTimer();
       this.joined = true;
       this.attempt = 0;
       this.drops = 0;
@@ -423,6 +449,14 @@ export class RemoteEngine implements EngineLink {
         });
     this.session = {handshake, pairing: !!psk, phrase, assembler: new Assembler(MAX_FROM_COMPUTER)};
     this.setState({kind: 'connecting', unreachable: false});
+    this.clearHandshakeTimer();
+    this.handshakeTimer = this.timers.set(() => {
+      if (this.socket !== socket || !this.session || this.session.send) return;
+      // Relay pings still succeed while a peer ignores or drops our handshake, so recycle the room socket.
+      this.leave(1000);
+      this.setState({kind: 'connecting'});
+      this.schedule(this.backoff());
+    }, HANDSHAKE_WITHIN);
     const kind = phrase ? PHRASE_HELLO : psk ? PAIR_HELLO : SESSION_HELLO;
     const hello = this.options.kind === 'computer'
       ? {v: 1, name: this.options.name, batch: true, kind: 'computer'}
@@ -465,6 +499,7 @@ export class RemoteEngine implements EngineLink {
           ...(dns ? {computerDns: dns} : null),
         });
       }
+      this.clearHandshakeTimer();
       this.faults = 0;
       this.setState({kind: 'ready', computer, unreachable: false});
       this.setStatus('open');
@@ -516,6 +551,7 @@ export class RemoteEngine implements EngineLink {
 
   /** The session ends: whatever waits on it fails. */
   private end() {
+    this.clearHandshakeTimer();
     this.session = null;
     const waiting = Array.from(this.pending.values());
     this.pending.clear();
@@ -528,6 +564,7 @@ export class RemoteEngine implements EngineLink {
     const socket = this.socket;
     this.socket = null;
     this.joined = false;
+    this.clearJoinTimer();
     this.stopPing();
     this.end();
     if (!socket) return;
@@ -541,6 +578,7 @@ export class RemoteEngine implements EngineLink {
     const wasJoined = this.joined;
     this.socket = null;
     this.joined = false;
+    this.clearJoinTimer();
     this.stopPing();
     this.end();
     if (code === 4401 || code === 4403) {
@@ -585,6 +623,16 @@ export class RemoteEngine implements EngineLink {
   private clearRetry() {
     if (this.retry !== null) this.timers.clear(this.retry);
     this.retry = null;
+  }
+
+  private clearJoinTimer() {
+    if (this.joinTimer !== null) this.timers.clear(this.joinTimer);
+    this.joinTimer = null;
+  }
+
+  private clearHandshakeTimer() {
+    if (this.handshakeTimer !== null) this.timers.clear(this.handshakeTimer);
+    this.handshakeTimer = null;
   }
 
   private startPing(socket: WebSocketLike) {

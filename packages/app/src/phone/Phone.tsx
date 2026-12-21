@@ -16,19 +16,23 @@ import {parsePairInput, relayHost} from '../remote/pairing';
 import {onNotificationClick} from '../host';
 import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
-import {DEFAULT, effortKey} from '../team';
+import {DEFAULT, effortKey, teamSetup} from '../team';
 import {useEngine} from '../useEngine';
 import type {StepsSource} from '../Work';
 import {ChatScreen, TaskScreen} from './ChatScreen';
 import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
   switchComputer, updateComputer} from './computers';
+import {LimitsScreen} from './LimitsScreen';
 import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
+import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {Pair} from './Pair';
 import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
-import {PhoneSettings} from './Settings';
+import {DmModelsScreen, PhoneSettings} from './Settings';
 import {Stack} from './Stack';
+import {addDmModel} from './teamHelpers';
+import {NewChannelScreen, NotesScreen, TeamScreen} from './TeamScreen';
 import {WideButton} from './ui';
 
 let randomError: string | null = null;
@@ -167,6 +171,12 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
 
 type Screen =
   | {kind: 'chat'}
+  | {kind: 'team'; channelId: string}
+  | {kind: 'notes'; channelId: string}
+  | {kind: 'newChannel'}
+  | {kind: 'limits'}
+  | {kind: 'dmModels'}
+  | {kind: 'model'; props: ModelSelectProps}
   | {kind: 'task'; channelId: string; taskId: string}
   | {kind: 'board'}
   | {kind: 'dms'; seat: Seat}
@@ -194,7 +204,11 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     [pairing.pairingId]);
   useEffect(() => () => link.close(), [link]);
   const [state, setState] = useState<RemoteState>(link.state);
-  useEffect(() => link.onState(setState), [link]);
+  useEffect(() => {
+    const off = link.onState(setState);
+    setState(link.state);
+    return off;
+  }, [link]);
   // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
   const notices = prefs.notices;
   const linger = notices.questions || notices.tasks || notices.replies || notices.automations;
@@ -246,6 +260,8 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (!next.some(screen => screen.kind === 'chat')) actions.goHome();
     setScreens(next);
   }, [actions]);
+  const lastReviewerRef = useRef<Seat | null>(null);
+  const rememberReviewer = useCallback((seat: Seat) => { lastReviewerRef.current = seat; }, []);
 
   // A tap on a notification opens its chat, or its task, once the computer's channels are known.
   const [tapped, setTapped] = useState<{channelId?: string; taskId?: string} | null>(null);
@@ -297,6 +313,70 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (dm?.kind !== 'dm') return;
     actions.openDm(withEffort(seat), dm.folder);
   }, [actions, api.channel, withEffort]);
+  const openModelPicker = useCallback((props: ModelSelectProps) => {
+    push({kind: 'model', props});
+  }, [push]);
+  const addDmModelPicker = useCallback(() => {
+    openModelPicker({
+      title: 'Add model',
+      providers,
+      value: null,
+      tuning: false,
+      onPick: seat => {
+        if (!seat) return;
+        actions.setSettings({dmModels: addDmModel(settings.dmModels, providers, seat)});
+      },
+    });
+  }, [openModelPicker, providers, actions, settings.dmModels]);
+  const channelMenu = useCallback((target: Channel) => {
+    const unread = target.unread > 0;
+    const options = unread
+      ? ['Rename…', 'Mark as read', 'Remove…', 'Cancel']
+      : ['Rename…', 'Remove…', 'Cancel'];
+    const destructiveButtonIndex = unread ? 2 : 1;
+    const cancelButtonIndex = options.length - 1;
+    ActionSheetIOS.showActionSheetWithOptions({title: target.name, options, destructiveButtonIndex, cancelButtonIndex}, index => {
+      if (index === 0) {
+        Alert.prompt('Rename channel', undefined, [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Rename', onPress: (name?: string) => { const trimmed = (name ?? '').trim(); if (trimmed) actions.renameChannel(target.id, trimmed); }},
+        ], 'plain-text', target.name);
+      } else if (unread && index === 1) {
+        actions.markRead(target.id);
+      } else if (index === destructiveButtonIndex) {
+        Alert.alert(`Remove #${target.name}?`, undefined, [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Remove', style: 'destructive', onPress: () => actions.removeChannel(target.id)},
+        ]);
+      }
+    });
+  }, [actions]);
+  const chatMenu = useCallback((target: Channel) => {
+    const archiveLabel = target.archived ? 'Unarchive' : 'Archive';
+    ActionSheetIOS.showActionSheetWithOptions(
+      {title: target.name, options: ['Rename…', archiveLabel, 'Delete…', 'Cancel'], destructiveButtonIndex: 2, cancelButtonIndex: 3},
+      index => {
+        if (index === 0) {
+          Alert.prompt('Rename chat', undefined, [
+            {text: 'Cancel', style: 'cancel'},
+            {text: 'Rename', onPress: (name?: string) => { const trimmed = (name ?? '').trim(); if (trimmed) actions.renameChannel(target.id, trimmed); }},
+          ], 'plain-text', target.name);
+        } else if (index === 1) {
+          actions.archiveChats([target.id], !target.archived);
+        } else if (index === 2) {
+          Alert.alert(`Delete "${target.name}"?`, undefined, [
+            {text: 'Cancel', style: 'cancel'},
+            {text: 'Delete', style: 'destructive', onPress: () => actions.removeChannel(target.id)},
+          ]);
+        }
+      },
+    );
+  }, [actions]);
+  const createChannel = useCallback((name: string, folder: string | null) => {
+    void actions.createChannel(name, {folder, extraFolders: []}).then(() => {
+      setScreens(current => [...current.filter(screen => screen.kind !== 'newChannel'), {kind: 'chat'}]);
+    });
+  }, [actions]);
   const steps = useMemo<StepsSource>(() => ({
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
@@ -330,11 +410,35 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
     }
     if (screen.kind === 'new') return <NewChat providers={providers} onPick={startChat} />;
-    if (screen.kind === 'dms') return <DmChats seat={screen.seat} channels={channels} providers={providers} onOpen={openChannel} onNew={() => newChatWith(screen.seat)} />;
+    if (screen.kind === 'newChannel') return <NewChannelScreen channels={channels ?? []} onCreate={createChannel} />;
+    if (screen.kind === 'limits') return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;
+    if (screen.kind === 'dmModels') return <DmModelsScreen settings={settings} providers={providers} connected={state.kind === 'ready'}
+      onSet={actions.setSettings} onAddModel={addDmModelPicker} />;
+    if (screen.kind === 'model') return <ModelSelectScreen {...screen.props} />;
+    if (screen.kind === 'dms') return <DmChats seat={screen.seat} channels={channels} providers={providers} onOpen={openChannel}
+      onNew={() => newChatWith(screen.seat)} onChatMenu={chatMenu} />;
     if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
     if (screen.kind === 'settings') {
-      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} connected={state.kind === 'ready'}
-        prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename} onUnpair={() => { link.close(); onRemove(); }} />;
+      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} providers={providers}
+        connected={state.kind === 'ready'} prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename}
+        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})} onAddDmModel={addDmModelPicker} />;
+    }
+    if (screen.kind === 'team') {
+      const target = channels?.find(item => item.id === screen.channelId);
+      if (!target) return <View style={styles.center}><ActivityIndicator /></View>;
+      const globalTeam = snapshot?.team;
+      return <TeamScreen channel={target} providers={providers} messages={api.messagesById[target.id]} tasks={api.tasksById[target.id]}
+        activity={api.activityById[target.id]} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
+        access={globalTeam?.access ?? target.team?.access ?? 'auto'}
+        onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
+        onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
+        onOpenNotes={() => push({kind: 'notes', channelId: target.id})}
+        onOpenTask={taskId => push({kind: 'task', channelId: target.id, taskId})} />;
+    }
+    if (screen.kind === 'notes') {
+      const target = channels?.find(item => item.id === screen.channelId);
+      if (!target) return <View style={styles.center}><ActivityIndicator /></View>;
+      return <NotesScreen channel={target} onSave={notes => actions.setNotes(target.id, notes)} />;
     }
     if (screen.kind === 'task') {
       const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
@@ -353,13 +457,25 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
       onFeed={snapshot?.dictation !== false ? actions.feedDictation : undefined} loadGit={actions.gitState}
-      onPickModel={channel.kind === 'dm' ? pickModel : undefined} onEffort={channel.kind === 'dm' ? setEffort : undefined}
+      onOpenTeam={channel.kind === 'channel' ? () => push({kind: 'team', channelId: channel.id}) : undefined}
+      onPickModel={channel.kind === 'dm' ? pickModel : undefined}
+      onPickModelScreen={channel.kind === 'dm' && channel.model ? () => openModelPicker({
+        title: 'Model',
+        providers,
+        value: channel.model,
+        current: channel.model,
+        tuning: false,
+        onPick: seat => { if (seat) pickModel(seat); },
+      }) : undefined}
+      onEffort={channel.kind === 'dm' ? setEffort : undefined}
       onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
   };
 
   const home = <Home title={computer} channels={channels} dms={dms} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}
     environments={environments} onOpen={openChannel} onDms={seat => push({kind: 'dms', seat})} onBoard={() => push({kind: 'board'})}
     onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})}
+    onNewChannel={() => push({kind: 'newChannel'})} onChannelMenu={channelMenu}
+    onManageDms={() => push({kind: 'dmModels'})} onLimits={() => push({kind: 'limits'})}
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
   const banner = phoneConnectionBanner(state, words, !!snapshot, api.error);

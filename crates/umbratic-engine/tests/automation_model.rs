@@ -315,7 +315,7 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     let fallback_after = autos_after_fallback.as_array().unwrap().iter().find(|a| a["id"] == fallback_id).unwrap();
     assert!(fallback_after["lastChannelId"].is_null(), "team fallback must clear lastChannelId: {fallback_after:?}");
 
-    // 5. Missing skill posts an error in the DM and does not run the CLI.
+    // 5. Missing skill opens its own dedicated DM, posts an error there without touching the other automation's DM, and does not run the CLI.
     ask(&engine, "send", json!({"channelId": channel, "body": "Add bad skill automation"})).await;
     for _ in 0..250 {
         let msgs = wait_idle(&engine, &channel).await;
@@ -330,10 +330,26 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     let _ = std::fs::remove_file(state.join("calls"));
 
     ask(&engine, "automations.run", json!({"id": bad_id})).await;
-    let dm_after_bad = wait_idle(&engine, &dm_id).await;
+    let autos_after_bad = ask(&engine, "automations.list", json!({})).await;
+    let bad_dm_id = autos_after_bad
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == bad_id)
+        .unwrap()["lastChannelId"]
+        .as_str()
+        .expect("bad skill automation must record its own dedicated DM")
+        .to_owned();
+    assert_ne!(bad_dm_id, dm_id, "a second automation must not reuse another automation's DM");
+    let bad_dm_msgs = wait_idle(&engine, &bad_dm_id).await;
     assert!(
-        dm_after_bad.iter().any(|m| m["kind"] == "error" && m["from"] == "automation" && m["body"].as_str().unwrap_or("").contains("temp-skill")),
-        "expected missing skill error in DM: {dm_after_bad:?}"
+        bad_dm_msgs.iter().any(|m| m["kind"] == "error" && m["from"] == "automation" && m["body"].as_str().unwrap_or("").contains("temp-skill")),
+        "expected missing skill error in its own DM: {bad_dm_msgs:?}"
+    );
+    let weekly_dm_msgs = wait_idle(&engine, &dm_id).await;
+    assert!(
+        !weekly_dm_msgs.iter().any(|m| m["body"].as_str().unwrap_or("").contains("temp-skill")),
+        "another automation's DM must stay clean: {weekly_dm_msgs:?}"
     );
     assert!(!state.join("calls").exists(), "CLI must not run when a skill is missing");
 }

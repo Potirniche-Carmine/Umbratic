@@ -64,13 +64,15 @@ function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, browserEnabled, onToggleBrowser, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, browserEnabled, onToggleBrowser, computerEnabled, onToggleComputer, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
   cached?: Extensions | null;
   actions: ProviderActions;
   extensions: ExtensionActions;
   browserEnabled?: boolean;
   onToggleBrowser?: (enabled: boolean) => void;
+  computerEnabled?: boolean;
+  onToggleComputer?: (enabled: boolean) => void;
   onAskLimits: (id: ProviderId) => void;
   onOpenFile?: (file: FileView) => void;
   /** Says beside the page's title why a change did not take, or takes that away. */
@@ -280,14 +282,21 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
       </View> : null}
       {provider.limits.length ? <View style={styles.usage}><LimitBars provider={provider} now={now} /></View> : null}
     </View> : null}
-    {installed && onToggleBrowser ? <View style={[styles.list, styles.account]}>
-      <View style={styles.row}>
+    {installed && (onToggleBrowser || onToggleComputer) ? <View style={[styles.list, styles.account]}>
+      {onToggleBrowser ? <View style={styles.row}>
         <View style={styles.copy}>
           <Text style={styles.name}>Browser access</Text>
           <Text style={styles.about}>Browse web pages with Playwright.</Text>
         </View>
         <Switch label={`Browser access for ${provider.name}`} value={!!browserEnabled} onChange={onToggleBrowser} />
-      </View>
+      </View> : null}
+      {onToggleComputer ? <View style={styles.row}>
+        <View style={styles.copy}>
+          <Text style={styles.name}>Computer use</Text>
+          <Text style={styles.about}>Control app windows in the background.</Text>
+        </View>
+        <Switch label={`Computer use for ${provider.name}`} value={!!computerEnabled} onChange={onToggleComputer} />
+      </View> : null}
     </View> : null}
     {/* OpenCode keeps its plugins, connectors and skills in its own config, which Umbratic does not change. */}
     {installed && provider.id !== 'opencode' ? <>

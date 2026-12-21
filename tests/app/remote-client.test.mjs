@@ -506,3 +506,74 @@ test('16-word phrase pairing uses XXpsk0, learns computerKey + DNS, then reconne
   assert.equal(room.sockets.length, countBefore + 1);
   engine.close();
 });
+
+test('hung pre-join sockets and stalled Noise handshakes time out and recover via timers or wake()', async () => {
+  // 1. Socket opens but never receives challenge/joined: times out after 15 s, marks unreachable, and reconnects.
+  {
+    const room = new Room();
+    let silent = true;
+    const origAccept = room.accept.bind(room);
+    room.accept = socket => { if (!silent) origAccept(socket); };
+    const {engine, timers} = start(room);
+    await flush(); await flush();
+    assert.equal(room.sockets.length, 1);
+    assert.equal(engine.state.kind, 'connecting');
+    timers.advance(14_999);
+    assert.equal(room.sockets[0].closedWith, null);
+    silent = false;
+    timers.advance(1);
+    assert.equal(room.sockets[0].closedWith, 1000);
+    assert.equal(engine.state.unreachable, true);
+    timers.advance(1000);
+    for (let i = 0; i < 4; i++) await flush();
+    assert.equal(room.sockets.length, 2);
+    assert.equal(engine.status, 'open');
+    assert.equal(engine.state.kind, 'ready');
+    engine.close();
+  }
+
+  // 2. Peer ignores Noise hello while relay pings still answer pong: handshake times out after 10 s and recovers.
+  {
+    const room = new Room();
+    let dropHello = true;
+    const origFromPhone = room.fromPhone.bind(room);
+    room.fromPhone = (socket, data) => {
+      if (dropHello && typeof data !== 'string') return;
+      origFromPhone(socket, data);
+    };
+    const {engine, timers} = start(room);
+    for (let i = 0; i < 4; i++) await flush();
+    assert.equal(room.sockets.length, 1);
+    assert.equal(engine.state.kind, 'connecting');
+    assert.equal(engine.status, 'connecting');
+    dropHello = false;
+    timers.advance(10_000);
+    assert.equal(room.sockets[0].closedWith, 1000);
+    timers.advance(1000);
+    for (let i = 0; i < 4; i++) await flush();
+    assert.equal(room.sockets.length, 2);
+    assert.equal(engine.status, 'open');
+    assert.equal(engine.state.kind, 'ready');
+    engine.close();
+  }
+
+  // 3. wake() immediately re-sends a stalled Noise handshake and recycles a hung pre-join socket.
+  {
+    const room = new Room();
+    let dropHello = true;
+    const origFromPhone = room.fromPhone.bind(room);
+    room.fromPhone = (socket, data) => {
+      if (dropHello && typeof data !== 'string') return;
+      origFromPhone(socket, data);
+    };
+    const {engine} = start(room);
+    for (let i = 0; i < 4; i++) await flush();
+    assert.equal(engine.state.kind, 'connecting');
+    dropHello = false;
+    engine.wake();
+    for (let i = 0; i < 4; i++) await flush();
+    assert.equal(engine.status, 'open');
+    assert.equal(engine.state.kind, 'ready');
+    engine.close();
+  }
+});

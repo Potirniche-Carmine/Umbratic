@@ -219,6 +219,14 @@ pub fn with_browser(brief: String, browser: bool) -> String {
     if browser { format!("{brief}\n\n{BROWSER}") } else { brief }
 }
 
+/// What an agent with Computer use on is told of it, in its brief.
+pub const COMPUTER: &str = "You have background computer-use tools under the MCP server `umbratic_computer`: use them to launch or attach to a specific app window in the background (without taking over the person's desktop), inspect it with window-only screenshots, and click, drag, scroll, type, or press keys inside it. Close sessions with `computer_close` when done.";
+
+/// `brief` with the line on the computer-use tools after it when `computer` is on.
+pub fn with_computer(brief: String, computer: bool) -> String {
+    if computer { format!("{brief}\n\n{COMPUTER}") } else { brief }
+}
+
 /// What a lead's session that goes on after its team changed is told, once: its brief named the team as it was, and
 /// who had no internet. Empty for any other agent, and for a lead alone with nobody to hand work to.
 pub fn roster(agent: &Agent, team: &[Agent], offline: &[String]) -> String {

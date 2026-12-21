@@ -49,6 +49,9 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--mcp-bridge") {
         return mcp::run_bridge().await;
     }
+    if std::env::args().nth(1).as_deref() == Some("--mcp-computer") {
+        return mcp::run_computer_bridge().await;
+    }
     let mut arguments = std::env::args().skip(1);
     let (mut port, mut web, mut owned) = (0u16, None, false);
     let (mut log_level, mut log_file): (Option<Level>, Option<PathBuf>) = (None, None);
@@ -68,9 +71,10 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
             }
             "--log-file" => log_file = Some(PathBuf::from(value()?)),
             "--mcp-bridge" => return mcp::run_bridge().await,
+            "--mcp-computer" => return mcp::run_computer_bridge().await,
             _ => {
                 return Err(format!(
-                    "Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --server, --verbose, --log-level <level>, --log-file <path>, --mcp-bridge."
+                    "Unknown option {argument}. Options: --port <n>, --web <folder>, --owned, --server, --verbose, --log-level <level>, --log-file <path>, --mcp-bridge, --mcp-computer."
                 ))
             }
         }

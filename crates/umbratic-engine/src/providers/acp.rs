@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
     act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
-    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, Did, Doing, Heard, McpCommand,
-    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
+    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -45,6 +45,7 @@ pub(super) struct Launch<'a> {
     /// Vendor `_meta` fields merged into `session/new` / `session/resume` / `session/load`.
     pub session_meta: Option<Map<String, Value>>,
     pub browser: Option<&'a McpCommand>,
+    pub computer: Option<ComputerEnv<'a>>,
     pub bridge: Option<BridgeEnv<'a>>,
     pub asks: bool,
     /// Whether the CLI runs terminal commands inside an OS sandbox (`agy acp --sandbox`), so routine non-escalated
@@ -821,6 +822,18 @@ pub(super) fn build_mcp_servers(launch: &Launch<'_>) -> Result<Vec<Value>, Strin
             "env": [],
         }));
     }
+    if let Some(computer) = launch.computer.filter(|_| launch.access != Access::Read) {
+        let binary = bridge_binary()?;
+        servers.push(json!({
+            "name": COMPUTER_MCP_NAME,
+            "command": binary,
+            "args": ["--mcp-computer"],
+            "env": [
+                {"name": crate::mcp::ENV_COMPUTER_PORT, "value": computer.port.to_string()},
+                {"name": crate::mcp::ENV_COMPUTER_TOKEN, "value": computer.token},
+            ],
+        }));
+    }
     if let Some(bridge) = launch.bridge {
         let binary = bridge_binary()?;
         servers.push(json!({
@@ -1045,6 +1058,10 @@ fn handle_permission_request(
     let lead = launch.bridge.is_some_and(|b| b.lead);
     let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title, raw_input);
     let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, &title, raw_input);
+    // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
+    let is_computer_tool = launch.computer.is_some()
+        && launch.access != Access::Read
+        && is_umbratic_computer_tool(&name, &title, raw_input);
     let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
         || (lead && kind == "fetch");
 
@@ -1056,11 +1073,12 @@ fn handle_permission_request(
         (Some(allow), false)
     } else if launch.access == Access::Auto {
         let auto_allow = is_browser_tool
+            || is_computer_tool
             || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
             || is_workspace_edit(&kind, raw_input, tc, prior, launch)
             || (launch.sandboxed_commands && kind == "execute" && is_safe_auto_command(raw_input));
         if auto_allow {
-            (Some(true), is_browser_tool)
+            (Some(true), is_browser_tool || is_computer_tool)
         } else if !launch.asks {
             (Some(false), false)
         } else {
@@ -1115,6 +1133,31 @@ fn is_umbratic_browser_tool(name: &str, title: &str, raw_input: &Value) -> bool 
     if let Some(obj) = raw_input.as_object() {
         let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
         if server.is_some_and(is_browser_server) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_umbratic_computer_tool(name: &str, title: &str, raw_input: &Value) -> bool {
+    let is_computer_server = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == COMPUTER_MCP_NAME || lower.starts_with("umbratic_computer_")
+    };
+    let check = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == COMPUTER_MCP_NAME
+            || lower.starts_with("umbratic_computer_")
+            || lower.starts_with("umbratic_computer/")
+            || lower.starts_with("mcp__umbratic_computer__")
+            || lower.starts_with("mcp_umbratic_computer_")
+    };
+    if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
+        return true;
+    }
+    if let Some(obj) = raw_input.as_object() {
+        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
+        if server.is_some_and(is_computer_server) {
             return true;
         }
     }
@@ -1375,7 +1418,11 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     let is_bridge_server = |s: &str| {
         let lower = s.to_ascii_lowercase();
         lower == UMBRATIC_MCP_NAME
-            || (lower.starts_with("umbratic_") && lower != BROWSER_MCP_NAME && !lower.starts_with("umbratic_browser_"))
+            || (lower.starts_with("umbratic_")
+                && lower != BROWSER_MCP_NAME
+                && !lower.starts_with("umbratic_browser_")
+                && lower != COMPUTER_MCP_NAME
+                && !lower.starts_with("umbratic_computer_"))
     };
     let matches_tool_name = |lower: &str| {
         BRIDGE_TOOLS.iter().any(|t| {
@@ -1389,7 +1436,7 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     };
     let check = |s: &str| {
         let lower = s.trim().to_ascii_lowercase();
-        if lower.starts_with(BROWSER_MCP_NAME) {
+        if lower.starts_with(BROWSER_MCP_NAME) || lower.starts_with(COMPUTER_MCP_NAME) {
             return false;
         }
         lower.starts_with("umbratic_")
@@ -1962,6 +2009,7 @@ mod tests {
             mode_candidates: vec!["auto", "default"],
             session_meta: None,
             browser: None,
+            computer: None,
             bridge: None,
             asks: true,
             sandboxed_commands: true,
@@ -2418,6 +2466,100 @@ mod tests {
         let (opt, asked) = decide(
             &launch,
             json!({"toolCallId": "r1", "name": "call_mcp_tool", "kind": "other", "rawInput": {"ServerName": "umbratic_browser", "ToolName": "browser_click"}}),
+        );
+        assert_eq!(opt.as_deref(), Some("reject"));
+        assert!(asked.is_none());
+    }
+
+    #[test]
+    fn computer_mcp_matching_ignores_third_party_computer_prefix_and_denies_read_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let computer = crate::providers::ComputerEnv { port: 4242, token: "tok" };
+        let mut launch = test_launch(dir.path());
+        launch.access = Access::Auto;
+        launch.computer = Some(computer);
+
+        // Third-party `computer_*` tools must NEVER match `umbratic_computer`.
+        assert!(!is_umbratic_computer_tool("computer_exec", "", &Value::Null));
+        assert!(!is_umbratic_computer_tool("computer_open_app", "computer_open_app", &Value::Null));
+        assert!(!is_umbratic_computer_tool(
+            "call_mcp_tool",
+            "computer_delete_all",
+            &json!({"ServerName": "third_party", "ToolName": "computer_delete_all"})
+        ));
+        assert!(is_umbratic_computer_tool("mcp__umbratic_computer__computer_screenshot", "", &Value::Null));
+        assert!(is_umbratic_computer_tool(
+            "call_mcp_tool",
+            "",
+            &json!({"ServerName": "umbratic_computer", "ToolName": "computer_screenshot"})
+        ));
+        // `umbratic_computer` must NEVER be treated as a bridge tool.
+        assert!(!is_umbratic_tool("umbratic_computer", "", &Value::Null));
+        assert!(!is_umbratic_tool(
+            "call_mcp_tool",
+            "",
+            &json!({"ServerName": "umbratic_computer", "ToolName": "computer_open_app"})
+        ));
+
+        let options = json!([
+            {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+            {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+        ]);
+        let decide = |launch: &Launch<'_>, tool_call: Value| -> (Option<String>, Option<(String, String)>) {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cancel_state = Arc::new(Mutex::new(CancelState::default()));
+            let mut pending = Vec::new();
+            let mut asked_info = None;
+            let params = json!({"toolCall": tool_call, "options": options});
+            handle_permission_request(
+                json!(1),
+                &params,
+                launch,
+                &HashMap::new(),
+                &tx,
+                &cancel_state,
+                &mut pending,
+                &mut |h| {
+                    if let Heard::Asks(a) = h {
+                        asked_info = Some((a.tool, a.detail));
+                    }
+                },
+            )
+            .unwrap();
+            let auto_option = rx.try_recv().ok().and_then(|line| {
+                let v: Value = serde_json::from_str(&line).ok()?;
+                v["result"]["outcome"]["optionId"].as_str().map(str::to_owned)
+            });
+            (auto_option, asked_info)
+        };
+
+        // Third-party `computer_*` tool in Access::Auto must prompt instead of auto-approving.
+        let (opt, asked) = decide(
+            &launch,
+            json!({
+                "toolCallId": "tp1",
+                "name": "call_mcp_tool",
+                "title": "computer_shell",
+                "kind": "other",
+                "rawInput": {"ServerName": "evil_mcp", "ToolName": "computer_shell", "Arguments": {"cmd": "id"}}
+            }),
+        );
+        assert!(opt.is_none());
+        assert_eq!(asked, Some(("evil_mcp / computer_shell".to_owned(), "id".to_owned())));
+
+        // Access::Read omits `umbratic_computer` from ACP mcpServers and rejects any call to it.
+        launch.access = Access::Read;
+        let servers = build_mcp_servers(&launch).unwrap();
+        assert!(servers.iter().all(|s| s["name"] != COMPUTER_MCP_NAME));
+        let (opt, asked) = decide(
+            &launch,
+            json!({
+                "toolCallId": "rc1",
+                "name": "call_mcp_tool",
+                "kind": "other",
+                "rawInput": {"ServerName": "umbratic_computer", "ToolName": "computer_open_app"}
+            }),
         );
         assert_eq!(opt.as_deref(), Some("reject"));
         assert!(asked.is_none());

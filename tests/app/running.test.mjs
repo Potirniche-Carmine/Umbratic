@@ -225,3 +225,32 @@ test('open browsers appear first, labeled Browser when alone and by agent when s
   assert.deepEqual(names(multi), ['browser Browser', 'browser Worker 2']);
   assert.equal(multi[1].tip, 'Worker 2 \u00b7 Browser \u2014 App');
 });
+
+test('open computer-use windows appear after browsers and before subagents, oldest first', () => {
+  const computer = (id, handle, app, title, startedAt) => ({
+    id, channelId: 'c', handle, app, title, width: 1280, height: 720, startedAt, background: true,
+  });
+  const browser = (id, handle, url, startedAt) => ({id, channelId: 'c', handle, title: 'App', url, startedAt});
+  const items = running({
+    activity: activity(['worker-1', true]),
+    tasks: [task('1', 'working')],
+    logs: [],
+    seen: new Map([['worker-1', 10]]),
+    agents: [],
+    providers,
+    now: 1000,
+    browsers: [browser('b1', 'lead', 'https://localhost:3000', 500)],
+    computers: [
+      computer('cu2', 'worker-2', 'Umbratic', 'Settings', 300),
+      computer('cu1', 'lead', 'Calculator', 'Calculator', 100),
+      computer('cu3', 'lead', '   ', '', 400),
+    ],
+  });
+  assert.deepEqual(names(items), ['browser Browser', 'computer Calculator', 'computer Umbratic', 'computer App', 'subagent Worker 1']);
+  assert.deepEqual(items[1].open, {computer: 'cu1'});
+  assert.equal(items[1].tip, 'Calculator');
+  assert.deepEqual(items[2].open, {computer: 'cu2'});
+  assert.equal(items[2].tip, 'Worker 2 \u00b7 Umbratic \u2014 Settings');
+  assert.deepEqual(items[3].open, {computer: 'cu3'});
+  assert.equal(items[3].tip, 'App');
+});
