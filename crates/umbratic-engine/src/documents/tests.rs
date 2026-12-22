@@ -204,6 +204,16 @@ async fn a_conversion_is_kept_until_the_file_changes_and_is_cut_off_in_time() {
     assert_eq!(converted(&failing, &source, &cache, Duration::from_secs(10)).await.unwrap(), first);
     std::fs::write(&source, "changed").unwrap();
     assert!(converted(&failing, &source, &cache, Duration::from_secs(10)).await.is_err());
+    // The failure is kept as well, until the file changes.
+    let working = fake_soffice(folder.path(), "echo made > \"$out/input.pdf\"");
+    assert!(converted(&working, &source, &cache, Duration::from_secs(10)).await.is_err());
+    // A file already converted, or known to fail, does not wait for the one being converted.
+    {
+        let _turn = super::CONVERTING.lock().await;
+        let known = tokio::time::timeout(Duration::from_secs(5), converted(&working, &source, &cache, Duration::from_secs(10))).await;
+        assert!(known.expect("no waiting").is_err());
+    }
+    std::fs::write(&source, "changed again").unwrap();
     let slow = fake_soffice(folder.path(), "sleep 30");
     let error = converted(&slow, &source, &cache, Duration::from_millis(300)).await.unwrap_err();
     assert_eq!(error, "LibreOffice took too long to convert this file.");

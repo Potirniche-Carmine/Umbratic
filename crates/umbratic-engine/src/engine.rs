@@ -3119,7 +3119,19 @@ impl Engine {
                 }
             }
         }
-        find_file(&folder, reference)
+        find_file(&folder, reference).or_else(|error| self.file_touched(channel, reference).ok_or(error))
+    }
+
+    /// A file outside a chat's folder that one of its agents read or changed there, such as an automation's own notes: the
+    /// only ones outside it the file viewer opens. A reply often gives just the name; the agent's steps have the path.
+    fn file_touched(&self, channel: &str, reference: &str) -> Option<WorkspaceFile> {
+        let cleaned = strip_line_suffix(reference).trim();
+        let wanted = cleaned.strip_prefix("~/").or_else(|| cleaned.strip_prefix("./")).unwrap_or(cleaned);
+        if wanted.is_empty() || Path::new(wanted).components().any(|part| part == std::path::Component::ParentDir) {
+            return None;
+        }
+        let path = self.store.files_touched(channel, wanted).ok()?.into_iter().find(|path| path.is_file())?;
+        find_file(path.parent()?, path.to_str()?).ok()
     }
 
     fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
@@ -9861,6 +9873,40 @@ mod tests {
         assert!(engine.call("files.page", &json!({"channelId": id, "path": "My Deck.pdf", "page": 0})).await.is_err());
     }
 
+    /// A file outside the folder opens by its name when an agent of this chat read or changed it, and in no other chat.
+    #[tokio::test]
+    async fn a_file_an_agent_touched_outside_the_folder_opens() {
+        let (scratch, project, engine) = started().await;
+        let state = scratch.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("seen.md"), "found\n").unwrap();
+        std::fs::write(state.join("secret.md"), "no\n").unwrap();
+        let id = channel_in(&engine, &project).await;
+        let other = engine.call("channels.create", &json!({"name": "ideas"})).await.unwrap();
+        let path = state.join("seen.md").display().to_string();
+        let did = crate::providers::Did {
+            kind: crate::model::StepKind::Tool,
+            body: "Editing seen.md".to_owned(),
+            detail: Some(path.clone()),
+            call: None,
+            within: None,
+            act: Some(crate::model::StepAct::Edit),
+            seen: Vec::new(),
+        };
+        engine.store.add_step(&id, "run", "lead", 0, did).unwrap();
+        for reference in ["seen.md", "state/seen.md:1", path.as_str()] {
+            let file = engine.call("files.read", &json!({"channelId": id, "path": reference})).await.unwrap();
+            assert_eq!((file["content"].clone(), file["path"].clone()), (json!("found\n"), json!(std::fs::canonicalize(&path).unwrap())));
+        }
+        for reference in ["en.md", "secret.md", "../state/seen.md"] {
+            assert!(engine.call("files.read", &json!({"channelId": id, "path": reference})).await.is_err(), "{reference}");
+        }
+        assert!(engine.call("files.read", &json!({"channelId": other["id"], "path": "seen.md"})).await.is_err());
+        // The project's own file of that name comes first.
+        std::fs::write(project.join("seen.md"), "project\n").unwrap();
+        assert_eq!(engine.call("files.read", &json!({"channelId": id, "path": "seen.md"})).await.unwrap()["content"], "project\n");
+    }
+
     /// `files.find` finds in a channel's folder, and a chat without one finds nothing, not its scratch folder.
     #[tokio::test]
     async fn files_are_found_in_the_channels_folder_only() {
@@ -10290,7 +10336,7 @@ mod tests {
         assert_eq!(stored.paused_items.len(), 2);
         assert_eq!(
             stored.paused_items[1],
-            ("Automation 'Weekly update' (in #general), on its schedule: Draft it.\n\nGive its task the skills weekly-update.".to_owned(), true)
+            ("Automation 'Weekly update' (in #general), on its schedule: Draft it.\n\nGive its task the skills weekly-update.\n\nThe reply in the chat is the report: write no report, notes or log file unless this or a skill asks for one.".to_owned(), true)
         );
         assert_eq!(automation_runs(&engine, &id).len(), 1);
 

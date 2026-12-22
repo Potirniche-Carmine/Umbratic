@@ -9,7 +9,7 @@ import {Hoverable, Tip} from './controls';
 import {Icon} from './Icon';
 import {ImageContextMenu, ImageLightbox, openImageContextMenu} from './ImageLightbox';
 import {dictating, finishDictating, onDictated, onDictating, startDictating, stopDictating} from './dictating';
-import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, stillCurrent, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, markDraftCleared} from './drafts';
+import {draftHeightOf, draftImagesOf, draftOf, flushDrafts, stillCurrent, keepDraft, keepDraftHeight, keepDraftImages, loadDraftImages, sendDraft} from './drafts';
 import {caretAfter, continueMarkdownList, indentMarkdownList, isMarkdownListLine, normalizeMarkdownLists, startMarkdownList} from './listEdit';
 import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
@@ -58,7 +58,8 @@ export type ComposerProps = {
   /** Settings › Queue messages: what is sent while the team works waits for the run's answer instead of steering it. */
   queueMessages: boolean;
   /** `queue`, only while the team works: this one message is queued (true) or steers the run (false). */
-  onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => void; onStop: () => void;
+  /** Says whether the engine took the message: one it did not take goes back in the box. */
+  onSend: (body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => Promise<boolean>; onStop: () => void;
   /** The person's messages waiting for the lead's next turn, oldest first. */
   queuedItems?: PendingMessageItem[];
   /** Hands what is queued to the lead now, or interrupts the running turn so pending messages go next. */
@@ -970,7 +971,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   /** `opposite`: sent the other way than Queue messages says, while the team works. */
   const send = (opposite = false) => {
     if (disconnected) return;
-    const body = normalizeMarkdownLists(draftRef.current.replace(/\r\n?/g, '\n')).trim();
+    const written = draftRef.current;
+    const body = normalizeMarkdownLists(written.replace(/\r\n?/g, '\n')).trim();
     const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
     if (!body && attached.length === 0) return;
     stopDictation();
@@ -981,12 +983,22 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     pendingWebCursorRef.current = null;
     imagesRef.current = [];
     setSelection(undefined);
-    markDraftCleared(channelId);
     setDraft('');
     setOnListLine(false);
     setImages(prev => (prev.length ? EMPTY_IMAGES : prev));
     setHeight(MIN_HEIGHT);
-    onSend(body, attached.length ? attached : undefined, opposite && working ? {queue: !queueMessages} : undefined);
+    void sendDraft(channelId, written, attached, () =>
+      onSend(body, attached.length ? attached : undefined, opposite && working ? {queue: !queueMessages} : undefined)).then(taken => {
+      // In another chat by now: it is in that chat's draft.
+      if (taken || activeChannelRef.current !== channelId) return;
+      const kept = draftOf(channelId);
+      const pictures = withIds(draftImagesOf(channelId));
+      draftRef.current = kept;
+      imagesRef.current = pictures;
+      setDraft(kept);
+      setImages(pictures);
+      applyCursor(kept.length);
+    });
     setTimeout(() => { sent.current = false; }, 100);
   };
 

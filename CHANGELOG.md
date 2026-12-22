@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.3](docs/releases/0.4.3.md)
+
+- **Codex installs on Windows.** Installing it failed with "untrusted mount point" when Umbratic had been opened from the last page of its own Setup. If you still see that after updating, quit Umbratic and open it from the Start menu once.
+- **A message that is not sent comes back.** When a message is refused, for example because a picture is too large, its text and pictures return to the message box. The reply box of a task does the same, and waits while Umbratic is reconnecting.
+- **Drafts stay as you left them.** An older version of a draft, or a message you had just sent, could come back in the message box.
+- **Files outside the project open.** Clicking a file that an agent read or changed somewhere else on your computer, such as an automation's own notes, now shows it instead of saying it could not be found.
+- **Automations answer in the chat.** They no longer write report or notes files unless their prompt or a skill asks for one.
+- **Updating a coding agent on Linux updates the copy you use.** For one installed with npm, **Update** in **Settings › Connections** added a second copy and kept offering the update.
+- **Try again on Linux.** If Umbratic's engine does not start, the window says why and has **Try again**, also when Umbratic starts at login, and closing the window quits.
+- **Office files open faster.** A file LibreOffice cannot convert no longer makes you wait each time you open it, and one it has already converted opens at once while another is being converted.
+
 ## [0.4.2](docs/releases/0.4.2.md)
 
 - **PDFs, slides, documents and pictures open in Umbratic.** Click a PDF, presentation, Word document, spreadsheet or picture named in a chat to see it right there. HTML pages, Markdown, CSV and SVG files have **Preview** and **Source**, and on macOS and Linux **Open** hands the file to your own app for it. Office files look as they were designed when LibreOffice is installed on that computer; without it they show their text, tables and pictures. On macOS and Windows an HTML or SVG file shows its source, and on Linux an HTML preview runs no scripts.

@@ -484,16 +484,19 @@ pub fn from_person(person: &str, channel: &str, body: &str) -> String {
     format!("{person} (in #{channel}): {body}")
 }
 
+/// Ends what an automation asks: a run nobody watches should not leave files behind that nobody asked for.
+const REPLY_IS_THE_REPORT: &str = "The reply in the chat is the report: write no report, notes or log file unless this or a skill asks for one.";
+
 /// What an automation asks of the lead when it runs, as the lead reads it: the skills it names go to the task it starts.
 pub fn from_automation(title: &str, channel: &str, prompt: &str, skills: &[String]) -> String {
     let skills = if skills.is_empty() { String::new() } else { format!("\n\nGive its task the skills {}.", skills.join(", ")) };
-    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
+    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}\n\n{REPLY_IS_THE_REPORT}")
 }
 
 /// What a single-model automation asks of its model when it runs: its prompt with any skill instructions inlined.
 pub fn automation_model_prompt(title: &str, channel: &str, prompt: &str, skills: &[SkillText]) -> String {
     let skills = skills.iter().map(|skill| format!("\n\nFollow the skill {}:\n{}", skill.name, skill.body.trim())).collect::<String>();
-    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}")
+    format!("Automation '{title}' (in #{channel}), on its schedule: {prompt}{skills}\n\n{REPLY_IS_THE_REPORT}")
 }
 
 /// What the person writes in a task's thread, as the lead reads it: its worker reads it too.

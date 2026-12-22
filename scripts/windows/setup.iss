@@ -43,6 +43,12 @@ WizardImageFile={#ImageDirectory}\panel-100.png,{#ImageDirectory}\panel-150.png,
 WizardImageFileDynamicDark={#ImageDirectory}\panel-100.png,{#ImageDirectory}\panel-150.png,{#ImageDirectory}\panel-200.png
 WizardSmallImageFile={#ImageDirectory}\tile-100.png,{#ImageDirectory}\tile-150.png,{#ImageDirectory}\tile-200.png
 WizardSmallImageFileDynamicDark={#ImageDirectory}\tile-100.png,{#ImageDirectory}\tile-150.png,{#ImageDirectory}\tile-200.png
+; Setup's guard against redirected folders passes to what Setup starts, so to Umbratic opened from its last page and to
+; every installer Umbratic runs. Codex's sets up folder links of its own and fails under it ("untrusted mount point").
+; Setup runs without administrator rights and writes only to the user's own folders, so it has no need of the guard.
+#if Ver >= EncodeVer(6, 7, 0)
+RedirectionGuard=no
+#endif
 CloseApplications=yes
 RestartApplications=no
 #ifdef Sign

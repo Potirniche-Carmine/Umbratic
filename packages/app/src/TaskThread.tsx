@@ -91,19 +91,23 @@ function NowLine({channelId, handle, steps, paused, onOpenFile}: {
   return <Log live steps={steps} label={`${roleLabel(handle)} · ${note || 'Working'}`} paused={paused} onOpenFile={onOpenFile} />;
 }
 
-/** Where the person writes in a task's thread, to its worker. Enter sends; Shift+Enter starts a line. */
-function Reply({task, onSend}: {task: Task; onSend: (body: string) => void}) {
+/** Where the person writes in a task's thread, to its worker. Enter sends; Shift+Enter starts a line. What is written
+ * stays while the engine is away, and comes back when it does not take it. */
+function Reply({task, disconnected, onSend}: {task: Task; disconnected?: string | null; onSend: (body: string) => Promise<boolean>}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [height, setHeight] = useState(MIN_REPLY);
   const [focused, setFocused] = useState(false);
   const open = taskOpen(task);
   const body = text.trim();
+  const off = !body || !open || !!disconnected;
   const send = () => {
-    if (!body || !open) return;
+    if (off) return;
     setText('');
     setHeight(MIN_REPLY);
-    onSend(body);
+    void onSend(body).then(taken => {
+      if (!taken) setText(since => (since.trim() ? `${body}\n${since}` : body));
+    });
   };
   const onKey = ({key, shift, mod}: KeyInfo): boolean => {
     if (key !== 'Enter' || shift || mod) return false;
@@ -116,16 +120,16 @@ function Reply({task, onSend}: {task: Task; onSend: (body: string) => void}) {
   return <View style={styles.replyWrap}>
     <View style={[styles.reply, focused && {borderColor: colors.muted}, !open && styles.replyOver]}>
       <TextInput multiline {...noFocusRing} value={text} onChangeText={setText} editable={open}
-        placeholder={replyPlaceholder(task)} placeholderTextColor={colors.placeholder} accessibilityLabel={replyPlaceholder(task)}
+        placeholder={disconnected || replyPlaceholder(task)} placeholderTextColor={colors.placeholder} accessibilityLabel={replyPlaceholder(task)}
         selectionColor={windows ? undefined : colors.selection}
         onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         onContentSizeChange={event => setHeight(Math.max(MIN_REPLY, Math.min(MAX_REPLY, Math.ceil(event.nativeEvent.contentSize.height))))}
         {...keys}
         style={[styles.replyInput, {height: web ? height : undefined, maxHeight: MAX_REPLY}]} />
-      {open ? <Hoverable accessibilityRole="button" accessibilityLabel="Send" disabled={!body} onPress={send} hitSlop={6}
-        style={({hovered, pressed}) => [styles.send, body ? {backgroundColor: colors.ink} : null, hovered && !body && {backgroundColor: colors.fill},
+      {open ? <Hoverable accessibilityRole="button" accessibilityLabel="Send" disabled={off} onPress={send} hitSlop={6}
+        style={({hovered, pressed}) => [styles.send, off ? null : {backgroundColor: colors.ink}, hovered && off && {backgroundColor: colors.fill},
           pressed && {opacity: 0.72}]}>
-        <Icon name="arrowUp" color={body ? colors.onInk : colors.faint} size={14} stroke={2.2} />
+        <Icon name="arrowUp" color={off ? colors.faint : colors.onInk} size={14} stroke={2.2} />
       </Hoverable> : null}
     </View>
   </View>;
@@ -136,10 +140,12 @@ function Reply({task, onSend}: {task: Task; onSend: (body: string) => void}) {
  * the reports with their logs, the reviews, the lead's follow-ups and the person's replies), and a box to reply in.
  */
 export const TaskThread = memo(function TaskThread({channelId, task, messages, agents, providers, activity, steps: source, userName, paused, changes,
-  onBack, onClose, onStop, onReply, onOpenFile}: {
+  disconnected, onBack, onClose, onStop, onReply, onOpenFile}: {
   channelId: string; task: Task; messages: Message[]; agents: Agent[]; providers: Provider[]; activity: Record<string, Activity>;
   steps: StepsSource; userName?: string; paused?: boolean; changes?: ChangesActions;
-  onBack: () => void; onClose: () => void; onStop: (taskId: string) => void; onReply: (body: string, taskId: string) => void;
+  onBack: () => void; onClose: () => void; onStop: (taskId: string) => void; onReply: (body: string, taskId: string) => Promise<boolean>;
+  /** What to say in the reply box while the engine cannot be reached. */
+  disconnected?: string | null;
   onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -211,7 +217,7 @@ export const TaskThread = memo(function TaskThread({channelId, task, messages, a
         <ChangesLine task={task} actions={changes} said={latestError} />
       </View> : null}
     </FadingScroll>
-    <Reply key={task.id} task={task} onSend={body => onReply(body, task.id)} />
+    <Reply key={task.id} task={task} disconnected={disconnected} onSend={body => onReply(body, task.id)} />
   </>;
 });
 

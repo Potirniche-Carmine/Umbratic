@@ -36,7 +36,7 @@ export type ChatProps = {
   /** Whether the computer can be reached now. */
   connected: boolean;
   error: string | null; onDismissError: () => void;
-  onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+  onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
@@ -308,9 +308,9 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
 });
 
 /** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
- * computer, so what is written stays in the box until it can be sent. */
+ * computer, so what is written stays in the box until it can be sent, and comes back when it is not taken. */
 const Composer = memo(function Composer({connected, working, onSend, onStop, onFeed}: {
-  connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+  connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
   onFeed?: Feed;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -320,9 +320,14 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onF
   const empty = !text.trim() && !photos.length;
   const send = () => {
     if (empty) return;
-    onSend(text.trim(), photos.length ? photos : undefined);
+    const body = text.trim();
     setText('');
     setPhotos([]);
+    void onSend(body, photos.length ? photos : undefined).then(taken => {
+      if (taken) return;
+      setText(since => (body && since.trim() ? `${body}\n${since}` : body || since));
+      setPhotos(since => [...photos, ...since].slice(0, MOST_PHOTOS));
+    });
   };
   const addPhotos = () => {
     pickPhotos(MOST_PHOTOS - photos.length).then(picked => {

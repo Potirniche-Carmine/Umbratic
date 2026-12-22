@@ -22,6 +22,9 @@ const drafts = new Map<string, string>();
 const heights = new Map<string, number>();
 const persisted = new Map<string, string>();
 const dirty = new Set<string>();
+/** How many saves and sends of a channel's text the engine has not answered yet: until it has, a snapshot may still
+ * hold the text from before. */
+const underWay = new Map<string, number>();
 const listeners = new Set<() => void>();
 let version = 0;
 let saver: DraftSaver | null = null;
@@ -42,6 +45,16 @@ let imageTimer: ReturnType<typeof setTimeout> | null = null;
 function notify() {
   version += 1;
   listeners.forEach(listener => listener());
+}
+
+function begin(id: string) {
+  underWay.set(id, (underWay.get(id) ?? 0) + 1);
+}
+
+function end(id: string) {
+  const left = (underWay.get(id) ?? 1) - 1;
+  if (left > 0) underWay.set(id, left);
+  else underWay.delete(id);
 }
 
 function normalizedDraft(text: string): string {
@@ -128,7 +141,7 @@ export function hydrateDrafts(serverDrafts: Record<string, string> | undefined, 
   if (serverDrafts) {
     for (const id of liveIds) {
       const serverValue = normalizedDraft(serverDrafts[id] ?? '');
-      if (dirty.has(id)) continue;
+      if (dirty.has(id) || underWay.has(id)) continue;
       if (serverValue) persisted.set(id, serverValue);
       else persisted.delete(id);
       const had = hasDraft(id);
@@ -160,7 +173,7 @@ export function hydrateDraftImages(serverIds: string[] | undefined, liveIds: Set
   storedImages.clear();
   for (const id of serverIds ?? []) if (liveIds.has(id)) storedImages.add(id);
   for (const id of liveIds) {
-    if (imagesDirty.has(id) || imagesSaving.has(id)) continue;
+    if (imagesDirty.has(id) || imagesSaving.has(id) || underWay.has(id)) continue;
     const known = images.get(id);
     if (!known) continue;
     // Posted or cleared elsewhere: none. Saved and not known to be the same here: fetched again when it is opened.
@@ -282,6 +295,22 @@ export function markDraftCleared(id: string) {
   if (had) notify();
 }
 
+/**
+ * Clears a channel's draft and sends it with `send`, which says whether the engine took it. What it did not take goes
+ * back in the draft, before anything written since. Returns whether it was taken.
+ */
+export async function sendDraft(id: string, text: string, pictures: ImageAttachment[], send: () => Promise<boolean>): Promise<boolean> {
+  markDraftCleared(id);
+  begin(id);
+  let taken = false;
+  try { taken = await send(); } catch { /* Not taken. */ } finally { end(id); }
+  if (taken) return true;
+  const since = draftOf(id);
+  keepDraft(id, text.trim() && since.trim() ? `${text}\n${since}` : text.trim() ? text : since);
+  keepDraftImages(id, [...pictures, ...draftImagesOf(id)]);
+  return false;
+}
+
 /** Immediately saves images changed here (for one channel or all). */
 export function flushDraftImages(onlyId?: string): Promise<void> {
   if (!onlyId) clearImageTimer();
@@ -324,6 +353,7 @@ export function flushDrafts(onlyId?: string): Promise<void> {
       continue;
     }
     dirty.delete(id);
+    begin(id);
     const savingValue = normalized;
     const task = Promise.resolve()
       .then(() => activeSaver(id, savingValue))
@@ -339,7 +369,8 @@ export function flushDrafts(onlyId?: string): Promise<void> {
         if (normalizedDraft(draftOf(id)) === savingValue) {
           dirty.add(id);
         }
-      });
+      })
+      .finally(() => end(id));
     tasks.push(task);
   }
   if (dirty.size === 0) clearSaveTimer();

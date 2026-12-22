@@ -520,10 +520,16 @@ pub async fn install(id: ProviderId, paths: &Paths) -> Result<(), String> {
     tend(command).await.map_err(|why| format!("{} could not be installed: {why}", facts.name))
 }
 
-/// Whether a CLI is brought up to date by running its maker's installer again: on Linux, when it is in the person's
-/// own folder, where those installers put it. One the system's package manager keeps is left to its own `update`.
-fn reinstalls(program: &Path, home: &Path) -> bool {
-    cfg!(target_os = "linux") && program.starts_with(home)
+/// Whether a CLI is brought up to date by running its maker's installer again: on Linux, when it is in the folder that
+/// installer puts it in. Anywhere else (npm's, a package manager's) the installer would add a second copy beside it, so
+/// that one is left to its own `update`.
+fn reinstalls(id: ProviderId, program: &Path, home: &Path) -> bool {
+    let folder = match id {
+        ProviderId::Claude | ProviderId::Codex | ProviderId::Antigravity => ".local/bin",
+        ProviderId::Grok => ".grok/bin",
+        ProviderId::OpenCode => ".opencode/bin",
+    };
+    cfg!(target_os = "linux") && program.parent() == Some(home.join(folder).as_path())
 }
 
 /// Brings a CLI up to date: with its maker's installer again (`reinstalls`), else with its own `update` (OpenCode's
@@ -531,7 +537,7 @@ fn reinstalls(program: &Path, home: &Path) -> bool {
 pub async fn update(id: ProviderId, paths: &Paths) -> Result<(), String> {
     let facts = facts(id);
     let program = paths.find(facts.cli).ok_or_else(|| format!("{} is not installed on this computer.", facts.name))?;
-    if reinstalls(&program, &home()) {
+    if reinstalls(id, &program, &home()) {
         return install(id, paths).await.map_err(|why| why.replacen("could not be installed", "could not be updated", 1));
     }
     let mut command = paths.command(&program);
@@ -5803,10 +5809,13 @@ cat > /dev/null
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn reinstalls_what_the_person_installed() {
+    fn reinstalls_only_what_the_makers_installer_put_there() {
         let home = Path::new("/home/me");
-        assert!(reinstalls(Path::new("/home/me/.local/bin/claude"), home));
-        assert!(!reinstalls(Path::new("/usr/bin/codex"), home));
+        assert!(reinstalls(ProviderId::Claude, Path::new("/home/me/.local/bin/claude"), home));
+        assert!(reinstalls(ProviderId::Grok, Path::new("/home/me/.grok/bin/grok"), home));
+        assert!(!reinstalls(ProviderId::Codex, Path::new("/home/me/.nvm/versions/node/v24.1.0/bin/codex"), home));
+        assert!(!reinstalls(ProviderId::Codex, Path::new("/home/me/.npm-global/bin/codex"), home));
+        assert!(!reinstalls(ProviderId::Codex, Path::new("/usr/bin/codex"), home));
     }
 
     /// The lines are the ones in Codex's documentation of `codex exec --json`.
