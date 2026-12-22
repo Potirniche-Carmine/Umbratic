@@ -1126,13 +1126,13 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     goHome,
     /** Marks a channel's replies read without opening it. */
     markRead(id: string) { call('channels.read', {id}).catch(fail); },
-    /** Writes to the lead, or with `threadId` in a task's thread, to its worker. */
-    send(body: string, images?: ImageAttachment[], channelId?: string, threadId?: string, queue?: boolean) {
+    /** Writes to the lead, or with `threadId` in a task's thread, to its worker. Says whether the engine took it. */
+    send(body: string, images?: ImageAttachment[], channelId?: string, threadId?: string, queue?: boolean): Promise<boolean> {
       const id = channelId ?? openRef.current;
-      if (!id) return;
-      call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null),
+      if (!id) return Promise.resolve(false);
+      return call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null),
         ...(queue !== undefined ? {queue} : null)}).then(message => {
-        if (id !== openRef.current) return;
+        if (id !== openRef.current) return true;
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
         setMessagesById(prev => {
@@ -1142,7 +1142,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           rememberMessages(id, next);
           return {...prev, [id]: next};
         });
-      }, fail);
+        return true;
+      }, cause => { fail(cause); return false; });
     },
     /** Answers what an agent's CLI asks before it uses a tool. */
     allow(channelId: string, id: string, allow: boolean, answers?: Record<string, string>) { call('channels.allow', {channelId, id, allow, ...(answers ? {answers} : {})}).catch(fail); },

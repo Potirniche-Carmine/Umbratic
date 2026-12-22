@@ -1432,7 +1432,7 @@ impl Store {
         let mut removed = 0usize;
         // `tmp` holds the temporary folders of sandboxed turns (`sandbox.rs`), named for no channel: one left by an engine
         // that stopped is old.
-        for sub in ["images", "worktrees", "scratch", "tmp"] {
+        for sub in ["images", "worktrees", "scratch", "automations", "tmp"] {
             let root = self.data_dir.join(sub);
             let Ok(entries) = std::fs::read_dir(&root) else { continue };
             for entry in entries.flatten() {
@@ -1458,6 +1458,11 @@ impl Store {
     /// The scratch folder of a channel with no folder of its own: `<data_dir>/scratch/<id>`.
     pub fn scratch(&self, id: &str) -> PathBuf {
         self.data_dir.join("scratch").join(id)
+    }
+
+    /// Where a chat's automations keep what their later runs need: `<data_dir>/automations/<id>`, made by the first run.
+    pub fn automation_files(&self, id: &str) -> PathBuf {
+        self.data_dir.join("automations").join(id)
     }
 
     const CHANNELS_ALL: &'static str = concat!(channel_select!(), " order by position is null, position, created_at, rowid");
@@ -2010,6 +2015,7 @@ impl Store {
         remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         let scratch = self.data_dir.join("scratch");
         remove_own_folder(&scratch, &scratch.join(id));
+        remove_own_folder(&self.data_dir.join("automations"), &self.automation_files(id));
         Ok(deleted > 0)
     }
 
@@ -3463,6 +3469,21 @@ impl Store {
         };
         out.reverse();
         Ok(out)
+    }
+
+    /// The files outside its folder that a chat's agents read or changed and whose path ends in `reference`, by the full
+    /// paths their CLIs gave, the newest first.
+    pub fn files_touched(&self, channel_id: &str, reference: &str) -> Result<Vec<PathBuf>> {
+        let db = self.read_lock();
+        let mut query = db
+            .prepare_cached("select detail from steps where channel_id = ?1 and act in (?2, ?3) and instr(detail, ?4) > 0 order by id desc")
+            .map_err(failed)?;
+        let rows = query
+            .query_map(params![channel_id, step_act_code(StepAct::Read), step_act_code(StepAct::Edit), reference], |row| row.get::<_, String>(0))
+            .map_err(failed)?;
+        let details = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?;
+        // `ends_with` compares whole names, and a full path only with itself.
+        Ok(details.iter().flat_map(|detail| detail.lines()).map(PathBuf::from).filter(|path| path.is_absolute() && path.ends_with(reference)).collect())
     }
 
     fn last_steps_in(db: &Connection, channel_id: &str) -> Result<Vec<Step>> {

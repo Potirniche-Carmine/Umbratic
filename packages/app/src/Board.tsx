@@ -14,7 +14,7 @@ import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import {ProviderMark} from './ProviderMark';
 import type {Agent, Automation, Channel, Provider, Schedule, Seat, Task, UmbraticSkill} from './protocol';
-import {scheduleWords} from './schedules';
+import {deletingWords, scheduleWords} from './schedules';
 import {automationRunnerLabel} from './team';
 import {agentModelName, authorModelName, roleLabel} from './team';
 import {themed, useTheme} from './theme';
@@ -248,7 +248,7 @@ export const Board = memo(function Board({channels, tasksById, automations, skil
     </Popover> : null}
     {editing && automationActions ? <AutomationDialog automation={editing} providers={providers} skills={skills} onOpenSkill={onOpenSkill} onClose={() => setEditing(null)}
       onSave={change => automationActions.set(editing.id, change)} /> : null}
-    {removing && automationActions ? <ConfirmDialog title={`Delete ${removing.title}?`} body="It will no longer run." confirm="Delete" onClose={() => setRemoving(null)}
+    {removing && automationActions ? <ConfirmDialog title={`Delete ${removing.title}?`} body={deletingWords(removing, automations, skills)} confirm="Delete" onClose={() => setRemoving(null)}
       onConfirm={() => automationActions.remove(removing.id)} /> : null}
   </ScrollView>;
 });

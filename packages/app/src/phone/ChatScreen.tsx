@@ -2,6 +2,7 @@
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ActionSheetIOS, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLines, nextUnanswered, ready} from '../asking';
+import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
 import {Chat} from '../Chat';
@@ -36,7 +37,7 @@ export type ChatProps = {
   /** Whether the computer can be reached now. */
   connected: boolean;
   error: string | null; onDismissError: () => void;
-  onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+  onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
@@ -155,18 +156,33 @@ const Ask = memo(function Ask({asking, onAnswer}: {asking: Asking; onAnswer: (id
   const expandable = askIsLong(asking);
   const lines = askLines(asking);
   const below = useMoreBelow();
+  const {app} = asking;
+  const full = <>
+    <ScrollView {...below.scroll} style={styles.askDetailScroll} contentContainerStyle={styles.askDetailInside}>
+      <SelectableText style={styles.askDetailText}>{detail}</SelectableText>
+    </ScrollView>
+    {below.more ? <Text style={[styles.askCount, styles.askMore]}>Scroll for more</Text> : null}
+  </>;
   return <View accessibilityRole="alert" style={styles.ask}>
-    {expanded && detail ? <>
+    {app ? <>
+      <Pressable accessibilityRole="button" accessibilityLabel={`${expanded ? 'Hide' : 'Show'} full command: ${line}`} accessibilityState={{expanded}}
+        onPress={() => setExpanded(!expanded)} style={({pressed}) => [styles.askToggle, styles.askApp, pressed && styles.pressed]}>
+        <AppIcon app={app} size={40} />
+        <View style={styles.askLineFlex}>
+          <Text numberOfLines={3} style={[styles.askLine, styles.askHeadText]}>{head}</Text>
+          {app.command && !expanded ? <Text numberOfLines={1} ellipsizeMode="tail" style={styles.askCommand}>{app.command}</Text> : null}
+        </View>
+        <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={15} color={colors.secondary} />
+      </Pressable>
+      {expanded ? full : null}
+    </> : expanded && detail ? <>
       <Pressable accessibilityRole="button" accessibilityLabel={`Hide full command: ${head}`} accessibilityState={{expanded: true}}
         onPress={() => setExpanded(false)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
         <Icon name="chevronDown" size={15} color={colors.secondary} />
         <Text numberOfLines={2} style={[styles.askLine, styles.askLineFlex, styles.askHeadText]}>{head}</Text>
         {lines ? <Text style={styles.askCount}>{lines}</Text> : null}
       </Pressable>
-      <ScrollView {...below.scroll} style={styles.askDetailScroll} contentContainerStyle={styles.askDetailInside}>
-        <SelectableText style={styles.askDetailText}>{detail}</SelectableText>
-      </ScrollView>
-      {below.more ? <Text style={[styles.askCount, styles.askMore]}>Scroll for more</Text> : null}
+      {full}
     </> : expandable ? (
       <Pressable accessibilityRole="button" accessibilityLabel={`Show full command: ${line}`} accessibilityState={{expanded: false}}
         onPress={() => setExpanded(true)} style={({pressed}) => [styles.askToggle, pressed && styles.pressed]}>
@@ -308,9 +324,9 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
 });
 
 /** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
- * computer, so what is written stays in the box until it can be sent. */
+ * computer, so what is written stays in the box until it can be sent, and comes back when it is not taken. */
 const Composer = memo(function Composer({connected, working, onSend, onStop, onFeed}: {
-  connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => void; onStop: () => void;
+  connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
   onFeed?: Feed;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -320,9 +336,14 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onF
   const empty = !text.trim() && !photos.length;
   const send = () => {
     if (empty) return;
-    onSend(text.trim(), photos.length ? photos : undefined);
+    const body = text.trim();
     setText('');
     setPhotos([]);
+    void onSend(body, photos.length ? photos : undefined).then(taken => {
+      if (taken) return;
+      setText(since => (body && since.trim() ? `${body}\n${since}` : body || since));
+      setPhotos(since => [...photos, ...since].slice(0, MOST_PHOTOS));
+    });
   };
   const addPhotos = () => {
     pickPhotos(MOST_PHOTOS - photos.length).then(picked => {
@@ -394,6 +415,8 @@ const useStyles = themed(colors => StyleSheet.create({
   error: {marginHorizontal: 12, marginBottom: 6, padding: 10, borderRadius: 10, overflow: 'hidden', backgroundColor: colors.dangerTint, color: colors.danger, fontSize: 15},
   ask: {marginHorizontal: 12, marginBottom: 8, padding: 12, gap: 10, borderRadius: 14, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   askToggle: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  askApp: {gap: 12},
+  askCommand: {fontFamily: mono, fontSize: 12, color: colors.secondary},
   askLine: {fontSize: 15, color: colors.text},
   askLineFlex: {flex: 1},
   askCount: {flexShrink: 0, fontSize: 13, color: colors.secondary},

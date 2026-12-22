@@ -32,7 +32,7 @@ npx wrangler deploy
 
 ## Read
 
-The private key is `UMBRATIC_FEEDBACK_KEY` (64 hex characters), the macOS Keychain item **Umbratic feedback**, or the file `~/.umbratic-feedback-key` (`%USERPROFILE%\.umbratic-feedback-key` on Windows). Keep a copy of it in a password manager: without it, no report opens. Reports are fetched with Wrangler, so run `npx wrangler login` once.
+The private key is `UMBRATIC_FEEDBACK_KEY` (64 hex characters), the macOS Keychain item **Umbratic feedback**, or the file `feedback-key` in Umbratic's data folder (`~/.local/share/umbratic`, `~/Library/Application Support/Umbratic` or `%APPDATA%\Umbratic`). A key in `~/.umbratic-feedback-key`, its older place, is still read. Keep a copy of it in a password manager: without it, no report opens. Reports are fetched with Wrangler, so run `npx wrangler login` once.
 
 ```bash
 npm run feedback

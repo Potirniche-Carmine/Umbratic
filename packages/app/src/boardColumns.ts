@@ -124,7 +124,7 @@ export function cardTitle(card: BoardCard): string {
   }
   if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
   const asking = card.channel.asking;
-  if (asking) return asking.questions?.[0]?.question || asking.detail || asking.tool || 'Question';
+  if (asking) return asking.questions?.[0]?.question || (asking.app && `Open ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
   return 'Question';
 }
 

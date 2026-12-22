@@ -34,7 +34,7 @@ fn data_folder() -> PathBuf {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home).join(name)
     } else {
         let linux_name = if cfg!(debug_assertions) { "umbratic-dev" } else { "umbratic" };
-        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join(linux_name)
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|data| data.is_absolute()).unwrap_or_else(|| home.join(".local/share")).join(linux_name)
     }
 }
 

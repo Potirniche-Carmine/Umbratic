@@ -124,6 +124,17 @@ export type Asking = {
   detail: string;
   /** A question to the person rather than a tool to allow: answered with `answers` on `channels.allow`. */
   questions?: AskQuestion[];
+  /** The app it would open, when that is what it asks. */
+  app?: AskApp;
+};
+
+/** An app an agent asks to open, as this computer knows it. */
+export type AskApp = {
+  name: string;
+  /** A picture as a `data:` URL, when it has one. */
+  icon?: string;
+  /** The command to show with it, when it is more than opening the app of that name. */
+  command?: string;
 };
 
 /** One of the questions a CLI asks the person to choose an answer to (Claude Code's AskUserQuestion). */

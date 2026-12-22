@@ -5,6 +5,7 @@
 
 mod office;
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -41,6 +42,9 @@ const MOST_KEPT: usize = 24;
 static DRAWING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 /// LibreOffice converts one file at a time: its profile folder is shared.
 static CONVERTING: Mutex<()> = Mutex::const_new(());
+/// Why the files LibreOffice could not convert failed, by the name their PDF would have had, so that opening one again
+/// does not wait for it to fail again. A file that changes gets another name, and so another try.
+static UNCONVERTED: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -241,6 +245,14 @@ fn file_url(path: &Path) -> String {
     url
 }
 
+/// How converting to `kept` went before, when it was tried.
+fn converted_before(kept: &Path) -> Option<Result<PathBuf, String>> {
+    if kept.is_file() {
+        return Some(Ok(kept.to_path_buf()));
+    }
+    UNCONVERTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(kept).cloned().map(Err)
+}
+
 /// The PDF LibreOffice makes of a file, kept in `cache` under the file's path, size and time of change.
 async fn converted(program: &Path, source: &Path, cache: &Path, limit: Duration) -> Result<PathBuf, String> {
     const FAILED: &str = "LibreOffice could not convert this file.";
@@ -250,9 +262,13 @@ async fn converted(program: &Path, source: &Path, cache: &Path, limit: Duration)
     let key: String = digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect();
     let kept = cache.join(format!("{key}.pdf"));
 
+    // Asked before waiting for a turn, and again after it: the one before may have been for this same file.
+    if let Some(before) = converted_before(&kept) {
+        return before;
+    }
     let _turn = CONVERTING.lock().await;
-    if kept.is_file() {
-        return Ok(kept);
+    if let Some(before) = converted_before(&kept) {
+        return before;
     }
     // A copy under a plain name: nothing is written beside the person's file, and no name is read as an option.
     let work = cache.join(format!("work-{key}"));
@@ -276,6 +292,10 @@ async fn converted(program: &Path, source: &Path, cache: &Path, limit: Duration)
         command.process_group(0);
         let mut child = command.spawn().map_err(|_| FAILED)?;
         let ended = tokio::time::timeout(limit, child.wait()).await;
+        let refused = |why: &str| {
+            UNCONVERTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(kept.clone(), why.to_owned());
+            why.to_owned()
+        };
         if ended.is_err() {
             // `soffice` starts `soffice.bin`, which goes with its group.
             #[cfg(unix)]
@@ -284,9 +304,9 @@ async fn converted(program: &Path, source: &Path, cache: &Path, limit: Duration)
                 unsafe { libc::kill(-(id as libc::pid_t), libc::SIGKILL) };
             }
             let _ = child.kill().await;
-            return Err("LibreOffice took too long to convert this file.".to_owned());
+            return Err(refused("LibreOffice took too long to convert this file."));
         }
-        std::fs::rename(work.join("input.pdf"), &kept).map_err(|_| FAILED.to_owned())?;
+        std::fs::rename(work.join("input.pdf"), &kept).map_err(|_| refused(FAILED))?;
         Ok(kept.clone())
     }
     .await;

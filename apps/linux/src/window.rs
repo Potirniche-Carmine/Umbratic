@@ -1,13 +1,14 @@
 //! The one window: its size kept in `window.json` in the data folder, one per data folder, links and folders opened
 //! by the system, and a few requests from the interface through `window.ipc` (`packages/app/src/host.ts`). Closing it
-//! hides it while the tray shows Umbratic's icon, and quits where there is no tray.
+//! hides it while the tray shows Umbratic's icon, and quits where there is no tray or the engine never started.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -17,9 +18,9 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::unix::{EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{Window, WindowBuilder};
 use webkit2gtk::WebViewExt;
-use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
-use crate::engine::{data_folder, Engine};
+use crate::engine::{data_folder, Answer, Engine};
 use crate::install;
 use crate::tray::Tray;
 
@@ -37,6 +38,10 @@ pub enum Asked {
     Answer(String),
     /// An update is in place: quit, and start the new version.
     Restart,
+    /// Try again, on the page that says the engine did not start.
+    Retry,
+    /// How that went.
+    Started(Result<Answer, String>),
 }
 
 pub fn run() {
@@ -81,7 +86,8 @@ pub fn run() {
     let saved = Saved::read(&data);
     let mut builder = WindowBuilder::new()
         .with_title("Umbratic")
-        .with_visible(!hidden)
+        // An engine that did not start is said in the window, also at login.
+        .with_visible(!hidden || started.is_err())
         .with_min_inner_size(MINIMUM)
         .with_inner_size(saved.as_ref().map_or(FIRST, |saved| saved.size))
         // A tiling compositor draws no title bars, so the one GTK would draw is left out.
@@ -93,16 +99,21 @@ pub fn run() {
     }
     let window = builder.build(&event_loop).expect("Umbratic could not open its window");
 
-    let port = started.as_ref().map(|answer| answer.port).unwrap_or(0);
-    let origin = format!("http://127.0.0.1:{port}/");
-    let mut webview = WebViewBuilder::new()
+    // The engine's port, 0 until it has started.
+    let port = Arc::new(AtomicU16::new(started.as_ref().map_or(0, |answer| answer.port)));
+    // What WebKit keeps goes in the data folder too, not in a place every build of Umbratic shares.
+    let mut context = WebContext::new(Some(data.join("webview")));
+    let mut webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(cfg!(debug_assertions))
-        .with_navigation_handler(move |url| {
-            if url.starts_with(&origin) || url.starts_with("about:") {
-                return true;
+        .with_navigation_handler({
+            let port = port.clone();
+            move |url| {
+                if url.starts_with(&format!("http://127.0.0.1:{}/", port.load(Ordering::SeqCst))) || url.starts_with("about:") {
+                    return true;
+                }
+                open_outside(&url);
+                false
             }
-            open_outside(&url);
-            false
         })
         .with_new_window_req_handler(|url, _| {
             open_outside(&url);
@@ -117,24 +128,21 @@ pub fn run() {
     }
     webview = match &started {
         Ok(answer) => webview.with_url(engine.page(answer.port)),
-        Err(error) => webview.with_html(format!(
-            "<!doctype html><body style=\"font: 15px system-ui, sans-serif; margin: 48px; color: #444\">{}</body>",
-            error.replace('&', "&amp;").replace('<', "&lt;")
-        )),
+        Err(error) => webview.with_html(not_started(error)),
     };
     let vbox = window.default_vbox().expect("tao gives its window a box");
     let webview = webview.build_gtk(vbox).expect("Umbratic could not show its interface");
     // The process that draws the page can end on its own, out of memory for one, and leaves an empty window: the page
     // is loaded again, but not over and over.
-    if let Ok(answer) = &started {
-        let (page, last) = (engine.page(answer.port), std::cell::Cell::new(None::<Instant>));
-        webview.webview().connect_web_process_terminated(move |view, reason| {
-            eprintln!("Umbratic: the page's process ended ({reason:?}).");
-            if last.replace(Some(Instant::now())).is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {
-                view.load_uri(&page);
-            }
-        });
-    }
+    let (pages, at, last) = (engine.clone(), port.clone(), std::cell::Cell::new(None::<Instant>));
+    webview.webview().connect_web_process_terminated(move |view, reason| {
+        eprintln!("Umbratic: the page's process ended ({reason:?}).");
+        let port = at.load(Ordering::SeqCst);
+        if port != 0 && last.replace(Some(Instant::now())).is_none_or(|last| last.elapsed() > Duration::from_secs(10)) {
+            view.load_uri(&pages.page(port));
+        }
+    });
+    let proxy = event_loop.create_proxy();
     let tray = Tray::new(event_loop.create_proxy());
 
     event_loop.run(move |event, _, control_flow| {
@@ -162,9 +170,22 @@ pub fn run() {
             Event::UserEvent(Asked::Answer(script)) => {
                 let _ = webview.evaluate_script(&script);
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if tray.shown() => {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if tray.shown() && port.load(Ordering::SeqCst) != 0 => {
                 Saved::write(&data, &window);
                 window.set_visible(false);
+            }
+            Event::UserEvent(Asked::Retry) => {
+                let (engine, proxy) = (engine.clone(), proxy.clone());
+                std::thread::spawn(move || proxy.send_event(Asked::Started(engine.start(0))).is_ok());
+            }
+            Event::UserEvent(Asked::Started(result)) => {
+                let _ = match result {
+                    Ok(answer) => {
+                        port.store(answer.port, Ordering::SeqCst);
+                        webview.load_url(&engine.page(answer.port))
+                    }
+                    Err(error) => webview.load_html(&not_started(&error)),
+                };
             }
             Event::UserEvent(end @ (Asked::Quit | Asked::Restart)) => {
                 quit();
@@ -182,6 +203,16 @@ pub fn run() {
             _ => {}
         }
     });
+}
+
+/// The page shown while there is no engine: why, and Try again.
+fn not_started(error: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+         <body style=\"font: 15px system-ui, sans-serif; margin: 48px\"><p>{}</p>\
+         <button style=\"font: inherit; padding: 6px 14px\" onclick=\"this.disabled = true; window.ipc.postMessage('{{&quot;retry&quot;: true}}')\">Try again</button></body>",
+        error.replace('&', "&amp;").replace('<', "&lt;")
+    )
 }
 
 /// Whether the desktop is a tiling Wayland compositor, which draws no title bars.
@@ -274,6 +305,9 @@ fn asked(body: &str, window: &EventLoopProxy<Asked>, exe: &Path) {
             });
         }
         return;
+    }
+    if asked.get("retry").is_some() {
+        let _ = window.send_event(Asked::Retry);
     }
     if let Some(file) = asked.get("openDocument").and_then(Value::as_str) {
         open_document(file);

@@ -1,5 +1,6 @@
 import React, {memo, useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {AppIcon} from './AppIcon';
 import {askDetail, askHead, askIsClipped, askLine, askLines, moreBelow} from './asking';
 import {mono} from './colors';
 import {Hoverable, Tip} from './controls';
@@ -31,7 +32,7 @@ export function useMoreBelow() {
  * What an agent's CLI asks before it uses a tool, over the message box where the git buttons sit while nothing runs:
  * the question in a line up to the row's full width, then Don't allow and Allow. When the command is clipped or spans
  * multiple lines, clicking the chip expands it into a scrollable monospace card so the entire command can be read
- * before allowing it. The agent's turn waits for the answer.
+ * before allowing it. An app to open has a card of its own from the start, with its icon and name. The agent's turn waits for the answer.
  */
 export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; onAnswer: (id: string, allow: boolean) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -56,6 +57,36 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
     </Hoverable>
   </View>;
 
+  const {app} = asking;
+  const full = <>
+    <ScrollView {...below.scroll} persistentScrollbar style={styles.detailScroll} contentContainerStyle={styles.detailInside}>
+      <Text selectable {...noFocusRing} style={styles.detailText}>{detail}</Text>
+    </ScrollView>
+    {below.more ? <Text selectable={false} style={[styles.count, styles.more]}>Scroll for more</Text> : null}
+  </>;
+
+  if (app) {
+    return <View accessibilityRole="alert" style={styles.card}>
+      <View style={styles.cardHead}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={`${expanded ? 'Hide' : 'Show'} full command: ${line}`}
+          accessibilityState={{expanded}} onPress={() => setExpanded(!expanded)}
+          style={({hovered, pressed}) => [styles.app, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          <AppIcon app={app} size={32} />
+          <View style={styles.appText}>
+            <Text selectable={false} numberOfLines={2} style={styles.appTitle}>{head}</Text>
+            {app.command && !expanded ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.appCommand}>{app.command}</Text> : null}
+          </View>
+          <View style={styles.arrow}><Icon name={expanded ? 'chevronDown' : 'chevronRight'} color={colors.secondary} size={13} stroke={1.9} /></View>
+        </Hoverable>
+        <View style={styles.buttons}>
+          {button("Don't allow", false)}
+          {button('Allow', true)}
+        </View>
+      </View>
+      {expanded ? full : null}
+    </View>;
+  }
+
   if (expanded && detail) {
     return <View accessibilityRole="alert" style={styles.card}>
       <View style={styles.cardHead}>
@@ -71,10 +102,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
           {button('Allow', true)}
         </View>
       </View>
-      <ScrollView {...below.scroll} persistentScrollbar style={styles.detailScroll} contentContainerStyle={styles.detailInside}>
-        <Text selectable {...noFocusRing} style={styles.detailText}>{detail}</Text>
-      </ScrollView>
-      {below.more ? <Text selectable={false} style={[styles.count, styles.more]}>Scroll for more</Text> : null}
+      {full}
     </View>;
   }
 
@@ -134,6 +162,11 @@ const useStyles = themed(colors => StyleSheet.create({
   cardHead: {flexDirection: 'row', alignItems: 'center', gap: 8},
   cardToggle: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 5, height: 26, paddingHorizontal: 6, borderRadius: 7},
   cardTitle: {flexShrink: 1, minWidth: 0, fontSize: 12.5, fontWeight: '500', color: colors.text},
+  app: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 10, padding: 4, paddingRight: 8, borderRadius: 8},
+  arrow: {flexShrink: 0},
+  appText: {flexShrink: 1, minWidth: 0, gap: 1},
+  appTitle: {fontSize: 13.5, fontWeight: '500', color: colors.text},
+  appCommand: {fontFamily: mono, fontSize: 11.5, color: colors.secondary},
   detailScroll: {maxHeight: 220, borderRadius: 8, backgroundColor: colors.code},
   detailInside: {paddingHorizontal: 10, paddingVertical: 8},
   detailText: {fontFamily: mono, fontSize: 12.5, lineHeight: 18, color: colors.text},

@@ -1194,7 +1194,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (accessTeam) actions.setTeam({...teamSetup(accessTeam), access});
   }, [actions, accessTeam]);
   const send = useCallback((body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => {
-    if (channelId) actions.send(body, images, channelId, undefined, options?.queue);
+    return channelId ? actions.send(body, images, channelId, undefined, options?.queue) : Promise.resolve(false);
   }, [actions, channelId]);
   // Kept while the chat's git-relevant fields are unchanged, so the composer is not drawn again for unread/queued ticks.
   const gitRow = useMemo(
@@ -1315,7 +1315,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onBoardHours = useCallback((boardHours: number) => setView({boardHours}), [setView]);
   const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
   const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
-  const onReplyTask = useCallback((body: string, taskId: string) => { if (channelId) actions.send(body, undefined, channelId, taskId); }, [actions, channelId]);
+  const onReplyTask = useCallback((body: string, taskId: string) => (channelId ? actions.send(body, undefined, channelId, taskId) : Promise.resolve(false)), [actions, channelId]);
   const onPanelHome = useCallback(() => setPanelView({kind: 'roster'}), []);
   const onPickModel = useCallback((seat: Seat) => {
     if (!dm) return;
@@ -1387,13 +1387,14 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (openedTask) {
       return <TaskThread channelId={channel.id} task={openedTask} messages={openedTaskMessages} agents={agents} providers={providers}
         activity={activity} steps={stepsSource} userName={settings.userName} paused={settingsPaused} changes={changes}
-        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={fileOpener} />;
+        onBack={onPanelHome} onClose={onClosePanel} onStop={onStopTask} onReply={onReplyTask} onOpenFile={fileOpener}
+        disconnected={composerDisconnected} />;
     }
     if (!dm && panelView.kind === 'notes') {
       return <ChannelNotes key={channel.id} channel={channel} onSave={actions.setNotes} onBack={onPanelHome} onClose={onClosePanel} onOpenFile={openFile} />;
     }
     return null;
-  }, [providers, channel, dm, openedTask, panelView.kind, actions.taskDiff, actions.setNotes, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener]);
+  }, [providers, channel, dm, openedTask, panelView.kind, actions.taskDiff, actions.setNotes, onBackToOpenedTask, onClosePanel, openedTaskMessages, agents, activity, stepsSource, settings.userName, settingsPaused, changes, onPanelHome, onStopTask, onReplyTask, openFile, fileOpener, composerDisconnected]);
 
   const canGit = can('channels.git');
   const composerAbove = useMemo(

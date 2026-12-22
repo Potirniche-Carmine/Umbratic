@@ -19,7 +19,12 @@ const argv = process.argv.slice(2);
 const flag = name => argv.includes(name);
 const value = name => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
 const fail = message => { console.error(message); process.exit(1); };
-const KEY_FILE = join(homedir(), '.umbratic-feedback-key');
+/** Beside Umbratic's own data; the file in the home folder is where it was before. */
+const DATA = process.platform === 'darwin' ? join(homedir(), 'Library/Application Support/Umbratic')
+  : process.platform === 'win32' ? join(process.env.APPDATA || join(homedir(), 'AppData/Roaming'), 'Umbratic')
+    : join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), 'umbratic');
+const KEY_FILE = join(DATA, 'feedback-key');
+const OLD_KEY_FILE = join(homedir(), '.umbratic-feedback-key');
 const ID = /^[0-9a-f-]{36}$/;
 /** Rows from a JSON file in place of the database, to try the reader without Cloudflare. */
 const FIXTURE = process.env.UMBRATIC_FEEDBACK_FIXTURE;
@@ -76,7 +81,8 @@ function stored() {
   if (process.platform === 'darwin') {
     try { return execFileSync('security', ['find-generic-password', '-s', 'Umbratic feedback', '-a', 'feedback', '-w'], {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}); } catch {}
   }
-  try { return readFileSync(KEY_FILE, 'utf8'); } catch { return undefined; }
+  for (const file of [KEY_FILE, OLD_KEY_FILE]) try { return readFileSync(file, 'utf8'); } catch {}
+  return undefined;
 }
 
 const hex = (process.env.UMBRATIC_FEEDBACK_KEY || stored())?.trim();

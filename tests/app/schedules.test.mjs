@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationRun, byNextRun, formSchedule, nextRunWords, queuedMessagePreview, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
+import {automationRun, byNextRun, deletingWords, formSchedule, nextRunWords, queuedMessagePreview, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
 import {automationRunnerLabel} from '../../packages/app/src/team.ts';
 
 // Local times, so the words are the same in any time zone the tests run in. Tuesday 15 December 2026, 10:00.
@@ -99,4 +99,13 @@ test('queuedMessagePreview shows automation titles read-only and user messages e
     id: 'm4', preview: '2 images',
   });
   assert.deepEqual(queuedMessagePreview('m5', undefined), {id: 'm5', preview: ''});
+});
+
+test('deleting an automation says which skills go with it', () => {
+  const first = {id: 'a', skills: ['own', 'shared', 'gone']};
+  const all = [first, {id: 'b', skills: ['shared']}];
+  const saved = [{name: 'own'}, {name: 'shared'}];
+  assert.equal(deletingWords(first, all, saved), 'It will no longer run. Its skill own will be deleted too.');
+  assert.equal(deletingWords(all[1], all, saved), 'It will no longer run.');
+  assert.equal(deletingWords(first, [first], saved), 'It will no longer run. Its skills own, shared will be deleted too.');
 });

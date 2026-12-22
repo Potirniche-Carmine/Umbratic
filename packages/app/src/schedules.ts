@@ -191,3 +191,11 @@ export function formSchedule(form: ScheduleForm, now = Date.now()): Schedule | s
 export function byNextRun(automations: Automation[]): Automation[] {
   return [...automations].sort((a, b) => Number(a.paused) - Number(b.paused) || a.nextRun - b.nextRun || a.createdAt - b.createdAt);
 }
+
+/** What deleting `automation` does: it no longer runs, and the skills no other automation follows go with it. */
+export function deletingWords(automation: Automation, automations: Automation[], saved: {name: string}[] = []): string {
+  const own = automation.skills.filter(skill => saved.some(item => item.name === skill)
+    && !automations.some(other => other.id !== automation.id && other.skills.includes(skill)));
+  if (!own.length) return 'It will no longer run.';
+  return `It will no longer run. ${own.length > 1 ? 'Its skills' : 'Its skill'} ${own.join(', ')} will be deleted too.`;
+}
