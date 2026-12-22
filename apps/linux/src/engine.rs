@@ -22,7 +22,7 @@ pub fn data_folder() -> PathBuf {
     }
     let name = if cfg!(debug_assertions) { "umbratic-dev" } else { "umbratic" };
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
-    std::env::var_os("XDG_DATA_HOME").filter(|data| !data.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".local/share")).join(name)
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|data| data.is_absolute()).unwrap_or_else(|| home.join(".local/share")).join(name)
 }
 
 /// A file that comes with the app: `variable` when set (a development build), else `name` beside the executable.

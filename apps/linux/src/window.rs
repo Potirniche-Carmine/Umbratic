@@ -18,7 +18,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::unix::{EventLoopWindowTargetExtUnix, WindowExtUnix};
 use tao::window::{Window, WindowBuilder};
 use webkit2gtk::WebViewExt;
-use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix, WebViewExtUnix};
 
 use crate::engine::{data_folder, Answer, Engine};
 use crate::install;
@@ -101,7 +101,9 @@ pub fn run() {
 
     // The engine's port, 0 until it has started.
     let port = Arc::new(AtomicU16::new(started.as_ref().map_or(0, |answer| answer.port)));
-    let mut webview = WebViewBuilder::new()
+    // What WebKit keeps goes in the data folder too, not in a place every build of Umbratic shares.
+    let mut context = WebContext::new(Some(data.join("webview")));
+    let mut webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_devtools(cfg!(debug_assertions))
         .with_navigation_handler({
             let port = port.clone();

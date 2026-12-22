@@ -2628,10 +2628,7 @@ impl Engine {
             "automations.set" => answer(self.set_automation(params)?),
             "automations.remove" => {
                 let id: String = given(params, "id")?;
-                if !self.store.remove_automation(&id)? {
-                    return Err(format!("There is no automation {id}."));
-                }
-                self.automations_changed();
+                self.delete_automation(&id)?.ok_or_else(|| format!("There is no automation {id}."))?;
                 Ok(Value::Null)
             }
             "automations.run" => {
@@ -3119,7 +3116,9 @@ impl Engine {
                 }
             }
         }
-        find_file(&folder, reference).or_else(|error| self.file_touched(channel, reference).ok_or(error))
+        find_file(&folder, reference)
+            .or_else(|error| find_file(&self.store.automation_files(channel), reference).map_err(|_| error))
+            .or_else(|error| self.file_touched(channel, reference).ok_or(error))
     }
 
     /// A file outside a chat's folder that one of its agents read or changed there, such as an automation's own notes: the
@@ -4054,6 +4053,11 @@ impl Engine {
     /// What a run knows from its start: the team as it is now, and the settings it works by.
     fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String) -> Arc<Context> {
         let Team { agents: team, access } = self.team_now(&stored);
+        let mut extra_folders = stored.extra_folders.clone();
+        let kept = self.store.automation_files(&stored.id);
+        if kept.is_dir() {
+            extra_folders.push(kept.display().to_string());
+        }
         Arc::new(Context {
             direct: stored.kind == ChannelKind::Dm,
             want_worktrees: Self::isolated(&stored),
@@ -4061,7 +4065,7 @@ impl Engine {
             run_id,
             team_cwd: folder.clone(),
             folder,
-            extra_folders: stored.extra_folders,
+            extra_folders,
             worktree: None,
             team,
             access,
@@ -4955,6 +4959,37 @@ impl Engine {
         self.single_channel(&created.id)
     }
 
+    /// Makes the folder a chat's automations keep their files in, so that the turn may write there. Returns its path.
+    fn make_automation_files(&self, channel_id: &str) -> Answer<String> {
+        let folder = self.store.automation_files(channel_id);
+        std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a folder for the automation's files: {error}."))?;
+        Ok(folder.display().to_string())
+    }
+
+    /// Deletes an automation, and the skills it follows that no other automation does. Returns those skills, or None when
+    /// there is no such automation.
+    fn delete_automation(&self, id: &str) -> Answer<Option<Vec<String>>> {
+        let Ok(automation) = self.store.automation(id) else { return Ok(None) };
+        self.store.remove_automation(id)?;
+        self.automations_changed();
+        let others = self.store.automations()?;
+        // The channel's folder for them goes with the last one when nothing was kept in it: `remove_dir` takes only an
+        // empty folder.
+        if !others.iter().any(|other| other.channel_id == automation.channel_id) {
+            let _ = std::fs::remove_dir(self.store.automation_files(&automation.channel_id));
+        }
+        let mut gone = Vec::new();
+        for skill in automation.skills.iter().filter(|skill| !others.iter().any(|other| other.skills.contains(skill))) {
+            if skills::remove(&self.skills_folder(), skill)? {
+                gone.push(skill.clone());
+            }
+        }
+        if !gone.is_empty() {
+            self.skills_changed();
+        }
+        Ok(Some(gone))
+    }
+
     /// Runs an automation: when `model` is set and its CLI is available, opens or reuses that automation's own
     /// dedicated DM with that seat in the channel's folder and sends the automation's prompt there using the normal
     /// DM run path (trigger message, queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt
@@ -5013,7 +5048,8 @@ impl Engine {
                     }
                 }
                 Ok(skills) => {
-                    let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills);
+                    let keep = self.make_automation_files(&dm.id)?;
+                    let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills, &keep);
                     self.send_automation_to_dm(&dm.id, &automation.title, &body, &prompt)?;
                 }
             }
@@ -5023,7 +5059,8 @@ impl Engine {
                 Some(note) => format!("{note}\n\n{}", automation.prompt),
                 None => automation.prompt.clone(),
             };
-            let text = team::from_automation(&automation.title, &stored.name, &prompt_text, &automation.skills);
+            let keep = self.make_automation_files(&stored.id)?;
+            let text = team::from_automation(&automation.title, &stored.name, &prompt_text, &automation.skills, &keep);
             let item = Item::plain(text, Vec::new(), true, None);
             let mut runs = held(&self.runs);
             let run_id = runs.get(&stored.id).map_or_else(|| random_id(8), |run| run.id.clone());
@@ -5240,9 +5277,9 @@ impl Engine {
     fn lead_unschedules(&self, context: &Context, id: &str) -> Answer<String> {
         let automation = self.store.automation(id).ok().filter(|kept| kept.channel_id == context.channel_id);
         let automation = automation.ok_or_else(|| format!("There is no automation {id} in this channel."))?;
-        self.store.remove_automation(id)?;
-        self.automations_changed();
-        Ok(format!("Removed '{}'.", automation.title))
+        let skills = self.delete_automation(id)?.unwrap_or_default();
+        let also = if skills.is_empty() { String::new() } else { format!(" and its skills {}", skills.join(", ")) };
+        Ok(format!("Removed '{}'{also}.", automation.title))
     }
 
     /// Lists the automations of the lead's channel.
@@ -8169,7 +8206,7 @@ impl Drop for Asks<'_> {
 
 impl<'a> Working<'a> {
     fn start(engine: &'a Engine, channel_id: &'a str, handle: &'a str) -> Working<'a> {
-        engine.doing(channel_id, handle, Some("Starting".to_owned()));
+        engine.doing(channel_id, handle, Some("Working".to_owned()));
         Working { engine, channel_id, handle }
     }
 }
@@ -10292,9 +10329,27 @@ mod tests {
         assert!(engine.store.automation(&once.id).is_err());
 
         // Removed by the lead, it is gone; another channel's is not the lead's to remove.
-        assert_eq!(engine.lead_unschedules(&context, &kept.id).unwrap(), "Removed 'Friday update'.");
+        assert_eq!(engine.lead_unschedules(&context, &kept.id).unwrap(), "Removed 'Friday update' and its skills weekly-update.");
         assert_eq!(engine.lead_lists_schedules(&context).unwrap(), "This channel has no automations.");
         engine.stop(&id, false).await;
+    }
+
+    /// Deleting an automation deletes the skills only it followed.
+    #[tokio::test]
+    async fn an_automations_own_skills_go_with_it() {
+        let (_scratch, project, engine, _time) = started_at(crate::store::now()).await;
+        let id = channel_in(&engine, &project).await;
+        for name in ["only-one", "shared", "unrelated"] {
+            engine.call("skills.save", &json!({"name": name, "description": "Does it.", "body": "Do it."})).await.unwrap();
+        }
+        let daily = || Schedule::Daily { time: "09:00".into() };
+        let first = engine.add_automation(&id, "First", "Do it.", daily(), vec!["only-one".into(), "shared".into()], None).unwrap();
+        let second = engine.add_automation(&id, "Second", "Do it.", daily(), vec!["shared".into()], None).unwrap();
+        let names = || crate::skills::list(&engine.skills_folder()).into_iter().map(|skill| skill.name).collect::<Vec<_>>();
+        engine.call("automations.remove", &json!({"id": first.id})).await.unwrap();
+        assert_eq!(names(), ["shared", "unrelated"]);
+        engine.call("automations.remove", &json!({"id": second.id})).await.unwrap();
+        assert_eq!(names(), ["unrelated"]);
     }
 
     /// The scheduler wakes by itself at a run that is due, and when the automations change.
@@ -10334,14 +10389,20 @@ mod tests {
         assert_eq!(stored.paused_until, Some(until));
         assert!(!held(&engine.runs).contains_key(&id));
         assert_eq!(stored.paused_items.len(), 2);
-        assert_eq!(
-            stored.paused_items[1],
-            ("Automation 'Weekly update' (in #general), on its schedule: Draft it.\n\nGive its task the skills weekly-update.\n\nThe reply in the chat is the report: write no report, notes or log file unless this or a skill asks for one.".to_owned(), true)
-        );
+        let (asked, wakes) = &stored.paused_items[1];
+        assert!(asked.starts_with("Automation 'Weekly update' (in #general), on its schedule: Draft it.\n\nGive its task the skills weekly-update.\n\n"), "{asked}");
+        // What its later runs need is kept with Umbratic's data, where the chat's agents may write and the viewer looks.
+        let kept = engine.store.automation_files(&id);
+        assert!(*wakes && kept.is_dir() && asked.contains(&format!("goes in {}", kept.display())), "{asked}");
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &engine.settings().unwrap(), "run".to_owned());
+        assert_eq!(context.extra_folders, [kept.display().to_string()]);
+        std::fs::write(kept.join("seen.md"), "seen\n").unwrap();
+        assert_eq!(engine.call("files.read", &json!({"channelId": id, "path": "seen.md"})).await.unwrap()["content"], "seen\n");
         assert_eq!(automation_runs(&engine, &id).len(), 1);
 
         let mut events = engine.events();
         engine.call("channels.remove", &json!({"id": id})).await.unwrap();
+        assert!(!kept.exists());
         let listed = engine.call("automations.list", &json!({})).await.unwrap();
         assert_eq!(listed.as_array().unwrap().iter().map(|kept| kept["title"].as_str().unwrap()).collect::<Vec<_>>(), ["Nightly check"]);
         let heard = std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.as_ref().contains("\"event\":\"automations\""));
