@@ -426,6 +426,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     // CLI spawning stays inside providers.rs and providers/extensions.rs (store.rs only allows /usr/bin/sips,
     // remote/ssh.rs only the person's own ssh for servers over SSH, given as `program` so its tests can stand one in,
     // documents.rs the person's own LibreOffice to show a document, `program` likewise,
+    // apps.rs what macOS and Windows read an app's name and icon with,
     // shell.rs the user's shell, and computer.rs the OS window-control and background compositor helpers).
     const isProvider = rel === 'crates/umbratic-engine/src/providers.rs' || rel === 'crates/umbratic-engine/src/providers/extensions.rs';
     if (!isProvider) {
@@ -434,6 +435,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
         const allowed = (rel === 'crates/umbratic-engine/src/store.rs' && arg === '"/usr/bin/sips"')
           || (rel === 'crates/umbratic-engine/src/remote/ssh.rs' && ['"ssh"', 'program'].includes(arg))
           || (rel === 'crates/umbratic-engine/src/documents.rs' && arg === 'program')
+          || (rel === 'crates/umbratic-engine/src/apps.rs' && ['"/usr/bin/plutil"', 'powershell'].includes(arg))
           || (rel === 'crates/umbratic-engine/src/shell.rs' && ['shell', '"cmd"', '"powershell"'].includes(arg))
           || (rel === 'crates/umbratic-engine/src/computer.rs' && ['"sway"', '"swaymsg"', '"grim"', '"wtype"', '"hyprctl"', '"xdotool"', '"import"', '"screencapture"', '"osascript"', '"open"', '"powershell.exe"', 'command'].includes(arg));
         if (!allowed) {

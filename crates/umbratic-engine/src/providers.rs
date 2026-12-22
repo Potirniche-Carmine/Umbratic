@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::model::{Access, Account, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
+use crate::model::{Access, Account, AskApp, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 mod acp;
 pub mod extensions;
@@ -1230,6 +1230,8 @@ pub struct Asked {
     pub detail: String,
     /// The questions to choose answers to, when it asks the person rather than for a tool.
     pub questions: Option<Vec<AskQuestion>>,
+    /// The app it would open, when that is what it asks.
+    pub app: Option<AskApp>,
     to: Answers,
 }
 
@@ -1317,6 +1319,7 @@ impl Asked {
                 tool: name.to_owned(),
                 detail: clip(&questions[0].question, 300),
                 questions: Some(questions),
+                app: None,
                 to: Answers::Claude { input, to },
             });
         }
@@ -1329,6 +1332,7 @@ impl Asked {
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
             detail: whole(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default()),
             questions: None,
+            app: None,
             to: Answers::Claude { input, to },
         })
     }
@@ -1347,18 +1351,19 @@ impl Asked {
             tool: tool.to_owned(),
             detail: whole(&detail.unwrap_or_default()),
             questions: None,
+            app: None,
             to: Answers::Hook(to),
         })
     }
 
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
     pub(super) fn by_acp(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
+        Asked { id, tool, detail, questions: None, app: None, to: Answers::Hook(to) }
     }
 
     /// Host-enforced approval for launching an app via `umbratic_computer` (`computer_open_app`) in `Access::Auto`.
-    pub(crate) fn by_computer(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool, detail, questions: None, to: Answers::Hook(to) }
+    pub(crate) fn by_computer(id: String, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool: "Open app".to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
     }
 
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not

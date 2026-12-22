@@ -667,6 +667,22 @@ pub struct Asking {
     /// A question to the person rather than a tool to allow: answered with `answers` on `channels.allow`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<AskQuestion>>,
+    /// The app it would open, when that is what it asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<AskApp>,
+}
+
+/// An app an agent asks to open, as this computer knows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskApp {
+    pub name: String,
+    /// A picture as a `data:` URL, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The command to show with it, when it is more than opening the app of that name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// One of the questions a CLI asks the person to choose an answer to (Claude Code's AskUserQuestion).

@@ -4,6 +4,7 @@ import type {AskQuestion, Asking} from './protocol';
 export function askHead(asking: Asking): string {
   const first = asking.questions?.[0];
   if (first) return `${asking.agent} asks: ${first.question}`;
+  if (asking.app) return `${asking.agent} wants to open ${asking.app.name}`;
   return `${asking.agent} asks to use ${asking.tool}`;
 }
 
@@ -13,12 +14,12 @@ export function askDetail(asking: Asking): string {
 }
 
 /** What an agent's CLI asks, in a single line: a question to the person in its own words, or who asks to use which tool and
- * what it would do with it. In `detail`, a ↵ marks each line
+ * what it would do with it, or which app to open. In `detail`, a ↵ marks each line
  * break, so that a command of several lines never reads as one in a chip or a notice. */
 export function askLine(asking: Asking): string {
   const head = askHead(asking);
   if (asking.questions?.[0]) return head;
-  const flat = askDetail(asking).replace(/[^\S\n]*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
+  const flat = (asking.app ? asking.app.command ?? '' : askDetail(asking)).replace(/[^\S\n]*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
   return flat ? `${head}: ${flat}` : head;
 }
 

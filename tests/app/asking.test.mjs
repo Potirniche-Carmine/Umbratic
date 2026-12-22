@@ -16,6 +16,12 @@ test('a tool permission reads as before, collapsing newlines only in the single-
   assert.equal(askLine(multi), 'Claude asks to use run_command: git add . ↵ git commit -m "hi"');
 });
 
+test('an app to open is asked about by its name, with its command only when that says more', () => {
+  const open = app => asking({tool: 'Open app', detail: '/usr/bin/foot\nFolder: /home/me', app});
+  assert.equal(askLine(open({name: 'Foot'})), 'Claude wants to open Foot');
+  assert.equal(askLine(open({name: 'foot', command: 'A=1 /tmp/foot -e top'})), 'Claude wants to open foot: A=1 /tmp/foot -e top');
+});
+
 test('clipped or multi-line permission commands offer expansion', () => {
   const short = asking({tool: 'run_command', detail: 'git push origin v0.4.1'});
   assert.equal(askIsClipped(short, 320, 540), false);

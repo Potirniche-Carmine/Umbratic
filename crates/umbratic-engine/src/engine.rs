@@ -29,7 +29,7 @@ use crate::documents;
 use crate::finder;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView, Found,
+    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView, Found,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
@@ -518,22 +518,31 @@ struct ActiveReview {
     cancel: Arc<Notify>,
 }
 
+/// A word of a command, quoted where it would otherwise not be told from its neighbours, or would break out of its line.
+fn command_word(word: &str) -> String {
+    if word.is_empty() || word.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '"') {
+        format!("{word:?}")
+    } else {
+        word.to_owned()
+    }
+}
+
+/// What opening an app would run, in one line, with the environment variables it sets first.
+fn open_app_line(command: &str, args: &[String], env: &HashMap<String, String>) -> String {
+    let mut set: Vec<String> = env.iter().map(|(name, value)| format!("{}={}", command_word(name), command_word(value))).collect();
+    set.sort_unstable();
+    set.push(command_word(command.trim()));
+    set.extend(args.iter().map(|arg| command_word(arg)));
+    set.join(" ")
+}
+
 /// All of what opening an app would run: the command and its arguments, the folder it starts in, and each
 /// environment variable with its value, a line each. Nothing is left out.
 fn format_open_app_detail(command: &str, args: &[String], cwd: &Path, env: &HashMap<String, String>) -> String {
-    // Quoted where it would otherwise not be told from its neighbours, or would break out of its line.
-    let word = |word: &str| {
-        if word.is_empty() || word.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '"') {
-            format!("{word:?}")
-        } else {
-            word.to_owned()
-        }
-    };
-    let run: Vec<String> = std::iter::once(command.trim()).chain(args.iter().map(String::as_str)).map(word).collect();
-    let mut lines = vec![run.join(" "), format!("Folder: {}", word(&cwd.to_string_lossy()))];
+    let mut lines = vec![open_app_line(command, args, &HashMap::new()), format!("Folder: {}", command_word(&cwd.to_string_lossy()))];
     let mut env: Vec<(&String, &String)> = env.iter().collect();
     env.sort_unstable();
-    lines.extend(env.into_iter().map(|(name, value)| format!("{}={}", word(name), word(value))));
+    lines.extend(env.into_iter().map(|(name, value)| format!("{}={}", command_word(name), command_word(value))));
     lines.join("\n")
 }
 
@@ -642,7 +651,8 @@ fn task_run(id: &str) -> String {
 /// What an agent's CLI asks, as the person is shown it.
 fn asking(agent: &str, asked: &providers::Asked) -> Asking {
     let (tool, detail) = (providers::visible(&asked.tool), providers::visible(&asked.detail));
-    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone() }
+    let app = asked.app.clone().map(|app| AskApp { name: providers::visible(&app.name), icon: app.icon, command: app.command.map(|line| providers::visible(&line)) });
+    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone(), app }
 }
 
 /// Whether a task is still to be finished (running, waiting, paused, queued, or being reviewed).
@@ -7151,7 +7161,17 @@ impl Engine {
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let detail = format_open_app_detail(command, args, cwd, env);
-        let asked = providers::Asked::by_computer(ask_id.clone(), "Open app".to_owned(), detail, tx);
+        let line = open_app_line(command, args, env);
+        let app = {
+            let (command, args, env, line) = (command.to_owned(), args.to_vec(), env.clone(), line.clone());
+            tokio::task::spawn_blocking(move || crate::apps::describe(&command, &args, &env, line))
+        };
+        // The question does not wait long for a name and an icon.
+        let app = match tokio::time::timeout(Duration::from_secs(4), app).await {
+            Ok(Ok(app)) => app,
+            _ => crate::apps::unknown(command, line),
+        };
+        let asked = providers::Asked::by_computer(ask_id.clone(), app, detail, tx);
         let mut guard = UnaskGuard {
             engine: self,
             channel_id: &grant.channel_id,
@@ -11169,6 +11189,8 @@ mod tests {
         assert_eq!(lines[0], r#"/bin/echo "hello world""#);
         assert!(lines[1].starts_with("Folder: "), "{}", asking.detail);
         assert!(lines.contains(&"FOO=bar"), "{}", asking.detail);
+        let app = asking.app.expect("the app it asks to open");
+        assert_eq!((app.name.as_str(), app.command.as_deref()), ("echo", Some(r#"FOO=bar /bin/echo "hello world""#)));
         engine.allow(&ch, &asking.id, false, None);
         let resp = call.await.unwrap();
         assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
