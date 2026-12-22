@@ -117,6 +117,7 @@ async fn turn(paths: &Paths, model: &str, folder: &std::path::Path, access: Acce
         browser: None,
         browser_mcp_config: None,
         bridge: None,
+        computer: None,
         live: None,
         teammates: false,
         apart: false,

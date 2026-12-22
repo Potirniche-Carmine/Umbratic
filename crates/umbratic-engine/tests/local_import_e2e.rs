@@ -83,6 +83,7 @@ async fn turn(paths: &Paths, data: &Path, model: &str, folder: &Path, session: O
         browser: None,
         browser_mcp_config: None,
         bridge: None,
+        computer: None,
         live: None,
         teammates: false,
         apart: false,

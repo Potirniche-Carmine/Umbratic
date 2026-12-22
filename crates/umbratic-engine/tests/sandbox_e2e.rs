@@ -80,6 +80,7 @@ impl Run<'_> {
             browser: None,
             browser_mcp_config: None,
             bridge,
+            computer: None,
             live: None,
             teammates: false,
             apart: false,
