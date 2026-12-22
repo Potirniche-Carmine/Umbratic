@@ -3474,12 +3474,14 @@ impl Store {
     /// The files outside its folder that a chat's agents read or changed and whose path ends in `reference`, by the full
     /// paths their CLIs gave, the newest first.
     pub fn files_touched(&self, channel_id: &str, reference: &str) -> Result<Vec<PathBuf>> {
+        // Looked up by name alone: a reply writes `notes/a.md` where Windows has `notes\a.md`.
+        let name = Path::new(reference).file_name().and_then(|name| name.to_str()).unwrap_or(reference);
         let db = self.read_lock();
         let mut query = db
             .prepare_cached("select detail from steps where channel_id = ?1 and act in (?2, ?3) and instr(detail, ?4) > 0 order by id desc")
             .map_err(failed)?;
         let rows = query
-            .query_map(params![channel_id, step_act_code(StepAct::Read), step_act_code(StepAct::Edit), reference], |row| row.get::<_, String>(0))
+            .query_map(params![channel_id, step_act_code(StepAct::Read), step_act_code(StepAct::Edit), name], |row| row.get::<_, String>(0))
             .map_err(failed)?;
         let details = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?;
         // `ends_with` compares whole names, and a full path only with itself.
