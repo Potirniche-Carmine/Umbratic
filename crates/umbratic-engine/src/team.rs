@@ -551,6 +551,14 @@ pub fn carry_on(brief: &str, handoff: &str) -> String {
     format!("{brief}\n\n{stands}Another agent started this task and stopped at a usage limit. Carry on from here.")
 }
 
+/// What a worker is told that has no session of the task it is written to about, as when its first turn failed: its
+/// brief, where the task stands, then `message`.
+pub fn start_over(brief: &str, handoff: &str, message: &str) -> String {
+    let handoff = handoff.trim();
+    let stands = if handoff.is_empty() { String::new() } else { format!("Where the task stands:\n{handoff}\n\n") };
+    format!("{brief}\n\n{stands}An earlier turn on this task did not finish.\n\n{message}")
+}
+
 /// What the lead is told when a task's worker went on in a fresh session at a usage limit.
 pub fn task_moved(handle: &str, task: &str) -> String {
     format!("{handle} reached a usage limit on {task} and carries on with it in a fresh session.")

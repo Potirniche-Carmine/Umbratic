@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.4](docs/releases/0.4.4.md)
+
+- **Workers no longer stop at a command they may not run.** With Antigravity, one refused command ended the whole task as failed, or left it with half an answer. The agent is now told what was not allowed and carries on. The same goes for choosing **Don't allow** in a chat.
+- **Read access allows ordinary searches.** Antigravity was refused harmless commands, such as a search for `one|other` in quotes or one ending in `2>&1`.
+- **Read and Auto access are stricter about commands that change things.** With Antigravity, commands joined with `&`, and options that write a file or run another program, no longer pass as reading. With Antigravity, Grok Build and OpenCode, a command can no longer pass for one of Umbratic's own tools because of how it is worded.
+- **Agents ask before using an app you have open.** In **Auto** access, opening an app already asked you first. Now taking over a window that is already open does too, with **Don't allow** and **Allow**.
+- **Your agents' work is kept if Umbratic's data is damaged.** When its database cannot be read, Umbratic starts a new one and keeps the old one in `backups`. It no longer deletes the old chats' worktrees, pictures and files afterwards.
+- **A failed task remembers what it was asked.** Writing to a task whose first turn failed gives its worker the whole request again, not only your new message.
+- **An automation that cannot start waits for its next time.** It could try again without pause and leave a new chat each time. It now says why in its channel and waits. A one-time automation is paused, so you can start it again.
+- **Work paused at a usage limit goes on in time after sleep.** It could start hours late if the computer slept while it waited.
+- **One Umbratic for each data folder.** A second one started on the same data stops and says so, instead of marking the first one's running tasks as failed.
+
 ## [0.4.3](docs/releases/0.4.3.md)
 
 - **Codex installs on Windows.** Installing it failed with "untrusted mount point" when Umbratic had been opened from the last page of its own Setup. If you still see that after updating, quit Umbratic and open it from the Start menu once.

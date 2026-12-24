@@ -1,3 +1,4 @@
+import {appVerb} from './asking';
 import {lastAt} from './dms';
 import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
@@ -124,7 +125,7 @@ export function cardTitle(card: BoardCard): string {
   }
   if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
   const asking = card.channel.asking;
-  if (asking) return asking.questions?.[0]?.question || (asking.app && `Open ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
+  if (asking) return asking.questions?.[0]?.question || (asking.app && `${appVerb(asking) === 'use' ? 'Use' : 'Open'} ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
   return 'Question';
 }
 

@@ -10,8 +10,10 @@
 //! command line, where other people on the computer could read it): when the engine stops unexpectedly, the app starts
 //! it again with that key and the same `--port`, and the interface's own reconnect finds it there.
 
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
@@ -20,10 +22,17 @@ use umbratic_engine::link::Key;
 use umbratic_engine::logging::{self, Level};
 use umbratic_engine::{ask, mcp, providers, remote, server};
 
+/// How long an engine waits for the one before it to let go of the data folder.
+const HANDOVER: Duration = Duration::from_secs(5);
+
 /// Where Umbratic keeps its data: `UMBRATIC_HOME`, or the system's place for an app's own files.
 /// Debug builds default to `Umbratic-Dev` so development and testing never touch the live database.
+/// `UMBRATIC_HOME` is taken out of the environment, so a build of Umbratic that an agent runs does not inherit it and
+/// open the data of the Umbratic the agent works in.
 fn data_folder() -> PathBuf {
-    if let Some(chosen) = std::env::var_os("UMBRATIC_HOME").filter(|chosen| !chosen.is_empty()) {
+    let chosen = std::env::var_os("UMBRATIC_HOME");
+    std::env::remove_var("UMBRATIC_HOME");
+    if let Some(chosen) = chosen.filter(|chosen| !chosen.is_empty()) {
         return PathBuf::from(chosen);
     }
     let name = if cfg!(debug_assertions) { "Umbratic-Dev" } else { "Umbratic" };
@@ -38,6 +47,27 @@ fn data_folder() -> PathBuf {
     }
 }
 
+/// Keeps the data folder to one engine: a second one would take the first one's work for left over from a crash, and
+/// mark it failed. An engine started in place of one that is just ending waits for it. Held until the process ends.
+fn only_engine(data: &Path) -> Result<Option<File>, String> {
+    std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
+    let lock = data.join("engine.lock");
+    let file = File::options().create(true).truncate(false).write(true).open(&lock).map_err(|error| format!("{} could not be opened: {error}.", lock.display()))?;
+    let until = Instant::now() + HANDOVER;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Err(TryLockError::WouldBlock) => return Err(format!("Umbratic is already running with the data folder {}.", data.display())),
+            // A disk that cannot lock files, as some network ones.
+            Err(TryLockError::Error(error)) => {
+                umbratic_engine::log_warn!("main", "could not lock {}: {error}", lock.display());
+                return Ok(None);
+            }
+        }
+    }
+}
+
 /// The key the app chose, taken out of the environment so no CLI the engine starts inherits it; a new one if none.
 fn chosen_key() -> Result<Key, String> {
     let Some(chosen) = std::env::var_os("UMBRATIC_ENGINE_KEY") else { return Ok(Key::new()) };
@@ -45,7 +75,7 @@ fn chosen_key() -> Result<Key, String> {
     chosen.to_str().and_then(Key::from_hex).ok_or_else(|| "UMBRATIC_ENGINE_KEY is not 64 hex digits.".to_owned())
 }
 
-async fn run(key: Result<Key, String>) -> Result<(), String> {
+async fn run(key: Result<Key, String>, data: PathBuf) -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--mcp-bridge") {
         return mcp::run_bridge().await;
     }
@@ -79,9 +109,9 @@ async fn run(key: Result<Key, String>) -> Result<(), String> {
             }
         }
     }
-    let data = data_folder();
     logging::init(log_level, log_file, &data);
     let key = key?;
+    let _only = only_engine(&data)?;
     let engine = Engine::start(&data, owned)?;
     // An install that starts afresh opens on a channel of its own.
     if let Err(error) = engine.add_first_channel() {
@@ -231,6 +261,7 @@ fn main() -> ExitCode {
     }
     // Read before any other thread starts, as changing the environment is only safe then.
     let key = chosen_key();
+    let data = data_folder();
     let server_mode = std::env::args().skip(1).any(|arg| arg == "--server");
     let low_mem = server_mode || umbratic_engine::store::low_memory();
     if server_mode {
@@ -247,7 +278,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("Failed to start Tokio runtime");
-    let ended = runtime.block_on(run(key));
+    let ended = runtime.block_on(run(key, data));
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();
     match ended {

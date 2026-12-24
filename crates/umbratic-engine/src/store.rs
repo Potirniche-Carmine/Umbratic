@@ -1141,6 +1141,13 @@ fn move_aside(file: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// When the newest `corrupt-<ms>.sqlite` in `dir` was set aside (`move_aside`).
+fn last_set_aside(dir: &Path) -> Option<SystemTime> {
+    let names = std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    let at = names.filter_map(|name| name.strip_prefix("corrupt-")?.strip_suffix(".sqlite")?.parse::<u64>().ok()).max()?;
+    Some(UNIX_EPOCH + Duration::from_millis(at))
+}
+
 /// Whether SQLite says the file is no database, or a damaged one.
 fn unreadable(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(failure, _)
@@ -1417,6 +1424,9 @@ impl Store {
     /// exists in SQLite (for example after an interrupted deletion or crash, or the worktrees of a database of an
     /// earlier schema that was replaced). Safe to run in the background while channels and runs are made: only folders
     /// last changed before this store was opened are taken, and a folder made since is never one of those.
+    ///
+    /// What was there when a database that could not be read was set aside is left alone, for as long as that database
+    /// is kept in `backups/`: its chats are not in this one, and their worktrees may hold work saved nowhere else.
     pub fn cleanup_orphans(&self) -> usize {
         self.cleanup_orphans_before(self.opened_at.checked_sub(SWEEP_MARGIN).unwrap_or(UNIX_EPOCH))
     }
@@ -1429,6 +1439,7 @@ impl Store {
             let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else { return 0 };
             rows.filter_map(std::result::Result::ok).collect()
         };
+        let set_aside = last_set_aside(&self.data_dir.join("backups"));
         let mut removed = 0usize;
         // `tmp` holds the temporary folders of sandboxed turns (`sandbox.rs`), named for no channel: one left by an engine
         // that stopped is old.
@@ -1442,7 +1453,9 @@ impl Store {
                 }
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
                 // A folder changed since (or of unknown age) may belong to a channel made after `live` was read.
-                let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|changed| changed < before);
+                let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|changed| {
+                    changed < before && (sub == "tmp" || set_aside.is_none_or(|at| changed > at))
+                });
                 if old && !live.contains(&name) {
                     remove_own_folder(&root, &path);
                     removed += 1;
@@ -4481,6 +4494,43 @@ mod tests {
         assert_eq!(left.iter().filter(|name| name.starts_with("corrupt-") && name.ends_with(".sqlite")).count(), MAX_SCHEMA_BACKUPS);
         assert_eq!(left.iter().filter(|name| name.ends_with("-wal")).count(), MAX_SCHEMA_BACKUPS);
         assert_eq!(left.iter().filter(|name| name.starts_with("umbratic-v")).count(), 5);
+    }
+
+    /// Uncommitted work in the worktrees of chats only the old database knew is not swept away with it.
+    #[test]
+    fn the_folders_of_a_database_set_aside_are_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        for sub in ["images", "worktrees", "scratch", "automations", "tmp"] {
+            std::fs::create_dir_all(data.path().join(sub).join("old-chat")).unwrap();
+        }
+        let work = data.path().join("worktrees/old-chat/unsaved.txt");
+        std::fs::write(&work, "hours of work").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&db_path, vec![7u8; 8192]).unwrap();
+        let later = || SystemTime::now() + Duration::from_secs(60);
+
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.recovered().is_some());
+        assert_eq!(store.cleanup_orphans_before(later()), 1, "only the temporary folder goes");
+        drop(store);
+
+        // Nor at any later start, while folders left since are still cleaned up.
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.recovered().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::create_dir_all(data.path().join("scratch/left-since")).unwrap();
+        assert_eq!(store.cleanup_orphans_before(later()), 1);
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "hours of work");
+        for sub in ["images", "worktrees", "scratch", "automations"] {
+            assert!(data.path().join(sub).join("old-chat").is_dir(), "{sub}");
+        }
+
+        // With the old database gone for good, so may what it knew of.
+        for entry in std::fs::read_dir(data.path().join("backups")).unwrap().flatten() {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+        assert_eq!(store.cleanup_orphans_before(later()), 4);
     }
 
     /// A file that is no database, or a damaged one, is moved aside to `backups/corrupt-<ms>.sqlite`, and a fresh

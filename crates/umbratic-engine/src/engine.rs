@@ -51,6 +51,19 @@ const STILL_BUSY: &str = "Umbratic is still busy with that one.";
 /// The longest the engine sleeps between looks at its automations. A computer's sleep stops the clock a wait is timed
 /// on, so a run due meanwhile is found within this of waking.
 const AUTOMATIONS_NAP: Duration = Duration::from_secs(60);
+/// The tool named when an agent asks to use an app that is already open; the interface words the question by it.
+const USE_APP: &str = "Use app";
+
+/// How long the scheduler leaves an automation whose next time could not be saved.
+const AUTOMATIONS_RETRY: Duration = Duration::from_secs(5);
+
+/// Waits until `clock` says `at`, in milliseconds since 1970, looking at it at least every `nap`: a sleep does not
+/// count the time the computer itself is asleep.
+async fn until(at: i64, nap: Duration, clock: impl Fn() -> i64) {
+    while let Some(left) = u64::try_from(at - clock()).ok().filter(|left| *left > 0) {
+        tokio::time::sleep(Duration::from_millis(left).min(nap)).await;
+    }
+}
 /// What a DM is called until its first message names it.
 const NEW_CHAT: &str = "New chat";
 /// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
@@ -3648,8 +3661,7 @@ impl Engine {
     fn wake_at(self: &Arc<Self>, at: i64) {
         let engine = self.clone();
         tokio::spawn(async move {
-            let wait = u64::try_from(at - crate::store::now()).unwrap_or(0);
-            tokio::time::sleep(Duration::from_millis(wait)).await;
+            until(at, AUTOMATIONS_NAP, crate::store::now).await;
             engine.wake().await;
         });
     }
@@ -3696,6 +3708,12 @@ impl Engine {
     /// What a worker on a task is told in a fresh session, on a CLI that has not seen the task: its brief, the thread
     /// so far, and what is changed in its folder already.
     async fn task_handoff(&self, context: &Context, kept: &StoredTask) -> String {
+        let (brief, stands) = self.task_so_far(context, kept).await;
+        team::carry_on(&brief, &stands)
+    }
+
+    /// A task's brief, and where it stands: the thread so far and what is changed in its folder already.
+    async fn task_so_far(&self, context: &Context, kept: &StoredTask) -> (String, String) {
         let (cwd, _) = self.task_place(context, kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
         // A skill removed since the task started is left out.
@@ -3715,7 +3733,7 @@ impl Engine {
             stat = self.paths().git(&cwd, &since).await.ok().filter(|out| out.success).map(|out| out.stdout);
         }
         let stat = stat.filter(|stat| !stat.trim().is_empty());
-        team::carry_on(&brief, &handoff::build_bounded_handoff(None, &thread, stat.as_deref()))
+        (brief, handoff::build_bounded_handoff(None, &thread, stat.as_deref()))
     }
 
     /// Moves a task on Auto to `seat`, off a CLI at its limit until `until`: a fresh session there, in the same folder.
@@ -3769,7 +3787,7 @@ impl Engine {
         let engine = self.clone();
         tokio::spawn(async move {
             let prompt = engine.task_handoff(&context, &kept).await;
-            engine.tell_worker(context, &kept, prompt, Vec::new());
+            engine.tell_worker(context, &kept, prompt, Vec::new(), true);
         });
     }
 
@@ -4009,7 +4027,7 @@ impl Engine {
         let channel_id = stored.id.clone();
         let folder = self.folder_of(&stored);
         let context = self.context(stored, folder, &settings, run_id);
-        self.tell_worker(context, &kept, team::task_message(&person, body), images);
+        self.tell_worker(context, &kept, team::task_message(&person, body), images, false);
         self.tell_lead(&channel_id, Item::plain(team::from_person_in_task(&person, &named, body), Vec::new(), false, None));
         Ok(message)
     }
@@ -4866,7 +4884,11 @@ impl Engine {
                 engine.run_due_automations();
                 engine.store.automations().unwrap_or_default().iter().filter(|kept| !kept.paused).map(|kept| kept.next_run).min()
             };
-            let wait = next.map_or(AUTOMATIONS_NAP, |at| Duration::from_millis(u64::try_from(at - clock()).unwrap_or(0)).min(AUTOMATIONS_NAP));
+            // One still due is one whose next time could not be saved, as on a full disk.
+            let wait = next.map_or(AUTOMATIONS_NAP, |at| match u64::try_from(at - clock()) {
+                Ok(left) if left > 0 => Duration::from_millis(left).min(AUTOMATIONS_NAP),
+                _ => AUTOMATIONS_RETRY,
+            });
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = changed.notified() => {}
@@ -5000,15 +5022,59 @@ impl Engine {
         Ok(Some(gone))
     }
 
+    /// Runs an automation. Run on its schedule, its next run is the first after now, so runs it missed come to one, and
+    /// is saved before it starts: one that cannot start waits for its next time. A one-time one is gone once it ran, and
+    /// paused when it could not. What went wrong is said in its channel. Run by the person, its schedule stays as it is.
+    fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
+        let now = (self.clock)();
+        let once = matches!(automation.schedule, Schedule::Once { .. });
+        if scheduled {
+            match automations::next_run(&automation.schedule, now).filter(|_| !once) {
+                Some(next) => automation.next_run = next,
+                None => automation.paused = true,
+            }
+            self.store.put_automation(&automation)?;
+        }
+        let started = self.start_automation(&mut automation);
+        if started.is_ok() && once {
+            self.store.remove_automation(&automation.id)?;
+        } else {
+            if started.is_ok() {
+                automation.last_run = Some(now);
+            }
+            self.store.put_automation(&automation)?;
+        }
+        if let (Err(error), true) = (&started, scheduled) {
+            let after = if once { " It is paused." } else { "" };
+            let body = format!("The automation '{}' could not start: {error}{after}", automation.title);
+            if let Ok(message) = self.store.post(Draft {
+                channel_id: &automation.channel_id,
+                run_id: &random_id(8),
+                from: AUTOMATION,
+                to: vec![USER.to_owned()],
+                kind: MessageKind::Error,
+                main: true,
+                body: &body,
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            }) {
+                self.emit("message", &message);
+                self.changed_channel(&automation.channel_id);
+            }
+        }
+        self.automations_changed();
+        started
+    }
+
     /// Runs an automation: when `model` is set and its CLI is available, opens or reuses that automation's own
     /// dedicated DM with that seat in the channel's folder and sends the automation's prompt there using the normal
     /// DM run path (trigger message, queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt
     /// to the channel's lead as the person's would (posting a quiet notice in the channel if falling back from an
-    /// unavailable model). Run on its schedule, its next run is the first after now, so runs it missed come to one; a
-    /// one-time one is gone once it ran. Run by the person, its schedule stays as it is.
-    fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
+    /// unavailable model).
+    fn start_automation(self: &Arc<Self>, automation: &mut Automation) -> Answer<()> {
         let stored = self.store.channel(&automation.channel_id)?;
-        let now = (self.clock)();
         let (fallback_note, notice_line) = match &automation.model {
             Some(seat) => {
                 let providers = held(&self.providers);
@@ -5035,7 +5101,7 @@ impl Engine {
         }
         let body = body_json.to_string();
         if let Some(seat) = automation.model.clone().filter(|_| fallback_note.is_none()) {
-            let dm = self.ensure_automation_dm(&automation, &seat, stored.folder.as_deref())?;
+            let dm = self.ensure_automation_dm(automation, &seat, stored.folder.as_deref())?;
             automation.last_channel_id = Some(dm.id.clone());
             match self.task_skills(&automation.skills) {
                 Err(error) => {
@@ -5128,19 +5194,6 @@ impl Engine {
             }
             self.changed_channel(&automation.channel_id);
         }
-
-        let next = if scheduled { automations::next_run(&automation.schedule, now) } else { Some(automation.next_run) };
-        match next.filter(|_| !matches!(automation.schedule, Schedule::Once { .. })) {
-            Some(next) => {
-                automation.last_run = Some(now);
-                automation.next_run = next;
-                self.store.put_automation(&automation)?;
-            }
-            None => {
-                self.store.remove_automation(&automation.id)?;
-            }
-        }
-        self.automations_changed();
         Ok(())
     }
 
@@ -5548,7 +5601,7 @@ impl Engine {
         let (cwd, _) = self.task_place(context, &kept).await;
         let notes = self.store.channel(&context.channel_id).map(|stored| stored.notes).unwrap_or_default();
         let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, has_worktree, kept.task.writes, &notes, &kept.task.request, task_skills);
-        self.tell_worker(context.clone(), &kept, brief, Vec::new());
+        self.tell_worker(context.clone(), &kept, brief, Vec::new(), true);
         Ok(())
     }
 
@@ -5614,8 +5667,8 @@ impl Engine {
     }
 
     /// Gives a task's worker what was written to it: in the turn after the one under way, or in a turn of its own
-    /// in the task's session. True when it waits for the turn under way.
-    fn tell_worker(self: &Arc<Self>, context: Arc<Context>, kept: &StoredTask, text: String, images: Vec<MessageImage>) -> bool {
+    /// in the task's session. `briefed` when the text holds the task's brief. True when it waits for the turn under way.
+    fn tell_worker(self: &Arc<Self>, context: Arc<Context>, kept: &StoredTask, text: String, images: Vec<MessageImage>, briefed: bool) -> bool {
         let key = (kept.task.channel_id.clone(), kept.task.id.clone());
         let mut workers = held(&self.workers);
         if let Some(worker) = workers.get_mut(&key) {
@@ -5626,7 +5679,7 @@ impl Engine {
             let _ = self.store.set_task_status(&key.0, &key.1, TaskStatus::Working);
         }
         let cancel = Arc::new(Notify::new());
-        let task = tokio::spawn(self.clone().work(context, key.1.clone(), text, images, cancel.clone()));
+        let task = tokio::spawn(self.clone().work(context, key.1.clone(), text, images, briefed, cancel.clone()));
         workers.insert(key.clone(), Worker { task, queued: Vec::new(), cancel });
         drop(workers);
         self.task_changed(&key.0, &key.1);
@@ -5636,7 +5689,7 @@ impl Engine {
 
     /// A task's worker at work: a turn on what it was given, then one on what was written to it meanwhile, until
     /// nothing is left. Its last reply is its report to the lead.
-    async fn work(self: Arc<Self>, context: Arc<Context>, task_id: String, mut prompt: String, mut images: Vec<MessageImage>, cancel: Arc<Notify>) {
+    async fn work(self: Arc<Self>, context: Arc<Context>, task_id: String, mut prompt: String, mut images: Vec<MessageImage>, mut briefed: bool, cancel: Arc<Notify>) {
         let channel_id = context.channel_id.clone();
         let key = (channel_id.clone(), task_id.clone());
         /// Frees the task's seat in `workers` however its work ends, unless another worker took the task since.
@@ -5687,9 +5740,14 @@ impl Engine {
             if agent.auto && kept.session.is_some() && !self.has_room(agent.provider) {
                 if let Some(seat) = self.room_elsewhere(agent.provider) {
                     let until = self.limited_until(agent.provider).or_else(|| self.fullest_reset(agent.provider));
-                    (prompt, images) = (self.move_task(&context, &kept, &agent, &seat, until).await, Vec::new());
+                    (prompt, images, briefed) = (self.move_task(&context, &kept, &agent, &seat, until).await, Vec::new(), true);
                     continue;
                 }
+            }
+            // A worker with no session of the task, as when its first turn failed, does not know what it was asked.
+            if !briefed && kept.session.as_deref().is_none_or(|session| !self.kept(&agent, session)) {
+                let (brief, stands) = self.task_so_far(&context, &kept).await;
+                prompt = team::start_over(&brief, &stands, &prompt);
             }
             let (cwd, access) = self.task_place(&context, &kept).await;
             let turned = tokio::select! {
@@ -5705,7 +5763,7 @@ impl Engine {
                     if let Some(until) = self.hit_limit(agent.provider, &error) {
                         match agent.auto.then(|| self.room_elsewhere(agent.provider)).flatten() {
                             Some(seat) => {
-                                (prompt, images) = (self.move_task(&context, &kept, &agent, &seat, Some(until)).await, Vec::new());
+                                (prompt, images, briefed) = (self.move_task(&context, &kept, &agent, &seat, Some(until)).await, Vec::new(), true);
                                 continue;
                             }
                             None => return self.pause_task(&kept, until),
@@ -5738,7 +5796,7 @@ impl Engine {
                 self.task_changed(&channel_id, &task_id);
             }
             let (texts, next_images) = split_waiting(queued);
-            (prompt, images) = (texts.join("\n\n"), next_images);
+            (prompt, images, briefed) = (texts.join("\n\n"), next_images, false);
         }
     }
 
@@ -6365,7 +6423,7 @@ impl Engine {
             }
         }
         self.say_in_task(&kept, LEAD, handle, MessageKind::Message, body, None, context.team.first().map(Author::from));
-        Ok(if self.tell_worker(context.clone(), &kept, team::task_message(LEAD, body), Vec::new()) {
+        Ok(if self.tell_worker(context.clone(), &kept, team::task_message(LEAD, body), Vec::new(), false) {
             format!("{handle} is mid-turn: it reads this when its turn ends.")
         } else {
             format!("Sent to {handle}.")
@@ -7144,6 +7202,33 @@ impl Engine {
         if !grant.asks {
             return Err("Opening an app requires approval in Auto access.".to_owned());
         }
+        let detail = format_open_app_detail(command, args, cwd, env);
+        let line = open_app_line(command, args, env);
+        let app = {
+            let (command, args, env, line) = (command.to_owned(), args.to_vec(), env.clone(), line.clone());
+            tokio::task::spawn_blocking(move || crate::apps::describe(&command, &args, &env, line))
+        };
+        // The question does not wait long for a name and an icon.
+        let app = match tokio::time::timeout(Duration::from_secs(4), app).await {
+            Ok(Ok(app)) => app,
+            _ => crate::apps::unknown(command, line),
+        };
+        self.approved(grant, "Open app", app, detail).await.then_some(()).ok_or_else(|| "The person did not allow opening that app.".to_owned())
+    }
+
+    /// Prompts the person before `computer_attach_window` lets an agent see and control a window they have open.
+    async fn approve_computer_window(self: &Arc<Self>, grant: &ComputerGrant, window: &crate::computer::WindowInfo) -> Result<(), String> {
+        if !grant.asks {
+            return Err("Using an open app requires approval in Auto access.".to_owned());
+        }
+        let name = if window.app.trim().is_empty() { &window.title } else { &window.app };
+        let app = crate::model::AskApp { name: name.trim().to_owned(), icon: None, command: Some(window.title.trim().to_owned()).filter(|title| !title.is_empty()) };
+        let detail = format!("Window: {}\nIt can see this window, click in it and type into it.", window.title.trim());
+        self.approved(grant, USE_APP, app, detail).await.then_some(()).ok_or_else(|| "The person did not allow using that app.".to_owned())
+    }
+
+    /// Asks the person about an app and waits for the answer. The question goes when the agent stops waiting for it.
+    async fn approved(self: &Arc<Self>, grant: &ComputerGrant, tool: &str, app: crate::model::AskApp, detail: String) -> bool {
         struct UnaskGuard<'a> {
             engine: &'a Engine,
             channel_id: &'a str,
@@ -7160,18 +7245,7 @@ impl Engine {
         }
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let detail = format_open_app_detail(command, args, cwd, env);
-        let line = open_app_line(command, args, env);
-        let app = {
-            let (command, args, env, line) = (command.to_owned(), args.to_vec(), env.clone(), line.clone());
-            tokio::task::spawn_blocking(move || crate::apps::describe(&command, &args, &env, line))
-        };
-        // The question does not wait long for a name and an icon.
-        let app = match tokio::time::timeout(Duration::from_secs(4), app).await {
-            Ok(Ok(app)) => app,
-            _ => crate::apps::unknown(command, line),
-        };
-        let asked = providers::Asked::by_computer(ask_id.clone(), app, detail, tx);
+        let asked = providers::Asked::by_computer(ask_id.clone(), tool, app, detail, tx);
         let mut guard = UnaskGuard {
             engine: self,
             channel_id: &grant.channel_id,
@@ -7182,11 +7256,7 @@ impl Engine {
         self.asks_person_named(&grant.channel_id, &grant.handle, &grant.agent_name, asked);
         let allowed = rx.await.unwrap_or(false);
         guard.armed = false;
-        if allowed {
-            Ok(())
-        } else {
-            Err("The person did not allow opening that app.".to_owned())
-        }
+        allowed
     }
 
     /// Executes a background computer-use tool request (`umbratic_computer`) scoped to `grant`'s turn lease.
@@ -7240,7 +7310,23 @@ impl Engine {
                 }
             }
             Asked::ComputerAttachWindow { window_id, app, title, .. } => {
-                match self.computers.attach_window(&grant.lease_id, &grant.channel_id, &grant.handle, window_id, app, title).await {
+                // One it has already is only looked at again.
+                let session = window_id.as_deref().filter(|id| self.computers.has_session(&grant.lease_id, id));
+                let attached = if let Some(id) = session {
+                    self.computers.screenshot(&grant.lease_id, id).await
+                } else {
+                    let window = match crate::computer::find_window(window_id, app, title).await {
+                        Ok(window) => window,
+                        Err(error) => return BridgeResponse::err(error),
+                    };
+                    if grant.access == Access::Auto {
+                        if let Err(error) = self.approve_computer_window(&grant, &window).await {
+                            return BridgeResponse::err(error);
+                        }
+                    }
+                    self.computers.attach_window(&grant.lease_id, &grant.channel_id, &grant.handle, window).await
+                };
+                match attached {
                     Ok(captured) => capture_reply("Attached to window.", captured),
                     Err(error) => BridgeResponse::err(error),
                 }
@@ -10354,6 +10440,54 @@ mod tests {
         engine.stop(&id, false).await;
     }
 
+    /// An automation that cannot start waits for its next time, says why in its channel, and makes no second chat.
+    #[tokio::test]
+    async fn an_automation_that_cannot_start_waits_for_its_next_time() {
+        let (scratch, project, engine, time) = started_at(crate::store::now()).await;
+        let id = channel_in(&engine, &project).await;
+        // A file where the automations' folders go: none can be made.
+        std::fs::write(scratch.path().join("data/automations"), "in the way").unwrap();
+        let seat = super::Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "default".into(), fast: false };
+        let hourly = engine.add_automation(&id, "Hourly", "Look.", Schedule::Every { minutes: 60 }, Vec::new(), Some(seat)).unwrap();
+        let once = engine.add_automation(&id, "Reminder", "Check it.", Schedule::Once { at: hourly.next_run }, Vec::new(), None).unwrap();
+        let errors = || engine.store.messages(&id).unwrap().into_iter().filter(|message| message.kind == MessageKind::Error).map(|message| message.body).collect::<Vec<_>>();
+        let chats = || engine.store.channels().unwrap().len();
+        let before = chats();
+
+        time.store(hourly.next_run, Ordering::SeqCst);
+        for _ in 0..5 {
+            engine.run_due_automations();
+        }
+        assert_eq!(chats(), before + 1);
+        let said = errors();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().any(|body| body.starts_with("The automation 'Hourly' could not start: Could not make a folder")), "{said:?}");
+        assert!(said.iter().any(|body| body.starts_with("The automation 'Reminder' could not start") && body.ends_with("It is paused.")), "{said:?}");
+        let kept = engine.store.automation(&hourly.id).unwrap();
+        assert_eq!((kept.next_run, kept.last_run, kept.paused), (hourly.next_run + 3_600_000, None, false));
+        assert!(engine.store.automation(&once.id).unwrap().paused);
+
+        // An hour later it tries again, in the chat it has.
+        time.store(kept.next_run, Ordering::SeqCst);
+        engine.run_due_automations();
+        assert_eq!((chats(), errors().len()), (before + 1, 3));
+        // With the way clear, the reminder goes on where it was and is gone.
+        std::fs::remove_file(scratch.path().join("data/automations")).unwrap();
+        engine.call("automations.set", &json!({"id": once.id, "paused": false})).await.unwrap();
+        engine.run_due_automations();
+        assert!(engine.store.automation(&once.id).is_err());
+        engine.stop(&id, false).await;
+    }
+
+    /// A wait goes by the clock, not by how long it slept: after the computer wakes, the time may have come already.
+    #[tokio::test]
+    async fn a_wait_notices_the_time_that_passed_in_sleep() {
+        let looks = std::sync::atomic::AtomicI64::new(0);
+        let clock = || if looks.fetch_add(1, Ordering::SeqCst) == 0 { 0 } else { 3 * 3_600_000 };
+        tokio::time::timeout(Duration::from_secs(5), super::until(3 * 3_600_000, Duration::from_millis(5), clock)).await.unwrap();
+        assert_eq!(looks.load(Ordering::SeqCst), 2);
+    }
+
     /// Deleting an automation deletes the skills only it followed.
     #[tokio::test]
     async fn an_automations_own_skills_go_with_it() {
@@ -11160,10 +11294,10 @@ mod tests {
         };
         let mut env = HashMap::new();
         env.insert("FOO".to_owned(), "bar".to_owned());
-        let eng = Arc::clone(&engine);
+        let (eng, grant) = (Arc::clone(&engine), auto_grant.clone());
         let call = tokio::spawn(async move {
             eng.bridge_computer_call(
-                auto_grant,
+                grant,
                 crate::mcp::BridgeRequest::ComputerOpenApp {
                     token: "t".to_owned(),
                     command: "/bin/echo".to_owned(),
@@ -11195,6 +11329,27 @@ mod tests {
         let resp = call.await.unwrap();
         assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
         assert!(engine.pending_for(&ch).asking.is_none());
+
+        // Nor may it see and control a window that is already open without asking.
+        let window = crate::computer::WindowInfo { id: "7".into(), app: "foot".into(), title: "~/secrets".into(), x: 0, y: 0, width: 80, height: 40, background: false };
+        for allow in [false, true] {
+            let (eng, grant, window) = (Arc::clone(&engine), auto_grant.clone(), window.clone());
+            let call = tokio::spawn(async move { eng.approve_computer_window(&grant, &window).await });
+            let asking = loop {
+                if let Some(asking) = engine.pending_for(&ch).asking {
+                    break asking;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(asking.tool, super::USE_APP);
+            assert!(asking.detail.starts_with("Window: ~/secrets\n"), "{}", asking.detail);
+            let app = asking.app.expect("the app it asks to use");
+            assert_eq!((app.name.as_str(), app.command.as_deref()), ("foot", Some("~/secrets")));
+            engine.allow(&ch, &asking.id, allow, None);
+            assert_eq!(call.await.unwrap().is_ok(), allow);
+        }
+        let silent = ComputerGrant { asks: false, ..auto_grant };
+        assert!(engine.approve_computer_window(&silent, &window).await.unwrap_err().contains("requires approval"));
     }
 
 }

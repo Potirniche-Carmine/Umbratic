@@ -436,26 +436,19 @@ impl Computers {
 
     /// Attaches to an existing desktop window by `window_id` or `app`/`title` filter without capturing the full desktop.
     #[allow(clippy::too_many_arguments)]
+    /// Whether `session_id` is a window this lease has already.
+    pub fn has_session(&self, lease_id: &str, session_id: &str) -> bool {
+        self.session_for_lease(lease_id, session_id).is_some()
+    }
+
+    /// Lets an agent see and control `matched`, a window found by `find_window`.
     pub async fn attach_window(
         &self,
         lease_id: &str,
         channel_id: &str,
         handle: &str,
-        window_id: Option<String>,
-        app: Option<String>,
-        title: Option<String>,
+        matched: WindowInfo,
     ) -> Result<CapturedWindow, String> {
-        // If `window_id` already matches an active session owned by this lease, return a fresh screenshot of it.
-        if let Some(ref wanted_id) = window_id {
-            if let Some(existing) = self.session_for_lease(lease_id, wanted_id) {
-                return self.capture_entry(&existing).await;
-            }
-        }
-        let windows = tokio::task::spawn_blocking(platform::list_desktop_windows)
-            .await
-            .map_err(|error| format!("Could not list windows: {error}"))?;
-        let matched = match_window(&windows, window_id.as_deref(), app.as_deref(), title.as_deref())
-            .ok_or_else(|| "No matching desktop window was found. Call `computer_list_windows` to inspect open windows, or use `computer_open_app` to launch an app in the background.".to_owned())?;
         let id = next_id();
         let backend = platform::attach_desktop_window(&matched)?;
         let background = backend.is_background();
@@ -762,6 +755,13 @@ pub fn infer_app_name(command: &str) -> String {
         Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
         None => "App".to_owned(),
     }
+}
+
+/// Finds an open window on the desktop as `match_window` does.
+pub async fn find_window(window_id: Option<String>, app: Option<String>, title: Option<String>) -> Result<WindowInfo, String> {
+    let windows = tokio::task::spawn_blocking(platform::list_desktop_windows).await.map_err(|error| format!("Could not list windows: {error}"))?;
+    match_window(&windows, window_id.as_deref(), app.as_deref(), title.as_deref())
+        .ok_or_else(|| "No matching desktop window was found. Call `computer_list_windows` to inspect open windows, or use `computer_open_app` to launch an app in the background.".to_owned())
 }
 
 /// Matches a window by exact id, or case-insensitive substring on app/title.

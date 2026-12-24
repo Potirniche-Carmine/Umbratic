@@ -720,7 +720,7 @@ fn computer_tools() -> Value {
         },
         {
             "name": "computer_attach_window",
-            "description": "Attach to an existing specific desktop window by `window_id`, `app`, or `title` (from `computer_list_windows`). Captures only that window, never the whole desktop.",
+            "description": "Attach to an existing specific desktop window by `window_id`, `app`, or `title` (from `computer_list_windows`). Captures only that window, never the whole desktop. In Auto access the person is asked first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

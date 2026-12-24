@@ -27,6 +27,8 @@ use crate::providers::{
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a dropped turn lets `session/cancel` flush and the CLI exit cleanly before killing its process group.
 const CANCEL_GRACE: Duration = Duration::from_millis(200);
+/// How often one turn is told to go on after something it was not allowed ended it.
+const MAX_GO_ON: usize = 20;
 
 /// What differs between CLIs when running a turn over ACP.
 pub(super) struct Launch<'a> {
@@ -173,6 +175,8 @@ struct PendingPermission {
     rpc_id: Value,
     options: Vec<Value>,
     rx: oneshot::Receiver<bool>,
+    /// What it is for, should the answer be no.
+    what: String,
 }
 
 /// Runs one ACP turn against an already-spawned child process (`providers.rs` owns `Command::new`).
@@ -451,7 +455,7 @@ where
 
     // 4. Send session/prompt
     let prompt_blocks = build_prompt_blocks(launch, caps.prompt_image)?;
-    let prompt_id = alloc_id();
+    let mut prompt_id = alloc_id();
     send(
         &write_tx,
         &json!({
@@ -484,6 +488,9 @@ where
     let mut last_stream_len: usize = 0;
     let mut last_speed: Option<f64> = None;
     let mut prompt_done = false;
+    // What it was not allowed since it last wrote anything, and how often it was told to go on after that.
+    let mut refused: Vec<String> = Vec::new();
+    let mut went_on = 0;
     const STREAM_INTERVAL: Duration = Duration::from_millis(100);
     // Only lead/DM turns (which carry the MCP bridge) display live streamed text; skip cloning cumulative text for workers/subagents.
     let emit_streams = launch.bridge.is_some();
@@ -521,6 +528,9 @@ where
             LoopEvent::Answered(idx, answer) => {
                 let perm = pending_perms.remove(idx);
                 remove_pending_cancel(&cancel_state, &perm.rpc_id);
+                if answer == Ok(false) {
+                    refused.push(perm.what);
+                }
                 let reply = permission_response(&perm.rpc_id, &perm.options, answer);
                 let _ = send(&write_tx, &reply);
                 continue;
@@ -559,7 +569,29 @@ where
                 progress.error = Some(format_rpc_error(error));
             } else if let Some(result) = msg.get("result") {
                 record_prompt_usage(result, &mut progress);
-                match result["stopReason"].as_str() {
+                let stop = result["stopReason"].as_str();
+                // Antigravity ends the whole turn, as if it were done, at the first thing it is not allowed. It keeps
+                // the session, so it is told what happened and goes on.
+                if !refused.is_empty() && matches!(stop, Some("end_turn" | "cancelled")) {
+                    if went_on < MAX_GO_ON {
+                        went_on += 1;
+                        crate::log_info!("acp", "{}: its turn ended at something not allowed; going on ({went_on})", launch.name);
+                        prompt_id = alloc_id();
+                        let text = go_on_without(&std::mem::take(&mut refused), launch.access);
+                        send(
+                            &write_tx,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": prompt_id,
+                                "method": "session/prompt",
+                                "params": {"sessionId": &session_id, "prompt": [{"type": "text", "text": text}]}
+                            }),
+                        )?;
+                        continue;
+                    }
+                    progress.error = Some(format!("It kept asking for what it is not allowed. The last was {}", refused.join(", ")));
+                }
+                match stop {
                     Some("cancelled") => {
                         if progress.error.is_none() {
                             progress.error = Some("Stopped before finishing.".to_owned());
@@ -580,7 +612,7 @@ where
         // Agent -> Client request (has both `id` and `method`).
         if let (Some(rpc_id), Some(method)) = (msg.get("id").filter(|v| !v.is_null()), msg["method"].as_str()) {
             if method == "session/request_permission" {
-                handle_permission_request(
+                let no = handle_permission_request(
                     rpc_id.clone(),
                     &msg["params"],
                     launch,
@@ -590,6 +622,7 @@ where
                     &mut pending_perms,
                     &mut heard,
                 )?;
+                refused.extend(no);
             } else {
                 // Unknown client method: reply with Method not found so the agent never blocks indefinitely.
                 let err = json!({
@@ -607,6 +640,10 @@ where
         if method == Some("session/update") {
             let update = &msg["params"]["update"];
             let update_kind = update["sessionUpdate"].as_str();
+            // It answers after a refusal: its turn did not end there.
+            if update_kind == Some("agent_message_chunk") && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty()) {
+                refused.clear();
+            }
             if let Some(doing) = apply_session_update(update, &mut tool_calls, &mut progress).map(gist) {
                 if last_doing.as_deref() != Some(doing.as_str()) {
                     last_doing = Some(doing.clone());
@@ -1032,7 +1069,7 @@ fn handle_permission_request(
     cancel_state: &Arc<Mutex<CancelState>>,
     pending_perms: &mut Vec<PendingPermission>,
     heard: &mut impl FnMut(Heard),
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let tc = &params["toolCall"];
     let call_id = text_of(&tc["toolCallId"]).unwrap_or_default();
     let prior = tool_calls.get(&call_id);
@@ -1056,12 +1093,13 @@ fn handle_permission_request(
     };
 
     let lead = launch.bridge.is_some_and(|b| b.lead);
-    let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, &title, raw_input);
-    let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, &title, raw_input);
+    let naming = naming_title(&kind, &title, raw_input);
+    let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, naming, raw_input);
+    let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, naming, raw_input);
     // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
     let is_computer_tool = launch.computer.is_some()
         && launch.access != Access::Read
-        && is_umbratic_computer_tool(&name, &title, raw_input);
+        && is_umbratic_computer_tool(&name, naming, raw_input);
     let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
         || (lead && kind == "fetch");
 
@@ -1090,16 +1128,15 @@ fn handle_permission_request(
         (None, false)
     };
 
+    let tool_label = permission_tool_label(&name, &kind, &title, raw_input);
+    let detail = permission_detail(&name, &kind, raw_input, tc, prior, &title);
     if let Some(allow) = auto_decision {
         let reply = permission_response_with_preference(&rpc_id, &options, Ok(allow), prefer_always);
-        return write_tx
-            .send(format!("{reply}\n"))
-            .map_err(|_| format!("{} closed its input.", launch.name));
+        write_tx.send(format!("{reply}\n")).map_err(|_| format!("{} closed its input.", launch.name))?;
+        return Ok((!allow).then(|| refusal(&tool_label, &detail)));
     }
 
     // Ask the person in the Allow / Don't allow row.
-    let tool_label = permission_tool_label(&name, &kind, &title, raw_input);
-    let detail = permission_detail(&name, &kind, raw_input, tc, prior, &title);
     let ask_id = crate::link::fresh_token();
     let (tx, rx) = oneshot::channel();
     cancel_state
@@ -1107,9 +1144,24 @@ fn handle_permission_request(
         .unwrap_or_else(|p| p.into_inner())
         .pending_permissions
         .push(rpc_id.clone());
-    pending_perms.push(PendingPermission { rpc_id, options, rx });
+    pending_perms.push(PendingPermission { rpc_id, options, rx, what: refusal(&tool_label, &detail) });
     heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, whole(&detail), tx)));
-    Ok(())
+    Ok(None)
+}
+
+/// What was asked for, as the agent is told of it when it was not allowed.
+fn refusal(tool: &str, detail: &str) -> String {
+    format!("{tool}: {}", clip(detail, 400))
+}
+
+/// What an agent whose turn ended at something it was not allowed is told, to go on in the same session.
+fn go_on_without(refused: &[String], access: Access) -> String {
+    let list: Vec<String> = refused.iter().map(|what| format!("- {what}")).collect();
+    let reading = if access == Access::Read { " You can only read here: one plain command at a time, such as rg, ls, sed -n or git log, writes nothing and is allowed." } else { "" };
+    format!(
+        "This was not allowed, so it did not run:\n{}\n\nDo not try to do the same another way.{reading} Carry on with what you were asked without it, and say in your answer what it left undone, if anything.",
+        list.join("\n")
+    )
 }
 
 /// Whether a tool call targets Umbratic's own Playwright browser MCP server (`umbratic_browser`), which is only
@@ -1258,82 +1310,15 @@ fn is_read_only_command(raw_input: &Value) -> bool {
         || raw_input["bypassSandbox"].as_bool() == Some(true)
         || raw_input["bypass_sandbox"].as_bool() == Some(true)
         || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
+        // Arguments given apart from the command are not in what is looked at below.
+        || raw_input["args"].as_array().is_some_and(|args| !args.is_empty())
     {
         return false;
     }
     let Some(cmd) = command_in(raw_input) else {
         return false;
     };
-    let trimmed = cmd.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('>')
-        || trimmed.contains("$(")
-        || trimmed.contains('`')
-        || trimmed.contains("<(")
-    {
-        return false;
-    }
-    for segment in trimmed
-        .split([';', '\n'])
-        .flat_map(|s| s.split("&&"))
-        .flat_map(|s| s.split("||"))
-        .flat_map(|s| s.split('|'))
-    {
-        let seg = segment.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let Some(&first) = tokens.first() else { continue };
-        let args = &tokens[1..];
-        let ok = match first {
-            "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "nl" | "stat" | "file" | "tree"
-            | "which" | "whereis" | "dirname" | "basename" | "realpath" | "readlink" | "grep"
-            | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "fd" | "fdfind" | "sort" | "uniq"
-            | "cut" | "tr" | "diff" | "cmp" | "comm" | "echo" | "printf" => true,
-            "find" => !args.iter().any(|arg| {
-                matches!(*arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
-                    || arg.starts_with("-fprint")
-                    || arg.starts_with("-fls")
-            }),
-            "sed" => !args.iter().any(|arg| {
-                matches!(*arg, "-i" | "--in-place" | "-f" | "--file") || arg.starts_with("-i")
-            }),
-            "git" => {
-                let Some(sub_idx) = args.iter().position(|t| !t.starts_with('-')) else {
-                    return false;
-                };
-                let sub = args[sub_idx];
-                let rest = &args[sub_idx + 1..];
-                match sub {
-                    "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
-                    | "blame" | "shortlog" | "describe" | "merge-base" | "cat-file" | "grep"
-                    | "reflog" => true,
-                    "branch" => rest.iter().all(|a| {
-                        a.starts_with('-')
-                            && !matches!(
-                                *a,
-                                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f"
-                                    | "--delete" | "--move" | "--copy" | "--force"
-                            )
-                            && !(!a.starts_with("--")
-                                && a[1..]
-                                    .chars()
-                                    .any(|c| matches!(c, 'd' | 'D' | 'm' | 'M' | 'c' | 'C' | 'f')))
-                    }),
-                    "tag" => rest.is_empty() || rest.iter().all(|a| matches!(*a, "-l" | "--list")),
-                    "remote" => rest.is_empty() || rest.iter().all(|a| matches!(*a, "-v" | "--verbose")),
-                    "stash" => matches!(rest.first().copied(), Some("list" | "show")),
-                    _ => false,
-                }
-            }
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
+    super::commands::only_reads(&cmd)
 }
 
 /// Whether a shell command in `Access::Auto` is a routine sandboxed workspace command rather than a sandbox escape
@@ -1344,6 +1329,8 @@ fn is_safe_auto_command(raw_input: &Value) -> bool {
         || raw_input["bypassSandbox"].as_bool() == Some(true)
         || raw_input["bypass_sandbox"].as_bool() == Some(true)
         || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
+        // Arguments given apart from the command are not in what is looked at below.
+        || raw_input["args"].as_array().is_some_and(|args| !args.is_empty())
     {
         return false;
     }
@@ -1357,43 +1344,70 @@ fn is_safe_auto_command(raw_input: &Value) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     // Split on common shell separators to inspect each subcommand.
     for segment in lower.split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
-        let seg = segment.trim();
-        let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let Some(&first) = tokens.first() else { continue };
-        // Privilege escalation and system control.
-        if matches!(first, "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "diskutil" | "shutdown" | "reboot" | "halt") {
-            return false;
-        }
-        if first == "dd" && tokens.iter().any(|t| t.starts_with("of=")) {
-            return false;
-        }
-        // Recursive forced deletion.
-        if first == "rm" {
-            let has_r = tokens[1..].iter().any(|t| *t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r')));
-            let has_f = tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
-            if has_r && has_f {
-                return false;
-            }
-        }
-        // Destructive or remote-mutating git operations.
-        if first == "git" {
-            let sub = tokens[1..].iter().copied().find(|t| !t.starts_with('-'));
-            match sub {
-                Some("push") => return false,
-                Some("reset") if tokens.contains(&"--hard") => return false,
-                Some("clean") if tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))) => return false,
-                _ => {}
-            }
-        }
-        // Piping remote output directly into a shell.
-        if seg.contains('|') && (seg.contains("curl ") || seg.contains("wget ")) {
-            let after_pipe = seg.rsplit('|').next().unwrap_or_default().trim();
+        // Piping remote output directly into a shell. Looked for before `&` splits, as an address may hold one.
+        if segment.contains('|') && (segment.contains("curl ") || segment.contains("wget ")) {
+            let after_pipe = segment.rsplit('|').next().unwrap_or_default().trim_start_matches(['&', ' ', '\t']);
             if matches!(after_pipe.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3")) {
                 return false;
             }
         }
+        if !segment.split(['&', '|']).all(is_routine) {
+            return false;
+        }
     }
     true
+}
+
+/// Whether one command, in lower case, neither takes privileges nor does what cannot be undone.
+fn is_routine(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let Some(&first) = tokens.first() else { return true };
+    // Privilege escalation and system control.
+    if matches!(first, "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "diskutil" | "shutdown" | "reboot" | "halt") {
+        return false;
+    }
+    if first == "dd" && tokens.iter().any(|t| t.starts_with("of=")) {
+        return false;
+    }
+    // Recursive forced deletion.
+    if first == "rm" {
+        let has_r = tokens[1..].iter().any(|t| *t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r')));
+        let has_f = tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
+        if has_r && has_f {
+            return false;
+        }
+    }
+    // Destructive or remote-mutating git operations.
+    if first == "git" {
+        let sub = tokens[1..].iter().copied().find(|t| !t.starts_with('-'));
+        match sub {
+            Some("push") => return false,
+            Some("reset") if tokens.contains(&"--hard") => return false,
+            Some("clean") if tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A tool call's title, when it can stand for the tool's name. A CLI words it from what the call does, so a command's,
+/// a file's or an address's title may say anything, `rm -rf src # schedule` among them; and a call that names its MCP
+/// server is known by that.
+fn naming_title<'a>(kind: &str, title: &'a str, raw_input: &Value) -> &'a str {
+    let named = raw_input.get("ServerName").or_else(|| raw_input.get("serverName")).is_some();
+    if named || matches!(kind, "edit" | "delete" | "move" | "read" | "search" | "fetch") {
+        return "";
+    }
+    let command = command_in(raw_input);
+    if kind == "execute" || command.is_some() {
+        let title = title.trim();
+        let ours = title.trim_start_matches("mcp").trim_start_matches('_').starts_with(UMBRATIC_MCP_NAME);
+        let one_name = title.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-:/".contains(ch));
+        if !ours || !one_name || command.is_some_and(|command| command.trim() == title) {
+            return "";
+        }
+    }
+    title
 }
 
 fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
@@ -1426,12 +1440,8 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     };
     let matches_tool_name = |lower: &str| {
         BRIDGE_TOOLS.iter().any(|t| {
-            lower == *t
-                || lower.ends_with(&format!("__{t}"))
-                || lower.ends_with(&format!("_{t}"))
-                || lower.ends_with(&format!("/{t}"))
-                || lower.ends_with(&format!(":{t}"))
-                || lower.ends_with(&format!(" {t}"))
+            // With anything before it, it must say whose tool it is: another server may have a `calendar_schedule`.
+            lower.strip_suffix(t).is_some_and(|before| before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' '])))
         })
     };
     let check = |s: &str| {
@@ -2336,6 +2346,127 @@ mod tests {
         assert!(!is_umbratic_tool("call_mcp_tool", "MCP Tool browser_navigate", &json!({"ServerName": "umbratic_browser", "ToolName": "browser_navigate"})));
         assert!(!is_umbratic_tool("umbratic_browser", "", &Value::Null));
         assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "other_mcp", "ToolName": "start_task"})));
+    }
+
+    /// What a CLI calls a command says nothing of whose tool it is.
+    #[test]
+    fn a_title_never_makes_a_command_umbratics_own_tool() {
+        let ours = |kind: &str, title: &str, input: Value| {
+            let title = naming_title(kind, title, &input);
+            is_umbratic_tool("", title, &input) || is_umbratic_browser_tool("", title, &input) || is_umbratic_computer_tool("", title, &input)
+        };
+        for command in ["rm -rf src # schedule", "./schedule", "umbratic_x; rm -rf src", "umbratic_browser_x && rm y", "umbratic/schedule"] {
+            for kind in ["execute", "other", ""] {
+                assert!(!ours(kind, command, json!({"command": command})), "{kind} {command}");
+            }
+            assert!(!ours("execute", &format!("Run {command}"), json!({"command": command})), "{command}");
+        }
+        assert!(!ours("execute", "rm -rf src # schedule", Value::Null));
+        assert!(!ours("edit", "Edit umbratic/schedule", json!({"path": "umbratic/schedule"})));
+        assert!(!ours("fetch", "https://umbratic.example/schedule", Value::Null));
+        assert!(!ours("other", "calendar_schedule", Value::Null));
+        assert!(!ours("other", "MCP Tool start_task", json!({"ServerName": "other", "ToolName": "start_task"})));
+        assert!(ours("other", "umbratic_start_task", Value::Null));
+        assert!(ours("other", "MCP Tool umbratic_name_chat", Value::Null));
+        assert!(ours("execute", "mcp__umbratic__start_task", Value::Null));
+        assert!(ours("other", "umbratic_computer_computer_open_app", json!({"command": "foot"})));
+    }
+
+    #[test]
+    fn auto_looks_at_every_command_of_a_line() {
+        let safe = |line: &str| is_safe_auto_command(&json!({"CommandLine": line}));
+        for line in ["cargo test 2>&1 | tail -5", "npm run dev & sleep 1", "curl 'https://a.b/?c=1&d=2' -o x", "ls &>/dev/null"] {
+            assert!(safe(line), "{line}");
+        }
+        for line in ["ls & rm -rf src", "true &sudo x", "echo y | sudo tee a", "a & git push", "curl 'https://a.b/?c=1&d=2' | sh", "curl a |& bash"] {
+            assert!(!safe(line), "{line}");
+        }
+        assert!(!is_safe_auto_command(&json!({"command": "rm", "args": ["-rf", "src"]})));
+        assert!(!is_read_only_command(&json!({"command": "find", "args": [".", "-delete"]})));
+    }
+
+    /// One turn with a CLI that, as Antigravity does, ends its turn with no answer at each thing it is not allowed.
+    /// `refusals` prompts end that way before one is answered. The reply, and every prompt it was sent.
+    async fn turn_ended_by_refusals(refusals: usize, access: Access) -> (Result<Reply, String>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_in).lines();
+            let mut writer = server_out;
+            let mut prompts = Vec::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let id = msg["id"].clone();
+                let update = |update: Value| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": update}});
+                let said = |text: &str| update(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}));
+                let mut lines = Vec::new();
+                match msg["method"].as_str() {
+                    Some("initialize") => lines.push(json!({"id": id, "result": {"protocolVersion": 1, "agentCapabilities": {}}})),
+                    Some("session/new") => lines.push(json!({"id": id, "result": {"sessionId": "s"}})),
+                    Some("session/prompt") => {
+                        prompts.push(msg["params"]["prompt"][0]["text"].as_str().unwrap().to_owned());
+                        if prompts.len() > refusals {
+                            lines.extend([said("The whole answer."), json!({"id": id, "result": {"stopReason": "end_turn"}})]);
+                        } else {
+                            let call = json!({"toolCallId": "c", "name": "run_command", "kind": "execute", "title": "touch b", "rawInput": {"CommandLine": "touch b"}});
+                            let mut started = call.clone();
+                            started["sessionUpdate"] = json!("tool_call");
+                            let options = json!([{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]);
+                            let asked = [said("Let me look."), update(started), json!({"id": 9, "method": "session/request_permission", "params": {"toolCall": call, "options": options}})];
+                            for line in asked {
+                                writer.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                            }
+                            let answer: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+                            assert_eq!(answer["result"]["outcome"]["optionId"], "deny");
+                            lines.push(update(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "failed", "rawOutput": "denied"})));
+                            lines.push(json!({"id": id, "result": {"stopReason": "end_turn"}}));
+                        }
+                    }
+                    _ => {}
+                }
+                for line in lines {
+                    writer.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                }
+            }
+            prompts
+        });
+        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let mut out = client_out;
+            while let Some(line) = write_rx.recv().await {
+                if out.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let launch = Launch { access, model: None, effort: None, mode_candidates: Vec::new(), ..test_launch(dir.path()) };
+        let launch = Launch { sandboxed_commands: access == Access::Read, ..launch };
+        let reply = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |heard| {
+            if let Heard::Asks(asked) = heard {
+                assert!(asked.answer(false, None));
+            }
+        })
+        .await;
+        (reply, server.await.unwrap())
+    }
+
+    /// Something not allowed, by the access or by the person, does not end the work: neither as a failure nor with what
+    /// was written before it for an answer.
+    #[tokio::test]
+    async fn a_turn_ended_by_a_refusal_goes_on() {
+        for access in [Access::Read, Access::Auto] {
+            let (reply, prompts) = turn_ended_by_refusals(2, access).await;
+            assert_eq!(reply.unwrap().text, "The whole answer.");
+            assert_eq!((prompts.len(), prompts[0].as_str()), (3, "hello"));
+            assert!(prompts[1].contains("- run_command: touch b\n"), "{}", prompts[1]);
+            assert_eq!(prompts[1].contains("You can only read here"), access == Access::Read);
+        }
+        // One that only ever asks for the same is given up on, and says why.
+        let (reply, prompts) = turn_ended_by_refusals(usize::MAX, Access::Read).await;
+        let error = reply.err().unwrap();
+        assert!(error.contains("It kept asking for what it is not allowed. The last was run_command: touch b"), "{error}");
+        assert_eq!(prompts.len(), MAX_GO_ON + 1);
     }
 
     #[test]

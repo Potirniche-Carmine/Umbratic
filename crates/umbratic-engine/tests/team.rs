@@ -107,6 +107,8 @@ case "$prompt" in
           esac ;;
       esac
     done < "$UMBRATIC_STAND_IN/reviewed" ;;
+  *'Task:'*'Do part four.'*'An earlier turn on this task did not finish.'*'wrote to you about your task'*'Try it again.'*) reply='Did part four after all.' ;;
+  *'wrote to you about your task'*'Try it again.'*) reply='What task?' ;;
   *'wrote to you about your task'*'Add the tests'*) printf '%s\n' 'with tests' > part_one.txt; reply='Part one now has tests.' ;;
   *'wrote to you about your task'*'Use JSON'*) reply='Built part five with JSON.' ;;
   *'wrote to you about your task'*'Staging, please.'*) reply='Deployed part six to staging.' ;;
@@ -998,6 +1000,12 @@ async fn whole_run() {
     for name in ["codex", "gpt", "overloaded"] {
         assert!(!told.to_lowercase().contains(name), "`{name}` is in what the agents were told:\n{told}");
     }
+
+    // Written to again, a worker whose first turn failed has no session of the task: it is given the whole of it.
+    ask(&engine, "send", json!({"channelId": channel, "threadId": "4", "body": "Try it again."})).await;
+    let messages = settle(&engine, &channel).await;
+    let thread: Vec<&str> = messages.iter().filter(|message| message["thread"] == "4").map(|message| message["body"].as_str().unwrap()).collect();
+    assert!(thread.contains(&"Did part four after all."), "{thread:?}");
 
     // A worker who is unsure asks the lead, and its task waits. When the lead knows the answer, it gives it to the
     // worker and finishes without asking the person.

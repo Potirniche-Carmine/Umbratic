@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{Access, Account, AskApp, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 mod acp;
+mod commands;
 pub mod extensions;
 
 struct Facts {
@@ -1361,9 +1362,9 @@ impl Asked {
         Asked { id, tool, detail, questions: None, app: None, to: Answers::Hook(to) }
     }
 
-    /// Host-enforced approval for launching an app via `umbratic_computer` (`computer_open_app`) in `Access::Auto`.
-    pub(crate) fn by_computer(id: String, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool: "Open app".to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
+    /// Host-enforced approval for opening an app, or using an open one, via `umbratic_computer` in `Access::Auto`.
+    pub(crate) fn by_computer(id: String, tool: &str, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
     }
 
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
