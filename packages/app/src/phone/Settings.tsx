@@ -76,6 +76,7 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
         <Line label="Keep computer awake" value={KEEP_AWAKE.find(item => item.id === settings.keepAwake)?.label ?? ''} disabled={!editable}
           onPress={() => choose('Keep computer awake', KEEP_AWAKE.map(item => ({label: item.label, value: item.id})), settings.keepAwake, keepAwake => onSet({keepAwake}))} />
         <Toggle label="Queue messages while the team works" value={settings.queueMessages} disabled={!editable} onChange={queueMessages => onSet({queueMessages})} />
+        <Toggle label="Suggest replies" value={settings.suggestReplies} disabled={!editable} onChange={suggestReplies => onSet({suggestReplies})} />
         <Toggle label="Show workers' tasks on the Board" value={settings.boardWorkers} disabled={!editable} onChange={boardWorkers => onSet({boardWorkers})} />
         <Line label="Board's Done shows" value={BOARD_HOURS.find(item => item.hours === settings.boardHours)?.label ?? `${settings.boardHours} hours`} disabled={!editable}
           onPress={() => choose("Board's Done shows", BOARD_HOURS.map(item => ({label: item.label, value: item.hours})), settings.boardHours, boardHours => onSet({boardHours}))} />

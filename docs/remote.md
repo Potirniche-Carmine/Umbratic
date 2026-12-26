@@ -340,8 +340,8 @@ Allowed: `snapshot`, `board`, `automations.list`, `skills.list`, `skills.get`, `
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `projects.create` takes only `name` and a
 `folder` that a project or chat already has (or none). `projects.update` takes only `id`, `name` and `notes`. `settings.set`
-takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `keepAwake`, `boardWorkers`,
-`boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes
+takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `suggestReplies`, `keepAwake`,
+`boardWorkers`, `boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes
 images only as `data:` URLs, never paths.
 
 Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While

@@ -51,7 +51,7 @@ import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
-import {openTaskOf, pausedLine, taskThread, withWaitingTasks} from './tasks';
+import {openTaskOf, pausedLine, suggestedReply, taskThread, withWaitingTasks} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH, type SidebarEnvironments} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
@@ -1562,7 +1562,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           queuedItems={pendingComposer.queued}
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={composerAbove} speech={speech} dictation={dictationControls}
+          above={composerAbove} suggestion={suggestedReply(channel, settings.suggestReplies)} speech={speech} dictation={dictationControls}
           onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} disconnected={composerDisconnected} />
       </View>
       <ThreadsPanel open={showPanel} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}

@@ -169,6 +169,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
+        <Row label="Suggest replies" caption={`Tab edits a suggestion · ${settings.sendWithEnter ? 'Enter' : appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends it`}>
+          <Switch label="Suggest replies" value={settings.suggestReplies} onChange={suggestReplies => onSet({suggestReplies})} />
+        </Row>
         {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
         {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
           <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {

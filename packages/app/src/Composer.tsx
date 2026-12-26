@@ -105,9 +105,14 @@ export type ComposerProps = {
   /** Another computer's chat: no files or folder of its to pick, its Access stays as it is, and only pictures held in
    * the message itself (pasted, as `data:` URLs) go to it. */
   remote?: boolean;
+  /** The person's likely next message, in grey while the box is empty: Tab puts it in the box, sending sends it. */
+  suggestion?: string | null;
   /** Disables sending while the connection is down, showing this reason in the placeholder. */
   disconnected?: string | null;
 };
+
+/** How long a suggestion is on screen before Enter sends it, so an Enter meant for something else does not. */
+const SUGGESTION_SETTLES = 500;
 
 const EMPTY_IMAGES: (ImageAttachment & {id: number})[] = [];
 const EMPTY_FOUND: {query: string; files: Found[]} = {query: '', files: []};
@@ -472,7 +477,7 @@ function DictationMenu({anchor, controls, devices, onClose}: {
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
   queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, disconnected,
+  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, suggestion, disconnected,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -969,13 +974,22 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [appendImages]);
 
   /** `opposite`: sent the other way than Queue messages says, while the team works. */
+  // One answered, by sending it or anything else, is not offered again while the chat has yet to say it is over.
+  const [answered, setAnswered] = useState<string | null>(null);
+  const offeredHere = suggestion ? `${channelId} ${suggestion}` : null;
+  useEffect(() => { if (!offeredHere) setAnswered(null); }, [offeredHere]);
+  const suggested = offeredHere !== answered && !draft && !images.length && !working && !disconnected && !dictationOn && !dictationLoading ? suggestion ?? null : null;
+  const suggestedAt = useRef(0);
+  useEffect(() => { suggestedAt.current = Date.now(); }, [suggested]);
+
   const send = (opposite = false) => {
     if (disconnected) return;
-    const written = draftRef.current;
+    const written = draftRef.current || suggested || '';
     const body = normalizeMarkdownLists(written.replace(/\r\n?/g, '\n')).trim();
     const attached = imagesRef.current.map(({uri, mediaType}) => (mediaType ? {uri, mediaType} : {uri}));
     if (!body && attached.length === 0) return;
     stopDictation();
+    setAnswered(offeredHere);
     sent.current = true;
     draftRef.current = '';
     caretRef.current = 0;
@@ -1163,6 +1177,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       }
       if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
     }
+    const offer = !draftRef.current && suggested;
+    if (offer && key === 'Tab' && !mod && !shift) { startWith(offer, ''); return true; }
     if (key === 'Tab' && !mod) {
       const edited = indentMarkdownList(draftRef.current, caretRef.current, shift);
       if (edited) {
@@ -1179,8 +1195,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (key === 'Enter') {
       // Send with Enter: Enter sends, ⌘↩ sends the other way. Off: ⌘↩ sends, ⇧⌘↩ sends the other way. A new line is
       // the field's own.
-      if (sendWithEnter ? !shift && !mod : mod && !shift) { send(); return true; }
-      if (sendWithEnter ? mod && !shift : mod && shift) { send(true); return true; }
+      const plain = sendWithEnter ? !shift && !mod : mod && !shift;
+      if (plain || (sendWithEnter ? mod && !shift : mod && shift)) {
+        if (!offer || Date.now() - suggestedAt.current >= SUGGESTION_SETTLES) send(!plain);
+        return true;
+      }
     }
     if (key === 'Escape') return pressEscape();
     return false;
@@ -1191,16 +1210,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (desktop) return;
     if (onKeyRef.current(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
   }, []);
+  const hasSuggestion = !!suggested;
   // The keys that choose what is offered are the field's own again once nothing is.
   const desktopKeys = useMemo(() => {
     if (!desktop) return {};
     const wanted: WantedKey[] = sendWithEnter
       ? ['Escape', 'Enter', {key: 'Enter', mod: true}]
       : ['Escape', {key: 'Enter', mod: true}, {key: 'Enter', mod: true, shift: true}];
-    const listKeys: WantedKey[] = onListLine && !offering ? ['Tab', {key: 'Tab', shift: true}] : [];
+    const listKeys: WantedKey[] = onListLine && !offering ? ['Tab', {key: 'Tab', shift: true}] : hasSuggestion ? ['Tab'] : [];
     const choosing: WantedKey[] = ['ArrowUp', 'ArrowDown', 'Tab', ...(sendWithEnter ? [] : ['Enter'])];
     return keyProps(offering ? [...wanted, ...choosing] : [...wanted, ...listKeys], info => onKeyRef.current(info));
-  }, [sendWithEnter, offering, onListLine]);
+  }, [sendWithEnter, offering, onListLine, hasSuggestion]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
@@ -1238,7 +1258,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const leadName = agentName ?? 'Lead';
   const dictateAvailable = !!speech || canDictate();
   const micTip = dictateAvailable ? (dictationLoading ? 'Loading dictation\u2026' : dictationOn ? 'Stop dictation' : 'Dictate') : 'Dictation is unavailable in this browser';
-  const empty = !draft.trim() && images.length === 0;
+  const empty = !draft.trim() && images.length === 0 && !suggested;
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
@@ -1298,7 +1318,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       )}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
-          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : disconnected ? disconnected : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
+          placeholder={dictationLoading ? 'Loading dictation…' : writing ? 'Listening…' : disconnected ? disconnected : suggested ? suggested : isDirect ? `Message ${leadName}…` : 'Message the lead…'}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}

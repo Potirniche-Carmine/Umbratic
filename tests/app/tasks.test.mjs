@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
+import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
   withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
@@ -153,4 +153,14 @@ test('a chat paused only by its tasks, and one whose limit has reset, say so', (
 test('notes say how long they are only near the most they hold', () => {
   assert.equal(notesCount('x'.repeat(18_000)), null);
   assert.equal(notesCount('x'.repeat(18_412)), '18,412 / 20,000');
+});
+
+test('a suggested reply is offered only while the chat waits for nothing but a message', () => {
+  const chat = {suggestion: 'Run the tests', working: false, pausedUntil: null, asking: null, waiting: null};
+  assert.equal(suggestedReply(chat, true), 'Run the tests');
+  assert.equal(suggestedReply({...chat, waiting: 'question'}, true), 'Run the tests');
+  assert.equal(suggestedReply(chat, false), null);
+  for (const busy of [{working: true}, {pausedUntil: 1}, {asking: {}}, {waiting: 'limit'}, {waiting: 'stopped'}, {suggestion: null}, {suggestion: undefined}]) {
+    assert.equal(suggestedReply({...chat, ...busy}, true), null);
+  }
 });

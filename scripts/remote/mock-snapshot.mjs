@@ -52,13 +52,13 @@ export function mockState(now = Date.now()) {
     id, projectId, kind, name, folder: projects.find(item => item.id === projectId).folder, extraFolders: [],
     model: null, worktree: kind === 'channel', working: false, queued: [], sent: [], read: [], sendNow: true, unread: 0,
     waiting: null, question: null, asking: null, repliedAt: null, context: null, landing: null,
-    pausedUntil: null, pausedBy: [], autoContinue: true, archived: false, createdAt: now - 3 * 24 * 60 * MIN, ...extra,
+    pausedUntil: null, pausedBy: [], autoContinue: true, suggestion: null, archived: false, createdAt: now - 3 * 24 * 60 * MIN, ...extra,
   });
   const channels = [
     channel('c-umbratic', 'p-umbratic', 'channel', 'Hide workers on the Board', {team, repliedAt: now - 12 * MIN,
       context: {used: 182_000, window: 1_000_000, cached: 150_000, compacting: false, hasSession: true}}),
     channel('c-website', 'p-website', 'channel', 'Privacy page', {team, unread: 1, repliedAt: now - 95 * MIN, pausedUntil: now + 38 * MIN, pausedBy: ['claude']}),
-    channel('d-opus', 'p-umbratic', 'dm', 'Noise IK over TLS', {model: opus, repliedAt: now - 30 * MIN, worktree: false}),
+    channel('d-opus', 'p-umbratic', 'dm', 'Noise IK over TLS', {model: opus, suggestion: 'Show me the handshake code', repliedAt: now - 30 * MIN, worktree: false}),
     channel('d-gpt', 'p-umbratic', 'dm', 'New chat', {model: gpt, repliedAt: null, worktree: false}),
   ];
 
@@ -107,7 +107,7 @@ export function mockState(now = Date.now()) {
 
   const settings = {
     theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-    sidebarWidth: null, keepAwake: false, boardWorkers: true,
+    sidebarWidth: null, keepAwake: false, suggestReplies: true, boardWorkers: true,
     browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     copyIgnored: ['.env'], queueMessages: false, efforts: {}, localInternet: false, localModels: {},
   };

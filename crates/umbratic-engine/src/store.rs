@@ -329,6 +329,10 @@ const MIGRATIONS: &[Migration] = &[
     },
     migrate_v35,
     migrate_v36,
+    |tx| {
+        // v37: the message the person would likely send next, as the lead's latest reply suggests it.
+        tx.execute_batch("alter table channels add column suggestion text;")
+    },
 ];
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
@@ -834,6 +838,8 @@ pub struct StoredChannel {
     pub waiting: Option<Waiting>,
     /// The line of that reply that asks, while it waits on a question.
     pub question: Option<String>,
+    /// The message the person would likely send next, as that reply suggests it (`team::suggestion`).
+    pub suggestion: Option<String>,
     /// When the lead last replied to the person.
     pub replied_at: Option<i64>,
     /// Saved unsent composer text for this channel, if any.
@@ -932,7 +938,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, created_at,
-           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue
+           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue, suggestion
          from channels"
     };
 }
@@ -1773,6 +1779,7 @@ impl Store {
             team: team.and_then(|raw| serde_json::from_str(raw).ok()),
             automation: row.get(24)?,
             auto_continue: row.get(26)?,
+            suggestion: row.get(27)?,
         })
     }
 
@@ -2322,6 +2329,7 @@ impl Store {
             team: None,
             automation: false,
             auto_continue: true,
+            suggestion: None,
             created_at,
         })
     }
@@ -2664,6 +2672,20 @@ impl Store {
         let db = self.lock();
         db.prepare_cached("update channels set auto_continue = ?2 where id = ?1").map_err(failed)?.execute(params![id, on]).map_err(failed)?;
         self.patch_channel(id, |channel| channel.auto_continue = on);
+        Ok(())
+    }
+
+    /// Keeps the next message that the reply `seq` suggests, unless something was said in the channel since.
+    pub fn set_suggestion(&self, id: &str, seq: i64, suggestion: &str) -> Result<()> {
+        let db = self.lock();
+        let kept = db
+            .prepare_cached("update channels set suggestion = ?3 where id = ?1 and last_seq = ?2")
+            .map_err(failed)?
+            .execute(params![id, seq, suggestion])
+            .map_err(failed)?;
+        if kept > 0 {
+            self.patch_channel(id, |channel| channel.suggestion = Some(suggestion.to_owned()));
+        }
         Ok(())
     }
 
@@ -3180,7 +3202,7 @@ impl Store {
         let (seq, updated_unread): (i64, u32) = if draft.main && draft.from == USER {
             tx.prepare_cached(
                 "update channels
-                 set last_seq = last_seq + 1, draft = null, has_draft_images = 0, waiting = null, question = null
+                 set last_seq = last_seq + 1, draft = null, has_draft_images = 0, waiting = null, question = null, suggestion = null
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -3196,7 +3218,8 @@ impl Store {
                      unread_count = case when last_seq + 1 > read_seq then unread_count + 1 else unread_count end,
                      replied_at = ?2,
                      waiting = ?3,
-                     question = ?4
+                     question = ?4,
+                     suggestion = null
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -3214,7 +3237,8 @@ impl Store {
                      draft = case when ?2 = 'user' then null else draft end,
                      has_draft_images = case when ?2 = 'user' then 0 else has_draft_images end,
                      waiting = case when ?2 = 'user' then null else waiting end,
-                     question = case when ?2 = 'user' then null else question end
+                     question = case when ?2 = 'user' then null else question end,
+                     suggestion = case when ?2 = 'user' then null else suggestion end
                  where id = ?1
                  returning last_seq, unread_count",
             )
@@ -3291,11 +3315,13 @@ impl Store {
                     ws.draft_images = false;
                     ws.waiting = None;
                     ws.question = None;
+                    ws.suggestion = None;
                 } else if reply {
                     ws.unread = updated_unread;
                     ws.replied_at = Some(at);
                     ws.waiting = next_waiting;
                     ws.question = next_question;
+                    ws.suggestion = None;
                 }
             });
         }
@@ -5209,6 +5235,37 @@ mod tests {
         assert_eq!(titles, ["Done lately", "Old but open", "Open", "Waiting"]);
         assert_eq!(board[0].skills, ["weekly-update"]);
         assert_eq!(store.board_tasks(0, 1).unwrap().len(), 2, "at most one of each");
+    }
+
+    /// The next message a reply suggests stays with its channel until either writes again, and across a restart. One that
+    /// comes after something else was said is late, and is not kept.
+    #[test]
+    fn a_suggestion_lasts_until_someone_writes() {
+        let data = tempfile::tempdir().unwrap();
+        let file = data.path().join("umbratic.sqlite");
+        let store = Store::open(&file).unwrap();
+        let p = test_project(&store);
+        let id = store.add_channel(&p, ChannelKind::Channel, "one", None, None, false).unwrap().id;
+        let offered = |store: &Store| (store.channel(&id).unwrap().suggestion, store.channels().unwrap()[0].suggestion.clone());
+        let say = |store: &Store, from: &str, body: &str| {
+            let draft = Draft { channel_id: &id, run_id: "r1", from, to: vec!["user".into()], kind: MessageKind::Message, main: true, body, images: Vec::new(), verdict: None, author: None, thread: None };
+            store.post(draft).unwrap()
+        };
+        let run = Some("Run the tests".to_owned());
+        let reply = say(&store, LEAD, "Done.");
+        store.set_suggestion(&id, reply.seq, "Run the tests").unwrap();
+        assert_eq!(offered(&store), (run.clone(), run.clone()));
+        drop(store);
+        let store = Store::open(&file).unwrap();
+        assert_eq!(offered(&store), (run.clone(), run));
+        say(&store, USER, "Something else");
+        assert_eq!(offered(&store), (None, None));
+        store.set_suggestion(&id, reply.seq, "Run the tests").unwrap();
+        assert_eq!(offered(&store), (None, None), "late");
+        let reply = say(&store, LEAD, "Done.");
+        store.set_suggestion(&id, reply.seq, "Go on").unwrap();
+        say(&store, LEAD, "One more thing.");
+        assert_eq!(offered(&store), (None, None));
     }
 
     /// A lead's question is kept as its asking line; a skill's quiet line is no reply, and leaves the question be.

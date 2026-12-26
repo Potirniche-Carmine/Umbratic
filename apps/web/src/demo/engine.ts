@@ -101,7 +101,7 @@ export class Engine {
   /** The pictures of unsent drafts, by channel, as the page has them. */
   private draftImages: Record<string, ImageAttachment[]> = {};
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
-    panelWidth: null, sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+    panelWidth: null, sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
     copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null,
@@ -190,7 +190,7 @@ export class Engine {
       team: item.kind === 'channel' ? (item.team ?? this.team) : undefined, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, autoContinue: item.autoContinue, archived: item.archived, createdAt: item.createdAt};
+      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, autoContinue: item.autoContinue, suggestion: item.suggestion, archived: item.archived, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -239,7 +239,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'projectId' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], autoContinue: true, archived: false, createdAt,
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], autoContinue: true, suggestion: null, archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -268,6 +268,7 @@ export class Engine {
       this.run(kept, runId, start.live.script, start.live.started);
     }
     kept.unread = start.unread ?? 0;
+    kept.suggestion = start.suggests ?? null;
     if (start.paused) {
       kept.pausedUntil = Date.now() + start.paused.minutes * 60_000;
       kept.pausedBy = start.paused.by;
@@ -333,6 +334,7 @@ export class Engine {
     kept.messages.push(message);
     // A skill the lead saved is a quiet line, not a reply.
     const replied = main && from === 'lead' && kind !== 'skill';
+    if (replied || from === 'user') kept.suggestion = null;
     if (replied) {
       kept.repliedAt = at;
       kept.unread += 1;

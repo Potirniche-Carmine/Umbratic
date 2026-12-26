@@ -17,7 +17,7 @@ last_line=$(printf '%s\n' "$prompt" | tail -n 1)
 case "$last_line" in
   *'Direct edit with worker mention'*)
     printf '%s\n' 'direct mode edit' > direct_file.txt
-    reply='Starting directly.\n\n@worker-1 This handle line must be ignored in Direct mode.\n\n@You Direct edit complete.' ;;
+    reply='Starting directly.\n\n@worker-1 This handle line must be ignored in Direct mode.\n\n@You Direct edit complete.\n\n<suggested-reply>Run the tests</suggested-reply>' ;;
   *'Please analyze login timeout retry behavior in auth'*)
     reply='Found missing retry backoff in auth login handler.' ;;
   *'Implement the backoff fix for the login timeout'*)
@@ -630,6 +630,10 @@ async fn dms_end_to_end() {
     assert_eq!(opened["context"]["hasSession"], false);
     let after_edit = run_prompt(&engine, &dm, "Direct edit with worker mention").await;
     assert_eq!(after_edit["name"], "Direct edit with worker mention");
+    // The next message its reply suggests is offered beside the chat, and is no part of the reply.
+    assert_eq!(after_edit["suggestion"], "Run the tests");
+    let said = ask(&engine, "channels.open", json!({"id": dm})).await["messages"].to_string();
+    assert!(said.contains("Direct edit complete.") && !said.contains("suggested-reply"), "{said}");
     assert!(after_edit["landing"].is_null(), "{}", after_edit["landing"]);
     assert_eq!(std::fs::read_to_string(repo.join("direct_file.txt")).unwrap(), "direct mode edit\n");
     assert_eq!(git(&repo, &["branch", "--format=%(refname:short)"]), "main");

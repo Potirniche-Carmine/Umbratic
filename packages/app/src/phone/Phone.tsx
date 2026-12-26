@@ -470,7 +470,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     }
     if (!channel) return <MissingFallback />;
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
-      userName={settings.userName} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
+      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
       loading={!!api.loadingById[channel.id]} hasMoreEarlier={!!api.hasMoreById[channel.id]} loadingEarlier={!!api.loadingEarlierById[channel.id]}
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}

@@ -320,6 +320,7 @@ function newChat(kind, projectId, extra) {
 function send({channelId, body, images}) {
   const channel = channelOf(channelId);
   if (!channel) return new Error('There is no such chat.');
+  channel.suggestion = null;
   const runId = `r${Date.now().toString(36)}`;
   const kept = (images ?? []).map(image => {
     const path = `mock/${pictures.size + 1}.jpg`;

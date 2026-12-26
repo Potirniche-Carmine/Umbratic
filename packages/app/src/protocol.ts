@@ -523,6 +523,8 @@ export type Channel = {
   tasksPaused?: boolean;
   /** Whether what a usage limit paused goes on by itself when the limit resets. Off, it waits for the person. */
   autoContinue: boolean;
+  /** The message the person would likely send next, as the lead's latest reply suggests it, until either writes again. */
+  suggestion?: string | null;
   /** Put away: kept with everything in it, but left off its project's list of chats, its dot and the Board. Writing in
    * it brings it back. */
   archived: boolean;
@@ -658,6 +660,8 @@ export type Settings = {
   sidebarWidth: number | null;
   /** When to keep the computer and its screen on. */
   keepAwake: KeepAwake;
+  /** The message box offers the person's likely next message (`Channel.suggestion`) in grey. */
+  suggestReplies: boolean;
   /** The Board shows the workers' tasks. Off, it shows only those that need the person. */
   boardWorkers: boolean;
   /** How far back the Board's Done goes, in hours: 12, 24 or 168. */

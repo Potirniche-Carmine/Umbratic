@@ -1604,6 +1604,7 @@ impl Engine {
             paused_by: stored.paused_by.clone(),
             tasks_paused: tasks_paused.is_some(),
             auto_continue: stored.auto_continue,
+            suggestion: stored.suggestion.clone(),
             archived: stored.archived,
             automation: stored.automation,
             created_at: stored.created_at,
@@ -4836,7 +4837,7 @@ impl Engine {
                         biased;
                         _ = cancel.notified() => return,
                         // Ended early, the turn says nothing: what it did is in its session.
-                        _ = interrupt.notified() => Ok((String::new(), None)),
+                        _ = interrupt.notified() => Ok(Turned::default()),
                         turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &images) => turned,
                     })
                 }
@@ -4860,7 +4861,7 @@ impl Engine {
             };
             *held(&grant_peer_chain) = Vec::new();
             match turned {
-                Ok((reply, speed)) => {
+                Ok(Turned { reply, speed, suggestion }) => {
                     for tx in peer_waiters.drain(..) {
                         let _ = tx.send(Ok(reply.clone()));
                     }
@@ -4874,6 +4875,9 @@ impl Engine {
                     } else {
                         self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &spoken, None, false, speed)
                     };
+                    if let (Some(said), Some(suggestion)) = (&said, &suggestion) {
+                        let _ = self.store.set_suggestion(&context.channel_id, said.seq, suggestion);
+                    }
                     let started = held(&self.runs)
                         .get_mut(&context.channel_id)
                         .filter(|run| run.id == context.run_id)
@@ -6627,7 +6631,7 @@ impl Engine {
 
     /// One turn of a DM's agent or a channel's lead in `cwd`: its CLI continues the lead's session, or starts one
     /// with its brief.
-    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<(String, Option<f64>)> {
+    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<Turned> {
         let key = (context.channel_id.clone(), agent.handle.clone());
         let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
         let _turn = one_at_a_time.lock().await;
@@ -6771,7 +6775,11 @@ impl Engine {
             };
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
-                Heard::Did(batch) => {
+                Heard::Did(mut batch) => {
+                    batch.retain_mut(|did| did.kind != crate::model::StepKind::Text || {
+                        did.body = team::suggestion(&did.body).0;
+                        !did.body.is_empty()
+                    });
                     // Persisted off the Tokio runtime on the coalescing step-writer thread.
                     self.enqueue_steps(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch);
                 }
@@ -6785,7 +6793,7 @@ impl Engine {
                 Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
                 // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
-                    let answer = team::spoken(&answer);
+                    let answer = team::spoken(&team::suggestion(&answer).0);
                     if answer.is_empty() {
                         return;
                     }
@@ -6804,8 +6812,9 @@ impl Engine {
                 }
                 // A reply on its way to `NOTHING` is not shown as it is written, as it is not shown once written.
                 Heard::Stream(text) => {
+                    let text = team::before_suggestion(&text);
                     if text.trim().is_empty() || !team::NOTHING.starts_with(text.trim()) {
-                        self.emit_stream(&context.channel_id, &agent.handle, &text);
+                        self.emit_stream(&context.channel_id, &agent.handle, text);
                     }
                 }
             };
@@ -6852,12 +6861,21 @@ impl Engine {
         }
         // For a channel lead whose live CLI emitted multiple `result` events in one turn,
         // filter `NOTHING` out of each answer before joining them so a quiet answer never leaks.
-        let text = if !context.direct && !reply.answers.is_empty() {
-            reply.answers.iter().map(|answer| team::spoken(answer)).filter(|said| !said.is_empty()).collect::<Vec<_>>().join("\n\n")
-        } else {
-            reply.text
+        // Each answer may end with the person's next message: the last one's is offered.
+        let mut suggestion = None;
+        let mut said = |answer: &str| {
+            let (said, suggested) = team::suggestion(answer);
+            suggestion = suggested;
+            said
         };
-        Ok((text, reply.speed))
+        let text = if reply.answers.is_empty() {
+            said(&reply.text)
+        } else if context.direct {
+            reply.answers.iter().map(|answer| said(answer)).filter(|said| !said.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+        } else {
+            reply.answers.iter().map(|answer| team::spoken(&said(answer))).filter(|said| !said.is_empty()).collect::<Vec<_>>().join("\n\n")
+        };
+        Ok(Turned { reply: text, speed: reply.speed, suggestion })
     }
 
     fn mark_has_session(&self, channel_id: &str, agent: &Agent) {
@@ -8177,6 +8195,15 @@ fn writable(cwd: &Path, extra_folders: &[String], access: Access) -> Vec<String>
 fn sandboxed<'a>(agent: &Agent, access: Access, writes: &'a [String], internet: bool) -> Option<team::Sandboxed<'a>> {
     crate::sandbox::applies(agent.provider, access)
         .then(|| team::Sandboxed { writes, internet: !crate::sandbox::offline(agent.provider, &agent.model, access, internet) })
+}
+
+/// What a lead's turn came to: its reply, the speed a model of this computer's wrote it at, and the next message it
+/// suggests to the person.
+#[derive(Default)]
+struct Turned {
+    reply: String,
+    speed: Option<f64>,
+    suggestion: Option<String>,
 }
 
 struct SubagentOutcome {

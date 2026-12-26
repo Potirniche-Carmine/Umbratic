@@ -73,7 +73,7 @@ export function canCall(remote: boolean, method: keyof Methods, fullControl = fa
 
 /** How this window is laid out and behaves: this computer's, kept as they are while another computer is open. */
 export const VIEW_SETTINGS: readonly (keyof Settings)[] = [
-  'theme', 'sendWithEnter', 'queueMessages', 'shortcuts', 'sidebarWidth', 'panelWidth', 'composerWidth', 'boardWorkers', 'boardHours',
+  'theme', 'sendWithEnter', 'queueMessages', 'suggestReplies', 'shortcuts', 'sidebarWidth', 'panelWidth', 'composerWidth', 'boardWorkers', 'boardHours',
   'checkUpdates', 'keepAwake', 'dictationEngine', 'dictationDevice', 'notifications',
 ];
 

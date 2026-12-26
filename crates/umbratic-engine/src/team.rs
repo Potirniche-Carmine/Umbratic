@@ -35,6 +35,68 @@ pub fn spoken(reply: &str) -> String {
     out.join("\n")
 }
 
+/// How an agent that writes to the person is told to offer their next message (`suggestion`).
+pub const SUGGEST: &str = "End every reply that finishes what the person asked with one more line, by itself: `<suggested-reply>…</suggested-reply>`, \
+     holding the message they would most likely send you next, in their words and their language, at most ten words: the natural next step (`Run the tests`, `Do it for me`), \
+     or their yes to what you offered (`Yes, do that`). Nearly every reply has one: leave the line out only when nothing sensible follows. Never thanks, praise or a question of yours, \
+     and never what cannot be taken back, such as deleting, pushing or releasing. They do not see the line in your reply but as grey text in their message box, \
+     where Enter sends it: say nothing about it.";
+
+const SUGGESTED: &str = "<suggested-reply>";
+const SUGGESTED_END: &str = "</suggested-reply>";
+/// The longest suggestion that is offered, in characters: one that is read at a glance before Enter sends it.
+const SUGGESTED_MOST: usize = 80;
+
+/// A reply without its suggested next message (`SUGGEST`), and that message if it can be offered. One in a code block is
+/// part of the reply.
+pub fn suggestion(reply: &str) -> (String, Option<String>) {
+    if !reply.contains(SUGGESTED) {
+        return (reply.to_owned(), None);
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut offered = None;
+    let mut fenced = false;
+    let mut lines = reply.lines();
+    while let Some(line) = lines.next() {
+        let bare = line.trim();
+        if bare.starts_with("```") || bare.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        let at = line.rfind(SUGGESTED).filter(|at| !fenced && (bare.ends_with(SUGGESTED_END) || line[..*at].trim().is_empty()));
+        let Some(at) = at else {
+            out.push(line);
+            continue;
+        };
+        if !line[..at].trim().is_empty() {
+            out.push(line[..at].trim_end());
+        }
+        let mut said = line[at + SUGGESTED.len()..].to_owned();
+        // One written over several lines goes with all of them.
+        while !said.contains(SUGGESTED_END) {
+            let Some(more) = lines.next() else { break };
+            said.push('\n');
+            said.push_str(more);
+        }
+        offered = said.split_once(SUGGESTED_END).and_then(|(said, _)| offerable(said));
+    }
+    (out.join("\n").trim_end().to_owned(), offered)
+}
+
+/// A suggestion as it is offered, or None for one that is not: empty, too long to read at a glance, of several lines or
+/// with characters that do not show, or a command of the CLI's.
+fn offerable(said: &str) -> Option<String> {
+    let said = said.trim().trim_matches(['"', '`', '“', '”']).trim();
+    let hidden = |ch: char| ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}');
+    let shown = !said.is_empty() && said.chars().count() <= SUGGESTED_MOST && !said.contains(hidden);
+    (shown && !said.starts_with(['/', '!'])).then(|| said.to_owned())
+}
+
+/// A reply as it is being written, up to where its suggestion begins.
+pub fn before_suggestion(text: &str) -> &str {
+    let at = text.rfind(SUGGESTED).or_else(|| text.rfind('<').filter(|at| SUGGESTED.starts_with(&text[*at..])));
+    at.map_or(text, |at| text[..at].trim_end())
+}
+
 /// The person's `@`-mention handle: the first word of their display name (stripped to handle characters), or `"You"`.
 /// Falls back to `"You"` if empty or if it would collide with a teammate handle (`lead`, `reviewer`, `worker-*`,
 /// `subagent-*`).
@@ -181,6 +243,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          {PEER_COMMS}\n\n\
          {NAME_CHAT}\n\n\
          {PICTURES}\n\n\
+         {SUGGEST}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team, offline),
         also = also_folders(extra_folders),
@@ -409,6 +472,7 @@ pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connec
          {delegation}\n\n\
          {PEER_COMMS}\n\n\
          {PICTURES}\n\n\
+         {SUGGEST}\n\n\
          {NAME_CHAT}",
         also = also_folders(extra_folders),
     )
@@ -1125,6 +1189,29 @@ mod tests {
         assert!(waiting.ends_with("reply with only NOTHING."), "{waiting}");
     }
 
+    /// The next message a reply suggests is taken out of it, and offered only when it is short, plain and no command.
+    #[test]
+    fn a_suggested_reply_is_split_off() {
+        let split = |reply: &str| suggestion(reply);
+        let offers = |said: &str| split(&format!("Done.\n\n<suggested-reply>{said}</suggested-reply>")).1;
+        assert_eq!(split("Done.\n\n<suggested-reply>Run the tests</suggested-reply>\n"), ("Done.".to_owned(), Some("Run the tests".to_owned())));
+        assert_eq!(split("Done. <suggested-reply>Run them</suggested-reply>"), ("Done.".to_owned(), Some("Run them".to_owned())));
+        assert_eq!(split("Done.\n<suggested-reply>\nRun them\n</suggested-reply>"), ("Done.".to_owned(), Some("Run them".to_owned())));
+        assert_eq!(split("Done.\n<suggested-reply>Run the"), ("Done.".to_owned(), None), "cut off");
+        assert_eq!(split("<suggested-reply>Go on</suggested-reply>").0, "");
+        // Talked about, or in code, it is part of the reply.
+        for kept in ["No line.", "The `<suggested-reply>` line is hidden.", "```\n<suggested-reply>Go</suggested-reply>\n```"] {
+            assert_eq!(split(kept), (kept.to_owned(), None));
+        }
+        assert_eq!(offers("\"Ja, mach das\"").as_deref(), Some("Ja, mach das"));
+        for refused in ["", "  ", "/clear", "!rm -rf .", "one\ntwo", "Run\u{202E}it", &"long ".repeat(20)] {
+            assert_eq!(offers(refused), None, "{refused:?}");
+        }
+        assert_eq!(before_suggestion("Done.\n\n<sugg"), "Done.");
+        assert_eq!(before_suggestion("Done.\n\n<suggested-reply>Run</sugg"), "Done.");
+        assert_eq!(before_suggestion("a < b"), "a < b");
+    }
+
     /// A lead's `NOTHING` is never shown, alone or as lines anywhere in what it wrote.
     #[test]
     fn nothing_is_not_spoken() {
@@ -1241,6 +1328,7 @@ mod tests {
         assert!(direct.ends_with(NAME_CHAT) && NAME_CHAT.contains("umbratic_name_chat"));
         let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
         assert!(lead.contains(NAME_CHAT) && lead.contains("umbratic_name_chat"));
+        assert!(direct.contains(SUGGEST) && lead.contains(SUGGEST));
 
         let ro = subagent_brief("subagent-1", "/work/project", true);
         assert!(ro.contains("without making edits"));

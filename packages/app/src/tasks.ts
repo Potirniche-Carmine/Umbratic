@@ -118,6 +118,13 @@ export function pausedLine(channel: Pick<Channel, 'waiting' | 'pausedUntil' | 'p
   return `${until} · ${names(channel.pausedBy, providers)} ${channel.pausedBy.length === 1 ? 'limit' : 'limits'}`;
 }
 
+/** The next message to offer the person in the empty message box of a chat, once its agents are done and wait for
+ * nothing but a message. */
+export function suggestedReply(channel: Pick<Channel, 'suggestion' | 'working' | 'pausedUntil' | 'asking' | 'waiting'>, on: boolean): string | null {
+  if (!on || !channel.suggestion || channel.working || channel.pausedUntil || channel.asking) return null;
+  return channel.waiting === 'limit' || channel.waiting === 'stopped' ? null : channel.suggestion;
+}
+
 /** A `moved` message as its thread says it: "Moved to Codex: Claude Code is at its limit until 3:40 PM." */
 export function movedLine(body: string, providers: Pick<Provider, 'id' | 'name'>[], now = Date.now()): string {
   let moved: {from?: ProviderId; to?: ProviderId; until?: number | null} = {};

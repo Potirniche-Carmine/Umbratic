@@ -320,7 +320,9 @@ export type Past = {body: string; script: Script; at: number; skill?: string; sc
 export type StartProject = {id: string; name: string; folder: string | null; seed: string; notes?: string};
 
 /** A chat or direct chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
-export type Start = {id: string; projectId: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean;
+export type Start = {id: string; projectId: string; name: string; folder: string | null; past: Past[]; unread?: number;
+  /** The next message its last reply suggests to the person. */
+  suggests?: string; model?: Seat; worktree?: boolean;
   /** A lead paused at these CLIs' usage limits, going on this many minutes from now. */
   paused?: {by: ProviderId[]; minutes: number};
   /** A run that is under way as the page opens, started this many milliseconds before. */
@@ -800,7 +802,7 @@ export const CHANNELS: Start[] = [
     past: [{body: 'Remember how we write release notes: changelog and release page in step, one bullet per change people notice, buttons named as on screen.',
       script: releaseNotesSaved, at: ago(60 * 3), skill: 'release-notes'}],
     live: {body: 'Let me pin chats to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
-  {id: 'team-updates', projectId: 'proj-umbratic', name: 'Weekly team updates', folder: 'umbratic',
+  {id: 'team-updates', projectId: 'proj-umbratic', name: 'Weekly team updates', folder: 'umbratic', suggests: 'What is blocking the release?',
     past: [{body: 'Every Friday at 9, write this week’s update for the team: what shipped, what is in progress, and what is blocked.',
       script: weeklyScheduled, at: AUTOMATIONS[0].createdAt, scheduled: 'weekly'},
     {body: AUTOMATIONS[0].prompt, script: weeklyUpdate, at: LAST_UPDATE, automation: 'weekly'}]},
@@ -813,7 +815,7 @@ export const CHANNELS: Start[] = [
     past: [{body: 'Add a dark mode to the site.', script: darkModeQuestion, at: ago(9)}]},
   {id: 'dm-money', projectId: 'proj-storefront', name: 'Money helpers', folder: 'storefront', model: sol, worktree: true,
     past: [{body: 'Tidy up the money helpers.', script: moneyAnswer, at: ago(50)}]},
-  {id: 'dm-receipts', projectId: 'proj-storefront', name: 'Receipt emails', folder: 'storefront', model: opus,
+  {id: 'dm-receipts', projectId: 'proj-storefront', name: 'Receipt emails', folder: 'storefront', model: opus, suggests: 'Add a test for the receipt email',
     past: [{body: 'Where are receipts sent from?', script: receiptsAnswer, at: ago(35)}]},
   {id: 'trail-app', projectId: 'proj-trail', name: 'Offline maps & onboarding', folder: 'trail-app',
     past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],

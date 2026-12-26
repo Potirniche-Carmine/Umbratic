@@ -778,6 +778,9 @@ pub struct Channel {
     pub tasks_paused: bool,
     /// Whether what a usage limit paused in it goes on by itself once the limit resets.
     pub auto_continue: bool,
+    /// The message the person would likely send next, as the lead's latest reply suggests it, until either writes again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,
@@ -933,6 +936,8 @@ pub struct Settings {
     pub sidebar_width: Option<u32>,
     /// When to keep the computer and its screen on.
     pub keep_awake: KeepAwake,
+    /// The message box offers the person's likely next message (`Channel::suggestion`).
+    pub suggest_replies: bool,
     /// The Board shows the workers' tasks. Off, it shows only those that need the person.
     pub board_workers: bool,
     /// How far back the Board's Done goes, in hours: 12, 24 or 168.
@@ -1062,6 +1067,7 @@ impl Default for Settings {
             panel_width: None,
             sidebar_width: None,
             keep_awake: KeepAwake::Off,
+            suggest_replies: true,
             board_workers: true,
             board_hours: 24,
             browser: BrowserSettings::default(),
