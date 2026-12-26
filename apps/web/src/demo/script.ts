@@ -14,7 +14,8 @@ export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: stri
 export type Helper = {author: Author; task: string; does: Did[]; says: string};
 
 /** One turn of an agent: what it does, then what it writes. */
-export type Turn = {does: Did[]; says: string};
+/** `shows` is the pictures its words show, each by the address they write. */
+export type Turn = {does: Did[]; says: string; shows?: MessageImage[]};
 
 /** What a task changed, as the unified diff of its commit. With `blocked`, git would not apply it: why. */
 export type Changes = {diff: string; blocked?: string};
@@ -71,7 +72,7 @@ export type Beat =
   | {at: number; type: 'idle'; handle: string; task?: string}
   | {at: number; type: 'step'; handle: string; did: Did; task?: string}
   | {at: number; type: 'post'; from: string; to: string[]; kind: 'message' | 'report' | 'review' | 'task'; main: boolean; body: string; verdict: 'pass' | 'fail' | null;
-    task?: string; author?: Author}
+    task?: string; author?: Author; images?: MessageImage[]}
   | {at: number; type: 'task'; task: string; handle: string; title: string; body: string}
   | {at: number; type: 'status'; task: string; status: 'done' | 'waiting'; changes?: Changes}
   | {at: number; type: 'moved'; task: string; from: ProviderId; to: ProviderId}
@@ -188,7 +189,7 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
   if (!script.waits?.length && !script.pauses) {
     const answer = script.answer ?? {does: [], says: 'Done.'};
     at = turn(out, 'lead', last + 500, answer.does, 'Reading the results');
-    out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(answer.says), verdict: null},
+    out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(answer.says), verdict: null, images: answer.shows},
       {at, type: 'idle', handle: 'lead'});
     last = at;
   }

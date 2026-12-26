@@ -631,8 +631,8 @@ async fn keep_up(asks: Arc<Asks>, target: Target, local: u16, mut tunneled: Tunn
     loop {
         let _ = tunneled.child.wait().await;
         loop {
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(30));
+            super::nap(wait).await;
+            wait = (wait * 2).min(Duration::from_secs(15));
             let next = match setup(&asks, &target, false).await {
                 Ok(info) => tunnel(&asks, &target, local, info.port).await,
                 Err(why) if why == cancelled(&target) => Err(why),

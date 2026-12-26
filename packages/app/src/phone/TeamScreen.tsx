@@ -1,16 +1,15 @@
-/** Channel team & settings panel, notes editor, and new channel screen for the iPhone app. */
-import React, {memo, useMemo, useState} from 'react';
+/** Team & settings panel and new project screen for the iPhone app. */
+import React, {memo, useMemo, useRef, useState} from 'react';
 import {ActionSheetIOS, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Avatar} from '../Avatar';
-import {folderName} from '../dms';
 import {Icon} from '../Icon';
-import type {Access, Activity, Agent, Channel, Message, Provider, Seat, Task, TeamSetup} from '../protocol';
+import {folderName} from '../projects';
+import type {Access, Activity, Agent, Channel, Message, Project, Provider, Seat, Task, TeamSetup} from '../protocol';
 import {groupRuns, subAgents} from '../runs';
 import {ACCESS, MOST_WORKERS, SUBAGENT, agentModelName, agentStatus, atLimit, authorModelName, leadWaitNote,
-  memberSeatLine, roleLabel, sameSeat, seatOf, teamSetup} from '../team';
+  memberSeatLine, roleLabel, sameSeat, teamSetup} from '../team';
 import {themed, useTheme} from '../theme';
 import type {ModelSelectProps} from './ModelSelect';
-import {useBack} from './Stack';
 import {addWorkerSeat, knownFolders, removeWorkerSeat, setAllWorkersSeat, setReviewerSeat, setWorkerSeat, toggleReview} from './teamHelpers';
 import {Bar, DotMark, GlyphButton, Heading, Row, TARGET} from './ui';
 
@@ -22,9 +21,9 @@ function resolvedSeat(agent: Agent | undefined): Seat | null {
   return agent ? {provider: agent.provider, model: agent.model, effort: agent.effort, fast: agent.fast} : null;
 }
 
-/** A channel's team panel: lead, workers, reviewer, access, notes, and any active subagents. */
+/** A chat's team panel: lead, workers, reviewer, access, and any active subagents. */
 export const TeamScreen = memo(function TeamScreen({
-  channel, providers, messages, tasks, activity, lastReviewer, onRememberReviewer, access, onSetAccess, onSetTeam, onPickModel, onOpenNotes, onOpenTask,
+  channel, providers, messages, tasks, activity, lastReviewer, onRememberReviewer, access, onSetAccess, onSetTeam, onPickModel, onOpenTask,
 }: {
   channel: Channel;
   providers: Provider[];
@@ -37,7 +36,6 @@ export const TeamScreen = memo(function TeamScreen({
   onSetAccess: (access: Access) => void;
   onSetTeam: (setup: TeamSetup) => void;
   onPickModel: (props: ModelSelectProps) => void;
-  onOpenNotes: () => void;
   onOpenTask: (taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -56,6 +54,13 @@ export const TeamScreen = memo(function TeamScreen({
     [latestRun],
   );
 
+  const lead = team?.agents.find(agent => agent.role === 'lead');
+  const workers = team?.agents.filter(agent => agent.role === 'worker') ?? [];
+  const reviewer = team?.agents.find(agent => agent.role === 'reviewer');
+  const effectiveLastReviewer = resolvedSeat(reviewer) ?? lastReviewer;
+  const latestRef = useRef({team, effectiveLastReviewer, reviewer, onRememberReviewer, onSetTeam, onOpenTask});
+  latestRef.current = {team, effectiveLastReviewer, reviewer, onRememberReviewer, onSetTeam, onOpenTask};
+
   if (!team) {
     return <View style={styles.screen}>
       <Bar back title={channel.name} />
@@ -63,16 +68,21 @@ export const TeamScreen = memo(function TeamScreen({
     </View>;
   }
 
-  const lead = team.agents.find(agent => agent.role === 'lead');
-  const workers = team.agents.filter(agent => agent.role === 'worker');
-  const reviewer = team.agents.find(agent => agent.role === 'reviewer');
-  const effectiveLastReviewer = reviewer ? seatOf(reviewer) : lastReviewer;
   const setup = teamSetup(team, effectiveLastReviewer);
   const leadWait = leadWaitNote(team.agents, live, channel.working);
 
   const commit = (next: TeamSetup) => {
-    if (reviewer) onRememberReviewer(seatOf(reviewer) ?? effectiveLastReviewer ?? {provider: reviewer.provider, model: reviewer.model, effort: reviewer.effort, fast: reviewer.fast});
+    const currentReviewer = resolvedSeat(reviewer);
+    if (currentReviewer) onRememberReviewer(currentReviewer);
     onSetTeam(next);
+  };
+
+  const updateTeam = (change: (current: TeamSetup, remembered: Seat | null) => TeamSetup) => {
+    const latest = latestRef.current;
+    if (!latest.team) return;
+    const currentReviewer = resolvedSeat(latest.reviewer);
+    if (currentReviewer) latest.onRememberReviewer(currentReviewer);
+    latest.onSetTeam(change(teamSetup(latest.team, latest.effectiveLastReviewer), latest.effectiveLastReviewer));
   };
 
   const latestTaskFor = (handle: string) => {
@@ -83,27 +93,27 @@ export const TeamScreen = memo(function TeamScreen({
   };
 
   const openLeadPicker = () => {
+    const current = resolvedSeat(lead);
     onPickModel({
       title: 'Lead model',
       providers,
-      value: setup.lead,
-      current: resolvedSeat(lead),
-      auto: true,
-      onPick: seat => commit({...teamSetup(team, effectiveLastReviewer), lead: seat}),
+      value: current,
+      current,
+      onPick: seat => updateTeam(currentSetup => ({...currentSetup, lead: seat})),
     });
   };
 
   const openAllWorkersPicker = () => {
-    const first = setup.workers[0] ?? null;
-    const same = setup.workers.every(seat => sameSeat(seat, first));
+    const resolved = workers.map(resolvedSeat);
+    const first = resolved[0] ?? null;
+    const same = resolved.every(seat => sameSeat(seat, first));
     onPickModel({
       title: 'Every worker’s model',
       providers,
-      value: first,
-      current: same ? resolvedSeat(workers[0]) : null,
-      auto: true,
+      value: same ? first : null,
+      current: same ? first : null,
       unset: !same,
-      onPick: seat => commit(setAllWorkersSeat(teamSetup(team, effectiveLastReviewer), seat)),
+      onPick: seat => updateTeam(currentSetup => setAllWorkersSeat(currentSetup, seat)),
     });
   };
 
@@ -111,45 +121,45 @@ export const TeamScreen = memo(function TeamScreen({
     const worker = workers[index];
     const handle = worker?.handle ?? `worker-${index + 1}`;
     const task = latestTaskFor(handle);
+    const current = resolvedSeat(worker);
     const actions = [
-      ...(task ? [{label: 'Open task', onPress: () => onOpenTask(task.id)}] : []),
+      ...(task ? [{label: 'Open task', onPress: () => latestRef.current.onOpenTask(task.id)}] : []),
       ...(setup.workers.length > 1 ? [{
         label: 'Remove worker',
         danger: true,
-        onPress: () => commit(removeWorkerSeat(teamSetup(team, effectiveLastReviewer), index)),
+        onPress: () => updateTeam(currentSetup => removeWorkerSeat(currentSetup, index)),
       }] : []),
     ];
     onPickModel({
       title: `${roleLabel(handle)} model`,
       providers,
-      value: setup.workers[index] ?? null,
-      current: resolvedSeat(worker),
-      auto: true,
+      value: current,
+      current,
       actions: actions.length ? actions : undefined,
-      onPick: seat => commit(setWorkerSeat(teamSetup(team, effectiveLastReviewer), index, seat)),
+      onPick: seat => updateTeam(currentSetup => setWorkerSeat(currentSetup, index, seat)),
     });
   };
 
   const openReviewerPicker = () => {
     if (setup.review) {
+      const current = resolvedSeat(reviewer);
       onPickModel({
         title: 'Reviewer model',
         providers,
-        value: setup.reviewer,
-        current: resolvedSeat(reviewer),
-        auto: true,
-        actions: [{label: 'Off', onPress: () => commit(toggleReview(teamSetup(team, effectiveLastReviewer), false, effectiveLastReviewer))}],
-        onPick: seat => commit(setReviewerSeat(teamSetup(team, effectiveLastReviewer), seat)),
+        value: current,
+        current,
+        actions: [{label: 'Off', onPress: () => updateTeam((currentSetup, remembered) => toggleReview(currentSetup, false, remembered))}],
+        onPick: seat => updateTeam(currentSetup => setReviewerSeat(currentSetup, seat)),
       });
     } else {
+      const fallback = effectiveLastReviewer ?? resolvedSeat(lead);
       onPickModel({
         title: 'Turn the reviewer on',
         providers,
-        value: effectiveLastReviewer,
-        current: effectiveLastReviewer,
-        auto: true,
+        value: fallback,
+        current: fallback,
         unset: true,
-        onPick: seat => commit(setReviewerSeat(teamSetup(team, effectiveLastReviewer), seat)),
+        onPick: seat => updateTeam(currentSetup => setReviewerSeat(currentSetup, seat)),
       });
     }
   };
@@ -185,7 +195,10 @@ export const TeamScreen = memo(function TeamScreen({
   };
 
   const accessLabel = ACCESS.find(item => item.id === access)?.label ?? access;
-  const notesPreview = channel.notes.trim().split(/\r?\n/)[0]?.trim() || '';
+  const offReviewer = effectiveLastReviewer ?? resolvedSeat(lead);
+  const offReviewerName = offReviewer
+    ? agentModelName({...offReviewer, name: providers.find(item => item.id === offReviewer.provider)?.agent ?? offReviewer.provider}, providers)
+    : '';
 
   return <View style={styles.screen}>
     <Bar back title={channel.name} subtitle="Team" />
@@ -213,14 +226,10 @@ export const TeamScreen = memo(function TeamScreen({
         {reviewer ? renderMemberRow(reviewer, openReviewerPicker, undefined, true)
           : <Pressable accessibilityRole="button" accessibilityLabel="Turn the reviewer on" onPress={openReviewerPicker}
             style={({pressed}) => [styles.memberPress, styles.off, pressed && styles.rowPressed]}>
-            <Avatar provider={effectiveLastReviewer?.provider ?? null} size={32} />
+            <Avatar provider={offReviewer?.provider ?? null} size={32} />
             <View style={styles.lines}>
               <Text style={styles.name}>Off</Text>
-              <Text numberOfLines={1} style={styles.meta}>
-                {effectiveLastReviewer
-                  ? agentModelName({...effectiveLastReviewer, name: providers.find(item => item.id === effectiveLastReviewer.provider)?.agent ?? effectiveLastReviewer.provider}, providers)
-                  : 'Auto'}
-              </Text>
+              {offReviewerName ? <Text numberOfLines={1} style={styles.meta}>{offReviewerName}</Text> : null}
             </View>
             <Icon name="chevronRight" size={16} color={colors.muted} />
           </Pressable>}
@@ -232,14 +241,6 @@ export const TeamScreen = memo(function TeamScreen({
           style={({pressed}) => [styles.settingRow, pressed && styles.rowPressed]}>
           <Text style={[styles.name, styles.grow]}>Access</Text>
           <Text style={styles.value}>{accessLabel}</Text>
-          <Icon name="chevronRight" size={16} color={colors.muted} />
-        </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="Notes" onPress={onOpenNotes}
-          style={({pressed}) => [styles.settingRow, styles.rule, pressed && styles.rowPressed]}>
-          <Text style={styles.name}>Notes</Text>
-          <Text numberOfLines={1} style={[styles.value, styles.grow, !notesPreview && styles.placeholder]}>
-            {notesPreview || 'Add notes…'}
-          </Text>
           <Icon name="chevronRight" size={16} color={colors.muted} />
         </Pressable>
       </Group>
@@ -270,53 +271,18 @@ export const TeamScreen = memo(function TeamScreen({
   </View>;
 });
 
-/** Editor for what a channel's team keeps in mind between sessions. */
-export const NotesScreen = memo(function NotesScreen({
-  channel, onSave,
+/** Creates a new project, optionally inside a folder already used on the computer. */
+export const NewProjectScreen = memo(function NewProjectScreen({
+  projects, channels, onCreate,
 }: {
-  channel: Channel;
-  onSave: (notes: string) => Promise<void>;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const goBack = useBack();
-  const [text, setText] = useState(channel.notes);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const dirty = text !== channel.notes;
-
-  const save = () => {
-    if (saving || !dirty) return;
-    setSaving(true);
-    setError(null);
-    onSave(text).then(() => goBack(), cause => {
-      setSaving(false);
-      setError(cause instanceof Error ? cause.message : String(cause));
-    });
-  };
-
-  return <View style={styles.screen}>
-    <Bar back title="Notes" right={<Pressable accessibilityRole="button" accessibilityLabel="Save notes" disabled={saving || !dirty} onPress={save}
-      style={({pressed}) => [styles.actionBtn, (saving || !dirty) && styles.dim, pressed && styles.pressed]}>
-      <Text style={styles.actionLabel}>{saving ? 'Saving…' : 'Save'}</Text>
-    </Pressable>} />
-    {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
-    <TextInput value={text} onChangeText={setText} multiline autoFocus textAlignVertical="top"
-      placeholder="What the team should keep in mind…" placeholderTextColor={colors.placeholder}
-      accessibilityLabel="Channel notes" style={styles.notesField} />
-  </View>;
-});
-
-/** Creates a new team channel, optionally inside a folder already used on the computer. */
-export const NewChannelScreen = memo(function NewChannelScreen({
-  channels, onCreate,
-}: {
+  projects: Project[];
   channels: Channel[];
   onCreate: (name: string, folder: string | null) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [name, setName] = useState('');
   const [folder, setFolder] = useState<string | null>(null);
-  const folders = useMemo(() => knownFolders(channels), [channels]);
+  const folders = useMemo(() => knownFolders([...projects, ...channels]), [projects, channels]);
   const trimmed = name.trim();
 
   const create = () => {
@@ -325,15 +291,15 @@ export const NewChannelScreen = memo(function NewChannelScreen({
   };
 
   return <View style={styles.screen}>
-    <Bar back title="New channel" right={<Pressable accessibilityRole="button" accessibilityLabel="Create channel" disabled={!trimmed} onPress={create}
+    <Bar back title="New project" right={<Pressable accessibilityRole="button" accessibilityLabel="Create project" disabled={!trimmed} onPress={create}
       style={({pressed}) => [styles.actionBtn, !trimmed && styles.dim, pressed && styles.pressed]}>
       <Text style={styles.actionLabel}>Create</Text>
     </Pressable>} />
     <ScrollView contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Heading text="Name" />
       <View style={styles.group}>
-        <TextInput value={name} onChangeText={setName} autoFocus placeholder="Channel name" placeholderTextColor={colors.placeholder}
-          returnKeyType="done" onSubmitEditing={create} accessibilityLabel="Channel name" style={styles.nameField} />
+        <TextInput value={name} onChangeText={setName} autoFocus placeholder="Project name" placeholderTextColor={colors.placeholder}
+          returnKeyType="done" onSubmitEditing={create} accessibilityLabel="Project name" style={styles.nameField} />
       </View>
 
       <Heading text="Folder" />
@@ -381,11 +347,8 @@ const useStyles = themed(colors => StyleSheet.create({
   meta: {fontSize: 13, color: colors.muted},
   metaActive: {color: colors.secondary},
   value: {fontSize: 17, color: colors.muted, textAlign: 'right', flexShrink: 1},
-  placeholder: {color: colors.placeholder},
   empty: {fontSize: 15, color: colors.muted, textAlign: 'center', paddingVertical: 32},
   actionBtn: {minHeight: TARGET, justifyContent: 'center', paddingHorizontal: 12},
   actionLabel: {fontSize: 17, fontWeight: '600', color: colors.text},
-  error: {marginHorizontal: 16, marginTop: 10, padding: 10, borderRadius: 10, overflow: 'hidden', backgroundColor: colors.dangerTint, color: colors.danger, fontSize: 14},
-  notesField: {flex: 1, paddingHorizontal: 16, paddingTop: 14, paddingBottom: 24, fontSize: 17, lineHeight: 24, color: colors.text},
   nameField: {minHeight: 48, paddingHorizontal: 16, fontSize: 17, color: colors.text},
 }));

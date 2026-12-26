@@ -93,21 +93,21 @@ test('Browser access asks to download Chromium only when it turns on or picks Ch
 test('settingsSections shows Remote for this computer and SSH servers, but not for paired computers', () => {
   assert.deepEqual(
     settingsSections({hasLocal: true, hasRemote: true, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'],
+    ['general', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'],
   );
   // SSH server: remote is wired, so Remote appears.
   assert.deepEqual(
     settingsSections({awayName: 'prod', hasLocal: true, hasRemote: true, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'updates'],
+    ['general', 'skills', 'connections', 'local', 'remote', 'updates'],
   );
   // Paired computer over Tailscale or relay: remote is not wired, so Remote is hidden.
   assert.deepEqual(
     settingsSections({awayName: 'Mini PC', hasLocal: true, hasRemote: false, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'updates'],
+    ['general', 'skills', 'connections', 'local', 'updates'],
   );
   // Without optional local/updates props.
   assert.deepEqual(
     settingsSections({awayName: 'Mini PC', hasLocal: false, hasRemote: false, hasUpdates: false}),
-    ['general', 'dms', 'skills', 'connections'],
+    ['general', 'skills', 'connections'],
   );
 });

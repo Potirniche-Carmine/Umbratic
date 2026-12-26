@@ -4,7 +4,7 @@ import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-na
 import {Icon} from '../Icon';
 import type {Model, Provider, Seat} from '../protocol';
 import {ProviderMark} from '../ProviderMark';
-import {autoMatches, DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel, resolvedModel} from '../team';
+import {DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel, resolvedModel} from '../team';
 import {themed, useTheme} from '../theme';
 import {useBack} from './Stack';
 import {modelEffortOptions} from './teamHelpers';
@@ -15,36 +15,36 @@ export type ModelAction = {label: string; danger?: boolean; onPress: () => void}
 export type ModelSelectProps = {
   title: string;
   providers: Provider[];
-  /** Current saved seat; `null` means Auto when `auto` is true. */
+  /** Current seat. */
   value: Seat | null;
-  /** Resolved seat for highlighting the active model when `value` is Auto. */
+  /** Resolved seat for highlighting the active model. */
   current?: Seat | null;
-  /** Whether Auto is offered as a choice. */
-  auto?: boolean;
   /** True when editing multiple seats that do not agree on one model. */
   unset?: boolean;
   /** Show effort and Fast controls for the selected model. */
   tuning?: boolean;
   /** Optional extra actions at the bottom (such as Remove worker, Off, or Open task). */
   actions?: ModelAction[];
-  onPick: (seat: Seat | null) => void;
+  onPick: (seat: Seat) => void;
 };
 
 export const ModelSelectScreen = memo(function ModelSelectScreen({
-  title, providers, value, current, auto = false, unset = false, tuning = true, actions, onPick,
+  title, providers, value, current, unset = false, tuning = true, actions, onPick,
 }: ModelSelectProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const goBack = useBack();
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<Seat | null>(value);
+  const [selected, setSelected] = useState<Seat | null>(value ?? current ?? null);
+  const [picked, setPicked] = useState(false);
 
+  const isUnset = unset && !picked;
   const groups = useMemo(() => modelsMatching(providers, query), [providers, query]);
-  const showAuto = auto && autoMatches(query);
-  const activeSeat = unset ? null : (selected ?? current ?? null);
+  const activeSeat = isUnset ? null : (selected ?? current ?? null);
   const activeModel = useMemo(() => (activeSeat ? resolvedModel(activeSeat, providers) : undefined), [activeSeat, providers]);
-  const showTuning = tuning && !unset && selected !== null && !!activeModel && (activeModel.efforts.length > 0 || activeModel.fast);
+  const showTuning = tuning && !isUnset && selected !== null && !!activeModel && (activeModel.efforts.length > 0 || activeModel.fast);
 
-  const commit = (next: Seat | null) => {
+  const commit = (next: Seat) => {
+    setPicked(true);
     setSelected(next);
     onPick(next);
   };
@@ -59,13 +59,8 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
     commit(next);
   };
 
-  const selectAuto = () => {
-    commit(null);
-    goBack();
-  };
-
   const isChosen = (providerId: Provider['id'], model: Model) => {
-    if (unset || selected === null) return false;
+    if (isUnset || selected === null) return false;
     return selected.provider === providerId && (selected.model === model.id || activeModel?.id === model.id);
   };
 
@@ -102,11 +97,6 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
         </Pressable> : null}
       </View> : null}
 
-      {showAuto ? <Row label="Auto" onPress={selectAuto} style={styles.autoRow}>
-        <Text style={[styles.name, styles.grow]}>Auto</Text>
-        {!unset && selected === null ? <Icon name="check" size={18} color={colors.text} /> : null}
-      </Row> : null}
-
       {groups.map(({provider, models}) => <View key={provider.id}>
         <View style={styles.groupHead}>
           <ProviderMark provider={provider.id} size={15} color={colors.muted} />
@@ -123,7 +113,7 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
         })}
       </View>)}
 
-      {!showAuto && !groups.length ? <Text style={styles.empty}>No models found</Text> : null}
+      {!groups.length ? <Text style={styles.empty}>No models found</Text> : null}
 
       {actions?.length ? <View style={styles.actions}>
         <Heading text="Actions" />
@@ -155,7 +145,6 @@ const useStyles = themed(colors => StyleSheet.create({
   chipLabel: {fontSize: 14, fontWeight: '600'},
   fastRow: {minHeight: 42, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 10, marginBottom: 6},
   fastLabel: {fontSize: 16, color: colors.text},
-  autoRow: {marginTop: 4},
   groupHead: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingTop: 18, paddingBottom: 4},
   groupTitle: {fontSize: 13, fontWeight: '600', color: colors.muted},
   name: {fontSize: 17, color: colors.text},

@@ -1,18 +1,20 @@
 /**
  * The iPhone app: pairs with one computer or more through the relay (`docs/remote.md`), then shows the open one's
- * channels, the models to DM and their chats, the Board and each chat through the same `useEngine` as the desktop, over
+ * projects, their chats and direct chats, the Board and each chat through the same `useEngine` as the desktop, over
  * the remote link. One computer is open at a time; the others wait under Environments.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActionSheetIOS, ActivityIndicator, Alert, Animated, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
-import type {Channel, Seat} from '../protocol';
+import type {Channel, Project, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {EASE_OUT, useReducedMotion} from '../motion';
-import {automationTargetChannel, modelChat, phoneDmModels} from '../dms';
+import {newSeed} from '../projectArt';
+import {automationTargetChannel} from '../projects';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
+import {useLinkState} from '../remote/useLinkState';
 import {onNotificationClick} from '../host';
 import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
@@ -23,17 +25,18 @@ import {ChatScreen, TaskScreen} from './ChatScreen';
 import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
   switchComputer, updateComputer} from './computers';
 import {LimitsScreen} from './LimitsScreen';
-import {BoardList, DmChats, Home, NewChat, stateWords} from './Lists';
+import {BoardList, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
+import {NotesScreen} from './NotesScreen';
 import {Pair} from './Pair';
 import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
-import {DmModelsScreen, PhoneSettings} from './Settings';
+import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
-import {addDmModel} from './teamHelpers';
-import {NewChannelScreen, NotesScreen, TeamScreen} from './TeamScreen';
-import {WideButton} from './ui';
+import {NewProjectScreen, TeamScreen} from './TeamScreen';
+import {pruneScreens} from './teamHelpers';
+import {BAR, Bar, WideButton} from './ui';
 
 let randomError: string | null = null;
 try { installSystemRandom(); } catch (cause) { randomError = cause instanceof Error ? cause.message : String(cause); }
@@ -170,17 +173,15 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
 }
 
 type Screen =
+  | {kind: 'project'; projectId: string}
+  | {kind: 'notes'; projectId: string}
   | {kind: 'chat'}
   | {kind: 'team'; channelId: string}
-  | {kind: 'notes'; channelId: string}
-  | {kind: 'newChannel'}
+  | {kind: 'newProject'}
   | {kind: 'limits'}
-  | {kind: 'dmModels'}
   | {kind: 'model'; props: ModelSelectProps}
   | {kind: 'task'; channelId: string; taskId: string}
   | {kind: 'board'}
-  | {kind: 'dms'; seat: Seat}
-  | {kind: 'new'}
   | {kind: 'pair'}
   | {kind: 'settings'};
 
@@ -203,12 +204,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pairing.pairingId]);
   useEffect(() => () => link.close(), [link]);
-  const [state, setState] = useState<RemoteState>(link.state);
-  useEffect(() => {
-    const off = link.onState(setState);
-    setState(link.state);
-    return off;
-  }, [link]);
+  const state = useLinkState(link);
   // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
   const notices = prefs.notices;
   const linger = notices.questions || notices.tasks || notices.replies || notices.automations;
@@ -250,6 +246,8 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     }
   }, [api.error, state.retrying, state.unreachable, state.kind]);
   const [screens, setScreens] = useState<Screen[]>([]);
+  const [pendingChat, setPendingChat] = useState(0);
+  const pendingCreateRef = useRef<{prevChannelId: string | null} | null>(null);
   // The list is the first screen: nothing is open, so nothing is read by being looked at.
   useEffect(() => { actions.goHome(); }, [actions]);
   const screensRef = useRef(screens);
@@ -277,79 +275,87 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
 
   const computer = open.name ?? state.computer?.name ?? computerName(open);
   const words = stateWords(state, computer, !!snapshot);
+  const projects = snapshot?.projects;
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
-  const dms = useMemo(() => phoneDmModels(settings.dmModels ?? [], providers, channels ?? []), [settings.dmModels, providers, channels]);
+  const latestRef = useRef({channel: api.channel, messagesById: api.messagesById, efforts: settings.efforts});
+  latestRef.current = {channel: api.channel, messagesById: api.messagesById, efforts: settings.efforts};
+
+  // Once a new project's first chat is open, move from NewProjectScreen to it; if creation failed, stay put.
+  useEffect(() => {
+    if (pendingChat > 0 || !pendingCreateRef.current) return;
+    const {prevChannelId} = pendingCreateRef.current;
+    pendingCreateRef.current = null;
+    if (!channel || channel.id === prevChannelId) return;
+    setScreens(current => (current.some(screen => screen.kind === 'newProject')
+      ? [...current.filter(screen => screen.kind !== 'newProject'), {kind: 'chat'}]
+      : current));
+  }, [pendingChat, channel]);
+
+  // Drop screens whose project or chat is gone once the snapshot is loaded.
+  useEffect(() => {
+    if (!snapshot) return;
+    const projectIds = new Set(snapshot.projects.map(item => item.id));
+    const channelIds = new Set(snapshot.channels.map(item => item.id));
+    const next = pruneScreens(screens, {
+      projectIds,
+      channelIds,
+      hasOpenChannel: !!channel,
+      creatingChat: pendingChat > 0,
+    });
+    if (next === screens) return;
+    if (!next.some(screen => screen.kind === 'chat')) actions.goHome();
+    setScreens(next);
+  }, [snapshot, screens, channel, pendingChat, actions]);
+
   const environments = useMemo(() => computers.list.map(item => ({id: item.pairing.pairingId, name: computerName(item), open: item === open})), [computers, open]);
   const openChannel = useCallback((target: Channel) => { actions.open(target.id); push({kind: 'chat'}); }, [actions, push]);
   const openCard = useCallback((card: BoardCard) => {
     if (card.kind === 'task') { actions.open(card.task.channelId); push({kind: 'chat'}); push({kind: 'task', channelId: card.task.channelId, taskId: card.task.id}); return; }
-    actions.open(card.kind === 'automation' ? automationTargetChannel(card.automation, channels ?? []) : card.channel.id);
+    const targetId = card.kind === 'automation' ? automationTargetChannel(card.automation, channels ?? []) : card.channel.id;
+    if (!targetId) return;
+    actions.open(targetId);
     push({kind: 'chat'});
   }, [actions, channels, push]);
   /** A model at the effort last chosen for it, as on the desktop. */
-  const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: settings.efforts[effortKey(seat)] ?? seat.effort}), [settings.efforts]);
-  const startChat = useCallback((seat: Seat) => {
-    actions.openDm(withEffort(seat));
-    setScreens(current => [...current.filter(screen => screen.kind !== 'new'), {kind: 'chat'}]);
-  }, [actions, withEffort]);
-  // A new chat in the folder of the chat last open with the model, as New chat does on the desktop.
-  const newChatWith = useCallback((seat: Seat) => {
-    const last = modelChat(channels ?? [], seat, settings.lastChats);
-    if (last) void actions.newChat(last.id); else actions.openDm(withEffort(seat));
-    push({kind: 'chat'});
-  }, [actions, channels, push, withEffort, settings.lastChats]);
-  /** The open DM's effort and Fast; the effort is kept as where a new chat with its model starts. */
+  const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: latestRef.current.efforts[effortKey(seat)] ?? seat.effort}), []);
+  /** The open direct chat's effort and Fast; the effort is kept as where a new direct chat with its model starts. */
   const setEffort = useCallback((change: {effort?: string; fast?: boolean}) => {
-    const dm = api.channel;
+    const dm = latestRef.current.channel;
     if (dm?.kind !== 'dm' || !dm.model) return;
     actions.setEffort(dm.id, change);
-    if (change.effort && change.effort !== DEFAULT) actions.setSettings({efforts: {...settings.efforts, [effortKey(dm.model)]: change.effort}});
-  }, [actions, api.channel, settings.efforts]);
-  /** Another model for the open DM: a chat with it in the same folder, as on the desktop. */
+    if (change.effort && change.effort !== DEFAULT) actions.setSettings({efforts: {...latestRef.current.efforts, [effortKey(dm.model)]: change.effort}});
+  }, [actions]);
+  /** Another model for the open direct chat: switches this chat before its first message, or starts a new direct chat after it. */
   const pickModel = useCallback((seat: Seat) => {
-    const dm = api.channel;
+    const dm = latestRef.current.channel;
     if (dm?.kind !== 'dm') return;
-    actions.openDm(withEffort(seat), dm.folder);
-  }, [actions, api.channel, withEffort]);
+    const next = withEffort(seat);
+    const started = (latestRef.current.messagesById[dm.id]?.length ?? 0) > 0 || dm.repliedAt !== null;
+    if (started) void actions.newDirectChat(dm.projectId, next);
+    else actions.setModel(dm.id, next);
+  }, [actions, withEffort]);
   const openModelPicker = useCallback((props: ModelSelectProps) => {
     push({kind: 'model', props});
   }, [push]);
-  const addDmModelPicker = useCallback(() => {
-    openModelPicker({
-      title: 'Add model',
-      providers,
-      value: null,
-      tuning: false,
-      onPick: seat => {
-        if (!seat) return;
-        actions.setSettings({dmModels: addDmModel(settings.dmModels, providers, seat)});
+  const projectMenu = useCallback((target: Project) => {
+    ActionSheetIOS.showActionSheetWithOptions(
+      {title: target.name, options: ['Rename…', 'Remove…', 'Cancel'], destructiveButtonIndex: 1, cancelButtonIndex: 2},
+      index => {
+        if (index === 0) {
+          Alert.prompt('Rename project', undefined, [
+            {text: 'Cancel', style: 'cancel'},
+            {text: 'Rename', onPress: (name?: string) => { const trimmed = (name ?? '').trim(); if (trimmed) actions.updateProject(target.id, {name: trimmed}); }},
+          ], 'plain-text', target.name);
+        } else if (index === 1) {
+          Alert.alert(`Remove ${target.name}?`, 'Its chats go with it. Nothing in its folders is touched.', [
+            {text: 'Cancel', style: 'cancel'},
+            {text: 'Remove', style: 'destructive', onPress: () => actions.removeProject(target.id)},
+          ]);
+        }
       },
-    });
-  }, [openModelPicker, providers, actions, settings.dmModels]);
-  const channelMenu = useCallback((target: Channel) => {
-    const unread = target.unread > 0;
-    const options = unread
-      ? ['Rename…', 'Mark as read', 'Remove…', 'Cancel']
-      : ['Rename…', 'Remove…', 'Cancel'];
-    const destructiveButtonIndex = unread ? 2 : 1;
-    const cancelButtonIndex = options.length - 1;
-    ActionSheetIOS.showActionSheetWithOptions({title: target.name, options, destructiveButtonIndex, cancelButtonIndex}, index => {
-      if (index === 0) {
-        Alert.prompt('Rename channel', undefined, [
-          {text: 'Cancel', style: 'cancel'},
-          {text: 'Rename', onPress: (name?: string) => { const trimmed = (name ?? '').trim(); if (trimmed) actions.renameChannel(target.id, trimmed); }},
-        ], 'plain-text', target.name);
-      } else if (unread && index === 1) {
-        actions.markRead(target.id);
-      } else if (index === destructiveButtonIndex) {
-        Alert.alert(`Remove #${target.name}?`, undefined, [
-          {text: 'Cancel', style: 'cancel'},
-          {text: 'Remove', style: 'destructive', onPress: () => actions.removeChannel(target.id)},
-        ]);
-      }
-    });
+    );
   }, [actions]);
   const chatMenu = useCallback((target: Channel) => {
     const archiveLabel = target.archived ? 'Unarchive' : 'Archive';
@@ -366,17 +372,33 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
         } else if (index === 2) {
           Alert.alert(`Delete "${target.name}"?`, undefined, [
             {text: 'Cancel', style: 'cancel'},
-            {text: 'Delete', style: 'destructive', onPress: () => actions.removeChannel(target.id)},
+            {text: 'Delete', style: 'destructive', onPress: () => actions.removeChats([target.id])},
           ]);
         }
       },
     );
   }, [actions]);
-  const createChannel = useCallback((name: string, folder: string | null) => {
-    void actions.createChannel(name, {folder, extraFolders: []}).then(() => {
-      setScreens(current => [...current.filter(screen => screen.kind !== 'newChannel'), {kind: 'chat'}]);
+  const createProject = useCallback((name: string, folder: string | null) => {
+    pendingCreateRef.current = {prevChannelId: latestRef.current.channel?.id ?? null};
+    setPendingChat(count => count + 1);
+    void actions.createProject({name, folder, extraFolders: [], seed: newSeed(), picture: null}).finally(() => {
+      setPendingChat(count => Math.max(0, count - 1));
     });
   }, [actions]);
+  const startTeamChat = useCallback((projectId: string) => {
+    setPendingChat(count => count + 1);
+    push({kind: 'chat'});
+    void actions.newChat(projectId).finally(() => {
+      setPendingChat(count => Math.max(0, count - 1));
+    });
+  }, [actions, push]);
+  const startDirectChat = useCallback((projectId: string) => {
+    setPendingChat(count => count + 1);
+    push({kind: 'chat'});
+    void actions.newDirectChat(projectId).finally(() => {
+      setPendingChat(count => Math.max(0, count - 1));
+    });
+  }, [actions, push]);
   const steps = useMemo<StepsSource>(() => ({
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
@@ -409,49 +431,49 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'board') {
       return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
     }
-    if (screen.kind === 'new') return <NewChat providers={providers} onPick={startChat} />;
-    if (screen.kind === 'newChannel') return <NewChannelScreen channels={channels ?? []} onCreate={createChannel} />;
+    if (screen.kind === 'project') {
+      const target = projects?.find(item => item.id === screen.projectId);
+      if (!target) return <MissingFallback />;
+      return <ProjectScreen project={target} channels={channels} onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
+        onNewChat={() => startTeamChat(target.id)} onNewDirectChat={() => startDirectChat(target.id)} onChatMenu={chatMenu} />;
+    }
+    if (screen.kind === 'notes') {
+      const target = projects?.find(item => item.id === screen.projectId);
+      return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
+    }
+    if (screen.kind === 'newProject') return <NewProjectScreen projects={projects ?? []} channels={channels ?? []} onCreate={createProject} />;
     if (screen.kind === 'limits') return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;
-    if (screen.kind === 'dmModels') return <DmModelsScreen settings={settings} providers={providers} connected={state.kind === 'ready'}
-      onSet={actions.setSettings} onAddModel={addDmModelPicker} />;
-    if (screen.kind === 'model') return <ModelSelectScreen {...screen.props} />;
-    if (screen.kind === 'dms') return <DmChats seat={screen.seat} channels={channels} providers={providers} onOpen={openChannel}
-      onNew={() => newChatWith(screen.seat)} onChatMenu={chatMenu} />;
+    if (screen.kind === 'model') return <ModelSelectScreen {...screen.props} providers={providers} />;
     if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
     if (screen.kind === 'settings') {
-      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} providers={providers}
+      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null}
         connected={state.kind === 'ready'} prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename}
-        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})} onAddDmModel={addDmModelPicker} />;
+        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})} />;
     }
     if (screen.kind === 'team') {
       const target = channels?.find(item => item.id === screen.channelId);
-      if (!target) return <View style={styles.center}><ActivityIndicator /></View>;
+      if (!target) return <MissingFallback />;
       const globalTeam = snapshot?.team;
       return <TeamScreen channel={target} providers={providers} messages={api.messagesById[target.id]} tasks={api.tasksById[target.id]}
         activity={api.activityById[target.id]} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
         access={globalTeam?.access ?? target.team?.access ?? 'auto'}
         onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
         onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
-        onOpenNotes={() => push({kind: 'notes', channelId: target.id})}
         onOpenTask={taskId => push({kind: 'task', channelId: target.id, taskId})} />;
-    }
-    if (screen.kind === 'notes') {
-      const target = channels?.find(item => item.id === screen.channelId);
-      if (!target) return <View style={styles.center}><ActivityIndicator /></View>;
-      return <NotesScreen channel={target} onSave={notes => actions.setNotes(target.id, notes)} />;
     }
     if (screen.kind === 'task') {
       const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
       const owner = channels?.find(item => item.id === screen.channelId);
-      if (!task) return <View style={styles.center}><ActivityIndicator /></View>;
+      if (!task) return <MissingFallback />;
       return <TaskScreen task={task} messages={api.messagesById[screen.channelId]} agents={owner?.team?.agents ?? snapshot?.team.agents ?? []}
         providers={providers} onDiff={() => actions.taskDiff(screen.channelId, screen.taskId)} />;
     }
-    if (!channel) return <View style={styles.center}><ActivityIndicator /></View>;
+    if (!channel) return <MissingFallback />;
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
-      userName={settings.userName} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
+      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
       loading={!!api.loadingById[channel.id]} hasMoreEarlier={!!api.hasMoreById[channel.id]} loadingEarlier={!!api.loadingEarlierById[channel.id]}
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
+      onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
@@ -465,27 +487,38 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
         value: channel.model,
         current: channel.model,
         tuning: false,
-        onPick: seat => { if (seat) pickModel(seat); },
+        onPick: pickModel,
       }) : undefined}
       onEffort={channel.kind === 'dm' ? setEffort : undefined}
-      onNewChat={channel.kind === 'dm' ? () => { void actions.newChat(channel.id); } : undefined} />;
+      onNewChat={() => {
+        if (channel.kind === 'dm') void actions.newDirectChat(channel.projectId);
+        else void actions.newChat(channel.projectId);
+      }} />;
   };
 
-  const home = <Home title={computer} channels={channels} dms={dms} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}
-    environments={environments} onOpen={openChannel} onDms={seat => push({kind: 'dms', seat})} onBoard={() => push({kind: 'board'})}
-    onNew={() => push({kind: 'new'})} onSettings={() => push({kind: 'settings'})}
-    onNewChannel={() => push({kind: 'newChannel'})} onChannelMenu={channelMenu}
-    onManageDms={() => push({kind: 'dmModels'})} onLimits={() => push({kind: 'limits'})}
+  const home = <Home title={computer} projects={projects} channels={channels} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}
+    environments={environments} onProject={project => push({kind: 'project', projectId: project.id})} onProjectMenu={projectMenu}
+    onNewProject={() => push({kind: 'newProject'})} onBoard={() => push({kind: 'board'})} onSettings={() => push({kind: 'settings'})}
+    onLimits={() => push({kind: 'limits'})}
     onEnvironment={id => { if (id !== pairing.pairingId) onSwitch(id); }} onEnvironmentMenu={onMenu} onAddEnvironment={() => push({kind: 'pair'})} />;
   const stacked = [{key: 'home', node: home}, ...screens.map((screen, index) => ({key: `${index}-${screen.kind}`, node: render(screen)}))];
-  const banner = phoneConnectionBanner(state, words, !!snapshot, api.error);
+  const banner = phoneConnectionBanner(state, words, !!snapshot, api.error, screens.at(-1)?.kind === 'chat');
   return <View style={styles.fill}>
     <Stack screens={stacked} onPop={pop} />
     <ConnectionBanner banner={banner} onResume={() => link.resume()} />
   </View>;
 }
 
-/** Animated status banner overlaid at the top so the screen underneath never jumps. */
+/** Loading fallback with a back button so a missing or slow screen is never a dead end. */
+function MissingFallback() {
+  const styles = useStyles();
+  return <View style={styles.root}>
+    <Bar back />
+    <View style={styles.center}><ActivityIndicator /></View>
+  </View>;
+}
+
+/** Animated status banner overlaid under the title bar, so the screen underneath never jumps and Back stays in reach. */
 function ConnectionBanner({banner, onResume}: {banner: PhoneBanner | null; onResume: () => void}) {
   const styles = useStyles();
   const reduce = useReducedMotion();
@@ -534,7 +567,7 @@ const useStyles = themed(colors => StyleSheet.create({
   padded: {paddingHorizontal: 24, alignItems: 'stretch'},
   why: {fontSize: 15, color: colors.secondary, textAlign: 'center'},
   big: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center'},
-  bannerOverlay: {position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10},
+  bannerOverlay: {position: 'absolute', top: BAR, left: 0, right: 0, zIndex: 10},
   banner: {minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
   bannerText: {fontSize: 14, color: colors.secondary, textAlign: 'center'},
   pressed: {opacity: 0.6},

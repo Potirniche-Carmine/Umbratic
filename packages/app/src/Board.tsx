@@ -8,12 +8,12 @@ import {Pulse, TaskStatusMark, useNow} from './Chat';
 import {Logo} from './Connect';
 import {Button, Checkbox, Hoverable, Segmented} from './controls';
 import {ConfirmDialog} from './Dialog';
-import {automationTargetChannel, folderName} from './dms';
 import {cursorStyle, hoverProps, noFocusRing, secondaryProps} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
+import {automationTargetChannel} from './projects';
 import {ProviderMark} from './ProviderMark';
-import type {Agent, Automation, Channel, Provider, Schedule, Seat, Task, UmbraticSkill} from './protocol';
+import type {Agent, Automation, Channel, Project, Provider, Schedule, Seat, Task, UmbraticSkill} from './protocol';
 import {deletingWords, scheduleWords} from './schedules';
 import {automationRunnerLabel} from './team';
 import {agentModelName, authorModelName, roleLabel} from './team';
@@ -25,19 +25,24 @@ const STACK_BELOW = 720;
 const LANE_MOST = 380;
 const LANE_GAP = 16;
 
-const Card = memo(function Card({card, channel, lead, agents, providers, now, paused, onOpen, onOpenTask}: {
-  card: Extract<BoardCard, {kind: 'task' | 'question'}>; channel: Channel; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+function cardWhere(channel: Channel, project?: Project): string {
+  return project ? `${channel.name} · ${project.name}` : channel.name;
+}
+
+const Card = memo(function Card({card, channel, project, lead, agents, providers, now, paused, onOpen, onOpenTask}: {
+  card: Extract<BoardCard, {kind: 'task' | 'question'}>; channel: Channel; project?: Project; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const title = cardTitle(card);
+  const where = cardWhere(channel, project);
   const face = card.kind === 'task' ? card.task.author.provider : lead?.provider ?? null;
   const who = card.kind === 'task'
     ? `${roleLabel(card.task.handle)} · ${authorModelName(card.task.author, card.task.handle, agents, providers)}`
     : lead ? `Lead · ${agentModelName(lead, providers)}` : 'Lead';
   const changes = card.kind === 'task' ? cardChanges(card.task.landing) : null;
   const open = () => (card.kind === 'task' ? onOpenTask(card.task.channelId, card.task.id) : onOpen(card.channel.id));
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, #${channel.name}`} onPress={open}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, ${where}`} onPress={open}
     style={({hovered, pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
     <Text selectable={false} numberOfLines={2} style={styles.title}>{title}</Text>
     <View style={styles.line}>
@@ -46,27 +51,28 @@ const Card = memo(function Card({card, channel, lead, agents, providers, now, pa
     </View>
     <View style={[styles.line, styles.foot]}>
       <Text selectable={false} numberOfLines={1} style={styles.where}>
-        #{channel.name}{changes ? <Text style={styles.changes}>{` · ${changes}`}</Text> : null}
+        {where}{changes ? <Text style={styles.changes}>{` · ${changes}`}</Text> : null}
       </Text>
-      {card.kind === 'task' ? <TaskStatusMark task={card.task} paused={paused} />
-        : <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>Question</Text></View>}
+      {card.kind === 'task' ? <TaskStatusMark task={card.task} now={now} paused={paused} />
+        : <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>{cardStatus(card, now)}</Text></View>}
       <Text selectable={false} style={styles.time}>{since(card.at, now)}</Text>
     </View>
   </Hoverable>;
 });
 
-/** A direct message chat's card: its name, or the line its model asks, over the model and where it works, with whether
+/** A direct chat's card: its name, or the line its model asks, over the model and its chat and project, with whether
  * it waits on the person or works. A click opens the chat. */
-const ChatCard = memo(function ChatCard({card, providers, now, paused, onOpen}: {
-  card: Extract<BoardCard, {kind: 'chat'}>; providers: Provider[]; now: number; paused?: boolean; onOpen: (channelId: string) => void;
+const ChatCard = memo(function ChatCard({card, project, providers, now, paused, onOpen}: {
+  card: Extract<BoardCard, {kind: 'chat'}>; project?: Project; providers: Provider[]; now: number; paused?: boolean; onOpen: (channelId: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {channel} = card;
   const seat = channel.model;
   const title = cardTitle(card);
-  const who = seat ? agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers) : 'Direct message';
+  const where = cardWhere(channel, project);
+  const who = seat ? agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers) : 'Direct chat';
   const status = cardStatus(card, now);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, ${who}${status ? `, ${status}` : ''}`} onPress={() => onOpen(channel.id)}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${title}, ${who}, ${where}${status ? `, ${status}` : ''}`} onPress={() => onOpen(channel.id)}
     style={({hovered, pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
     <Text selectable={false} numberOfLines={2} style={styles.title}>{title}</Text>
     <View style={styles.line}>
@@ -74,8 +80,7 @@ const ChatCard = memo(function ChatCard({card, providers, now, paused, onOpen}: 
       <Text selectable={false} numberOfLines={1} style={styles.who}>{who}</Text>
     </View>
     <View style={[styles.line, styles.foot]}>
-      {channel.folder ? <View style={styles.lineIcon}><Icon name="folder" color={colors.muted} size={14} stroke={1.8} /></View> : null}
-      <Text selectable={false} numberOfLines={1} style={styles.where}>{channel.folder ? folderName(channel.folder) : 'Direct message'}</Text>
+      <Text selectable={false} numberOfLines={1} style={styles.where}>{where}</Text>
       {channel.waiting ? <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>{status}</Text></View>
         : channel.working ? <View style={styles.asked}><Pulse size={6} paused={paused} /><Text selectable={false} style={styles.stateText}>{status}</Text></View>
         : status ? <Text selectable={false} numberOfLines={1} style={styles.stateText}>{status}</Text> : null}
@@ -91,21 +96,23 @@ export type AutomationActions = {
   remove: (id: string) => void;
 };
 
-/** An automation's card: its title, when it runs in words, who runs it with its mark, its channel and its next run. Its ⋯ or a right-click opens
- * what can be done with it; a click opens its DM (when it runs with one model and that DM exists) or its channel. */
-const AutomationCard = memo(function AutomationCard({automation, channel, targetId, providers, now, onOpen, onOpenSkill, onMenu}: {
-  automation: Automation; channel: Channel; targetId: string; providers: Provider[]; now: number; onOpen: (channelId: string) => void;
+/** An automation's card: its title, when it runs in words, who runs it with its mark, its chat and project, and its next
+ * run. Its ⋯ or a right-click opens what can be done with it; a click opens its direct chat (when it runs with one model
+ * and that chat exists) or its chat. */
+const AutomationCard = memo(function AutomationCard({automation, channel, project, targetId, providers, now, onOpen, onOpenSkill, onMenu}: {
+  automation: Automation; channel: Channel; project?: Project; targetId: string; providers: Provider[]; now: number; onOpen: (channelId: string) => void;
   onOpenSkill?: (name: string) => void; onMenu?: (automation: Automation, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
   const hover = useMemo(() => hoverProps(setHovered), []);
+  const where = cardWhere(channel, project);
   const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(automation, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
   const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
   return <View ref={ref} collapsable={false} {...hover}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, #${channel.name}`} onPress={() => onOpen(targetId)} {...secondaryProps(menuAt)}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, ${where}`} onPress={() => onOpen(targetId)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
       <View style={styles.line}>
@@ -129,7 +136,7 @@ const AutomationCard = memo(function AutomationCard({automation, channel, target
           <Text selectable={false} numberOfLines={1} style={styles.skillLine}>{automation.skills.join(' · ')}</Text>
         </View>) : null}
       <View style={[styles.line, styles.foot]}>
-        <Text selectable={false} numberOfLines={1} style={styles.where}>#{channel.name}</Text>
+        <Text selectable={false} numberOfLines={1} style={styles.where}>{where}</Text>
         <Text selectable={false} style={styles.time}>{cardStatus({kind: 'automation', key: '', automation, at: automation.nextRun}, now)}</Text>
       </View>
     </Hoverable>
@@ -152,8 +159,8 @@ function LaneDot({id, busy, paused}: {id: BoardColumnId; busy: boolean; paused?:
 }
 
 /** One column of the Board: a lane with its dot, title and count over its cards, or an empty slot. */
-const Lane = memo(function Lane({column, channels, byId, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onOpenSkill, onMenu}: {
-  column: BoardColumn; channels: Channel[]; byId: Map<string, Channel>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
+const Lane = memo(function Lane({column, channels, byId, projectById, lead, agents, providers, now, paused, stacked, onOpen, onOpenTask, onOpenSkill, onMenu}: {
+  column: BoardColumn; channels: Channel[]; byId: Map<string, Channel>; projectById: Map<string, Project>; lead?: Agent; agents: Agent[]; providers: Provider[]; now: number; paused?: boolean;
   stacked: boolean; onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void;
   onOpenSkill?: (name: string) => void;
   onMenu?: (automation: Automation, anchor: Rect) => void;
@@ -170,10 +177,11 @@ const Lane = memo(function Lane({column, channels, byId, lead, agents, providers
       {count ? column.cards.map(card => {
         const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
         if (!channel) return null;
-        if (card.kind === 'chat') return <ChatCard key={card.key} card={card} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
+        const project = projectById.get(channel.projectId);
+        if (card.kind === 'chat') return <ChatCard key={card.key} card={card} project={project} providers={providers} now={now} paused={paused} onOpen={onOpen} />;
         return card.kind === 'automation'
-          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} targetId={automationTargetChannel(card.automation, channels)} providers={providers} now={now} onOpen={onOpen} onOpenSkill={onOpenSkill} onMenu={onMenu} />
-          : <Card key={card.key} card={card} channel={channel} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
+          ? <AutomationCard key={card.key} automation={card.automation} channel={channel} project={project} targetId={automationTargetChannel(card.automation, channels)} providers={providers} now={now} onOpen={onOpen} onOpenSkill={onOpenSkill} onMenu={onMenu} />
+          : <Card key={card.key} card={card} channel={channel} project={project} lead={lead} agents={agents} providers={providers} now={now} paused={paused}
             onOpen={onOpen} onOpenTask={onOpenTask} />;
       }) : <View style={styles.nothing}><Text selectable={false} style={styles.nothingText}>Nothing here</Text></View>}
     </View>
@@ -181,17 +189,17 @@ const Lane = memo(function Lane({column, channels, byId, lead, agents, providers
 });
 
 /**
- * The Board, at the top of the sidebar: every channel's tasks and every direct message chat in columns, what needs the
- * person, what is at work, what is scheduled and what is done in the hours chosen. A card opens its channel or chat, and a task's
- * thread beside it. Each lane is as tall as its cards. Over the lanes, Workers takes the workers' tasks off it, but for
- * those that need the person, and the hours say how far back Done goes.
+ * The Board, at the top of the rail: every chat's tasks and every direct chat in columns, what needs the person, what
+ * is at work, what is scheduled and what is done in the hours chosen. A card opens its chat, and a task's thread beside
+ * it. Each lane is as tall as its cards. Over the lanes, Workers takes the workers' tasks off it, but for those that
+ * need the person, and the hours say how far back Done goes.
  */
-export const Board = memo(function Board({channels, tasksById, automations, skills, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onOpenSkill, onNewChannel, automationActions}: {
-  channels: Channel[]; tasksById: Record<string, Task[]>; automations: Automation[]; skills?: UmbraticSkill[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
+export const Board = memo(function Board({channels, projects, tasksById, automations, skills, agents, providers, paused, workers, onWorkers, hours, onHours, onOpen, onOpenTask, onOpenSkill, onNewChat, automationActions}: {
+  channels: Channel[]; projects: Project[]; tasksById: Record<string, Task[]>; automations: Automation[]; skills?: UmbraticSkill[]; agents: Agent[]; providers: Provider[]; paused?: boolean;
   workers: boolean; onWorkers: (shown: boolean) => void; hours: number; onHours: (hours: number) => void;
   onOpen: (channelId: string) => void; onOpenTask: (channelId: string, taskId: string) => void; onOpenSkill?: (name: string) => void;
-  /** Both absent for another computer's Board: its channels and automations are made and changed there. */
-  onNewChannel?: () => void; automationActions?: AutomationActions;
+  /** Both absent for another computer's Board: its chats and automations are made and changed there. */
+  onNewChat?: () => void; automationActions?: AutomationActions;
 }) {
   const styles = useStyles();
   const now = useNow(!paused);
@@ -206,18 +214,19 @@ export const Board = memo(function Board({channels, tasksById, automations, skil
   const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
   const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
   const byId = useMemo(() => new Map(channels.map(channel => [channel.id, channel])), [channels]);
+  const projectById = useMemo(() => new Map(projects.map(project => [project.id, project])), [projects]);
   const onPageLayout = useMemo(() => (event: LayoutChangeEvent) => {
     const w = event.nativeEvent.layout.width;
     const next = w > 0 && w < STACK_BELOW;
     setStacked(prev => (prev === next ? prev : next));
   }, []);
 
-  // With no channel yet and nothing on a card, the way to make the first channel. Chats alone still get their lanes.
-  if (!channels.some(channel => channel.kind === 'channel') && !columns.some(column => column.cards.length)) {
+  // With no active chat yet and nothing on a card, the way to make the first chat.
+  if (!channels.some(channel => !channel.archived) && !columns.some(column => column.cards.length)) {
     return <View style={[styles.page, styles.empty]}>
       <View style={styles.welcome}>
         <Logo style={styles.logo} />
-        {onNewChannel ? <Button label="New channel" icon="plus" primary onPress={onNewChannel} style={styles.button} /> : null}
+        {onNewChat ? <Button label="New chat" icon="plus" primary onPress={onNewChat} style={styles.button} /> : null}
       </View>
     </View>;
   }
@@ -232,7 +241,7 @@ export const Board = memo(function Board({channels, tasksById, automations, skil
         <Segmented label="Show done from the last" value={hours} options={DONE_HOURS} onChange={onHours} style={styles.hours} />
       </View>
       <View style={[styles.columns, stacked && styles.stacked, most ? {maxWidth: most} : null]}>
-        {columns.map(column => <Lane key={column.id} column={column} channels={channels} byId={byId} lead={lead} agents={agents} providers={providers} now={now}
+        {columns.map(column => <Lane key={column.id} column={column} channels={channels} byId={byId} projectById={projectById} lead={lead} agents={agents} providers={providers} now={now}
           paused={paused} stacked={stacked} onOpen={onOpen} onOpenTask={onOpenTask} onOpenSkill={onOpenSkill} onMenu={automationActions ? onMenu : undefined} />)}
       </View>
     </View>
@@ -292,7 +301,7 @@ const useStyles = themed(colors => StyleSheet.create({
   changes: {fontVariant: ['tabular-nums']},
   asked: {flexDirection: 'row', alignItems: 'center', gap: 6},
   askedText: {fontSize: 12.5, color: colors.text},
-  stateText: {fontSize: 12.5, color: colors.muted},
+  stateText: {flexShrink: 1, fontSize: 12.5, color: colors.muted},
   time: {fontSize: 12.5, color: colors.muted, fontVariant: ['tabular-nums']},
   automationTitle: {paddingRight: 22},
   more: {position: 'absolute', top: 7, right: 8},

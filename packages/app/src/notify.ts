@@ -37,7 +37,8 @@ function clip(text: string): string {
 }
 
 /**
- * Turns what the engine says into system notifications, each one once: a lead's question to the person, what an agent
+ * Turns what the engine says into system notifications, each one once: a lead's question to the person, a usage
+ * limit that reset while the chat waits for the person to continue it, what an agent
  * asks before it uses a tool, a task that
  * waits, is done or failed, a run that ended with a reply, and what an automation posts. An archived chat says nothing. What a snapshot or the Board already shows is taken as
  * known and says nothing. `quiet(channelId)` is true while the person is looking at that channel.
@@ -78,6 +79,9 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
       if (before?.working && !next.working && !next.archived && !next.waiting && !next.asking && words) {
         said.delete(next.id);
         tell(`reply/${next.id}/${next.repliedAt ?? ''}`, {kind: 'replies', title: next.name, body: clip(words), channelId: next.id});
+      }
+      if (before && !next.archived && next.waiting === 'limit' && before.waiting !== 'limit') {
+        tell(`limit/${next.id}/${next.pausedUntil ?? Date.now()}`, {kind: 'questions', title: next.name, body: 'Limit reset', channelId: next.id});
       }
       if (!before || next.archived || next.waiting !== 'question' || before.waiting === 'question') return;
       tell(`question/${next.id}/${next.repliedAt ?? ''}`, {kind: 'questions', title: next.name, body: clip(next.question ?? ''), channelId: next.id});

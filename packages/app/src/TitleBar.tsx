@@ -101,7 +101,7 @@ export const TitleBar = memo(function TitleBar({
         : <View style={styles.barButton} />}
       {onBack ? <BarButton icon="arrowLeft" label="Back" tip="Back" disabled={!canBack} onPress={onBack} /> : null}
       {onForward ? <BarButton icon="arrowRight" label="Forward" tip="Forward" disabled={!canForward} onPress={onForward} /> : null}
-      {onSearch ? <BarButton icon="search" label="Jump to a channel" tip={searchTip ?? 'Jump to a channel'} onPress={onSearch} /> : null}
+      {onSearch ? <BarButton icon="search" label="Jump to a chat" tip={searchTip ?? 'Jump to a chat'} onPress={onSearch} /> : null}
     </View> : null}
     {crumbs.length > 0 ? <View style={[styles.crumbs, hasNav && styles.crumbsAfterNav]}>
       {crumbs.map((crumb, index) => <React.Fragment key={index}>

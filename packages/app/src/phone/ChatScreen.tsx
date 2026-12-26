@@ -5,7 +5,7 @@ import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLin
 import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
-import {Chat} from '../Chat';
+import {Chat, type ChatLimit} from '../Chat';
 import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
@@ -13,7 +13,7 @@ import {Markdown, SelectableText} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
-import {statusWord, taskName, taskThread} from '../tasks';
+import {pausedLine, statusWord, suggestedReply, taskName, taskThread} from '../tasks';
 import {agentModelName, authorModelSummary, effortLabel, modelLabel, resolvedModel, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
@@ -27,31 +27,33 @@ const NOBODY: Record<string, Activity> = {};
 const MOST_PHOTOS = 4;
 
 function dmAgent(seat: Seat, name: string): Agent {
-  return {...seat, handle: 'lead', role: 'lead', name, auto: false};
+  return {...seat, handle: 'lead', role: 'lead', name};
 }
 
 export type ChatProps = {
-  channel: Channel; teamAgents: Agent[]; providers: Provider[]; userName: string;
+  channel: Channel; teamAgents: Agent[]; providers: Provider[]; userName: string; suggestReplies: boolean;
   messages: Message[] | undefined; tasks: Task[] | undefined; activity: Record<string, Activity> | undefined;
   loading: boolean; hasMoreEarlier: boolean; loadingEarlier: boolean; automations: Automation[]; steps: StepsSource;
   /** Whether the computer can be reached now. */
   connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
+  /** What a usage limit paused: whether it goes on by itself at the reset, and what has it go on after it. */
+  onAutoContinue: (channelId: string, on: boolean) => void; onContinue: (channelId: string) => void;
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
-  /** A DM's model, as its bar offers it: another model opens a chat with it in the same folder. */
+  /** A direct chat's model, as its bar offers it: before the first message it switches this chat, after it starts a new direct chat. */
   onPickModel?: (seat: Seat) => void;
-  /** Opens the searchable model picker screen for a DM's model. */
+  /** Opens the searchable model picker screen for a direct chat's model. */
   onPickModelScreen?: () => void;
-  /** A DM's effort and Fast. */
+  /** A direct chat's effort and Fast. */
   onEffort?: (change: {effort?: string; fast?: boolean}) => void;
-  /** Opens the team & settings panel for a team channel. */
+  /** Opens the team & settings panel for a team chat. */
   onOpenTeam?: () => void;
 };
 
-/** A DM's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
+/** A direct chat's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
 function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void, onPickModelScreen?: () => void) {
   const seat = channel.kind === 'dm' ? channel.model : null;
   if (!seat) return {line: null, tune: undefined};
@@ -104,15 +106,22 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   }, [tasks, props.onOpenTask]);
   const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
   const noop = useCallback(() => undefined, []);
+  const {onAutoContinue, onContinue} = props;
+  const limit = useMemo<ChatLimit | null>(() => {
+    const line = pausedLine(channel, providers, tasks);
+    return line ? {line, auto: channel.autoContinue, over: channel.waiting === 'limit',
+      onAuto: on => onAutoContinue(channel.id, on), onContinue: () => onContinue(channel.id)} : null;
+  }, [channel, providers, tasks, onAutoContinue, onContinue]);
   const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort, props.onPickModelScreen);
-  const rightButton = channel.kind === 'channel' && props.onOpenTeam
-    ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} />
-    : props.onNewChat ? <GlyphButton name="plus" label="New chat" onPress={props.onNewChat} /> : null;
+  const rightButton = <>
+    {props.onNewChat ? <GlyphButton name="plus" label={channel.kind === 'dm' ? 'New direct chat' : 'New chat'} onPress={props.onNewChat} /> : null}
+    {channel.kind === 'channel' && props.onOpenTeam ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} /> : null}
+  </>;
   return <View style={styles.screen}>
     <Bar back title={channel.name} subtitle={tuning.line} onSubtitle={tuning.tune} subtitleLabel={tuning.line ? `${tuning.line}. Change model or effort` : undefined}
       right={rightButton} />
     <View style={styles.chat}>
-      <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
+      <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}
         loading={props.loading} hasMoreEarlier={props.hasMoreEarlier} loadingEarlier={props.loadingEarlier} onLoadEarlier={props.onLoadEarlier}
         steps={direct ? props.steps : undefined} onSend={sendText} onOpenThreads={noop} onOpenAgent={openAgent}
@@ -125,7 +134,8 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
         onAnswer={props.onAllow} onFeed={props.onFeed} />
       : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} />
         : props.connected ? <GitRow channel={channel} load={props.loadGit} onSend={sendText} /> : null}
-    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onFeed={props.onFeed} />
+    <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onFeed={props.onFeed}
+      suggestion={suggestedReply(channel, props.suggestReplies)} />
   </View>;
 });
 
@@ -325,18 +335,25 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
 
 /** The message box: photos, the text, and Send, or Stop while the agents work and nothing is written. Both wait for the
  * computer, so what is written stays in the box until it can be sent, and comes back when it is not taken. */
-const Composer = memo(function Composer({connected, working, onSend, onStop, onFeed}: {
+const Composer = memo(function Composer({connected, working, suggestion, onSend, onStop, onFeed}: {
   connected: boolean; working: boolean; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
   onFeed?: Feed;
+  /** The person's likely next message, in grey while the box is empty: Send sends it, a space puts it in the box. */
+  suggestion: string | null;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [photos, setPhotos] = useState<ImageAttachment[]>([]);
   const dictation = useDictation(onFeed, connected, said => setText(before => joinSpeech(before.trimEnd(), said)));
-  const empty = !text.trim() && !photos.length;
+  // One answered, by sending it or anything else, is not offered again while the chat has yet to say it is over.
+  const [answered, setAnswered] = useState<string | null>(null);
+  useEffect(() => { if (!suggestion) setAnswered(null); }, [suggestion]);
+  const suggested = connected && suggestion !== answered && !text && !photos.length && dictation.state === 'idle' ? suggestion : null;
+  const empty = !text.trim() && !photos.length && !suggested;
   const send = () => {
     if (empty) return;
-    const body = text.trim();
+    const body = text.trim() || (photos.length ? '' : suggested ?? '');
+    setAnswered(suggestion);
     setText('');
     setPhotos([]);
     void onSend(body, photos.length ? photos : undefined).then(taken => {
@@ -365,8 +382,8 @@ const Composer = memo(function Composer({connected, working, onSend, onStop, onF
     </ScrollView> : null}
     <View style={styles.box}>
       <GlyphButton name="plus" label="Add photos" size={22} color={colors.muted} disabled={photos.length >= MOST_PHOTOS} onPress={addPhotos} />
-      <TextInput value={spokenIn(dictation, text)} onChangeText={next => typedIn(dictation, text, next, setText)} multiline
-        placeholder={dictationHint(dictation, 'Message')} placeholderTextColor={colors.placeholder}
+      <TextInput value={spokenIn(dictation, text)} onChangeText={next => (suggested && next === ' ' ? setText(suggested) : typedIn(dictation, text, next, setText))} multiline
+        placeholder={dictationHint(dictation, suggested ?? 'Message')} placeholderTextColor={colors.placeholder}
         style={[styles.field, !!dictation.heard && {color: colors.placeholder}]} accessibilityLabel="Message" />
       {dictation.available ? <View style={styles.micAt}><MicButton dictation={dictation} /></View> : null}
       <Pressable accessibilityRole="button" accessibilityLabel={stop ? 'Stop' : 'Send'} disabled={off}

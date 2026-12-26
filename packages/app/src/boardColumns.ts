@@ -1,14 +1,17 @@
-import {lastAt} from './dms';
+import {appVerb} from './asking';
+import {lastAt} from './projects';
 import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
-import {clockTime, taskStatusLabel} from './tasks';
+import {pausedUntil, taskStatusLabel} from './tasks';
 
 /** How far back Done goes, in hours, as chosen over the lanes, and the most cards it shows. */
 export const DONE_HOURS = [{id: 12, label: '12 hours'}, {id: 24, label: '24 hours'}, {id: 168, label: '7 days'}];
 export const DONE_MOST = 30;
 
-/** A card on the Board: a task, a channel whose lead asked the person something, a direct message chat, or an
- * automation. `at` is what its time says: for an automation, when it runs next. */
+const WAITS = {question: 'Question', stopped: 'Stopped', limit: 'Limit reset'};
+
+/** A card on the Board: a task, a chat whose lead asked the person something or waits for them to continue it after a
+ * usage limit, a direct chat, or an automation. `at` is what its time says: for an automation, when it runs next. */
 export type BoardCard =
   | {kind: 'task'; key: string; task: Task; at: number}
   | {kind: 'question'; key: string; channel: Channel; at: number}
@@ -29,13 +32,13 @@ export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean
 const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
 
 /**
- * The Board's columns from every channel's tasks the interface knows and the channels as the engine says they are:
+ * The Board's columns from every chat's tasks the interface knows and the chats as the engine says they are:
  * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), the
  * automations (Scheduled, after Working, empty or not: the soonest first, the paused ones last), and what is over in
- * the last `hours` (newest first, at most `DONE_MOST`). A DM chat is a card of its own: in Needs you while it
+ * the last `hours` (newest first, at most `DONE_MOST`). A direct chat is a card of its own: in Needs you while it
  * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
- * those hours; an archived one is left out. Tasks of a channel that is gone, and of DMs, are left out. Without `workers`
- * a worker's task has a card only while it needs the person.
+ * those hours. Archived chats of either kind are left out. Tasks of a chat that is gone, and of direct chats, are left
+ * out. Without `workers` a worker's task has a card only while it needs the person.
  */
 export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = [], workers = true, hours = 168): BoardColumn[] {
   const live = new Set<string>();
@@ -45,8 +48,8 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
   const since = now - hours * 60 * 60 * 1000;
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i];
+    if (channel.archived) continue;
     if (channel.kind === 'dm') {
-      if (channel.archived) continue;
       const key = `${channel.id}/chat`;
       if (channel.waiting || channel.asking) needs.push({kind: 'chat', key, channel, at: lastAt(channel)});
       else if (channel.working || channel.pausedUntil) working.push({kind: 'chat', key, channel, at: lastAt(channel)});
@@ -54,7 +57,7 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       continue;
     }
     live.add(channel.id);
-    if (channel.waiting === 'question' || channel.asking) {
+    if (channel.waiting === 'question' || channel.waiting === 'limit' || channel.asking) {
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
@@ -102,14 +105,14 @@ export function cardStatus(card: BoardCard, now = Date.now()): string {
   if (card.kind === 'question') {
     const asking = card.channel.waiting !== 'question' ? card.channel.asking : null;
     if (asking && !asking.questions?.length) return 'Approval';
-    return 'Question';
+    return !asking && card.channel.waiting === 'limit' ? WAITS.limit : WAITS.question;
   }
   if (card.kind === 'task') return taskStatusLabel(card.task, now);
   const {channel} = card;
-  if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
+  if (channel.waiting) return WAITS[channel.waiting];
   if (channel.asking) return channel.asking.questions?.length ? 'Question' : 'Approval';
   if (channel.working) return 'Working';
-  return channel.pausedUntil ? `Paused until ${clockTime(channel.pausedUntil, now)}` : '';
+  return channel.pausedUntil ? pausedUntil(channel.pausedUntil, now) : '';
 }
 
 /** What a card's title is: the task's, the line of the lead's question that asks, the automation's, or for a chat the
@@ -124,8 +127,8 @@ export function cardTitle(card: BoardCard): string {
   }
   if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
   const asking = card.channel.asking;
-  if (asking) return asking.questions?.[0]?.question || (asking.app && `Open ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
-  return 'Question';
+  if (asking) return asking.questions?.[0]?.question || (asking.app && `${appVerb(asking) === 'use' ? 'Use' : 'Open'} ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
+  return card.channel.waiting === 'limit' ? card.channel.name : 'Question';
 }
 
 /** What a landed task's card says when git would not take its changes: "Not applied". */

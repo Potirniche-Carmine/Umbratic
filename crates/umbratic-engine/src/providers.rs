@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{Access, Account, AskApp, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, Provider, ProviderId, StepAct, StepKind, DEFAULT};
 
 mod acp;
+mod commands;
 pub mod extensions;
 
 struct Facts {
@@ -1361,9 +1362,9 @@ impl Asked {
         Asked { id, tool, detail, questions: None, app: None, to: Answers::Hook(to) }
     }
 
-    /// Host-enforced approval for launching an app via `umbratic_computer` (`computer_open_app`) in `Access::Auto`.
-    pub(crate) fn by_computer(id: String, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool: "Open app".to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
+    /// Host-enforced approval for opening an app, or using an open one, via `umbratic_computer` in `Access::Auto`.
+    pub(crate) fn by_computer(id: String, tool: &str, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
     }
 
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
@@ -6294,7 +6295,7 @@ cat > /dev/null
         );
         assert_eq!(acp_launch(&turn(ProviderId::OpenCode, Access::Auto, None), false).1.extra_folders, &extra[..]);
         // A picture in one of them is not added twice.
-        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned() }];
+        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned(), source: None }];
         let pictured = acp_launch(&Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) }, false).0.join(" ");
         assert_eq!(pictured.matches("--add-dir /docs").count(), 1, "{pictured}");
     }
@@ -6844,7 +6845,7 @@ cat > /dev/null
         let img_path = dir.path().join("shot.png");
         let bytes = b"\x89PNG\r\n\x1a\ntest";
         std::fs::write(&img_path, bytes).unwrap();
-        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into() }];
+        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into(), source: None }];
         let folder = Path::new("/work");
         let turn = |provider, access, session, prompt| Turn {
             provider,
@@ -6972,7 +6973,7 @@ cat > /dev/null
     #[test]
     fn opencode_command_lines() {
         let folder = Path::new("/work");
-        let images = [MessageImage { path: "/tmp/shot.png".into(), media_type: "image/png".into() }];
+        let images = [MessageImage { path: "/tmp/shot.png".into(), media_type: "image/png".into(), source: None }];
         let turn = |access, session| Turn {
             provider: ProviderId::OpenCode,
             model: "ollama/qwen3-coder",

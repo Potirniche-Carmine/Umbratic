@@ -1,5 +1,5 @@
-//! A DM's agent names its chat, for real, by hand only (`--ignored`): real first messages sent to a real CLI through
-//! the engine, from a scratch data folder, and the name each chat ends with.
+//! A DM's agent names its chat and suggests the person's next message, for real, by hand only (`--ignored`): real first messages sent to a real CLI through
+//! the engine, from a scratch data folder, and the name and suggestion each chat ends with.
 //!
 //! UMBRATIC_E2E_DATA     a scratch data folder
 //! UMBRATIC_E2E_PROJECT  a scratch folder the chats work in
@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use umbratic_engine::engine::Engine;
 
-const FIRST: [&str; 3] = [
+const FIRST: [&str; 4] = [
     "1. it looks super compressed here the image we pasted\n2. the send button should sit a bit higher, it is cramped against the bottom edge",
     "How do I make git forget a file I already committed but keep it on disk? I added .env by mistake.",
     "Scrivi una funzione Python che converte i gradi Celsius in Fahrenheit, con un piccolo test.",
+    "Make greet.py with a function greet(name) that returns a friendly greeting. Nothing else yet.",
 ];
 
 async fn ask(engine: &Arc<Engine>, method: &str, params: Value) -> Value {
@@ -41,10 +42,10 @@ async fn titles_e2e() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
+    let proj = ask(&engine, "projects.create", json!({"name": "titles", "folder": project})).await;
     for at in chosen {
         let first = FIRST[at];
-        let opened = ask(&engine, "dms.open", json!({"provider": provider, "model": model, "folder": project})).await;
-        let id = ask(&engine, "dms.newSession", json!({"id": opened["id"]})).await["id"].as_str().unwrap().to_owned();
+        let id = ask(&engine, "dms.create", json!({"projectId": proj["id"], "provider": provider, "model": model})).await["id"].as_str().unwrap().to_owned();
         let started = Instant::now();
         ask(&engine, "send", json!({"channelId": id, "body": first})).await;
         let fallback: String = first.lines().next().unwrap().chars().take(60).collect::<String>().trim_end().to_owned();
@@ -63,9 +64,10 @@ async fn titles_e2e() {
         let opened = ask(&engine, "channels.open", json!({"id": id})).await;
         let reply = opened["messages"].as_array().unwrap().iter().rev().find(|message| message["from"] != "user").map(|message| message["body"].clone());
         eprintln!(
-            "\n=== {seat} | first message {at}: {first:?}\n--- name: {:?} (named after {named_at:?}s, turn {:.1}s)\n--- reply:\n{}\n",
+            "\n=== {seat} | first message {at}: {first:?}\n--- name: {:?} (named after {named_at:?}s, turn {:.1}s)\n--- suggests: {}\n--- reply:\n{}\n",
             channel["name"],
             started.elapsed().as_secs_f64(),
+            channel["suggestion"],
             reply.and_then(|reply| reply.as_str().map(str::to_owned)).unwrap_or_default()
         );
     }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codeRuns, columnWeights, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand, tableCells} from '../../packages/app/src/markdownBlocks.ts';
+import {codeRuns, columnWeights, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, placePictures, prepareShellCommand, tableCells} from '../../packages/app/src/markdownBlocks.ts';
 
 test('a pipe table becomes a table block with its header, alignments and cells', () => {
   const blocks = parseBlocks([
@@ -143,4 +143,19 @@ test('runnable code blocks accept shell languages and no language, and console s
   assert.equal(prepareShellCommand('  $ wrangler login', 'CONSOLE'), 'wrangler login');
   assert.equal(prepareShellCommand('$ echo hi', 'bash'), '$ echo hi');
   assert.equal(prepareShellCommand('echo hi'), 'echo hi');
+});
+
+test('pictures are drawn where a reply shows them, and those with no place come last', () => {
+  const image = source => ({path: `kept/${source.split('/').pop()}`, mediaType: 'image/png', source});
+  const [a, b, c] = ['/shots/a.png', '/my shots/b 1.png', '/c.png'].map(image);
+  const placed = (body, images) => placePictures(parseBlocks(body), images)
+    .map(block => (block.type === 'pictures' ? block.pictures.map(item => `${item.label}:${item.image.path}`) : block.type === 'list' ? block.items.map(item => `${item.marker} ${item.text}`) : block.text));
+  assert.deepEqual(placed('Done:\n\n![The rail](/shots/a.png)\n![Notes](</my shots/b 1.png> "Notes")\n\nThat is all.', [a, b]),
+    ['Done:', ['The rail:kept/a.png', 'Notes:kept/b 1.png'], 'That is all.']);
+  assert.deepEqual(placed('Before ![x](/shots/a.png) after', [a]), ['Before', ['x:kept/a.png'], 'after']);
+  assert.deepEqual(placed('1. Home ![h](/shots/a.png)\n2. Next', [a]), [['1. Home'], ['h:kept/a.png'], ['2. Next']]);
+  assert.deepEqual(placed('- ![h](/shots/a.png)\n- Next', [a]), [['h:kept/a.png'], ['• Next']]);
+  // One in a table has no room of its own; one the engine did not keep stays a link in its words.
+  assert.deepEqual(placed('> ![q](/c.png)\n\n![gone](/gone.png)', [c]), ['![q](/c.png)', '![gone](/gone.png)', [':kept/c.png']]);
+  assert.deepEqual(groupMarkdownSections(placePictures(parseBlocks('One\n\n![x](/shots/a.png)\n\n![y](/c.png)\n\nTwo'), [a, c])).map(section => section.type), ['prose', 'pictures', 'prose']);
 });

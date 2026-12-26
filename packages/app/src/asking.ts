@@ -1,10 +1,15 @@
 import type {AskQuestion, Asking} from './protocol';
 
+/** What an agent would do with the app it asks about: open it, or use the one that is open. */
+export function appVerb(asking: Asking): 'open' | 'use' {
+  return asking.tool === 'Use app' ? 'use' : 'open';
+}
+
 /** The header of what an agent's CLI asks, before any command or detail. */
 export function askHead(asking: Asking): string {
   const first = asking.questions?.[0];
   if (first) return `${asking.agent} asks: ${first.question}`;
-  if (asking.app) return `${asking.agent} wants to open ${asking.app.name}`;
+  if (asking.app) return `${asking.agent} wants to ${appVerb(asking)} ${asking.app.name}`;
   return `${asking.agent} asks to use ${asking.tool}`;
 }
 
@@ -14,7 +19,7 @@ export function askDetail(asking: Asking): string {
 }
 
 /** What an agent's CLI asks, in a single line: a question to the person in its own words, or who asks to use which tool and
- * what it would do with it, or which app to open. In `detail`, a ↵ marks each line
+ * what it would do with it, or which app to open or use. In `detail`, a ↵ marks each line
  * break, so that a command of several lines never reads as one in a chip or a notice. */
 export function askLine(asking: Asking): string {
   const head = askHead(asking);

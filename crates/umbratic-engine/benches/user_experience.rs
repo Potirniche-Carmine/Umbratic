@@ -96,13 +96,20 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
     let tool_detail = "crates/umbratic-engine/src/store.rs -- lines 1..800 with index analysis and query plan verification ".repeat(6);
     let cmd_output = "running 42 tests\ntest store::tests::steps_page ... ok\ntest result: ok. 42 passed; 0 failed\n".repeat(12);
 
+    tx.execute(
+        "insert into projects (id, name, folder, extra_folders, seed, picture, created_at)
+         values ('proj-000', 'Bench', '/workspace/project-0', '[]', '0000000000000000', null, 1750000000000)",
+        [],
+    )
+    .unwrap();
+
     let mut ws_ids = Vec::with_capacity(50);
 
     {
         let mut ins_ws = tx
             .prepare(
-                "insert into channels (id, kind, name, folder, read_seq, last_seq, last_task_id, step_count, created_at, draft)
-                 values (?1, 0, ?2, ?3, ?4, 400, 20, 1600, ?5, ?6)",
+                "insert into channels (id, project_id, kind, name, folder, read_seq, last_seq, last_task_id, step_count, created_at, draft)
+                 values (?1, 'proj-000', 0, ?2, ?3, ?4, 400, 20, 1600, ?5, ?6)",
             )
             .unwrap();
         let mut ins_msg = tx
@@ -629,27 +636,6 @@ fn bench_engine_rpc() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("umbratic.sqlite");
         let ws_ids = seed_realistic_db(&db_path);
-        // Also seed 30 DMs to benchmark `dms.past`
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            let base_ts = 1_750_000_000_000i64;
-            let tx = conn.unchecked_transaction().unwrap();
-            for d in 0..30 {
-                tx.execute(
-                    "insert into channels (id, kind, name, folder, model, read_seq, last_seq, created_at)
-                     values (?1, 1, ?2, ?3, ?4, 1, 1, ?5)",
-                    rusqlite::params![
-                        format!("dm-{d:03}"),
-                        format!("DM Chat {d}"),
-                        "/workspace/project-0",
-                        r#"{"provider":"claude","model":"opus","effort":"default","fast":false}"#,
-                        base_ts + d as i64
-                    ],
-                )
-                .unwrap();
-            }
-            tx.commit().unwrap();
-        }
 
         let engine = umbratic_engine::engine::Engine::start(dir.path(), false).expect("start engine");
         let empty = json!({});
@@ -765,35 +751,6 @@ fn bench_engine_rpc() {
             "  RPC board call_wire (p50/p95):       {:>10} / {:>10}",
             fmt_us(percentile(&board_wire_times, 0.5)),
             fmt_us(percentile(&board_wire_times, 0.95))
-        );
-
-        // dms.past RPC + wire serialization
-        let dm_params = json!({"provider": "claude", "model": "opus"});
-        let mut dm_times = Vec::with_capacity(100);
-        let mut dm_wire_times = Vec::with_capacity(100);
-        for _ in 0..100 {
-            let t0 = Instant::now();
-            let val = engine.call("dms.past", &dm_params).await.unwrap();
-            let wire = json!({"id": 4, "ok": true, "result": val}).to_string();
-            dm_times.push(t0.elapsed());
-            assert!(wire.len() > 100);
-
-            let t1 = Instant::now();
-            let direct_wire = engine.call_wire(&json!(4), "dms.past", &dm_params).await;
-            dm_wire_times.push(t1.elapsed());
-            assert!(direct_wire.len() > 100);
-        }
-        dm_times.sort();
-        dm_wire_times.sort();
-        println!(
-            "  RPC dms.past + wire JSON (p50/p95):  {:>10} / {:>10}",
-            fmt_us(percentile(&dm_times, 0.5)),
-            fmt_us(percentile(&dm_times, 0.95))
-        );
-        println!(
-            "  RPC dms.past call_wire (p50/p95):    {:>10} / {:>10}",
-            fmt_us(percentile(&dm_wire_times, 0.5)),
-            fmt_us(percentile(&dm_wire_times, 0.95))
         );
     });
 }
@@ -947,7 +904,8 @@ fn bench_cli_stream() {
         let paths = Paths::resolve(false).await;
         let db_path = dir.path().join("cli-bench.sqlite");
         let store = Store::open(&db_path).unwrap();
-        let ws = store.add_channel(ChannelKind::Channel, "CLI Bench", Some(work_dir.to_str().unwrap()), None, false).unwrap().id;
+        let proj = store.add_project("CLI Bench", Some(work_dir.to_str().unwrap()), &[], "seed", None).unwrap();
+        let ws = store.add_channel(&proj.id, ChannelKind::Channel, "CLI Bench", Some(work_dir.to_str().unwrap()), None, false).unwrap().id;
 
         let mut run_times = Vec::new();
         let mut step_count = 0usize;
@@ -969,6 +927,7 @@ fn bench_cli_stream() {
                 browser: None,
                 browser_mcp_config: None,
                 bridge: None,
+                computer: None,
                 live: None,
                 teammates: false,
                 system: None,

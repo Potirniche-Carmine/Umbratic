@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
+import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
   withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
@@ -8,8 +8,8 @@ const message = (seq, from, extra = {}) => ({id: `m${seq}`, channelId: 'c', runI
   author: from === 'user' ? null : author, thread: null, at: seq, ...extra});
 const task = (id, more = {}) => ({id, channelId: 'c', handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '', author,
   replies: 1, rootSeq: 0, createdAt: Number(id), updatedAt: Number(id), ...more});
-const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
-  repliedAt: null, notes: '', createdAt: 0, ...more});
+const channel = (id, more = {}) => ({id, projectId: 'p1', kind: 'channel', name: id, folder: null, extraFolders: [], model: null, worktree: true, working: false, unread: 0, waiting: null,
+  repliedAt: null, archived: false, createdAt: 0, ...more});
 
 test('a task hangs under the lead message it names, else the newest lead message before it, else the message it was started after', () => {
   const main = [message(1, 'user'), message(2, 'lead'), message(5, 'user'), message(7, 'lead')];
@@ -96,12 +96,6 @@ test('the working line names the lead while it works, else only its team', () =>
   assert.deepEqual(workingWho(['worker-1', 'reviewer']), {text: 'Team', handle: null});
 });
 
-test('the Notes count shows only once they are near the most they hold', () => {
-  assert.equal(notesCount(''), null);
-  assert.equal(notesCount('x'.repeat(7000)), null);
-  assert.equal(notesCount('x'.repeat(7412)), '7,412 / 8,000');
-});
-
 test('a time reads as a clock says it, with its weekday when it is not today', () => {
   const today = new Date(2026, 11, 15, 9, 0).getTime();
   assert.equal(clockTime(new Date(2026, 11, 15, 15, 40).getTime(), today), '3:40 PM');
@@ -128,10 +122,10 @@ test('a task paused at a usage limit says until when; any other says its word', 
 test('a paused channel says until when, and whose limits', () => {
   const now = new Date(2026, 11, 15, 9, 0).getTime();
   const at = new Date(2026, 11, 15, 15, 40).getTime();
-  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex']}, clis, now), 'Paused until 3:40 PM · Claude Code and Codex limits');
-  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex']}, clis, now), 'Paused until 3:40 PM · Codex limit');
-  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex', 'grok']}, clis, now), 'Paused until 3:40 PM · Claude Code, Codex and Grok Build limits');
-  assert.equal(pausedLine({pausedUntil: null, pausedBy: []}, clis, now), null);
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex']}, clis, [], now), 'Paused until 3:40 PM · Claude Code and Codex limits');
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex']}, clis, [], now), 'Paused until 3:40 PM · Codex limit');
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex', 'grok']}, clis, [], now), 'Paused until 3:40 PM · Claude Code, Codex and Grok Build limits');
+  assert.equal(pausedLine({pausedUntil: null, pausedBy: []}, clis, [], now), null);
   // It waits on no one: no needs-you dot for a task that waits in it either.
   const paused = channel('a', {pausedUntil: at, pausedBy: ['claude']});
   assert.equal(withWaitingTasks([paused], {a: [task('1', {status: 'waiting'})]})[0].waiting, null);
@@ -142,4 +136,31 @@ test('a moved line names where the work went and until when the CLI it left is a
   const until = new Date(2026, 11, 15, 15, 40).getTime();
   assert.equal(movedLine(JSON.stringify({from: 'claude', to: 'codex', until}), clis, now), 'Moved to Codex: Claude Code is at its limit until 3:40 PM.');
   assert.equal(movedLine(JSON.stringify({from: 'codex', to: 'grok', until: null}), clis, now), 'Moved to Grok Build: Codex is at its limit.');
+});
+
+test('a chat paused only by its tasks, and one whose limit has reset, say so', () => {
+  const now = new Date(2026, 11, 15, 9, 0).getTime();
+  const at = new Date(2026, 11, 15, 15, 40).getTime();
+  const tasks = [task('1', {status: 'paused', resumesAt: at + 60_000}), task('2', {status: 'paused', resumesAt: at}), task('3', {status: 'working'})];
+  const idle = {pausedUntil: null, pausedBy: [], waiting: null};
+  assert.equal(pausedLine({...idle, tasksPaused: true}, clis, tasks, now), 'Paused until 3:40 PM');
+  assert.equal(pausedLine({...idle, tasksPaused: false}, clis, tasks, now), null);
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex'], waiting: 'limit'}, clis, [], at + 1), 'Limit reset');
+  assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex'], waiting: null}, clis, [], at + 1), 'Limit reset');
+  assert.equal(taskStatusLabel(tasks[1], at + 1), 'Limit reset');
+});
+
+test('notes say how long they are only near the most they hold', () => {
+  assert.equal(notesCount('x'.repeat(18_000)), null);
+  assert.equal(notesCount('x'.repeat(18_412)), '18,412 / 20,000');
+});
+
+test('a suggested reply is offered only while the chat waits for nothing but a message', () => {
+  const chat = {suggestion: 'Run the tests', working: false, pausedUntil: null, asking: null, waiting: null};
+  assert.equal(suggestedReply(chat, true), 'Run the tests');
+  assert.equal(suggestedReply({...chat, waiting: 'question'}, true), 'Run the tests');
+  assert.equal(suggestedReply(chat, false), null);
+  for (const busy of [{working: true}, {pausedUntil: 1}, {asking: {}}, {waiting: 'limit'}, {waiting: 'stopped'}, {suggestion: null}, {suggestion: undefined}]) {
+    assert.equal(suggestedReply({...chat, ...busy}, true), null);
+  }
 });

@@ -342,6 +342,14 @@ export function onReturn(back: () => void): () => void {
   return () => { listening.remove(); win?.remove(); };
 }
 
+/** Calls `back` when the network is there again, on the hosts that say so (the browser and the Linux app). */
+export function onOnline(back: () => void): () => void {
+  if (!web) return () => undefined;
+  const page = globalThis as unknown as Pick<EventTarget, 'addEventListener' | 'removeEventListener'>;
+  page.addEventListener('online', back);
+  return () => page.removeEventListener('online', back);
+}
+
 /** Calls `blur` whenever the Umbratic window loses focus or the app moves to the background. */
 export function onWindowBlur(blur: () => void): () => void {
   const listening = AppState.addEventListener('change', state => { if (state !== 'active') blur(); });

@@ -232,7 +232,13 @@ async fn worktree_isolation_end_to_end() {
     let create = |name: &'static str| {
         let engine = engine.clone();
         let repo = repo.clone();
-        async move { ask(&engine, "channels.create", json!({"folder": repo, "name": name})).await["id"].as_str().unwrap().to_owned() }
+        async move {
+            let proj = ask(&engine, "projects.create", json!({"folder": repo, "name": name})).await;
+            let ch = ask(&engine, "channels.create", json!({"projectId": proj["id"]})).await;
+            let id = ch["id"].as_str().unwrap().to_owned();
+            ask(&engine, "channels.rename", json!({"id": id, "name": name})).await;
+            id
+        }
     };
     let ws1 = create("Stream One").await;
     let ws2 = create("Stream Two").await;

@@ -85,10 +85,15 @@ export function clockTime(ms: number, now = Date.now()): string {
   return new Date(now).toDateString() === at.toDateString() ? time : `${DAYS[at.getDay()]} ${time}`;
 }
 
+/** "Paused until 3:40 PM", or "Limit reset" once that time has passed. */
+export function pausedUntil(until: number, now = Date.now()): string {
+  return until <= now ? 'Limit reset' : `Paused until ${clockTime(until, now)}`;
+}
+
 /** What a task's row and its thread say of where it stands: "Paused until 3:40 PM" for one paused at a usage limit, or
  * "Waiting on lead" when it waits for the lead rather than the person. */
 export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt' | 'landing'>, now = Date.now()): string {
-  if (task.status === 'paused' && task.resumesAt) return `Paused until ${clockTime(task.resumesAt, now)}`;
+  if (task.status === 'paused' && task.resumesAt) return pausedUntil(task.resumesAt, now);
   if (task.status === 'waiting' && task.landing?.status !== 'blocked') return 'Waiting on lead';
   return statusWord(task.status);
 }
@@ -99,12 +104,25 @@ function names(ids: ProviderId[], providers: Pick<Provider, 'id' | 'name'>[]): s
   return all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : all.join('');
 }
 
-/** The line at the foot of a channel whose lead is paused at usage limits: "Paused until 3:40 PM · Claude Code and Codex limits". */
-export function pausedLine(channel: Pick<Channel, 'pausedUntil' | 'pausedBy'>, providers: Pick<Provider, 'id' | 'name'>[], now = Date.now()): string | null {
-  if (!channel.pausedUntil) return null;
-  const until = `Paused until ${clockTime(channel.pausedUntil, now)}`;
-  if (!channel.pausedBy.length) return until;
+/** The line at the foot of a chat a usage limit paused, its lead or only tasks of its team: "Paused until 3:40 PM ·
+ * Claude Code and Codex limits", or "Limit reset" while it waits for the person to continue it. */
+export function pausedLine(channel: Pick<Channel, 'waiting' | 'pausedUntil' | 'pausedBy' | 'tasksPaused'>, providers: Pick<Provider, 'id' | 'name'>[],
+  tasks: Pick<Task, 'status' | 'resumesAt'>[] = [], now = Date.now()): string | null {
+  if (channel.waiting === 'limit') return 'Limit reset';
+  if (!channel.pausedUntil) {
+    const next = channel.tasksPaused ? tasks.flatMap(task => (task.status === 'paused' && task.resumesAt ? [task.resumesAt] : [])) : [];
+    return next.length ? pausedUntil(Math.min(...next), now) : null;
+  }
+  const until = pausedUntil(channel.pausedUntil, now);
+  if (!channel.pausedBy.length || channel.pausedUntil <= now) return until;
   return `${until} · ${names(channel.pausedBy, providers)} ${channel.pausedBy.length === 1 ? 'limit' : 'limits'}`;
+}
+
+/** The next message to offer the person in the empty message box of a chat, once its agents are done and wait for
+ * nothing but a message. */
+export function suggestedReply(channel: Pick<Channel, 'suggestion' | 'working' | 'pausedUntil' | 'asking' | 'waiting'>, on: boolean): string | null {
+  if (!on || !channel.suggestion || channel.working || channel.pausedUntil || channel.asking) return null;
+  return channel.waiting === 'limit' || channel.waiting === 'stopped' ? null : channel.suggestion;
 }
 
 /** A `moved` message as its thread says it: "Moved to Codex: Claude Code is at its limit until 3:40 PM." */
@@ -237,10 +255,10 @@ export function workingWho(busy: string[]): {text: string; handle: string | null
   return {text: 'Team', handle: null};
 }
 
-/** The most a channel's Notes hold: `channels.setNotes` takes no more. */
-export const NOTES_MOST = 8000;
+/** The most a project's Notes hold: the engine takes no more. */
+export const NOTES_MOST = 20_000;
 /** Past this many characters the Notes say how many they hold. */
-const NOTES_COUNTED = 7000;
+const NOTES_COUNTED = 18_000;
 
 /** What the foot of the Notes says of their length: nothing until they are near the most they hold. */
 export function notesCount(notes: string): string | null {

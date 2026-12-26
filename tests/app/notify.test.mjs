@@ -139,3 +139,13 @@ test('only the kinds chosen are shown, with or without sound', () => {
   chooseNotices({questions: true, tasks: true, replies: true, automations: true, sound: true});
   assert.deepEqual(noticeShown('replies'), {sound: true});
 });
+
+test('a limit that reset while the chat waits for the person is told once', () => {
+  const sent = [];
+  const notifier = createNotifier(notice => sent.push(notice), () => false);
+  const chat = {id: 'c', name: 'Release', kind: 'channel', waiting: null, asking: null, working: false, archived: false, repliedAt: 1, question: null, pausedUntil: 50};
+  notifier.seedChannels([chat]);
+  notifier.channel({...chat, waiting: 'limit'});
+  notifier.channel({...chat, waiting: 'limit', unread: 1});
+  assert.deepEqual(sent, [{kind: 'questions', title: 'Release', body: 'Limit reset', channelId: 'c'}]);
+});

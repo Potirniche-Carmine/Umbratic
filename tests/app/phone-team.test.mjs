@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {MOST_WORKERS} from '../../packages/app/src/team.ts';
 import {
-  addDmModel,
   addWorkerSeat,
   hasAnyLimitRing,
   knownFolders,
   LIMIT_NEARLY_USED,
   limitRingColor,
   modelEffortOptions,
-  removeDmModel,
+  pruneScreens,
   removeWorkerSeat,
   setAllWorkersSeat,
   setReviewerSeat,
@@ -20,12 +19,6 @@ import {
 const opus = {provider: 'claude', model: 'claude-opus-4', effort: 'high', fast: true};
 const sonnet = {provider: 'claude', model: 'claude-sonnet-4', effort: 'medium', fast: false};
 const gpt = {provider: 'codex', model: 'gpt-5', effort: 'default', fast: false};
-
-const providers = [
-  {id: 'claude', name: 'Claude', agent: 'Claude', signedIn: true, tellsLimits: true, limits: [], models: [{id: 'claude-opus-4', label: 'Opus 4', efforts: ['low', 'high'], fast: true}]},
-  {id: 'codex', name: 'Codex', agent: 'Codex', signedIn: true, tellsLimits: true, limits: [], models: [{id: 'gpt-5', label: 'GPT-5', efforts: [], fast: false}]},
-  {id: 'opencode', name: 'OpenCode', agent: 'OpenCode', signedIn: true, tellsLimits: false, limits: [], models: [{id: 'oc-1', label: 'OC 1', efforts: [], fast: false}]},
-];
 
 const baseTeam = () => ({lead: opus, workers: [sonnet], reviewer: gpt, review: true, access: 'auto'});
 
@@ -72,22 +65,6 @@ test('toggleReview and setReviewerSeat manage review flag and remembered reviewe
   assert.equal(picked.reviewer, null);
 });
 
-test('addDmModel expands implicit defaults, skips duplicates, and appends new models', () => {
-  const added = addDmModel([], providers, {provider: 'grok', model: 'grok-4', effort: 'default', fast: false});
-  assert.equal(added.length, 4);
-  assert.deepEqual(added.map(s => `${s.provider}/${s.model}`), ['claude/claude-opus-4', 'codex/gpt-5', 'opencode/oc-1', 'grok/grok-4']);
-  const dup = addDmModel(added, providers, {provider: 'claude', model: 'claude-opus-4', effort: 'low', fast: false});
-  assert.equal(dup.length, 4);
-});
-
-test('removeDmModel expands implicit defaults and removes matching provider/model', () => {
-  const removed = removeDmModel([], providers, {provider: 'codex', model: 'gpt-5'});
-  assert.deepEqual(removed.map(s => `${s.provider}/${s.model}`), ['claude/claude-opus-4', 'opencode/oc-1']);
-  const kept = [opus, sonnet];
-  const removedKept = removeDmModel(kept, providers, {provider: 'claude', model: 'claude-opus-4'});
-  assert.deepEqual(removedKept, [sonnet]);
-});
-
 test('knownFolders returns unique non-null folders sorted by basename', () => {
   const channels = [
     {folder: '/Users/dev/zeta'},
@@ -119,4 +96,59 @@ test('modelEffortOptions prepends Default once when a model exposes efforts', ()
   assert.deepEqual(modelEffortOptions([]), []);
   assert.deepEqual(modelEffortOptions(['low', 'high']), ['default', 'low', 'high']);
   assert.deepEqual(modelEffortOptions(['default', 'medium', 'high']), ['default', 'medium', 'high']);
+});
+
+test('pruneScreens drops gone projects, gone chats, and dependent model pickers', () => {
+  const live = [
+    {kind: 'project', projectId: 'p1'},
+    {kind: 'chat'},
+    {kind: 'team', channelId: 'c1'},
+    {kind: 'model'},
+  ];
+  // Returns the same reference when everything is still live.
+  assert.equal(pruneScreens(live, {
+    projectIds: new Set(['p1']),
+    channelIds: new Set(['c1']),
+    hasOpenChannel: true,
+    creatingChat: false,
+  }), live);
+
+  // Project removed under an open chat drops only the project screen.
+  assert.deepEqual(pruneScreens([{kind: 'project', projectId: 'p1'}, {kind: 'chat'}], {
+    projectIds: new Set(['p2']),
+    channelIds: new Set(['c2']),
+    hasOpenChannel: true,
+    creatingChat: false,
+  }), [{kind: 'chat'}]);
+
+  // Chat creation keeps the chat screen while in flight, and drops it if creation fails.
+  const creating = [{kind: 'project', projectId: 'p1'}, {kind: 'chat'}];
+  assert.equal(pruneScreens(creating, {
+    projectIds: new Set(['p1']),
+    channelIds: new Set(),
+    hasOpenChannel: false,
+    creatingChat: true,
+  }), creating);
+  assert.deepEqual(pruneScreens(creating, {
+    projectIds: new Set(['p1']),
+    channelIds: new Set(),
+    hasOpenChannel: false,
+    creatingChat: false,
+  }), [{kind: 'project', projectId: 'p1'}]);
+
+  // Removing a channel drops its team/task screens and any model picker opened over them.
+  assert.deepEqual(pruneScreens(live, {
+    projectIds: new Set(['p1']),
+    channelIds: new Set(['c2']),
+    hasOpenChannel: true,
+    creatingChat: false,
+  }), [{kind: 'project', projectId: 'p1'}, {kind: 'chat'}]);
+
+  // Removing the last project and chat leaves an empty stack (Home).
+  assert.deepEqual(pruneScreens(live, {
+    projectIds: new Set(),
+    channelIds: new Set(),
+    hasOpenChannel: false,
+    creatingChat: false,
+  }), []);
 });

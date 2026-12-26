@@ -2,11 +2,13 @@ import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore}
 import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
+import {saysUnreachable} from './unreachable';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
+import {fallbackChat} from './projects';
 import {readKeptPicturesWith} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
+import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -19,9 +21,9 @@ export type RemoteProps = {link: EngineLink};
 /** What an engine that has not said otherwise is taken to hold. */
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
-  sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
+  sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
 
@@ -66,11 +68,6 @@ function clearLiveContextsExcept(keep: Set<string>) {
     liveContextMap.delete(gone[i]);
     notifyLiveContext(gone[i]);
   }
-}
-
-function deleteLiveContext(channelId: string) {
-  if (!liveContextMap.delete(channelId)) return;
-  notifyLiveContext(channelId);
 }
 
 /** Subscribes to live context-window usage for one channel, falling back to `initial` from the snapshot. */
@@ -145,10 +142,10 @@ function stepCacheKey(channelId: string, runId: string, handle: string): string 
   return `${channelId}:${runId}:${handle}`;
 }
 
-/** The channel to show when the one on screen is gone: the engine's `current`, else the first channel, else any. */
-function fallback(snapshot: Snapshot): string | null {
-  if (snapshot.current && snapshot.channels.some(item => item.id === snapshot.current)) return snapshot.current;
-  return (snapshot.channels.find(item => item.kind === 'channel') ?? snapshot.channels[0])?.id ?? null;
+/** The chat to show when the one on screen is gone: another non-archived chat of its project first, else the engine's
+ * non-archived `current`, else the first non-archived chat, else null. */
+function fallback(snapshot: Snapshot, wasOpen?: Channel | null): string | null {
+  return fallbackChat(snapshot.channels, snapshot.current, wasOpen);
 }
 
 function sameStrings(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
@@ -177,7 +174,7 @@ function sameAgents(a: Agent[], b: Agent[]): boolean {
   for (let index = 0; index < a.length; index++) {
     const left = a[index], right = b[index];
     if (left.handle !== right.handle || left.role !== right.role || left.name !== right.name || left.provider !== right.provider
-      || left.model !== right.model || left.effort !== right.effort || left.fast !== right.fast || left.auto !== right.auto) {
+      || left.model !== right.model || left.effort !== right.effort || left.fast !== right.fast) {
       return false;
     }
   }
@@ -206,8 +203,20 @@ function sameLanding(a: Landing | null | undefined, b: Landing | null | undefine
     && a.error === b.error;
 }
 
+function sameProject(a: Project, b: Project): boolean {
+  return a.id === b.id
+    && a.name === b.name
+    && a.folder === b.folder
+    && sameStrings(a.extraFolders, b.extraFolders)
+    && a.seed === b.seed
+    && a.picture === b.picture
+    && a.notes === b.notes
+    && a.createdAt === b.createdAt;
+}
+
 function sameChannel(a: Channel, b: Channel): boolean {
   return a.id === b.id
+    && a.projectId === b.projectId
     && a.kind === b.kind
     && a.name === b.name
     && a.folder === b.folder
@@ -225,9 +234,9 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.asking?.id === b.asking?.id
     && a.repliedAt === b.repliedAt
     && a.createdAt === b.createdAt
-    && a.notes === b.notes
     && a.pausedUntil === b.pausedUntil
     && a.tasksPaused === b.tasksPaused
+    && a.autoContinue === b.autoContinue && a.suggestion === b.suggestion
     && a.archived === b.archived
     && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)
@@ -243,15 +252,9 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.suggestReplies !== b.suggestReplies || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.queueMessages !== b.queueMessages
     || a.localInternet !== b.localInternet || a.dictationEngine !== b.dictationEngine || a.dictationDevice !== b.dictationDevice
     || !sameNotifications(a.notifications, b.notifications)) {
-    return false;
-  }
-  if (a.dmModels.length !== b.dmModels.length || a.dmModels.some((seat, i) => {
-    const other = b.dmModels[i];
-    return seat.provider !== other.provider || seat.model !== other.model || seat.effort !== other.effort || seat.fast !== other.fast;
-  })) {
     return false;
   }
   if (a.copyIgnored.length !== b.copyIgnored.length || a.copyIgnored.some((item, i) => item !== b.copyIgnored[i])) {
@@ -401,6 +404,18 @@ function sameBrowserState(a: Snapshot['browser'], b: Snapshot['browser']): boole
 
 export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapshot {
   if (!prev) return next;
+  let sameProjects = prev.projects.length === next.projects.length;
+  const projectById = new Map<string, Project>();
+  for (const project of prev.projects) projectById.set(project.id, project);
+  const projects = next.projects.map((project, index) => {
+    const old = projectById.get(project.id);
+    if (old && sameProject(old, project)) {
+      if (prev.projects[index] !== old) sameProjects = false;
+      return old;
+    }
+    sameProjects = false;
+    return project;
+  });
   let sameList = prev.channels.length === next.channels.length;
   const byId = new Map<string, Channel>();
   for (const channel of prev.channels) byId.set(channel.id, channel);
@@ -420,7 +435,8 @@ export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapsh
   const drafts = sameRecordStrings(prev.drafts, next.drafts) ? prev.drafts : next.drafts;
   const draftImages = sameStrings(prev.draftImages, next.draftImages) ? prev.draftImages : next.draftImages;
   if (
-    sameList
+    sameProjects
+    && sameList
     && settings === prev.settings
     && team === prev.team
     && providers === prev.providers
@@ -435,7 +451,7 @@ export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapsh
   ) {
     return prev;
   }
-  return {...next, channels: sameList ? prev.channels : channels, settings, team, providers, browser, drafts, draftImages};
+  return {...next, projects: sameProjects ? prev.projects : projects, channels: sameList ? prev.channels : channels, settings, team, providers, browser, drafts, draftImages};
 }
 
 const EMPTY_MESSAGES: Message[] = [];
@@ -772,10 +788,25 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     if (homeRef.current) return;
     const current = openRef.current;
     if (current && liveIds.has(current)) return;
-    const target = fallback(next);
+    const wasOpen = current ? prev?.channels.find(item => item.id === current) ?? null : null;
+    const target = fallback(next, wasOpen);
     if (!target) { goHome(); return; }
     if (target !== current) open(target);
   }, [open, goHome]);
+
+  /** One project as the engine says it is now: in its place in the list, or added at the end. */
+  const acceptProject = useCallback((updated: Project) => {
+    const current = snapshotRef.current;
+    if (!current) return;
+    const index = current.projects.findIndex(item => item.id === updated.id);
+    if (index >= 0 && sameProject(current.projects[index], updated)) return;
+    const projects = current.projects.slice();
+    if (index >= 0) projects[index] = updated;
+    else projects.push(updated);
+    const next = {...current, projects};
+    snapshotRef.current = next;
+    setSnapshot(next);
+  }, []);
 
   /** One channel as the engine says it is now: in its place in the list, or added at the end (a new DM). */
   const acceptChannel = useCallback((updated: Channel) => {
@@ -948,7 +979,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     const offs = [
       engine.onStatus(next => {
         setStatus(next);
-        if (next === 'open') reload();
+        if (next === 'open') { setError(said => (saysUnreachable(said) ? null : said)); reload(); }
       }),
       engine.onBehind(reload),
       engine.on('snapshot', next => {
@@ -1009,21 +1040,6 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           rememberMessages(id, next);
           return {...prev, [id]: next};
         });
-      }),
-      engine.on('cleared', ({channelId: id}) => {
-        if (activeRef.current) deleteLiveContext(id);
-        messagesCacheRef.current.delete(id);
-        hasMoreCacheRef.current.delete(id);
-        inFlightByIdRef.current.delete(id);
-        const prefix = `${id}:`;
-        for (const key of Array.from(stepsCacheRef.current.keys())) if (key.startsWith(prefix)) stepsCacheRef.current.delete(key);
-        for (const key of Array.from(pendingStepsCacheRef.current.keys())) if (key.startsWith(prefix)) pendingStepsCacheRef.current.delete(key);
-        for (const key of Array.from(inFlightStepsRef.current.keys())) if (key.startsWith(prefix)) inFlightStepsRef.current.delete(key);
-        setMessagesById(({[id]: _gone, ...kept}) => kept);
-        setHasMoreById(({[id]: _gone, ...kept}) => kept);
-        setTasksById(({[id]: _gone, ...kept}) => kept);
-        setActivityById(({[id]: _gone, ...kept}) => kept);
-        if (id === openRef.current) loadChannel(id);
       }),
       engine.on('step', step => {
         const key = stepCacheKey(step.channelId, step.runId, step.handle);
@@ -1259,20 +1275,62 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       const offs = [engine.on('channel', channel => heard(channel)), engine.on('snapshot', () => heard(undefined))];
       return () => offs.forEach(off => off());
     },
-    async createChannel(name: string, {folder, extraFolders}: {folder: string | null; extraFolders: string[]}) {
+    async createProject(params: {name: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}): Promise<void> {
       try {
-        openChannel(await call('channels.create', {name, folder, extraFolders}));
+        const project = await call('projects.create', params);
+        acceptProject(project);
+        openChannel(await call('channels.create', {projectId: project.id}));
       } catch (cause) { fail(cause); }
     },
-    renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
-    clearChannel(id: string) { call('channels.clear', {id}).catch(fail); },
-    removeChannel(id: string) { call('channels.remove', {id}).then(refresh, fail); },
-    /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. */
-    removeChats(ids: string[]) {
-      ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve()).then(refresh, fail);
+    updateProject(id: string, change: {name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}) {
+      call('projects.update', {id, ...change}).then(acceptProject, fail);
     },
-    /** Archives chats, or with `archived` false brings them back. */
-    archiveChats(ids: string[], archived: boolean) { call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).catch(fail); },
+    /** Keeps a project's notes; fails when the engine would not take them. */
+    saveNotes(id: string, notes: string): Promise<void> {
+      return call('projects.update', {id, notes}).then(acceptProject, cause => { fail(cause); throw cause; });
+    },
+    removeProject(id: string) {
+      call('projects.remove', {id}).then(refresh, fail);
+    },
+    /** Puts the projects in this order, on screen at once, taken back if refused. */
+    reorderProjects(ids: string[]) {
+      const current = snapshotRef.current;
+      if (current) {
+        const at = new Map(ids.map((id, index) => [id, index]));
+        const projects = current.projects.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
+        const next = {...current, projects};
+        snapshotRef.current = next;
+        setSnapshot(next);
+      }
+      call('projects.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
+    },
+    /** A new team chat in a project, opened at once. */
+    newChat(projectId: string): Promise<void> {
+      return call('channels.create', {projectId}).then(chat => { openChannel(chat); }, fail);
+    },
+    /** A new direct chat in a project, optionally on `seat`, opened at once. */
+    newDirectChat(projectId: string, seat?: Seat): Promise<void> {
+      const params = seat ? {projectId, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast} : {projectId};
+      return call('dms.create', params).then(chat => { openChannel(chat); }, fail);
+    },
+    /** Puts a direct chat on another model before its first message. */
+    setModel(id: string, seat: Seat) {
+      call('dms.setModel', {id, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast}).then(acceptChannel, fail);
+    },
+    renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
+    /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. Says whether every removal went through. */
+    removeChats(ids: string[]): Promise<boolean> {
+      return ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve())
+        .then(() => refresh().then(() => true), cause => { fail(cause); return false; });
+    },
+    /** Archives chats, or with `archived` false brings them back. Says whether it went through. */
+    archiveChats(ids: string[], archived: boolean): Promise<boolean> {
+      return call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).then(() => true, cause => { fail(cause); return false; });
+    },
+    /** Whether what a usage limit pauses in a chat goes on by itself. */
+    setAutoContinue(id: string, on: boolean) { call('channels.autoContinue', {id, on}).catch(fail); },
+    /** Has what a usage limit paused in a chat go on now. */
+    continueChat(id: string) { call('channels.continue', {id}).catch(fail); },
     /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
     setFolder(id: string, folder: string | null, extraFolders?: string[]) { call('channels.setFolder', {id, folder, extraFolders}).then(acceptChannel, fail); },
     /** Keeps the team for one channel (when `channelId` is given) or the global default, shown at once and taken back if refused. */
@@ -1290,17 +1348,6 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       });
     },
     compact(id: string) { call('channels.compact', {id}).catch(fail); },
-    /** Replaces what a channel's lead keeps in mind between sessions. */
-    setNotes(id: string, notes: string) { return call('channels.setNotes', {id, notes}).then(() => undefined, cause => { fail(cause); throw cause; }); },
-    /** The chat with a model: its newest in `folder`, or a new one there. */
-    openDm(seat: Seat, folder?: string | null) {
-      const params = {provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast};
-      call('dms.open', folder === undefined ? params : {...params, folder}).then(openChannel, fail);
-    },
-    /** A new chat with a DM's model, in its folder and workspace. */
-    newChat(id: string) { return call('dms.newSession', {id}).then(openChannel, fail); },
-    /** Every chat with a model, newest first. */
-    pastChats(seat: Pick<Seat, 'provider' | 'model'>) { return call('dms.past', {provider: seat.provider, model: seat.model}); },
     setWorkspace(id: string, worktree: boolean) { call('dms.setWorkspace', {id, worktree}).then(acceptChannel, fail); },
     setEffort(id: string, change: {effort?: string; fast?: boolean}) { call('dms.setEffort', {id, ...change}).then(acceptChannel, fail); },
     land(id: string, action: LandingAction) {
@@ -1385,6 +1432,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         engine?.call('browser.watch', {id: null}).catch(() => undefined);
       };
     },
+    /** Says a frame of the watched session is shown, so the next one may come. */
+    shownBrowserFrame(id: string) {
+      if (watchedBrowserRef.current === id) engine?.call('browser.watch', {id}).catch(() => undefined);
+    },
     /** Calls `heard` with each live JPEG frame from the watched browser session. Returns what stops it. */
     onBrowserFrame(heard: (frame: BrowserFrame) => void): () => void {
       return engine ? engine.on('browserframe', heard) : () => undefined;
@@ -1398,6 +1449,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         watchedComputerRef.current = null;
         engine?.call('computer.watch', {id: null}).catch(() => undefined);
       };
+    },
+    /** Says a frame of the watched session is shown, so the next one may come. */
+    shownComputerFrame(id: string) {
+      if (watchedComputerRef.current === id) engine?.call('computer.watch', {id}).catch(() => undefined);
     },
     /** Calls `heard` with each live JPEG frame from the watched computer-use session. Returns what stops it. */
     onComputerFrame(heard: (frame: ComputerFrame) => void): () => void {
@@ -1420,6 +1475,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       });
     },
     browse(path?: string, files?: boolean) { return call('browse', {path, files}); },
+    /** A picture file as something to draw, before a project keeps it; null (with the reason shown) if it can't be one. */
+    async readProjectPicture(path: string): Promise<string | null> {
+      try { return await call('projects.readPicture', {path}); } catch (cause) { fail(cause); return null; }
+    },
     /** Reads a file in a channel's folder for the in-app file viewer. */
     readFile(channelId: string, path: string) { return call('files.read', {channelId, path}); },
     /** One page of a PDF or a document, drawn for the file viewer. */
@@ -1445,18 +1504,6 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
     setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
     removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
-    /** Puts the channels in this order, on screen at once. */
-    reorderChannels(ids: string[]) {
-      const current = snapshotRef.current;
-      if (current) {
-        const at = new Map(ids.map((id, index) => [id, index]));
-        const channels = current.channels.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
-        const next = {...current, channels};
-        snapshotRef.current = next;
-        setSnapshot(next);
-      }
-      call('channels.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
-    },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
     /**
@@ -1492,7 +1539,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, goHome, openChannel, call, fail, accept, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
+  }), [engine, open, goHome, openChannel, call, fail, accept, acceptProject, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
 
   const settings = useMemo<Settings>(() => ({
     ...DEFAULT_SETTINGS,

@@ -3,16 +3,12 @@ import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
-import {DragList} from './DragList';
-import {dmModels} from './dms';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {useEscape} from './escape';
 import {canOpenFolder, copyText, desktop, getKeepAwakeLidClosed, getLaunchAtLogin, linux, macos, noFocusRing, onReturn, openFolder, setKeepAwakeLidClosed, setLaunchAtLogin} from './host';
 import {Icon} from './Icon';
 import {appleKeys} from './keys';
-import {measure, type Rect} from './Menu';
-import {ModelPicker} from './ModelPicker';
-import type {Automation, BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, Seat, KeepAwake, Settings, Theme, UmbraticSkill} from './protocol';
+import type {Automation, BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, KeepAwake, Settings, Theme, UmbraticSkill} from './protocol';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
@@ -21,12 +17,11 @@ import {anyBrowser, anyComputer, browserRow, everyBrowser, everyComputer, format
 export type {SettingsSection};
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {SkillsPage} from './SkillsPage';
-import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import {RemoteUpdateSettings, ServerUpdateSettings, UpdateSettings, type RemoteUpdater, type ServerUpdater} from './UpdateSettings';
 
 const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
-  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'skills', label: 'Skills'}, {id: 'connections', label: 'Connections'},
+  {id: 'general', label: 'General'}, {id: 'skills', label: 'Skills'}, {id: 'connections', label: 'Connections'},
   {id: 'local', label: 'Local models'}, {id: 'remote', label: 'Remote'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
 ];
 
@@ -174,6 +169,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
           <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
         </Row>
+        <Row label="Suggest replies" caption={`Tab edits a suggestion · ${settings.sendWithEnter ? 'Enter' : appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends it`}>
+          <Switch label="Suggest replies" value={settings.suggestReplies} onChange={suggestReplies => onSet({suggestReplies})} />
+        </Row>
         {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
         {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
           <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {
@@ -268,8 +266,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         </Row>
       </Group> : null}
     </>;
-  } else if (section === 'dms') {
-    body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
   } else if (section === 'skills') {
     body = <SkillsPage skills={skills ?? []} automations={automations ?? []} onOpen={onOpenSkill ?? (() => undefined)} onRemove={onRemoveSkill} />;
   } else if (opened) {
@@ -367,40 +363,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       onClose={() => setDownloading(null)} onConfirm={() => { onSet({browser: downloading}); onDownloadBrowser(); }} /> : null}
   </View>;
 });
-
-/** The models listed under Direct Messages in the sidebar: each with × to take it off, and Add for another. */
-function DirectMessages({settings, providers, onSet}: {settings: Settings; providers: Provider[]; onSet: (change: Partial<Settings>) => void}) {
-  const styles = useStyles();
-  const add = useRef<View>(null);
-  const [anchor, setAnchor] = useState<Rect | null>(null);
-  const listed = dmModels(settings.dmModels, providers);
-  const same = (a: Seat, b: Seat) => a.provider === b.provider && a.model === b.model;
-  const name = (seat: Seat) => agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
-  return <>
-    <Group>
-      <DragList keys={listed.map(seat => `${seat.provider}/${seat.model}`)} lifted={styles.dmLifted}
-        onReorder={keys => onSet({dmModels: keys.flatMap(key => listed.filter(seat => `${seat.provider}/${seat.model}` === key))})}>{index => {
-          const seat = listed[index];
-          return <View style={[styles.row, styles.dmRow, index === listed.length - 1 && styles.rowLast]}>
-            <Avatar provider={seat.provider} size={22} />
-            <Text selectable={false} numberOfLines={1} style={styles.dmName}>{name(seat)}</Text>
-            <IconButton icon="close" label={`Remove ${name(seat)}`} size={14} onPress={() => onSet({dmModels: listed.filter(item => !same(item, seat))})} />
-          </View>;
-        }}</DragList>
-      {!listed.length ? <View style={[styles.row, styles.rowLast]}><Text style={styles.caption}>No models yet.</Text></View> : null}
-    </Group>
-    <View style={styles.footer}>
-      <View ref={add} collapsable={false}>
-        <Button label="Add" icon="plus" onPress={() => { measure(add).then(setAnchor); }} />
-      </View>
-    </View>
-    {anchor ? <ModelPicker anchor={anchor} label="Add a model" providers={providers} value={null} onClose={() => setAnchor(null)}
-      onPick={seat => {
-        setAnchor(null);
-        if (seat && !listed.some(item => same(item, seat))) onSet({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
-      }} /> : null}
-  </>;
-}
 
 /** Rows in a rounded frame. */
 export function Group({children}: {children: ReactNode}) {
@@ -574,9 +536,6 @@ const useStyles = themed(colors => StyleSheet.create({
   browsers: {maxWidth: '100%', flexShrink: 1},
   theme: {width: 230},
   keepAwake: {width: 330},
-  dmRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
-  dmName: {flex: 1, fontSize: 14, color: colors.text},
-  dmLifted: {zIndex: 1, backgroundColor: colors.raised},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},

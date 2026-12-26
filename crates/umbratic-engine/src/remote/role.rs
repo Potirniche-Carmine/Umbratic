@@ -19,22 +19,25 @@ const METHODS: &[(&str, &[&str])] = &[
     ("automations.list", &[]),
     ("skills.list", &[]),
     ("skills.get", &["name"]),
+    ("projects.create", &["name", "folder"]),
+    ("projects.update", &["id", "name", "notes"]),
+    ("projects.remove", &["id"]),
     ("channels.open", &["id", "includeLast", "afterSeq", "limit"]),
     ("channels.earlier", &["id", "beforeSeq", "limit"]),
     ("channels.read", &["id"]),
-    ("channels.create", &["name", "folder"]),
+    ("channels.create", &["projectId"]),
     ("channels.rename", &["id", "name"]),
+    ("channels.autoContinue", &["id", "on"]),
+    ("channels.continue", &["id"]),
     ("channels.remove", &["id"]),
-    ("channels.setNotes", &["id", "notes"]),
     // Where a chat's branch stands, for Commit and push, Create PR and Merge and push, which send a message.
     ("channels.git", &["id"]),
     ("team.set", &["channelId", "lead", "workers", "reviewer", "review", "access"]),
     ("providers.limits", &["provider"]),
     ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
     ("steps.watch", &["targets"]),
-    ("dms.open", &["provider", "model", "effort", "fast", "folder"]),
-    ("dms.newSession", &["id"]),
-    ("dms.past", &["provider", "model"]),
+    ("dms.create", &["projectId", "provider", "model", "effort", "fast"]),
+    ("dms.setModel", &["id", "provider", "model", "effort", "fast"]),
     ("dms.setEffort", &["id", "effort", "fast"]),
     ("dms.archive", &["ids"]),
     ("dms.unarchive", &["ids"]),
@@ -47,16 +50,16 @@ const METHODS: &[(&str, &[&str])] = &[
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
     ("dictation.feed", &["id", "audio", "end"]),
-    // Only what the phone's Settings shows of the computer, its DM models, and the effort last chosen for a model:
+    // Only what the phone's Settings shows of the computer and the effort last chosen for a model:
     // nothing that reaches files, CLIs or the network.
-    ("settings.set", &["userName", "queueMessages", "keepAwake", "boardWorkers", "boardHours", "efforts", "dmModels"]),
+    ("settings.set", &["userName", "queueMessages", "suggestReplies", "keepAwake", "boardWorkers", "boardHours", "efforts"]),
 ];
 
 /// The events a phone hears.
-const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream", "cleared"];
+const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "projects", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
@@ -153,13 +156,14 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
         "channels.open" => {
             kept.insert("setCurrent".to_owned(), Value::Bool(false));
         }
-        // Only a folder that a channel or chat already has.
-        "dms.open" | "channels.create" => {
+        // Only a folder that a project or chat already has.
+        "projects.create" => {
             if let Some(folder) = kept.get("folder") {
                 let folder = folder.as_str().ok_or(REFUSED)?;
                 let snapshot = engine.call("snapshot", &json!({"fast": true})).await?;
-                let known = snapshot["channels"].as_array().is_some_and(|channels| channels.iter().any(|channel| channel["folder"].as_str() == Some(folder)));
-                if !known {
+                let in_projects = snapshot["projects"].as_array().is_some_and(|projects| projects.iter().any(|project| project["folder"].as_str() == Some(folder)));
+                let in_channels = snapshot["channels"].as_array().is_some_and(|channels| channels.iter().any(|channel| channel["folder"].as_str() == Some(folder)));
+                if !in_projects && !in_channels {
                     return Err(REFUSED.to_owned());
                 }
             }
@@ -321,6 +325,7 @@ mod tests {
         Snapshot {
             providers: vec![provider()],
             looked: true,
+            projects: Vec::new(),
             channels: Vec::new(),
             team: Team { agents: Vec::new(), access: Access::Auto },
             current: None,
@@ -392,7 +397,7 @@ mod tests {
         assert!(event(&line("skills", json!([{"name": "triage-bug", "description": "Triage a bug"}]))).is_some());
         let message = line("message", json!({"id": "m"}));
         assert_eq!(event(&message), Some((message.clone(), None)));
-        assert!(event(&line("cleared", json!({"channelId": "c"}))).is_some());
+        assert!(event(&line("cleared", json!({"channelId": "c"}))).is_none());
         let stream = event(&line("stream", json!({"channelId": "c", "handle": "lead", "text": "hi"}))).unwrap();
         assert_eq!(stream.1.as_deref(), Some("stream\nc\nlead"));
         assert_eq!(event(&line("context", json!({"channelId": "c"}))).unwrap().1.as_deref(), Some("context\nc"));
@@ -405,7 +410,8 @@ mod tests {
         for method in ["providers.signIn", "providers.install", "browse", "files.read", "files.page", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
             assert!(!allowed(method), "{method}");
         }
-        assert!(allowed("team.set") && allowed("providers.limits") && allowed("channels.setNotes") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.archive") && allowed("dms.unarchive"));
+        assert!(allowed("team.set") && allowed("providers.limits") && allowed("projects.create") && allowed("projects.update") && allowed("projects.remove") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.create") && allowed("dms.setModel") && allowed("dms.archive") && allowed("dms.unarchive"));
+        assert!(!allowed("projects.reorder") && !allowed("dms.open") && !allowed("dms.newSession") && !allowed("dms.past"));
         assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
@@ -463,13 +469,15 @@ mod tests {
         let engine = Engine::start(data.path(), false).unwrap();
         let opened = narrow(&engine, "channels.open", &json!({"id": "c", "setCurrent": true, "limit": 5, "other": 1})).await.unwrap();
         assert_eq!(opened, json!({"id": "c", "limit": 5, "setCurrent": false}));
-        // A folder no channel has, and an image by its path, are refused.
-        assert_eq!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": "/etc"})).await, Err(REFUSED.to_owned()));
-        assert!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": null})).await.is_ok());
+        // A folder no project or chat has, and an image by its path, are refused.
+        assert_eq!(narrow(&engine, "projects.create", &json!({"name": "bad", "folder": "/etc"})).await, Err(REFUSED.to_owned()));
+        assert!(narrow(&engine, "projects.create", &json!({"name": "scratch", "folder": null})).await.is_ok());
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path().display().to_string();
-        engine.call("channels.create", &json!({"name": "web", "folder": folder})).await.unwrap();
-        assert!(narrow(&engine, "dms.open", &json!({"provider": "claude", "model": "opus", "folder": folder})).await.is_ok());
+        engine.call("projects.create", &json!({"name": "web", "folder": folder})).await.unwrap();
+        assert!(narrow(&engine, "projects.create", &json!({"name": "web2", "folder": folder})).await.is_ok());
+        // projects.update from a phone only allows id and name.
+        assert_eq!(narrow(&engine, "projects.update", &json!({"id": "p1", "name": "Renamed", "folder": "/etc", "picture": "/etc/passwd"})).await, Ok(json!({"id": "p1", "name": "Renamed"})));
         let path = json!({"channelId": "c", "body": "hi", "images": [{"uri": "/Users/ada/.ssh/id_ed25519"}]});
         assert_eq!(narrow(&engine, "send", &path).await, Err(REFUSED.to_owned()));
         let file = json!({"channelId": "c", "body": "hi", "images": [{"uri": "file:///etc/passwd"}]});

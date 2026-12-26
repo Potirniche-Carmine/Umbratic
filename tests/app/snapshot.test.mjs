@@ -26,6 +26,7 @@ function baseSnapshot(overrides = {}) {
   return {
     providers: [],
     looked: true,
+    projects: [],
     channels: [],
     team: {agents: [], access: 'auto'},
     current: null,

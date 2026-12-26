@@ -46,9 +46,11 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
-  'snapshot', 'board', 'automations.list', 'skills.list', 'skills.get', 'channels.open', 'channels.earlier', 'channels.read', 'channels.create',
-  'channels.rename', 'channels.remove', 'channels.setNotes', 'channels.git', 'team.set', 'providers.limits',
-  'steps', 'steps.watch', 'dms.open', 'dms.newSession', 'dms.past', 'dms.setEffort', 'dms.archive', 'dms.unarchive',
+  'snapshot', 'board', 'automations.list', 'skills.list', 'skills.get',
+  'projects.create', 'projects.update', 'projects.remove',
+  'channels.open', 'channels.earlier', 'channels.read', 'channels.create',
+  'channels.rename', 'channels.remove', 'channels.autoContinue', 'channels.continue', 'channels.git', 'team.set', 'providers.limits',
+  'steps', 'steps.watch', 'dms.create', 'dms.setModel', 'dms.setEffort', 'dms.archive', 'dms.unarchive',
   'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read', 'tasks.diff',
   'dictation.transcribe', 'dictation.feed', 'settings.set',
 ];
@@ -71,7 +73,7 @@ export function canCall(remote: boolean, method: keyof Methods, fullControl = fa
 
 /** How this window is laid out and behaves: this computer's, kept as they are while another computer is open. */
 export const VIEW_SETTINGS: readonly (keyof Settings)[] = [
-  'theme', 'sendWithEnter', 'queueMessages', 'shortcuts', 'sidebarWidth', 'panelWidth', 'composerWidth', 'boardWorkers', 'boardHours',
+  'theme', 'sendWithEnter', 'queueMessages', 'suggestReplies', 'shortcuts', 'sidebarWidth', 'panelWidth', 'composerWidth', 'boardWorkers', 'boardHours',
   'checkUpdates', 'keepAwake', 'dictationEngine', 'dictationDevice', 'notifications',
 ];
 
@@ -167,6 +169,12 @@ export function remoteWords(state: RemoteState, computer: string): string | null
     case 'unpaired': return 'No longer paired';
     case 'failed': return state.message || 'Could not pair';
   }
+}
+
+/** Whether a server that could not be reached may answer a later try as it is: nothing answered, or the network was
+ * away, and it did not refuse this computer. The words are the engine's (`remote/ssh.rs`) and OpenSSH's. */
+export function serverMayAnswer(why: string): boolean {
+  return /^Could not connect to .+ over SSH: /.test(why) && !/permission denied|host key|authentication|identity file|bad configuration/i.test(why);
 }
 
 /** The SSH address with the port, when one is given apart: `user@host:port`. */

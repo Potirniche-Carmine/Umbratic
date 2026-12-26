@@ -21,6 +21,7 @@ export function referenceRows(sendWithEnter: boolean): {label: string; chord: st
     {label: 'Send', chord: sendWithEnter ? 'Enter' : 'Mod+Enter'},
     // While the team works: queued where Queue messages is off, steering where it is on.
     {label: 'Send the other way: queue or steer', chord: sendWithEnter ? 'Mod+Enter' : 'Mod+Shift+Enter'},
+    {label: 'Edit the suggested reply', chord: 'Tab'},
     {label: 'New line', chord: sendWithEnter ? 'Shift+Enter' : 'Enter'},
     {label: 'Mention a subagent, skill or connector', chord: '@'},
     {label: 'Close what is open', chord: 'Escape'},
@@ -60,7 +61,7 @@ export function binding(id: string, overrides: Overrides): string | null {
   return overrides[id] ?? null;
 }
 
-/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a channel. */
+/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a project. */
 export function chordsOf(id: string, overrides: Overrides): string[] {
   if (id === 'channel.jump') return JUMP_CHORDS.slice();
   const chord = binding(id, overrides);

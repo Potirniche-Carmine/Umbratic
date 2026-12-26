@@ -1,19 +1,18 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View, type GestureResponderEvent, type ViewStyle} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
-import {dot, outstanding, readable, summary, type Dot} from './attention';
-import {Pulse} from './Chat';
+import {dot, outstanding, readable, since, type Dot} from './attention';
+import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
-import {DragList} from './DragList';
-import {chatsWith, modelDots} from './dms';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import type {EnvironmentPresence} from './environments';
+import {HEADER_HEIGHT} from './Header';
 import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {hasRing, LimitRings} from './LimitRings';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
-import type {Channel, Provider, ProviderId, Seat} from './protocol';
-import {agentModelName} from './team';
+import {lastAt, projectChats} from './projects';
+import type {Channel, Project, Provider, ProviderId} from './protocol';
 import {themed, useTheme} from './theme';
 import type {UpdateNotice} from './updateHost';
 
@@ -23,6 +22,7 @@ export const SIDEBAR_WIDTH = 240;
 export const MIN_SIDEBAR_WIDTH = 200;
 export const MAX_SIDEBAR_WIDTH = 400;
 
+const SECTION_CAP = 10;
 const WORDS: Record<Dot, string> = {waiting: 'needs you', unread: 'unread', working: 'working'};
 
 /** The computers the window can show: this one, then each other one paired with, the open one selected. */
@@ -40,20 +40,20 @@ export type SidebarEnvironments = {
   onRemove: (item: {id: string; name: string}) => void;
 };
 
-/** A channel's dot: yellow, blue, or grey and breathing while its agents work. */
+/** A chat's dot: yellow, blue, or grey and breathing while its agents work. */
 export function StatusDot({state, size = 8, paused = false}: {state: Dot; size?: number; paused?: boolean}) {
   const {colors} = useTheme();
   if (state === 'working') return <Pulse size={size} paused={paused} />;
   return <CircleDot size={size} color={state === 'waiting' ? colors.waiting : colors.unread} />;
 }
 
-/** What a list says of a channel to a screen reader: its name, its dot and its draft. */
+/** What a list says of a chat to a screen reader: its name, its dot and its draft. */
 export function describe(channel: Channel, draft: boolean): string {
   const state = dot(channel);
   return `${channel.name}${state ? `, ${WORDS[state]}` : ''}${draft ? ', draft' : ''}`;
 }
 
-/** Re-draws its caller when a channel gains or loses a draft. */
+/** Re-draws its caller when a chat gains or loses a draft. */
 export function useDrafts() {
   useSyncExternalStore(subscribeDrafts, draftsVersion);
 }
@@ -65,12 +65,23 @@ function PresenceDot({status, paused = false}: {status: EnvironmentPresence; pau
   return <CircleDot size={7} color={status === 'online' ? colors.pass : colors.danger} />;
 }
 
-/** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot. */
-const Row = memo(function Row({label, icon, provider, state, presence, outdated, bold, draft, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu, seat, onOpenDm}: {
-  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; outdated?: boolean; bold: boolean; draft?: boolean; selected: boolean; open?: boolean; paused?: boolean;
+function visibleChats(list: Channel[], currentId: string | null, expanded: boolean): {items: Channel[]; hidden: number} {
+  if (expanded || list.length <= SECTION_CAP) return {items: list, hidden: 0};
+  const head = list.slice(0, SECTION_CAP);
+  if (currentId && !head.some(item => item.id === currentId)) {
+    const open = list.find(item => item.id === currentId);
+    if (open) return {items: [...head, open], hidden: list.length - head.length - 1};
+  }
+  return {items: head, hidden: list.length - head.length};
+}
+
+/** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot,
+ * and how long ago (`age`) replaced by ⋯ on hover. */
+const Row = memo(function Row({label, icon, provider, state, presence, outdated, bold, draft, age, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu}: {
+  label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; outdated?: boolean;
+  bold: boolean; draft?: boolean; age?: string; selected: boolean; open?: boolean; paused?: boolean;
   onPress?: () => void;
   channelId?: string; onOpenChannel?: (id: string) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
-  seat?: Seat; onOpenDm?: (seat: Seat) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -88,8 +99,7 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
     if (menuAt && isControlClick(event)) menuAt(pressedAt(event));
     else if (onPress) onPress();
     else if (channelId && onOpenChannel) onOpenChannel(channelId);
-    else if (seat && onOpenDm) onOpenDm(seat);
-  }, [menuAt, onPress, channelId, onOpenChannel, seat, onOpenDm]);
+  }, [menuAt, onPress, channelId, onOpenChannel]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${outdated ? ', update available' : ''}${draft ? ', draft' : ''}`}
@@ -97,13 +107,14 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
       style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
       <View style={styles.icon}>
         {provider ? <Avatar provider={provider} size={20} />
-          : <Icon name={icon ?? 'hash'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} />}
+          : <Icon name={icon ?? 'chatDots'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} />}
       </View>
       <Text selectable={false} numberOfLines={1} style={[styles.name, (hovered || selected || bold) && {color: colors.text}, bold && styles.bold]}>{label}</Text>
       <View style={[styles.status, menuShown && styles.hidden]}>
         {draft ? <Icon name="pencil" color={colors.secondary} size={14} /> : null}
         {outdated ? <CircleDot size={7} color={colors.unread} /> : null}
         {state ? <StatusDot state={state} paused={paused} /> : presence ? <PresenceDot status={presence} paused={paused} /> : null}
+        {age ? <Text selectable={false} style={styles.age}>{age}</Text> : null}
       </View>
     </Pressable>
     {menu ? <View style={[styles.more, !menuShown && styles.hidden]} pointerEvents={menuShown ? 'auto' : 'none'}>
@@ -128,60 +139,84 @@ function SideButton({icon, label, size, box, active, onPress}: {
   </Hoverable>;
 }
 
-function SectionHeader({title, children}: {title: string; children?: React.ReactNode}) {
+function SectionHeader({title, first, children}: {title: string; first?: boolean; children?: React.ReactNode}) {
   const styles = useStyles();
-  return <View style={styles.section}>
+  return <View style={[styles.section, first && styles.sectionFirst]}>
     <Text selectable={false} accessibilityRole="header" numberOfLines={1} style={styles.sectionTitle}>{title}</Text>
     {children}
   </View>;
 }
 
 /**
- * Down the left of the window: the Board; the channels, with + for a new one, each with its dot and a pencil where a draft
- * waits, Rename, Clear history and Remove in its menu; the models to DM, each opening its latest chat, with a gear that opens their settings; and at the foot a waiting
- * update, the usage rings of the CLIs, the person and Settings. Under the models, Environments: this computer and the others
- * paired with, with + to add one, Rename, Disconnect or Connect, and Remove in each one's menu. Its right edge resizes it between 200 and 400 points, following
- * the pointer as it is dragged; a double-click there puts it back to 240.
+ * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats and Direct chats
+ * (newest first, capped at 10 with Show all), folded Archived at the foot of the lists, Environments, and the foot
+ * with any waiting update, CLI limit rings, the person and Settings. Resizable between 200 and 400 points; a
+ * double-click on its right edge resets it to 240.
  */
-export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen, width, providers, userName, newTip, homeTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onHome, onOpen, onOpenDm, onCreate, onRename, onMarkRead, onClear, onRemove, onAskLimits, onOpenProvider, onProfile, onSettings, onDmSettings, onMenu, environments, arriving, loading,
-  onReorderChannels, onReorderDms}: {
-  channels: Channel[]; dms: Seat[]; currentId: string | null; homeOpen: boolean; width: number; providers: Provider[]; userName: string;
-  newTip: string; homeTip: string; settingsTip: string; settingsOpen: boolean;
+export const Sidebar = memo(function Sidebar({
+  project, channels, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
+  onResizeEnd, onOpen, onNewChat, onNewDirectChat, onRename, onMarkRead, onArchive, onDelete,
+  notesOpen, onNotes, onEditProject, onMarkProjectRead, onRemoveProject,
+  onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
+}: {
+  project: Project | null;
+  channels: Channel[];
+  currentId: string | null;
+  width: number;
+  providers: Provider[];
+  userName: string;
+  newChatTip: string;
+  settingsTip: string;
+  settingsOpen: boolean;
   /** An update that waits, and what opens it in Settings. */
   update?: UpdateNotice; onUpdate?: () => void;
   onResizeEnd: (width: number) => void;
-  /** What another computer does not let this one do is absent: New channel, Rename, Clear history, Remove, the rings, the name. */
-  onHome: () => void; onOpen: (id: string) => void; onOpenDm: (seat: Seat) => void; onCreate?: () => void;
-  onRename?: (channel: Channel) => void; onMarkRead: (channel: Channel) => void; onClear?: (channel: Channel) => void; onRemove?: (channel: Channel) => void;
+  onOpen: (id: string) => void;
+  onNewChat?: () => void;
+  onNewDirectChat?: () => void;
+  onRename?: (channel: Channel) => void;
+  onMarkRead: (channel: Channel) => void;
+  onArchive?: (channel: Channel, archived: boolean) => void;
+  onDelete?: (channel: Channel) => void;
+  /** The project's Notes are on screen, and what opens them. */
+  notesOpen?: boolean; onNotes?: (project: Project) => void;
+  onEditProject?: (project: Project) => void;
+  onMarkProjectRead?: (project: Project) => void;
+  onRemoveProject?: (project: Project) => void;
   onAskLimits?: (id: ProviderId) => void; onOpenProvider: (id: ProviderId) => void; onProfile?: () => void;
   /** Absent where there is no Settings to open: the website's demo. */
   onSettings?: () => void;
-  /** Opens Settings › Direct Messages, where the models listed are chosen. Absent with Settings. */
-  onDmSettings?: () => void;
-  /** Dragging a row among the channels, or among the models, puts them in that order. Absent where it cannot. */
-  onReorderChannels?: (ids: string[]) => void; onReorderDms?: (keys: string[]) => void;
-  /** Told when a channel's menu opens and closes. */
+  /** Told when any sidebar menu opens and closes. */
   onMenu: (open: boolean) => void;
   /** Absent in the website's demo. */
   environments?: SidebarEnvironments;
-  /** How the channels and direct messages of a computer just switched to ease in (`Screens`). */
+  /** How the chats of a computer just switched to ease in (`Screens`). */
   arriving?: Animated.WithAnimatedObject<ViewStyle>;
   /** True while switching to a remote environment before its first snapshot arrives. */
   loading?: boolean;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   useDrafts();
+  const now = useNow(!settingsOpen);
+  const projectHeadRef = useRef<View>(null);
+  const [projectMenu, setProjectMenu] = useState<Rect | null>(null);
   const [menu, setMenu] = useState<{channelId: string; anchor: Rect} | null>(null);
   const openChannelMenu = useCallback((channelId: string, anchor: Rect) => setMenu({channelId, anchor}), []);
   const [environmentMenu, setEnvironmentMenu] = useState<{id: string; anchor: Rect} | null>(null);
   const openEnvironmentMenu = useCallback((id: string, anchor: Rect) => setEnvironmentMenu({id, anchor}), []);
-  useEffect(() => { onMenu(!!menu || !!environmentMenu); }, [menu, environmentMenu, onMenu]);
-  useEffect(() => () => onMenu(false), [onMenu]);
+  const [showAllChats, setShowAllChats] = useState(false);
+  const [showAllDirect, setShowAllDirect] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+
+  const projectId = project?.id ?? null;
+  useEffect(() => {
+    setShowAllChats(false);
+    setShowAllDirect(false);
+    setArchivedOpen(false);
+    setProjectMenu(null);
+  }, [projectId]);
 
   const clampedWidth = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, width));
-  // The width it has: the one it was given, and while its edge is dragged the pointer's, at most once a frame. The
-  // chat beside it takes the rest as it goes, so what shows while dragging is what there will be on release.
   const [liveWidth, setLiveWidth] = useState(clampedWidth);
   const [resizing, setResizing] = useState(false);
   const liveRef = useRef(liveWidth);
@@ -228,15 +263,14 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         onResizeEndRef.current(dragged);
         return;
       }
-      // A double-click on the edge puts the width back.
-      const now = Date.now();
-      if (now - clickedAt.current < 400) {
+      const nowMs = Date.now();
+      if (nowMs - clickedAt.current < 400) {
         clickedAt.current = 0;
         setLiveWidth(SIDEBAR_WIDTH);
         onResizeEndRef.current(SIDEBAR_WIDTH);
         return;
       }
-      clickedAt.current = now;
+      clickedAt.current = nowMs;
       setLiveWidth(startWidth.current);
     };
     return PanResponder.create({
@@ -261,24 +295,66 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     });
   }, []);
 
-  const listed = useMemo(() => channels.filter(item => item.kind === 'channel'), [channels]);
-  const channelIds = useMemo(() => listed.map(item => item.id), [listed]);
-  const dmKeys = useMemo(() => dms.map(seat => `${seat.provider}/${seat.model}`), [dms]);
-  const current = useMemo(() => (currentId ? channels.find(item => item.id === currentId) ?? null : null), [channels, currentId]);
-  const homeDot = useMemo(() => summary(channels), [channels]);
-  const dmDotMap = useMemo(() => modelDots(channels), [channels]);
-  const dmLabels = useMemo(() => dms.map(seat =>
-    agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers),
-  ), [dms, providers]);
-  const shown = menu && listed.find(item => item.id === menu.channelId);
+  const grouped = useMemo(
+    () => (project ? projectChats(channels, project.id) : {chats: [], direct: [], archived: []}),
+    [channels, project],
+  );
+  const shownChats = useMemo(() => visibleChats(grouped.chats, currentId, showAllChats), [grouped.chats, currentId, showAllChats]);
+  const shownDirect = useMemo(() => visibleChats(grouped.direct, currentId, showAllDirect), [grouped.direct, currentId, showAllDirect]);
+  const projectReadable = useMemo(
+    () => !!project && channels.some(c => c.projectId === project.id && !c.archived && readable(c)),
+    [project, channels],
+  );
+  const hasProjectMenu = !!project && !!(onEditProject || (onMarkProjectRead && projectReadable) || onRemoveProject);
+
+  const shown = menu ? channels.find(item => item.id === menu.channelId) ?? null : null;
   const run = (action: () => void) => () => { setMenu(null); action(); };
+  const runProject = (action: () => void) => () => { setProjectMenu(null); action(); };
   const person = userName.trim() || 'You';
   const ringed = useMemo(() => !!onAskLimits && providers.some(hasRing), [onAskLimits, providers]);
-  const editable = !!(onRename || onClear || onRemove);
+  const editable = !!(onRename || onArchive || onDelete);
   const shownEnvironment = environmentMenu && environments?.list.find(item => item.id === environmentMenu.id);
   const runEnvironment = (action: () => void) => () => { setEnvironmentMenu(null); action(); };
 
+  const projectMenuOpen = !!(project && !loading && projectMenu && hasProjectMenu);
+  const chatMenuOpen = !!(shown && menu && (shown.archived ? (onArchive || onDelete) : (editable || readable(shown))));
+  const environmentMenuOpen = !!(environments && shownEnvironment && environmentMenu);
+  const anyMenuOpen = projectMenuOpen || chatMenuOpen || environmentMenuOpen;
+  useEffect(() => { onMenu(anyMenuOpen); }, [anyMenuOpen, onMenu]);
+  useEffect(() => () => onMenu(false), [onMenu]);
+  useEffect(() => { if (projectMenu && !projectMenuOpen) setProjectMenu(null); }, [projectMenu, projectMenuOpen]);
+  useEffect(() => { if (menu && !chatMenuOpen) setMenu(null); }, [menu, chatMenuOpen]);
+  useEffect(() => { if (environmentMenu && !environmentMenuOpen) setEnvironmentMenu(null); }, [environmentMenu, environmentMenuOpen]);
+
+  const renderChat = (item: Channel) => {
+    const isDm = item.kind === 'dm';
+    const canMenu = item.archived ? !!(onArchive || onDelete) : (editable || readable(item));
+    return <Row key={item.id} channelId={item.id} label={item.name}
+      icon={isDm ? undefined : 'chatDots'}
+      provider={isDm ? item.model?.provider : undefined}
+      state={item.archived ? null : dot(item)}
+      bold={!item.archived && outstanding(item)}
+      draft={!item.archived && item.id !== currentId && hasDraft(item.id)}
+      age={since(lastAt(item), now)}
+      selected={item.id === currentId}
+      open={chatMenuOpen && menu?.channelId === item.id}
+      paused={settingsOpen}
+      onOpenChannel={onOpen}
+      onOpenMenu={canMenu ? openChannelMenu : undefined} />;
+  };
+
   return <View accessibilityLabel="Sidebar" style={[styles.sidebar, {width: liveWidth}]}>
+    {project && !loading ? <View ref={projectHeadRef} collapsable={false} style={styles.projectHead}>
+      <Hoverable accessibilityRole="button" accessibilityLabel={project.name} accessibilityState={{expanded: projectMenuOpen}}
+        disabled={!hasProjectMenu}
+        onPress={() => { if (hasProjectMenu) measure(projectHeadRef).then(setProjectMenu); }}
+        style={({hovered, pressed}) => [styles.projectHeadButton, hasProjectMenu && hovered && {backgroundColor: colors.fill}, hasProjectMenu && pressed && {opacity: 0.78}]}>
+        {({hovered}) => <>
+          <Text selectable={false} numberOfLines={1} style={styles.projectTitle}>{project.name}</Text>
+          {hasProjectMenu ? <Icon name="chevronDown" size={15} color={hovered || projectMenuOpen ? colors.text : colors.secondary} /> : null}
+        </>}
+      </Hoverable>
+    </View> : null}
     <ScrollView {...noFocusRing} style={styles.scroll} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
       <Animated.View style={[styles.lists, arriving]}>
       {loading ? <View accessibilityLabel="Loading" style={styles.skeleton}>
@@ -288,29 +364,37 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         <View style={styles.skeletonGap} />
         <View style={[styles.skeletonBar, {width: '60%'}]} />
         <View style={[styles.skeletonBar, {width: '48%'}]} />
-      </View> : <>
-      <Tip text={homeTip}>
-        <Row label="Board" icon="board" state={homeDot} bold={false} selected={homeOpen} paused={settingsOpen} onPress={onHome} />
-      </Tip>
-      <SectionHeader title="Channels">
-        {onCreate ? <Tip text={newTip}><SideButton icon="plus" label="New channel" size={16} box={26} onPress={onCreate} /></Tip> : null}
+      </View> : project ? <>
+      {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={() => onNotes(project)} /> : null}
+      <SectionHeader title="Chats" first={!onNotes}>
+        {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}
       </SectionHeader>
-      <DragList keys={channelIds} gap={1} lifted={styles.lifted} onReorder={onReorderChannels}>{index => {
-        const item = listed[index];
-        return <Row channelId={item.id} label={item.name} icon="hash" state={dot(item)} bold={outstanding(item)}
-          draft={item.id !== currentId && hasDraft(item.id)} selected={!homeOpen && item.id === currentId} open={menu?.channelId === item.id}
-          paused={settingsOpen} onOpenChannel={onOpen} onOpenMenu={editable || readable(item) ? openChannelMenu : undefined} />;
-      }}</DragList>
-      <SectionHeader title="Direct Messages">
-        {onDmSettings ? <Tip text="Direct Messages settings"><SideButton icon="settings" label="Direct Messages settings" size={15} box={26} onPress={onDmSettings} /></Tip> : null}
+      {shownChats.items.map(renderChat)}
+      {shownChats.hidden > 0 ? <Hoverable accessibilityRole="button" accessibilityLabel="Show all chats" onPress={() => setShowAllChats(true)}
+        style={({hovered, pressed}) => [styles.showAll, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.showAllText}>Show all</Text>
+      </Hoverable> : null}
+      <SectionHeader title="Direct chats">
+        {onNewDirectChat ? <Tip text="New direct chat"><SideButton icon="plus" label="New direct chat" size={16} box={26} onPress={onNewDirectChat} /></Tip> : null}
       </SectionHeader>
-      <DragList keys={dmKeys} gap={1} lifted={styles.lifted} onReorder={onReorderDms}>{index => {
-        const seat = dms[index];
-        const state = dmDotMap.get(dmKeys[index]) ?? null;
-        return <Row seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
-          selected={!homeOpen && !!current && chatsWith(current, seat)} paused={settingsOpen} onOpenDm={onOpenDm} />;
-      }}</DragList>
-      </>}
+      {shownDirect.items.map(renderChat)}
+      {shownDirect.hidden > 0 ? <Hoverable accessibilityRole="button" accessibilityLabel="Show all direct chats" onPress={() => setShowAllDirect(true)}
+        style={({hovered, pressed}) => [styles.showAll, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+        <Text selectable={false} style={styles.showAllText}>Show all</Text>
+      </Hoverable> : null}
+      {grouped.archived.length > 0 ? <View style={styles.archivedWrap}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={`Archived, ${grouped.archived.length}`} accessibilityState={{expanded: archivedOpen}}
+          onPress={() => setArchivedOpen(open => !open)}
+          style={({hovered, pressed}) => [styles.archivedToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <>
+            <Icon name={archivedOpen ? 'chevronDown' : 'chevronRight'} size={13} color={hovered ? colors.text : colors.muted} />
+            <Text selectable={false} style={[styles.archivedTitle, hovered && {color: colors.text}]}>Archived</Text>
+            <Text selectable={false} style={styles.archivedCount}>{grouped.archived.length}</Text>
+          </>}
+        </Hoverable>
+        {archivedOpen ? grouped.archived.map(renderChat) : null}
+      </View> : null}
+      </> : null}
       </Animated.View>
       {environments ? <View style={styles.places}>
         <SectionHeader title="Environments">
@@ -318,7 +402,7 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
         </SectionHeader>
         <Row label={environments.here} icon="monitor" state={null} bold={false} selected={!environments.open} onPress={() => environments.onOpen(null)} />
         {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} outdated={item.outdated} bold={false}
-          selected={environments.open === item.id} open={environmentMenu?.id === item.id} paused={settingsOpen}
+          selected={environments.open === item.id} open={environmentMenuOpen && environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
       </View> : null}
     </ScrollView>
@@ -341,15 +425,28 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
     <View {...grip.panHandlers} {...hoverProps(setGripHovered)} accessibilityLabel="Resize sidebar" style={[styles.grip, cursorStyle('col-resize')]}>
       <View style={[styles.gripLine, (gripHovered || resizing) && {backgroundColor: colors.faint}]} />
     </View>
-    {shown && menu ? <Popover anchor={rowMenu(menu.anchor, 190)} width={190} offset={0}
-      label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
-      {onRename ? <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} /> : null}
-      {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}
-      {onClear || onRemove ? <MenuRule /> : null}
-      {onClear ? <MenuRow label="Clear history…" icon="eraser" danger onPress={run(() => onClear(shown))} /> : null}
-      {onRemove ? <MenuRow label="Remove…" icon="trash" danger onPress={run(() => onRemove(shown))} /> : null}
+    {projectMenuOpen && project && projectMenu ? <Popover anchor={{...projectMenu, x: projectMenu.x + 8}} width={190} offset={4}
+      label={`Options for ${project.name}`} onClose={() => setProjectMenu(null)} style={styles.menu}>
+      {onEditProject ? <MenuRow label="Edit project…" icon="pencil" onPress={runProject(() => onEditProject(project))} /> : null}
+      {onMarkProjectRead && projectReadable ? <MenuRow label="Mark as read" icon="check" onPress={runProject(() => onMarkProjectRead(project))} /> : null}
+      {onRemoveProject && (onEditProject || (onMarkProjectRead && projectReadable)) ? <MenuRule /> : null}
+      {onRemoveProject ? <MenuRow label="Remove…" icon="trash" danger onPress={runProject(() => onRemoveProject(project))} /> : null}
     </Popover> : null}
-    {environments && shownEnvironment && environmentMenu ? <Popover anchor={rowMenu(environmentMenu.anchor, 190)} width={190} offset={0}
+    {chatMenuOpen && shown && menu ? <Popover anchor={rowMenu(menu.anchor, 190)} width={190} offset={0}
+      label={`Options for ${shown.name}`} onClose={() => setMenu(null)} style={styles.menu}>
+      {shown.archived ? <>
+        {onArchive ? <MenuRow label="Unarchive" icon="unarchive" onPress={run(() => onArchive(shown, false))} /> : null}
+        {onArchive && onDelete ? <MenuRule /> : null}
+        {onDelete ? <MenuRow label="Delete…" icon="trash" danger onPress={run(() => onDelete(shown))} /> : null}
+      </> : <>
+        {onRename ? <MenuRow label="Rename…" icon="pencil" onPress={run(() => onRename(shown))} /> : null}
+        {readable(shown) ? <MenuRow label="Mark as read" icon="check" onPress={run(() => onMarkRead(shown))} /> : null}
+        {onArchive ? <MenuRow label="Archive" icon="archive" onPress={run(() => onArchive(shown, true))} /> : null}
+        {onDelete && (onRename || readable(shown) || onArchive) ? <MenuRule /> : null}
+        {onDelete ? <MenuRow label="Delete…" icon="trash" danger onPress={run(() => onDelete(shown))} /> : null}
+      </>}
+    </Popover> : null}
+    {environmentMenuOpen && environments && shownEnvironment && environmentMenu ? <Popover anchor={rowMenu(environmentMenu.anchor, 190)} width={190} offset={0}
       label={`Options for ${shownEnvironment.name}`} onClose={() => setEnvironmentMenu(null)} style={styles.menu}>
       <MenuRow label="Rename…" icon="pencil" onPress={runEnvironment(() => environments.onRename(shownEnvironment))} />
       {shownEnvironment.disconnected
@@ -363,6 +460,9 @@ export const Sidebar = memo(function Sidebar({channels, dms, currentId, homeOpen
 
 const useStyles = themed(colors => StyleSheet.create({
   sidebar: {zIndex: 1, backgroundColor: colors.panel, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  projectHead: {height: HEADER_HEIGHT, justifyContent: 'center', paddingHorizontal: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  projectHeadButton: {height: 34, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6, paddingHorizontal: 10, borderRadius: 8},
+  projectTitle: {flex: 1, minWidth: 0, fontSize: 15, fontWeight: '600', color: colors.text},
   scroll: {flex: 1},
   list: {paddingHorizontal: 8, paddingTop: 10, paddingBottom: 12},
   lists: {gap: 1},
@@ -371,21 +471,24 @@ const useStyles = themed(colors => StyleSheet.create({
   skeletonGap: {height: 10},
   places: {gap: 1},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
+  sectionFirst: {marginTop: 2},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},
   sideButton: {borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 9, borderRadius: 8},
   icon: {width: 20, height: 20, alignItems: 'center', justifyContent: 'center'},
   name: {flex: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
   bold: {fontWeight: '600'},
-  // The row being dragged, over the others.
-  lifted: {zIndex: 1, borderRadius: 8, backgroundColor: colors.panel, opacity: 0.95},
-  status: {flexDirection: 'row', alignItems: 'center', gap: 7},
+  status: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  age: {fontSize: 11.5, color: colors.muted},
   hidden: {opacity: 0},
   more: {position: 'absolute', top: 5, right: 5},
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
-  // Under the list: a waiting update, then the rings on a row of their own, centred across the sidebar, then the person and Settings. Four
-  // rings take 4 × 28 + 3 × 6 = 130 points, and at the narrowest sidebar (200) the person's name keeps 94 points beside
-  // the 32-point gear.
+  showAll: {height: 28, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 7, marginTop: 2},
+  showAllText: {fontSize: 12.5, color: colors.muted},
+  archivedWrap: {marginTop: 12, gap: 1},
+  archivedToggle: {height: 28, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, borderRadius: 7},
+  archivedTitle: {fontSize: 12.5, fontWeight: '500', color: colors.muted},
+  archivedCount: {fontSize: 11.5, color: colors.faint},
   foot: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   update: {alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, borderRadius: 12,
     backgroundColor: colors.fill},

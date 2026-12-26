@@ -1,41 +1,41 @@
-/** The phone's lists: channels, the models to DM and their chats, the computers paired with, the Board by column, and the models to start a chat with. */
+/** The phone's lists: projects, a project's chats and direct chats, the computers paired with, and the Board by column. */
 import React, {memo, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from '../attention';
 import {Avatar} from '../Avatar';
 import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from '../boardColumns';
 import {useNow} from '../Chat';
-import {chatsOf, lastAt, latestDm, modelDots, pastChats} from '../dms';
 import {Icon} from '../Icon';
-import type {Automation, Channel, Provider, Seat, Settings, Task} from '../protocol';
+import {ProjectIcon} from '../ProjectIcon';
+import {lastAt, projectChats, projectDot} from '../projects';
+import type {Automation, Channel, Project, Provider, Settings, Task} from '../protocol';
 import type {RemoteState} from '../remote/client';
 import {clockTime} from '../tasks';
-import {agentModelName} from '../team';
 import {themed, useTheme} from '../theme';
 import {HomeLimitRings} from './LimitsScreen';
 import {Bar, DotMark, GlyphButton, Heading, Row} from './ui';
 
 const NO_CHANNELS: Channel[] = [];
+const NO_PROJECTS: Project[] = [];
 
 /** A computer under Environments: its name, and whether it is the one on screen. */
 export type EnvironmentRow = {id: string; name: string; open: boolean};
 
 /**
- * As the desktop's sidebar: the channels as they were made, the models to DM, each with its chats' dot and when it was
- * last at, and the computers paired with, the open one ticked. A model opens its chats; a computer switches to it, and
- * held down, renames or removes it.
+ * The phone's Home: each project with its icon, dot and when it was last at, then the computers paired with and the
+ * usage limit rings. Tapping a project opens its chats; holding it renames or removes it.
  */
-export const Home = memo(function Home({title, channels, dms, providers, boardDot, environments, onOpen, onDms, onBoard, onNew, onSettings, onEnvironment, onEnvironmentMenu, onAddEnvironment, onNewChannel, onChannelMenu, onManageDms, onLimits}: {
-  title: string; channels: Channel[] | undefined; dms: Seat[]; providers: Provider[]; boardDot: boolean; environments: EnvironmentRow[];
-  onOpen: (channel: Channel) => void; onDms: (seat: Seat) => void; onBoard: () => void; onNew: () => void; onSettings: () => void;
+export const Home = memo(function Home({title, projects, channels, providers, boardDot, environments, onProject, onProjectMenu, onNewProject, onBoard, onSettings, onEnvironment, onEnvironmentMenu, onAddEnvironment, onLimits}: {
+  title: string; projects: Project[] | undefined; channels: Channel[] | undefined; providers: Provider[]; boardDot: boolean; environments: EnvironmentRow[];
+  onProject: (project: Project) => void; onProjectMenu?: (project: Project) => void; onNewProject: () => void;
+  onBoard: () => void; onSettings: () => void;
   onEnvironment: (id: string) => void; onEnvironmentMenu: (id: string) => void; onAddEnvironment: () => void;
-  onNewChannel?: () => void; onChannelMenu?: (channel: Channel) => void; onManageDms?: () => void; onLimits?: () => void;
+  onLimits?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const all = channels ?? NO_CHANNELS;
-  const teams = useMemo(() => all.filter(channel => channel.kind === 'channel'), [all]);
-  const dots = useMemo(() => modelDots(all), [all]);
+  const list = projects ?? NO_PROJECTS;
   return <View style={styles.screen}>
     <Bar title={title}
       left={<View>
@@ -43,28 +43,21 @@ export const Home = memo(function Home({title, channels, dms, providers, boardDo
         {boardDot ? <View pointerEvents="none" style={styles.badge}><DotMark dot="waiting" size={8} /></View> : null}
       </View>}
       right={<>
-        <GlyphButton name="plus" label="New chat" onPress={onNew} />
+        <GlyphButton name="plus" label="New project" onPress={onNewProject} />
         <GlyphButton name="settings" label="Settings" onPress={onSettings} />
       </>} />
     <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.list}>
-      {teams.length || onNewChannel ? <Heading text="Channels"
-        action={onNewChannel ? <GlyphButton name="plus" label="New channel" size={18} onPress={onNewChannel} /> : undefined} /> : null}
-      {teams.map(channel => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
-        onLongPress={onChannelMenu ? () => onChannelMenu(channel) : undefined}>
-        <View style={styles.face}><Icon name="hash" size={18} color={colors.muted} /></View>
-        <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
-        <DotMark dot={dot(channel)} />
-      </Row>)}
-      {dms.length || onManageDms ? <Heading text="Direct Messages"
-        action={onManageDms ? <GlyphButton name="settings" label="Manage direct messages" size={16} color={colors.muted} onPress={onManageDms} /> : undefined} /> : null}
-      {dms.map(seat => {
-        const key = `${seat.provider}/${seat.model}`;
-        const state = dots.get(key) ?? null;
-        const latest = latestDm(all, seat);
-        const name = seatName(seat, providers);
-        return <Row key={key} label={name} onPress={() => onDms(seat)}>
-          <View style={styles.face}><Avatar provider={seat.provider} size={30} /></View>
-          <Text numberOfLines={1} style={[styles.name, styles.grow, (state === 'waiting' || state === 'unread') && styles.strong]}>{name}</Text>
+      {list.length ? <Heading text="Projects" /> : null}
+      {list.map(project => {
+        const state = projectDot(all, project.id);
+        const {chats, direct} = projectChats(all, project.id);
+        const latest = chats[0] && direct[0]
+          ? (lastAt(chats[0]) >= lastAt(direct[0]) ? chats[0] : direct[0])
+          : (chats[0] ?? direct[0] ?? null);
+        return <Row key={project.id} label={project.name} onPress={() => onProject(project)}
+          onLongPress={onProjectMenu ? () => onProjectMenu(project) : undefined}>
+          <ProjectIcon project={project} size={40} radius={11} />
+          <Text numberOfLines={1} style={[styles.name, styles.grow, (state === 'waiting' || state === 'unread') && styles.strong]}>{project.name}</Text>
           {latest ? <Text style={styles.meta}>{since(lastAt(latest), now)}</Text> : null}
           <DotMark dot={state} />
         </Row>;
@@ -80,38 +73,42 @@ export const Home = memo(function Home({title, channels, dms, providers, boardDo
   </View>;
 });
 
-/** What a DM's model is called, as the sidebar calls it. */
-export function seatName(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): string {
-  return agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
-}
-
-/** Every chat with a model, by folder and newest first, then the archived ones, folded away until asked for. */
-export const DmChats = memo(function DmChats({seat, channels, providers, onOpen, onNew, onChatMenu}: {
-  seat: Seat; channels: Channel[] | undefined; providers: Provider[]; onOpen: (channel: Channel) => void; onNew: () => void;
-  onChatMenu?: (channel: Channel) => void;
+/** A project: its Notes, then its team chats and direct chats, newest first, with + on each section and a folded Archived list. */
+export const ProjectScreen = memo(function ProjectScreen({project, channels, onOpen, onNotes, onNewChat, onNewDirectChat, onChatMenu}: {
+  project: Project; channels: Channel[] | undefined; onOpen: (channel: Channel) => void; onNotes: () => void;
+  onNewChat: () => void; onNewDirectChat: () => void; onChatMenu?: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const [showArchived, setShowArchived] = useState(false);
-  const {groups, archived} = useMemo(() => pastChats(chatsOf(channels ?? NO_CHANNELS, seat)), [channels, seat]);
-  const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
+  const {chats, direct, archived} = useMemo(() => projectChats(channels ?? NO_CHANNELS, project.id), [channels, project.id]);
+  const chatRow = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
     onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
+    <View style={styles.face}>
+      {channel.kind === 'dm'
+        ? <Avatar provider={channel.model?.provider ?? null} size={30} />
+        : <Icon name="users" size={18} color={colors.muted} />}
+    </View>
     <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
     <Text style={styles.meta}>{since(lastAt(channel), now)}</Text>
     <DotMark dot={dot(channel)} />
   </Row>;
   return <View style={styles.screen}>
-    <Bar back title={seatName(seat, providers)} right={<GlyphButton name="plus" label="New chat" onPress={onNew} />} />
+    <Bar back title={project.name} />
     <ScrollView contentContainerStyle={styles.list}>
-      {groups.map(group => <View key={group.folder ?? ''}>
-        {groups.length > 1 || group.folder ? <Heading text={group.name} /> : null}
-        {group.chats.map(chat)}
-      </View>)}
+      <Row label="Notes" onPress={onNotes}>
+        <View style={styles.face}><Icon name="notes" size={18} color={colors.muted} /></View>
+        <Text numberOfLines={1} style={[styles.name, styles.grow]}>Notes</Text>
+      </Row>
+      <Heading text="Chats" action={<GlyphButton name="plus" label="New chat" size={18} onPress={onNewChat} />} />
+      {chats.map(chatRow)}
+      <Heading text="Direct chats" action={<GlyphButton name="plus" label="New direct chat" size={18} onPress={onNewDirectChat} />} />
+      {direct.map(chatRow)}
       {archived.length ? <Row label="Archived" onPress={() => setShowArchived(open => !open)} style={styles.fold}>
         <Text style={[styles.meta, styles.grow]}>Archived</Text>
         <Icon name={showArchived ? 'chevronDown' : 'chevronRight'} size={16} color={colors.muted} />
       </Row> : null}
-      {showArchived ? archived.map(chat) : null}
+      {showArchived ? archived.map(chatRow) : null}
     </ScrollView>
   </View>;
 });
@@ -145,25 +142,6 @@ export const BoardList = memo(function BoardList({tasksById, channels, automatio
             {column.id === 'done' ? <Text style={styles.meta}>{since(card.at, now)}</Text> : null}
           </Row>;
         })}
-      </View>)}
-    </ScrollView>
-  </View>;
-});
-
-/** Every model of a CLI that is ready, by CLI: one starts a chat with it. */
-export const NewChat = memo(function NewChat({providers, onPick}: {providers: Provider[]; onPick: (seat: Seat) => void}) {
-  const styles = useStyles();
-  const ready = providers.filter(provider => provider.signedIn && provider.models.length);
-  return <View style={styles.screen}>
-    <Bar back title="New chat" />
-    <ScrollView contentContainerStyle={styles.list}>
-      {ready.map(provider => <View key={provider.id}>
-        <Heading text={provider.name} />
-        {provider.models.map(model => <Row key={model.id} label={model.label}
-          onPress={() => onPick({provider: provider.id, model: model.id, effort: 'default', fast: false})}>
-          <View style={styles.face}><Avatar provider={provider.id} size={30} /></View>
-          <Text numberOfLines={1} style={[styles.name, styles.grow]}>{model.label}</Text>
-        </Row>)}
       </View>)}
     </ScrollView>
   </View>;

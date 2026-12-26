@@ -659,10 +659,11 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     }
     assert!(heard_remote);
 
-    // A draft and a channel, which the phone must not be sent.
+    // A draft and a project/chat, which the phone must not be sent the draft of.
     let folder = scratch.path().join("project");
     std::fs::create_dir_all(&folder).unwrap();
-    let channel = call(&engine, "channels.create", json!({"name": "web", "folder": folder})).await;
+    let project = call(&engine, "projects.create", json!({"name": "web", "folder": folder})).await;
+    let channel = call(&engine, "channels.create", json!({"projectId": project["id"]})).await;
     call(&engine, "channels.setDraft", json!({"id": channel["id"], "body": "unsent draft about the orchid plan"})).await;
 
     // Pairing: the QR, the claim, the pairing handshake; the phone is kept only once its first chunk opens.
@@ -690,7 +691,7 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     assert_eq!(paired["phones"][0]["here"], true);
 
     // A chat: started from the phone, a message sent, the reply heard as events.
-    let opened = phone.ask("dms.open", json!({"provider": "claude", "model": "opus"})).await;
+    let opened = phone.ask("dms.create", json!({"projectId": project["id"], "provider": "claude", "model": "opus"})).await;
     assert_eq!(opened["ok"], true, "{opened}");
     let dm = opened["result"]["id"].as_str().unwrap().to_owned();
     let sent = phone.ask("send", json!({"channelId": dm, "body": "Hello from the phone, about the marigold"})).await;
@@ -731,8 +732,7 @@ async fn a_phone_drives_the_engine_through_the_relay() {
         let refused = phone.ask(method, params).await;
         assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from another device.")), "{method}");
     }
-    // A phone can edit a channel's team, notes, and DM models, and list skills.
-    assert_eq!(phone.ask("channels.setNotes", json!({"id": channel["id"], "notes": "Keep PRs small."})).await["ok"], true);
+    // A phone can edit a channel's team and list skills.
     assert_eq!(phone.ask("team.set", json!({"channelId": channel["id"], "lead": null, "workers": [null, null], "reviewer": null, "review": false, "access": "auto"})).await["ok"], true);
     assert_eq!(phone.ask("skills.list", json!({})).await["ok"], true);
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;

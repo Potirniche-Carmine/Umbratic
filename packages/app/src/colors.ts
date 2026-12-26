@@ -189,3 +189,18 @@ export const sans = Platform.select({web: 'system-ui, -apple-system, sans-serif'
 
 /** Code and commands. A browser takes the first it has; React Native wants one name. */
 export const mono = Platform.select({web: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', windows: 'Consolas', default: 'Menlo'});
+
+/** What the generated pictures of projects are painted with (`projectArt.ts`): in each, the darkest first, the light
+ * that stands out last. The same in light and dark, as a picture is. */
+export const projectPalettes: string[][] = [
+  ['#1b1f3b', '#3d3a7c', '#7b5ea7', '#e8788a', '#ffd6a5'],
+  ['#0b3037', '#0f5c5c', '#2a9d8f', '#f4a261', '#f9e2ae'],
+  ['#2d1e2f', '#6b2d5c', '#c0416d', '#f0866a', '#ffe0b5'],
+  ['#12263a', '#1d4e89', '#3f88c5', '#8ecae6', '#ffb703'],
+  ['#1f2a1d', '#3a5a40', '#6a994e', '#a7c957', '#f2e8cf'],
+  ['#3a1510', '#8c2f1b', '#d1495b', '#edae49', '#fff1d0'],
+  ['#1c1b2e', '#40376e', '#5f6caf', '#9ad0c2', '#f6f1d1'],
+  ['#22223b', '#4a4e69', '#9a8c98', '#e5b8a5', '#f9ede3'],
+  ['#062b3f', '#0a6373', '#12a4a0', '#8edcc4', '#ff7f6a'],
+  ['#2b193d', '#4b3b8f', '#8b6fe8', '#f2a6d8', '#fdf0ff'],
+];

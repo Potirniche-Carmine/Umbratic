@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {agentEffortLabel, agentModelName, atLimit, agentStatus, autoMatches, memberIdleLine, memberSeatLine, modelsMatching, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
+import {agentEffortLabel, agentModelName, atLimit, agentStatus, memberIdleLine, memberSeatLine, modelsMatching, agentWorkingLabel, authorModelName, effortKey, effortLabel, effortsOf, leadWaitNote, mentionsFor, modelLabel, pickModel, roleLabel, sameSeat, seatSummary, subagentsAtWork, teamPreview, teamSetup} from '../../packages/app/src/team.ts';
 
 const provider = (id, models) => ({id, name: id, agent: id, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
   models: models.map(model => ({fast: false, ...model})),
@@ -11,7 +11,7 @@ const providers = [
   provider('codex', [{id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', efforts: ['medium', 'high']}]),
   provider('grok', [{id: 'grok-4.7', label: 'grok-4.7', efforts: ['low', 'medium', 'high']}]),
 ];
-const agent = (handle, role, provider, model, effort, more = {}) => ({handle, role, name: provider, provider, model, effort, fast: false, auto: false, ...more});
+const agent = (handle, role, provider, model, effort, more = {}) => ({handle, role, name: provider, provider, model, effort, fast: false, ...more});
 const team = {access: 'auto', agents: [
   agent('lead', 'lead', 'claude', 'fable', 'max'),
   agent('worker-1', 'worker', 'claude', 'haiku', 'high'),
@@ -20,7 +20,7 @@ const team = {access: 'auto', agents: [
 ]};
 const seat = (provider, model, effort = 'default', fast = false) => ({provider, model, effort, fast});
 
-test('a team goes back to the engine as a setup: pinned seats as they are, Auto seats as null', () => {
+test('a team goes back to the engine as a setup with every seat as it is', () => {
   assert.deepEqual(teamSetup(team), {
     lead: seat('claude', 'fable', 'max'),
     workers: [seat('claude', 'haiku', 'high'), seat('antigravity', 'gemini-4-neon', 'xhigh')],
@@ -28,8 +28,6 @@ test('a team goes back to the engine as a setup: pinned seats as they are, Auto 
     review: true,
     access: 'auto',
   });
-  const auto = {access: 'full', agents: team.agents.map(item => item.role === 'reviewer' ? item : {...item, auto: true})};
-  assert.deepEqual(teamSetup(auto), {lead: null, workers: [null, null], reviewer: seat('antigravity', 'gemini-4-plain'), review: true, access: 'full'});
   // With review off the reviewer kept from before it went off stays, ready to turn it back on.
   const noReview = {access: 'auto', agents: team.agents.filter(item => item.role !== 'reviewer')};
   assert.equal(teamSetup(noReview).review, false);
@@ -39,22 +37,22 @@ test('a team goes back to the engine as a setup: pinned seats as they are, Auto 
   assert.deepEqual(teamSetup({access: 'auto', agents: [team.agents[0]]}).workers, [null]);
 });
 
-test('a setup shows at once as the team it makes, Auto seats on the agent that sat there', () => {
+test('a setup shows at once as the team it makes, null seats falling back to the agent that sat there', () => {
   const setup = {...teamSetup(team), lead: seat('codex', 'gpt-6.2-sol', 'high'), workers: [null, null, seat('grok', 'grok-4.7')], review: false};
   const preview = teamPreview(setup, team, providers);
-  assert.deepEqual(preview.agents.map(item => [item.handle, item.provider, item.model, item.auto]), [
-    ['lead', 'codex', 'gpt-6.2-sol', false],
-    ['worker-1', 'claude', 'haiku', true],
-    ['worker-2', 'antigravity', 'gemini-4-neon', true],
-    ['worker-3', 'grok', 'grok-4.7', false],
+  assert.deepEqual(preview.agents.map(item => [item.handle, item.provider, item.model]), [
+    ['lead', 'codex', 'gpt-6.2-sol'],
+    ['worker-1', 'claude', 'haiku'],
+    ['worker-2', 'antigravity', 'gemini-4-neon'],
+    ['worker-3', 'grok', 'grok-4.7'],
   ]);
   assert.equal(preview.agents[0].name, 'codex');
-  // A worker added on Auto looks like the last worker until the engine seats it.
+  // A worker added as null looks like the last worker until the engine seats it.
   const added = teamPreview({...teamSetup(team), workers: [...teamSetup(team).workers, null]}, team, providers);
   assert.deepEqual(added.agents.filter(item => item.role === 'worker').map(item => [item.handle, item.model]),
     [['worker-1', 'haiku'], ['worker-2', 'gemini-4-neon'], ['worker-3', 'gemini-4-neon']]);
   assert.equal(added.agents[added.agents.length - 1].handle, 'reviewer');
-  // A seat on Auto with no agent before it is not shown on a CLI with free models alone.
+  // A null seat with no agent before it is not shown on a CLI with free models alone.
   const free = {...provider('opencode', [{id: 'opencode/big-pickle', label: 'opencode/big-pickle', efforts: []}]), freeOnly: true};
   const fresh = teamPreview({lead: null, workers: [null], reviewer: null, review: false, access: 'auto'}, {access: 'auto', agents: []}, [free, providers[0]]);
   assert.deepEqual(fresh.agents.map(item => item.provider), ['claude', 'claude']);
@@ -218,18 +216,17 @@ test('a CLI is at its limit until the time it stopped at passes', () => {
   assert.equal(atLimit(undefined, 1000), false);
 });
 
-test('a member at rest says which worker it is, Auto and At limit, and nothing more for a pinned lead or reviewer', () => {
-  assert.equal(memberIdleLine({handle: 'worker-1', role: 'worker', auto: true}, false), 'Worker 1 · Auto');
-  assert.equal(memberIdleLine({handle: 'worker-2', role: 'worker', auto: false}, true), 'Worker 2 · At limit');
-  assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: true}, false), 'Auto');
-  assert.equal(memberIdleLine({handle: 'reviewer', role: 'reviewer', auto: false}, true), 'At limit');
-  assert.equal(memberIdleLine({handle: 'lead', role: 'lead', auto: false}, false), '');
+test('a member at rest says which worker it is and At limit, and nothing more for a lead or reviewer', () => {
+  assert.equal(memberIdleLine({handle: 'worker-1', role: 'worker'}, false), 'Worker 1');
+  assert.equal(memberIdleLine({handle: 'worker-2', role: 'worker'}, true), 'Worker 2 · At limit');
+  assert.equal(memberIdleLine({handle: 'lead', role: 'lead'}, false), '');
+  assert.equal(memberIdleLine({handle: 'reviewer', role: 'reviewer'}, true), 'At limit');
 });
 
-test('a member\'s seat line says which worker, Auto or its effort, Fast and At limit, and nothing for a model without efforts', () => {
+test('a member\'s seat line says which worker, its effort, Fast and At limit, and nothing for a model without efforts', () => {
   assert.equal(memberSeatLine(agent('lead', 'lead', 'claude', 'opus', 'high', {fast: true}), providers, false), 'High · Fast');
   assert.equal(memberSeatLine(agent('lead', 'lead', 'claude', 'opus', 'default'), providers, false), 'Default');
-  assert.equal(memberSeatLine(agent('worker-2', 'worker', 'claude', 'haiku', 'high', {auto: true}), providers, true), 'Worker 2 · Auto · At limit');
+  assert.equal(memberSeatLine(agent('worker-2', 'worker', 'claude', 'haiku', 'high'), providers, true), 'Worker 2 · High · At limit');
   assert.equal(memberSeatLine(agent('worker-1', 'worker', 'claude', 'haiku', 'xhigh'), providers, false), 'Worker 1 · Default');
   assert.equal(memberSeatLine(agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), providers, false), '');
   assert.equal(memberSeatLine(agent('reviewer', 'reviewer', 'antigravity', 'gemini-4-plain', 'default'), providers, true), 'At limit');
@@ -257,12 +254,4 @@ test('a model that runs on this computer is named by its plain name and found by
   assert.equal(agentModelName({provider: 'opencode', model: 'umbratic/qwen4-35b-a3b', name: 'OpenCode'}, [opencode]), 'Qwen4 35B A3B');
   assert.deepEqual(modelsMatching([opencode], 'local').map(found => found.models.map(model => model.id)), [['umbratic/qwen4-35b-a3b']]);
   assert.deepEqual(modelsMatching([opencode], 'qwen').map(found => found.models.length), [1]);
-});
-
-test('Auto stays in a searched picker only while the search spells it', () => {
-  assert.equal(autoMatches(''), true);
-  assert.equal(autoMatches(' Au '), true);
-  assert.equal(autoMatches('auto'), true);
-  assert.equal(autoMatches('opus'), false);
-  assert.equal(autoMatches('auto opus'), false);
 });

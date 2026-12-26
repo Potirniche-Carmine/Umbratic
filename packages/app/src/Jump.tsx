@@ -3,7 +3,6 @@ import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Avatar} from './Avatar';
 import {dot, jumpList, outstanding} from './attention';
 import {Hoverable} from './controls';
-import {folderName} from './dms';
 import {hasDraft} from './drafts';
 import {pressEscape, useEscape} from './escape';
 import {desktop, keyProps, macos, noFocusRing, pressedKey, useCursorOver, windows, type KeyInfo} from './host';
@@ -11,9 +10,9 @@ import {Icon} from './Icon';
 import {Backdrop} from './Menu';
 import {Appear, FadeBackdrop, SPRING} from './motion';
 import {Portal} from './Portal';
-import type {Channel, Provider} from './protocol';
+import {chatModelName} from './projects';
+import type {Channel, Project, Provider} from './protocol';
 import {describe, StatusDot} from './Sidebar';
-import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 
 const ROW = 38;
@@ -21,22 +20,20 @@ const GAP = 2;
 const LIST = 340;
 const JUMP_KEYS = ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'] as const;
 
-type JumpProps = {channels: Channel[]; providers: Provider[]; onOpen: (id: string) => void; onClose: () => void};
+type JumpProps = {channels: Channel[]; projects: Project[]; providers: Provider[]; onOpen: (id: string) => void; onClose: () => void};
 
-function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
+function JumpBody({channels, projects, providers, onOpen, onClose}: JumpProps) {
   const {colors} = useTheme(); const styles = useStyles();
   useEscape(onClose);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const shown = useMemo(() => {
-    const model = (channel: Channel) => (channel.model ? agentModelName({...channel.model, name: channel.model.provider}, providers) : '');
-    return jumpList(channels, query, model).map(item => {
-      const m = model(item);
-      const f = item.folder ? folderName(item.folder) : '';
-      const place = m && f ? `${m} · ${f}` : (m || f);
-      return {item, place, state: dot(item)};
-    });
-  }, [channels, query, providers]);
+    const projectName = new Map(projects.map(project => [project.id, project.name]));
+    const model = (channel: Channel) => chatModelName(channel, providers);
+    return jumpList(channels, projects, query, model).map(item => ({
+      item, place: projectName.get(item.projectId) ?? '', state: dot(item),
+    }));
+  }, [channels, projects, query, providers]);
   const at = Math.min(index, Math.max(0, shown.length - 1));
   const list = useRef<ScrollView>(null);
   const offset = useRef(0);
@@ -68,12 +65,12 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
       <Backdrop label="Close dialog" onPress={onClose} style={styles.backdrop} />
     </FadeBackdrop>
     <View style={styles.place} pointerEvents="box-none">
-      <Appear origin="top" from={0.97} response={SPRING.modal} accessibilityLabel="Jump to a channel" accessibilityViewIsModal style={styles.sheet}>
+      <Appear origin="top" from={0.97} response={SPRING.modal} accessibilityLabel="Jump to a chat" accessibilityViewIsModal style={styles.sheet}>
         <View {...field} style={styles.search}>
           <Icon name="search" color={colors.secondary} size={16} />
           <TextInput autoFocus {...noFocusRing} spellCheck={false} value={query} onChangeText={text => { setQuery(text); setIndex(0); }}
-            placeholder="Jump to a channel or DM…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
-            accessibilityLabel="Jump to a channel" style={styles.input}
+            placeholder="Jump to a chat…" placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
+            accessibilityLabel="Jump to a chat" style={styles.input}
             onSubmitEditing={() => { if (shown[at]) pick(shown[at].item.id); }}
             onKeyPress={event => { if (!desktop && onKeyRef.current(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
         </View>
@@ -84,7 +81,7 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
               onPress={() => pick(item.id)}
               style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, row === at && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
               {item.model ? <Avatar provider={item.model.provider} size={22} />
-                : <View style={styles.tile}><Icon name="hash" color={colors.secondary} size={13} /></View>}
+                : <View style={styles.tile}><Icon name="chatDots" color={colors.secondary} size={13} /></View>}
               <View style={styles.nameWrap}>
                 <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
               </View>
@@ -99,7 +96,7 @@ function JumpBody({channels, providers, onOpen, onClose}: JumpProps) {
   </>;
 }
 
-/** ⌘K: every channel and DM chat with its dot, found by typing a part of a name and opened with Enter or a click. */
+/** ⌘K: every chat with its dot and project, found by typing a part of a name and opened with Enter or a click. */
 export function Jump(props: JumpProps) {
   return <Portal><JumpBody {...props} /></Portal>;
 }

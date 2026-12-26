@@ -316,15 +316,20 @@ const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`
  * place of the person. */
 export type Past = {body: string; script: Script; at: number; skill?: string; scheduled?: string; automation?: string};
 
-/** A channel or a DM chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
-export type Start = {id: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean; notes?: string;
+/** A project as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
+export type StartProject = {id: string; name: string; folder: string | null; seed: string; notes?: string};
+
+/** A chat or direct chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
+export type Start = {id: string; projectId: string; name: string; folder: string | null; past: Past[]; unread?: number;
+  /** The next message its last reply suggests to the person. */
+  suggests?: string; model?: Seat; worktree?: boolean;
   /** A lead paused at these CLIs' usage limits, going on this many minutes from now. */
   paused?: {by: ProviderId[]; minutes: number};
   /** A run that is under way as the page opens, started this many milliseconds before. */
   live?: {body: string; script: Script; started: number}};
 
 /** The checkout page with its new discount field, as a browser's screenshot of it. */
-const CHECKOUT_SHOT = `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
+const CHECKOUT_SHOT = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
 <rect width="480" height="300" fill="#f6f6f4"/><rect x="40" y="28" width="400" height="244" rx="12" fill="#fff" stroke="#e2e2de"/>
 <text x="64" y="68" font-family="Helvetica,Arial" font-size="18" font-weight="600" fill="#1d1d1b">Order summary</text>
 <text x="64" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f">Linen shirt</text><text x="416" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f" text-anchor="end">$68.00</text>
@@ -418,7 +423,8 @@ const discountCode: Script = {
   },
   answer: {
     does: [],
-    says: '@You Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.',
+    says: '@You Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.\n\n![The checkout with a code applied](shots/checkout.png)',
+    shows: [{path: CHECKOUT_SHOT, mediaType: 'image/svg+xml', source: 'shots/checkout.png'}],
   },
 };
 
@@ -543,13 +549,13 @@ const pinChannels: Script = {
   lead: {
     does: [tool('Reading packages/app/src/Sidebar.tsx'), tool('Searching for "sidebarOrder"', 'rg -n "sidebarOrder" packages crates'),
       output('packages/app/src/attention.ts:63:export function sidebarOrder(channels: Channel[]): Channel[] {')],
-    says: '@You Two tasks: @worker-1 adds pinning to the sidebar and @worker-2 keeps the pin with the channel in the engine.',
+    says: '@You Two tasks: @worker-1 adds pinning to the sidebar and @worker-2 keeps the pin with the chat in the engine.',
   },
   tasks: {
-    'worker-1': 'Let the person pin a channel from its menu in the sidebar. Pinned channels go first, in the order they were pinned, and Unpin takes one back to where it was. Order them in `sidebarOrder` in `packages/app/src/attention.ts` and cover it in `tests/app/attention.test.mjs`.',
-    'worker-2': 'Keep whether a channel is pinned with the channel: a `pinned` field on `Channel` in `crates/umbratic-engine/src/model.rs` and `packages/app/src/protocol.ts`, stored in `store.rs`, and a `channels.pin` method. Add tests.',
+    'worker-1': 'Let the person pin a chat from its menu in the sidebar. Pinned chats go first, in the order they were pinned, and Unpin takes one back to where it was. Order them in `sidebarOrder` in `packages/app/src/attention.ts` and cover it in `tests/app/attention.test.mjs`.',
+    'worker-2': 'Keep whether a chat is pinned with the chat: a `pinned` field on `Channel` in `crates/umbratic-engine/src/model.rs` and `packages/app/src/protocol.ts`, stored in `store.rs`, and a `channels.pin` method. Add tests.',
   },
-  titles: {'worker-1': 'Pin channels in the sidebar', 'worker-2': 'Keep a channel’s pin in the engine'},
+  titles: {'worker-1': 'Pin chats in the sidebar', 'worker-2': 'Keep a chat’s pin in the engine'},
   workers: {
     'worker-1': [{
       does: [tool('Reading packages/app/src/attention.ts'), tool('Editing packages/app/src/attention.ts'), tool('Editing packages/app/src/Sidebar.tsx'),
@@ -573,7 +579,7 @@ const pinChannels: Script = {
   },
   reviews: {
     'worker-1': [{pass: true, does: [tool('Reading packages/app/src/attention.ts'), tool('Running npm run test:ui', 'npm run test:ui'), output('# pass 118')],
-      says: 'Pinned channels come first and Unpin puts one back where it was. The tests cover both.\n\nVERDICT: PASS'}],
+      says: 'Pinned chats come first and Unpin puts one back where it was. The tests cover both.\n\nVERDICT: PASS'}],
     'worker-2': [{pass: true, does: [tool('Running cargo test --workspace', 'cargo test --workspace'), output('test result: ok. 212 passed; 0 failed')],
       says: 'The pin is kept and read back, and the protocol matches.\n\nVERDICT: PASS'}],
   },
@@ -624,20 +630,13 @@ const pinChannels: Script = {
         '   createdAt: number;',
         ' };')),
   },
-  answer: {does: [], says: '@You Done: channels can be pinned to the top of the sidebar, and the pin stays with the channel. All tests pass.'},
+  answer: {does: [], says: '@You Done: chats can be pinned to the top of the sidebar, and the pin stays with the chat. All tests pass.'},
 };
 
 /** How long before the page opened each live run began: Pin has one task done and one at work; Search's question
  * for the person comes a moment after the page opens. */
 const PIN_STARTED = 14_000;
 const SEARCH_STARTED = 4_000;
-
-const UMBRATIC_NOTES = [
-  '- The engine is Rust (`crates/umbratic-engine`); the interface is React Native (`packages/app`).',
-  '- Run `npm test` before calling anything done.',
-  '- Keep the interface quiet: no captions or explanations.',
-  '- Small commits on `feature/` branches; never tag a release unless asked.',
-].join('\n');
 
 const offlineQuestion: Script = {
   lead: {
@@ -732,6 +731,8 @@ const retryAnswer = said('`fetchTrail` in `app/api/trails.ts` tries once and giv
   tool('Reading app/api/trails.ts'), tool('Searching for "withRetry"', 'rg -n "withRetry" app'));
 const tilesAnswer = said('Each saved trail keeps about 4 MB of tiles at zoom 12 to 16. Twenty trails is about 80 MB.', tool('Reading app/maps/offline.ts'));
 const skuAnswer = said('`^[A-Z]{3}-\\d{4}(-[A-Z0-9]{2})?$` takes `ABC-1234` and `ABC-1234-X2`, and nothing else.');
+const shortcutsAnswer = said('Keyboard shortcuts live in `packages/app/src/shortcuts.ts`, and `deliverChord` in `packages/app/src/keys.ts` dispatches them to whichever screen is open.',
+  tool('Reading packages/app/src/shortcuts.ts'));
 
 const releaseNotesSaved = said('@You Saved as the skill **release-notes**. Next release, ask for the notes and I will hand it to whoever writes them: one bullet per change a person would notice, buttons named as they read on screen, and the changelog and the release page kept in step.',
   tool('Reading CHANGELOG.md'), tool('Reading docs/releases/0.1.4.md'));
@@ -786,38 +787,49 @@ const opus: Seat = {provider: 'claude', model: 'opus', effort: 'high', fast: fal
 const sol: Seat = {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false};
 const pickle: Seat = {provider: 'opencode', model: 'opencode/big-pickle', effort: 'default', fast: false};
 
-/** The channels and DM chats the demo opens with, oldest first. */
+/** The projects the demo opens with, in rail order. */
+export const PROJECTS: StartProject[] = [
+  {id: 'proj-umbratic', name: 'Umbratic', folder: 'umbratic', seed: 'umbratic-studio-1'},
+  {id: 'proj-storefront', name: 'Storefront', folder: 'storefront', seed: 'storefront-shop-2',
+    notes: '## Storefront\n\n- Prices are kept in cents. Round only when showing them.\n- Run `npm test` before saying a change is done.\n- **Never** touch `src/server/payments` without asking first.\n\n## Words\n\nWe say *basket*, not cart.'},
+  {id: 'proj-trail', name: 'Trail', folder: 'trail-app', seed: 'trail-maps-3'},
+  {id: 'proj-invoice', name: 'Invoice API', folder: 'invoice-api', seed: 'invoice-api-4'},
+];
+
+/** The chats and direct chats the demo opens with, oldest first. */
 export const CHANNELS: Start[] = [
-  {id: 'umbratic', name: 'umbratic', folder: 'umbratic', notes: UMBRATIC_NOTES,
+  {id: 'umbratic', projectId: 'proj-umbratic', name: 'Pin sidebar items', folder: 'umbratic',
     past: [{body: 'Remember how we write release notes: changelog and release page in step, one bullet per change people notice, buttons named as on screen.',
       script: releaseNotesSaved, at: ago(60 * 3), skill: 'release-notes'}],
-    live: {body: 'Let me pin channels to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
-  {id: 'team-updates', name: 'team-updates', folder: 'umbratic',
+    live: {body: 'Let me pin chats to the top of the sidebar.', script: pinChannels, started: PIN_STARTED}},
+  {id: 'team-updates', projectId: 'proj-umbratic', name: 'Weekly team updates', folder: 'umbratic', suggests: 'What is blocking the release?',
     past: [{body: 'Every Friday at 9, write this week’s update for the team: what shipped, what is in progress, and what is blocked.',
       script: weeklyScheduled, at: AUTOMATIONS[0].createdAt, scheduled: 'weekly'},
     {body: AUTOMATIONS[0].prompt, script: weeklyUpdate, at: LAST_UPDATE, automation: 'weekly'}]},
-  {id: 'storefront', name: 'storefront', folder: 'storefront',
+  {id: 'dm-shortcuts', projectId: 'proj-umbratic', name: 'Keyboard shortcuts', folder: 'umbratic', model: sol,
+    past: [{body: 'Where are keyboard shortcuts handled?', script: shortcutsAnswer, at: ago(60 * 5)}]},
+  {id: 'storefront', projectId: 'proj-storefront', name: 'Checkout & search', folder: 'storefront',
     past: [{body: 'Add a discount code field to checkout.', script: discountCode, at: ago(140)}],
     live: {body: 'Add search to the shop.', script: searchTasks, started: SEARCH_STARTED}},
-  {id: 'trail-app', name: 'trail-app', folder: 'trail-app',
+  {id: 'portfolio', projectId: 'proj-storefront', name: 'Site dark mode', folder: 'portfolio',
+    past: [{body: 'Add a dark mode to the site.', script: darkModeQuestion, at: ago(9)}]},
+  {id: 'dm-money', projectId: 'proj-storefront', name: 'Money helpers', folder: 'storefront', model: sol, worktree: true,
+    past: [{body: 'Tidy up the money helpers.', script: moneyAnswer, at: ago(50)}]},
+  {id: 'dm-receipts', projectId: 'proj-storefront', name: 'Receipt emails', folder: 'storefront', model: opus, suggests: 'Add a test for the receipt email',
+    past: [{body: 'Where are receipts sent from?', script: receiptsAnswer, at: ago(35)}]},
+  {id: 'trail-app', projectId: 'proj-trail', name: 'Offline maps & onboarding', folder: 'trail-app',
     past: [{body: 'How do offline maps work in this app right now?', script: offlineQuestion, at: ago(60 * 26)}],
     live: {body: 'Make the first screen explain the app in three swipes, then ask for location.', script: onboarding, started: 3000}},
-  {id: 'portfolio', name: 'portfolio', folder: 'portfolio',
-    past: [{body: 'Add a dark mode to the site.', script: darkModeQuestion, at: ago(9)}]},
-  {id: 'invoice-api', name: 'invoice-api', folder: 'invoice-api', paused: {by: ['claude', 'codex'], minutes: 38},
-    past: [{body: 'Add late fees to overdue invoices.', script: lateFees, at: ago(20)}]},
-  {id: 'dm-skus', name: 'Regex for SKUs', folder: null, model: opus,
-    past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
-  {id: 'dm-retry', name: 'Retrying trail loads', folder: 'trail-app', model: pickle,
+  {id: 'dm-retry', projectId: 'proj-trail', name: 'Retrying trail loads', folder: 'trail-app', model: pickle,
     past: [{body: 'What happens when loading a trail fails?', script: retryAnswer, at: ago(60 * 24 * 4)}]},
-  {id: 'dm-tiles', name: 'Tile cache size', folder: 'trail-app', model: opus,
+  {id: 'dm-tiles', projectId: 'proj-trail', name: 'Tile cache size', folder: 'trail-app', model: opus,
     past: [{body: 'How much space do saved trails take?', script: tilesAnswer, at: ago(60 * 24 * 3)}]},
-  {id: 'dm-rounding', name: 'Discount rounding', folder: 'storefront', model: opus, worktree: true,
+  {id: 'invoice-api', projectId: 'proj-invoice', name: 'Overdue late fees', folder: 'invoice-api', paused: {by: ['claude'], minutes: 38},
+    past: [{body: 'Add late fees to overdue invoices.', script: lateFees, at: ago(20)}]},
+  {id: 'dm-skus', projectId: 'proj-invoice', name: 'Regex for SKUs', folder: null, model: opus,
+    past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
+  {id: 'dm-rounding', projectId: 'proj-invoice', name: 'Discount rounding', folder: 'storefront', model: opus, worktree: true,
     past: [{body: 'How are discounts rounded?', script: roundingAnswer, at: ago(60 * 24 * 2)}]},
-  {id: 'dm-money', name: 'Money helpers', folder: 'storefront', model: sol, worktree: true,
-    past: [{body: 'Tidy up the money helpers.', script: moneyAnswer, at: ago(50)}]},
-  {id: 'dm-receipts', name: 'Receipt emails', folder: 'storefront', model: opus,
-    past: [{body: 'Where are receipts sent from?', script: receiptsAnswer, at: ago(35)}]},
 ];
 
 /** What a DM answers when the demo has no script for it. */

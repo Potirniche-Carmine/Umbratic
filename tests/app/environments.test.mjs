@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverMayAnswer, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -74,13 +74,13 @@ test('the list is the engine’s own', () => {
 });
 
 test('the window keeps its own layout over another computer', () => {
-  const remote = {theme: 'dark', sendWithEnter: false, userName: 'Ada', sidebarWidth: 300, dmModels: ['x']};
+  const remote = {theme: 'dark', sendWithEnter: false, userName: 'Ada', sidebarWidth: 300, lastChats: {p1: 'c1'}};
   const merged = viewSettings(remote, {theme: 'light', sendWithEnter: true, userName: 'Bo', sidebarWidth: undefined});
   assert.equal(merged.theme, 'light');
   assert.equal(merged.sendWithEnter, true);
   assert.equal(merged.sidebarWidth, 300);
   assert.equal(merged.userName, 'Ada');
-  assert.deepEqual(merged.dmModels, ['x']);
+  assert.deepEqual(merged.lastChats, {p1: 'c1'});
 });
 
 test('the link says how it stands until it is up', () => {
@@ -193,4 +193,12 @@ test('desktopConnectionView with snapshot keeps screen dimmed and offers Try aga
   assert.deepEqual(desktopConnectionView({kind: 'failed', message: 'Dropped'}, 'mini-pc', true, {server: true}), {
     kind: 'ready', dimmed: true, notice: 'Dropped', retry: true, retryLabel: 'Try again', composerReason: 'Dropped',
   });
+});
+
+test('a server is tried again by itself only when nothing refused this computer', () => {
+  assert.equal(serverMayAnswer('Could not connect to box over SSH: ssh: connect to host box port 22: Network is unreachable'), true);
+  assert.equal(serverMayAnswer('Could not connect to box over SSH: no answer'), true);
+  assert.equal(serverMayAnswer('Could not connect to box over SSH: ada@box: Permission denied (publickey).'), false);
+  assert.equal(serverMayAnswer('Could not connect to box over SSH: Host key verification failed.'), false);
+  assert.equal(serverMayAnswer('box could not start Umbratic.'), false);
 });

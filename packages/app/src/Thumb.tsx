@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type NativeSyntheticEvent} from 'react-native';
+import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type LayoutChangeEvent, type NativeSyntheticEvent} from 'react-native';
 import {Hoverable} from './controls';
 import {fileUri, secondaryProps, web} from './host';
 import {ImageContextMenu, openImageContextMenu, suggestedImageName} from './ImageLightbox';
@@ -11,6 +11,8 @@ import {themed} from './theme';
 export type PictureBounds = {width: number; height: number};
 /** A picture in a sent message, as a chat app shows an attachment. */
 export const MESSAGE_PICTURE: PictureBounds = {width: 200, height: 140};
+/** A picture an agent shows in its reply: large enough to read a screenshot. */
+export const REPLY_PICTURE: PictureBounds = {width: 520, height: 420};
 /** A picture a step looked at, under the step's line: small, as a glance at what the agent saw. */
 export const STEP_PICTURE: PictureBounds = {width: 200, height: 96};
 /** A picture in the message box: a strip as tall as the row, a panorama kept from taking all of it. */
@@ -124,6 +126,44 @@ function setWebImage(path: string, dataUrl: string) {
   webImageCacheChars += dataUrl.length;
 }
 
+/** A picture the engine keeps, as an address to draw: its file, or what the engine answers with for it. Null until then. */
+function useKeptPicture(path: string): {uri: string | null; failed: boolean; onFail: () => void} {
+  const fromDisk = !web && keptHere;
+  const [uri, setUri] = useState<string | null>(() => (fromDisk ? fileUri(path) : (getWebImage(path) ?? null)));
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+    if (fromDisk) { setUri(fileUri(path)); return; }
+    const cached = getWebImage(path);
+    if (cached) { setUri(cached); return; }
+    if (!readKept) return;
+    setUri(null);
+    let cancelled = false;
+    readKept(path).then(dataUrl => {
+      setWebImage(path, dataUrl);
+      if (!cancelled) setUri(dataUrl);
+    }, () => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [path, fromDisk]);
+  const onFail = useCallback(() => setFailed(true), []);
+  return {uri, failed, onFail};
+}
+
+/** A picture the engine keeps, or a `data:` URL, filling a square of `size` points. Not drawn until it is here, nor when it cannot be read. */
+export const KeptPicture = memo(function KeptPicture({path, size}: {path: string; size: number}) {
+  return path.startsWith('data:') ? <Filling uri={path} size={size} /> : <KeptFilling path={path} size={size} />;
+});
+
+function KeptFilling({path, size}: {path: string; size: number}) {
+  const {uri, failed, onFail} = useKeptPicture(path);
+  return uri && !failed ? <Filling uri={uri} size={size} onError={onFail} /> : null;
+}
+
+function Filling({uri, size, onError}: {uri: string; size: number; onError?: () => void}) {
+  const source = useMemo(() => ({uri}), [uri]);
+  return <Image source={source} resizeMode="cover" style={{width: size, height: size}} onError={onError} />;
+}
+
 /** A picture opened larger. */
 export type ImagePreview = {uri: string; suggestedName: string};
 
@@ -137,24 +177,9 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
   image: MessageImage; bounds: PictureBounds; label: string; onPreview?: (preview: ImagePreview) => void;
 }) {
   const styles = useStyles();
-  const fromDisk = !web && keptHere;
-  const [uri, setUri] = useState<string | null>(() => (fromDisk ? fileUri(image.path) : (getWebImage(image.path) ?? null)));
-  const [failed, setFailed] = useState(false);
+  const {uri, failed, onFail} = useKeptPicture(image.path);
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
   const thumbRef = useRef<View>(null);
-  useEffect(() => {
-    setFailed(false);
-    if (fromDisk) { setUri(fileUri(image.path)); return; }
-    const cached = getWebImage(image.path);
-    if (cached) { setUri(cached); return; }
-    if (!readKept) return;
-    let cancelled = false;
-    readKept(image.path).then(dataUrl => {
-      setWebImage(image.path, dataUrl);
-      if (!cancelled) setUri(dataUrl);
-    }, () => { if (!cancelled) setFailed(true); });
-    return () => { cancelled = true; };
-  }, [image.path, fromDisk]);
   const suggestedName = suggestedImageName(image.path);
   const openPreview = useCallback(() => { if (uri) onPreview?.({uri, suggestedName}); }, [uri, suggestedName, onPreview]);
   const openMenu = useCallback(() => {
@@ -166,7 +191,6 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
       onFallback: () => { measure(thumbRef).then(setMenuAnchor); },
     });
   }, [uri, suggestedName, openPreview]);
-  const onFail = useCallback(() => setFailed(true), []);
   const closeMenu = useCallback(() => setMenuAnchor(null), []);
   if (failed) return null;
   if (!uri) return <PicturePlaceholder bounds={bounds} />;
@@ -183,7 +207,30 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
   </View>;
 });
 
+/** `REPLY_PICTURE` for each narrower room, kept so a size known for one stays known (`KNOWN`). */
+const REPLY_BOUNDS = new Map<number, PictureBounds>();
+let replyRoom = REPLY_PICTURE.width;
+
+/** Pictures an agent shows in its reply, side by side where they fit, none wider than the reply. */
+export const ReplyPictures = memo(function ReplyPictures({pictures, marginTop, onPreview}: {
+  pictures: {image: MessageImage; label: string}[]; marginTop: number; onPreview?: (preview: ImagePreview) => void;
+}) {
+  const styles = useStyles();
+  const [room, setRoom] = useState(replyRoom);
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    replyRoom = Math.max(SMALLEST, Math.min(REPLY_PICTURE.width, Math.floor(event.nativeEvent.layout.width)));
+    setRoom(replyRoom);
+  }, []);
+  let bounds = REPLY_BOUNDS.get(room);
+  if (!bounds) REPLY_BOUNDS.set(room, bounds = {width: room, height: REPLY_PICTURE.height});
+  const drawn = bounds;
+  return <View onLayout={onLayout} style={[styles.replyPictures, {marginTop}]}>
+    {pictures.map(({image, label}, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={drawn} label={label || 'View picture'} onPreview={onPreview} />)}
+  </View>;
+});
+
 const useStyles = themed(colors => StyleSheet.create({
   picture: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   thumbPress: {borderRadius: 8},
+  replyPictures: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
 }));

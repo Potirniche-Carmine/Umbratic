@@ -20,6 +20,7 @@ test('an app to open is asked about by its name, with its command only when that
   const open = app => asking({tool: 'Open app', detail: '/usr/bin/foot\nFolder: /home/me', app});
   assert.equal(askLine(open({name: 'Foot'})), 'Claude wants to open Foot');
   assert.equal(askLine(open({name: 'foot', command: 'A=1 /tmp/foot -e top'})), 'Claude wants to open foot: A=1 /tmp/foot -e top');
+  assert.equal(askLine({...open({name: 'foot', command: '~/notes'}), tool: 'Use app'}), 'Claude wants to use foot: ~/notes');
 });
 
 test('clipped or multi-line permission commands offer expansion', () => {

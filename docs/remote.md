@@ -163,7 +163,7 @@ counted as twenty frames. The count is for one UTC day and begins again with the
 - At `dailyFrames` every phone's socket closes with 4429 and the reason `{"until": <the next UTC day, ms>}`, and none
   joins until then. The computers stay.
 - After `pauseAfterSeconds` without a frame from the phone, the next frame from the computer closes the phone's socket
-  with 4408. The phone shows that it is paused and joins again when touched.
+  with 4408. The phone shows that it is paused and joins again when touched or returned to.
 
 Why these fit Cloudflare's free plan, whose limits are for one UTC day and are refused past, never billed:
 
@@ -182,11 +182,23 @@ account share its free plan.
 | --- | --- | --- |
 | 4401 | not proved | stops; a phone says it is no longer paired |
 | 4403 | the pairing was removed | forgets the pairing |
-| 4408 | idle pause | the phone waits for a touch |
+| 4408 | idle pause | the phone waits for the person: a touch, or coming back to the app or the window |
 | 4409 | joined from elsewhere | stops; does not join again by itself |
 | 4413 | frame too long | a fault: reconnects |
 | 4429 | over a limit | waits; the reason is JSON `{"until": <ms>}` where there is a time |
-| others | network | reconnects, 1 s doubling to 60 s with jitter, at once when the app opens or the computer wakes |
+| others | network | reconnects (below) |
+
+**Reconnecting.** A device that loses the room joins again after half a second, then 1 s doubling to 15 s, with jitter.
+The waits start over once a connection has held for 30 s, and at once when the app opens, the window is returned to, the
+network comes back (where the host says so) or the computer wakes. It pings every 15 s and gives a pong 8 s, or 3 s
+after a sleep or a return, when a socket is often dead without saying so. The computer pings every 10 s, joins again
+after 25 s of silence, and at once after a sleep.
+
+What the person sees follows the outage, not each attempt: nothing for the first second, then **Reconnecting…**; that
+the computer can't be reached only after 10 s without a connection, and that it is offline once it has been missing from
+the room for 5 s. Until then what the interface asks waits for the connection, and what only reads (`READS` in
+`unreachable.ts`) is asked once more when the connection is lost before the answer; anything else in flight fails, since the
+computer may have done it.
 
 ## Over Tailscale
 
@@ -308,8 +320,7 @@ the interface does after any reconnect. The engine sends `behind` when it droppe
 ## The phone app
 
 A phone may be paired with several computers, each with a pairing of its own (its own device keys and pairing id), and
-shows one at a time: the open one's channels, the models to DM (those of the computer's Direct Messages, then any other
-model a chat is with) and, for each model, every chat with it by folder, archived ones folded away. Under
+shows one at a time: the open one's projects, each with its Chats and Direct chats, archived ones folded away. Under
 **Environments** it lists the computers, adds one by the same pairing flow, switches to one by closing the open link and
 joining the other's room, and renames or removes one; only the open one is linked. The Keychain holds them all as one
 entry, `{"v": 2, "open": <pairing id>, "list": [{"pairing": <the pairing>, "name"?: <the name the person gave it>}]}`
@@ -321,14 +332,17 @@ computer forgets its keys on the phone; the computer lists that phone until it i
 The engine has a list for the phone role; a method that is not on it is answered with the error "Not available from
 another device." and has no effect.
 
-Allowed: `snapshot`, `board`, `automations.list`, `channels.open`, `channels.earlier`, `channels.read`, `channels.git`, `steps`,
-`steps.watch`, `dms.open`, `dms.newSession`, `dms.past`, `dms.setEffort`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
+Allowed: `snapshot`, `board`, `automations.list`, `skills.list`, `skills.get`, `projects.create`, `projects.update`,
+`projects.remove`, `channels.open`, `channels.earlier`, `channels.read`, `channels.create`, `channels.rename`,
+`channels.remove`, `channels.git`, `channels.autoContinue`, `channels.continue`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `dms.create`, `dms.setModel`,
+`dms.setEffort`, `dms.archive`, `dms.unarchive`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
 `images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
 
-Narrowed: `channels.open` never makes the chat `current` on the computer. `settings.set` takes only what the phone's
-Settings shows of the computer (`userName`, `queueMessages`, `keepAwake`, `boardWorkers`, `boardHours`) and the effort last
-chosen for a model (`efforts`), and a change of none of them is refused. `dms.open` takes only a folder that a channel or
-chat already has. `send` takes images only as `data:` URLs, never paths.
+Narrowed: `channels.open` never makes the chat `current` on the computer. `projects.create` takes only `name` and a
+`folder` that a project or chat already has (or none). `projects.update` takes only `id`, `name` and `notes`. `settings.set`
+takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `suggestReplies`, `keepAwake`,
+`boardWorkers`, `boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes
+images only as `data:` URLs, never paths.
 
 Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While
 it records it sends what it heard every 0.6 seconds with `dictation.feed` (`{id, audio, end}`: base64 16-bit
@@ -340,13 +354,13 @@ long as an hour. Sound that waited on a slow link goes in pieces of at most 1 MB
 MB. A dictation nothing was sent to for 30 seconds is given up, and at most four phones' dictations go at once.
 `dictation.transcribe` takes a whole WAV recording, as phones of 0.3.8 and before send it, and cuts it the same way.
 
-Held back: everything else, among it every other setting, access, teams, sign-in, installs, browsing and reading files, applying or
-pushing changes, removing and clearing, local models, dictation, `remote.*` and `environments.*`, among them `environments.resolve`. They are held back by
-not being listed.
+Held back: everything else, among it every other setting, sign-in, installs, browsing and reading files, changing a
+chat's folders, running shell commands, applying or pushing changes, local models, the computer's microphone, `remote.*`
+and `environments.*`, among them `environments.resolve`. They are held back by not being listed.
 
-What the phone hears is narrowed too: only the events `snapshot`, `settings`, `channel`, `message`, `messageremoved`, `cleared`, `activity`,
-`context`, `step`, `task`, `automations` and `stream`. In a snapshot, a sign-in link or code of a CLI, its account, and
-unsent drafts are left out.
+What the phone hears is narrowed too: only the events `snapshot`, `settings`, `channel`, `message`, `messageremoved`,
+`activity`, `context`, `step`, `task`, `automations`, `skills` and `stream`. In a snapshot, a sign-in link or code of a
+CLI, its account, and unsent drafts are left out.
 
 Notifications: the phone posts them itself (`native/ios/UMNotifications.mm`) from the events it hears, as the desktop
 does (`packages/app/src/notify.ts`), so they come only while its link is up: while the app is open, and for 25 seconds
@@ -395,7 +409,7 @@ A desktop reaches another computer running Umbratic over the same Noise-encrypte
 it pairs with the 16-word pairing phrase (or link) that computer shows under Settings › Remote. When pairing from another
 desktop window, the initiator sends `"kind": "computer"` in message 1 (for both `IKpsk2` and `XXpsk0`); the host records
 that role at pairing time (`Phone.computer`) and runs its sessions as `Role::Computer`, which grants full desktop control
-(managing coding agent CLIs, installing/updating/signing in to runners, creating channels, browsing folders, changing
+(managing coding agent CLIs, installing/updating/signing in to runners, creating projects and chats, browsing folders, changing
 team/settings, landing git changes, and managing local models) while keeping `remote.*`, `environments.*`, local mic
 dictation, and feedback strictly local to the host computer. A phone paired without `"kind": "computer"` remains on the
 restricted `Role::Phone` allowlist and can never elevate on reconnect.
@@ -409,7 +423,7 @@ person alone, in the order they were added. Methods for the interface on that co
 every change sends as the event `environments`, the whole list:
 
 ```ts
-type Environment = {id: string; name: string; pairing: unknown; ssh?: string};
+type Environment = {id: string; name: string; pairing: unknown; ssh?: string; identity?: string; clis?: ProviderId[]};
 ```
 
 `environments.list`, `environments.add {name, pairing}` or `{name, ssh}`, `environments.update {id, name?, pairing?}`,
@@ -446,7 +460,7 @@ agent, the usual keys.
 The engine then opens `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:<server's port>`, waits for that port, and answers
 `{url: "ws://127.0.0.1:<port>/ws", key}`. The window talks to that engine as to its own, with the limits of a paired
 computer with full control (`LOCAL_ONLY_METHODS`). When the tunnel closes, the engine sets the server up again and
-reopens it on the same port, waiting from 1 up to 30 seconds between tries; the key stays, so the window's link resumes.
+reopens it on the same port, waiting from 1 up to 15 seconds between tries; the key stays, so the window's link resumes.
 `environments.disconnect {id}`, removing the environment, or this engine stopping closes the tunnel. The server's
 engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
 engine (`$ORIGIN/lib`), so a server without sound runs it.
@@ -483,7 +497,7 @@ The window adds the **Port** to the address as `user@host:port`, and **Choose…
 of this computer's engine (`browse` from `~/.ssh`), whichever environment is open. `scripts/install-linux.sh` is LF in
 every checkout (`.gitattributes`): bash on the server reads a carriage return as part of a line.
 
-Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a DM's agent and a channel's lead both have: it
+Agents add one with the `umbratic_add_server {ssh, name?, key?}` tool, which a direct chat's agent and a chat's lead both have: it
 keeps the server (the same one again if it is there), sets it up as `environments.connect` does, and answers that it is
 ready or why it is not.
 

@@ -121,7 +121,7 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
       </View> : null}
       {refused ? <Text style={styles.refused}>{refused}</Text> : null}
     </DialogSheet>
-    {picker ? <ModelPicker anchor={picker} label="Runs with" providers={providers} value={model} auto autoLabel="Team"
+    {picker ? <ModelPicker anchor={picker} label="Runs with" providers={providers} value={model} team
       onPick={setModel} onClose={() => setPicker(null)} /> : null}
   </>;
 }

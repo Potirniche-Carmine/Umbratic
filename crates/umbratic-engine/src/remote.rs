@@ -48,10 +48,12 @@ type Answer<T = Value> = Result<T, String>;
 /// How long a pairing's QR is shown at most, should the relay say longer.
 const PAIRING_LASTS: i64 = 24 * 60 * 60 * 1000;
 /// The longest a reconnect waits.
-const LONGEST_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(15);
+/// In a room this long, a connection was a good one: after it, the wait starts from the shortest again.
+const STEADY_AFTER: Duration = Duration::from_secs(30);
 /// How often the computer says `ping`, and how long a connection may be silent before it is taken for lost.
-const PING_EVERY: Duration = Duration::from_secs(30);
-const SILENT_AT_MOST: Duration = Duration::from_secs(90);
+const PING_EVERY: Duration = Duration::from_secs(10);
+const SILENT_AT_MOST: Duration = Duration::from_secs(25);
 /// How often revocations the relay did not hear are told again.
 const REVOKE_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// Failed pairing handshakes after which the pairing ends.
@@ -342,15 +344,31 @@ pub fn qr_rows(text: &str) -> Vec<String> {
     (0..code.size()).map(|y| (0..code.size()).map(|x| if code.get_module(x, y) { '1' } else { '0' }).collect()).collect()
 }
 
-/// A wait that ends early when the computer wakes from sleep, which the monotonic clock does not count.
+/// Tells whether the computer slept since it was made: the wall clock counts sleep, the monotonic one does not.
+struct Watch {
+    start: Instant,
+    wall: SystemTime,
+}
+
+impl Watch {
+    fn new() -> Watch {
+        Watch { start: Instant::now(), wall: SystemTime::now() }
+    }
+
+    fn since(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn slept(&self) -> bool {
+        self.wall.elapsed().unwrap_or_default() > self.start.elapsed() + Duration::from_secs(5)
+    }
+}
+
+/// A wait that ends early when the computer wakes from sleep.
 async fn nap(length: Duration) {
-    let (start, wall) = (Instant::now(), SystemTime::now());
-    while start.elapsed() < length {
-        tokio::time::sleep(Duration::from_secs(1).min(length.saturating_sub(start.elapsed()))).await;
-        let slept = wall.elapsed().unwrap_or_default();
-        if slept > start.elapsed() + Duration::from_secs(5) {
-            return;
-        }
+    let watch = Watch::new();
+    while watch.since() < length && !watch.slept() {
+        tokio::time::sleep(Duration::from_secs(1).min(length.saturating_sub(watch.since()))).await;
     }
 }
 
@@ -1174,7 +1192,7 @@ impl Remote {
         if joined["type"] != "joined" {
             return Ended::Network;
         }
-        *wait = Duration::from_secs(1);
+        let watch = Watch::new();
         if phone.is_some() {
             self.joined(id, joined["peer"] == true);
         }
@@ -1207,6 +1225,14 @@ impl Remote {
             };
             match next {
                 Next::Ping => {
+                    if watch.since() >= STEADY_AFTER {
+                        *wait = Duration::from_secs(1);
+                    }
+                    // A socket from before a sleep is often dead without saying so: a new one takes its place.
+                    if watch.slept() {
+                        *wait = Duration::from_secs(1);
+                        return Ended::Again;
+                    }
                     if heard_at.elapsed() > SILENT_AT_MOST || sink.send(Message::Text("ping".into())).await.is_err() {
                         return Ended::Network;
                     }

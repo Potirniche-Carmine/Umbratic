@@ -132,9 +132,10 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
 
   const fileName = suggestedName || suggestedImageName(uri);
   // As large as fits in 90% of the window beside the buttons' column and its spacer, never past the image's own size
-  // in points.
-  const maxW = Math.max(1, viewport.width * 0.9 - 2 * (BUTTON_SIZE + GAP));
-  const maxH = Math.max(1, viewport.height * 0.9);
+  // in points. A window as narrow as a phone's has its buttons under the picture, which takes all its width.
+  const narrow = viewport.width < NARROW;
+  const maxW = Math.max(1, narrow ? viewport.width - 2 * GAP : viewport.width * 0.9 - 2 * (BUTTON_SIZE + GAP));
+  const maxH = Math.max(1, narrow ? viewport.height * 0.8 : viewport.height * 0.9);
   let imgW = Math.round(maxW * 0.7);
   let imgH = Math.round(maxH * 0.7);
   if (natural && natural !== 'failed') {
@@ -179,8 +180,8 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   return <>
     <Backdrop label="Close image preview" onPress={onClose} style={styles.backdrop} />
     <View pointerEvents="box-none" style={[styles.wrap, !natural && styles.hidden]}>
-      <View pointerEvents="box-none" style={styles.stage}>
-        <View pointerEvents="none" style={styles.sideSpacer} />
+      <View pointerEvents="box-none" style={[styles.stage, narrow && styles.stageNarrow]}>
+        {narrow ? null : <View pointerEvents="none" style={styles.sideSpacer} />}
         <View ref={imageRef} collapsable={false} style={styles.imageFrame}>
           <Pressable focusable={false}
             onPress={event => { if (isControlClick(event)) openMenu(); }}
@@ -195,7 +196,7 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
               onError={() => setNatural(prev => prev ?? 'failed')} />
           </Pressable>
         </View>
-        <View pointerEvents="box-none" style={styles.actions}>
+        <View pointerEvents="box-none" style={narrow ? styles.actionsUnder : styles.actions}>
           <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={4}
             style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
             <Icon name="close" color={colors.text} size={16} />
@@ -222,16 +223,19 @@ export function ImageLightbox({uri, suggestedName, onClose}: {uri: string; sugge
 
 const BUTTON_SIZE = 32;
 const GAP = 10;
+const NARROW = 600;
 
 const useStyles = themed(colors => StyleSheet.create({
   backdrop: {backgroundColor: colors.scrim},
   wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
   hidden: {opacity: 0},
   stage: {flexDirection: 'row', alignItems: 'flex-start', gap: GAP},
+  stageNarrow: {flexDirection: 'column', alignItems: 'center', gap: 2 * GAP},
   sideSpacer: {width: BUTTON_SIZE},
   imageFrame: {borderRadius: 10, backgroundColor: colors.menu, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     overflow: 'hidden', shadowColor: colors.shadow, shadowOpacity: 0.25, shadowRadius: 24, shadowOffset: {width: 0, height: 10}},
   actions: {flexDirection: 'column', gap: 8, width: BUTTON_SIZE},
+  actionsUnder: {flexDirection: 'row', gap: 2 * GAP},
   iconBtn: {width: BUTTON_SIZE, height: BUTTON_SIZE, borderRadius: BUTTON_SIZE / 2, alignItems: 'center', justifyContent: 'center',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.16, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
