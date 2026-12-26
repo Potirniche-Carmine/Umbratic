@@ -52,8 +52,8 @@ export function FreshStart({
           <Text accessibilityRole="header" style={styles.title}>Fresh start for 0.5.1</Text>
           <Text style={styles.body}>
             Umbratic 0.5.1 cleans up its database for the updated projects and direct messages. Continuing clears your
-            previous projects, chats, automations, skills, and saved environments, and starts with a Default project
-            (no folder).
+            previous projects, chats, automations, skills, saved environments, settings, and backups, and starts with a
+            Default project (no folder). This cannot be undone.
           </Text>
         </View>
         {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
