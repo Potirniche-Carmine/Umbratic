@@ -6,7 +6,7 @@ import {FadingScroll} from './FadingScroll';
 import {hoverProps} from './host';
 import {Icon} from './Icon';
 import {measure, type Rect} from './Menu';
-import {ModelPicker, SwapBadge, SwapGlyph, type PickerAction} from './ModelPicker';
+import {MODEL_PICKER_WIDTH, ModelPicker, SwapBadge, SwapGlyph, type PickerAction} from './ModelPicker';
 import type {Activity, Agent, Message, Provider, Seat, Team, TeamSetup} from './protocol';
 import {subAgents, type Run} from './runs';
 import {MOST_WORKERS, SUBAGENT, agentModelName, atLimit, agentStatus, leadWaitNote, memberSeatLine, roleLabel, sameSeat, seatOf, teamSetup} from './team';
@@ -24,12 +24,17 @@ const BADGE_AT = FACE - (BADGE + 4) + 5;
 /** The buttons at the right of a section's title, and the ⇄ among them. */
 const ACTION = 28;
 const SECTION_SWAP = 20;
+/** Content padding and row inset, so the model picker opens from the faces' left edge to the content's right edge. */
+const CONTENT_LEFT = 10;
+const CONTENT_RIGHT = 16;
+const ROW_PAD_LEFT = 8;
+const FACE_LEFT = CONTENT_LEFT + ROW_PAD_LEFT;
 
 /** The reviewer's seat while review is off, so turning it back on brings back the model it had. */
 let lastReviewer: Seat | null = null;
 
 /** Which picker is open: one seat's, the workers' together, or the reviewer's. */
-type Picking = {anchor: Rect; seat: 'lead' | 'workers' | 'reviewer' | number};
+type Picking = {anchor: Rect; width?: number; seat: 'lead' | 'workers' | 'reviewer' | number};
 
 /** A member's face as a button: pressing it opens the model picker there. ⇄ on its corner says so. */
 function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | null; label: string; dim?: boolean; onOpen: (anchor: Rect) => void}) {
@@ -130,6 +135,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
   onSetTeam?: (setup: TeamSetup) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
+  const panelRef = useRef<View>(null);
   const [picking, setPicking] = useState<Picking | null>(null);
   const messages = latestRun?.messages ?? EMPTY_MESSAGES;
   const live = working ? activity : {};
@@ -143,10 +149,20 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
 
   const set = useCallback((change: Partial<TeamSetup>) => onSetTeam?.({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);
+  const openPicker = useCallback((anchor: Rect, seat: Picking['seat']) => {
+    measure(panelRef).then(panel => {
+      if (panel.width > 0) {
+        const width = Math.min(MODEL_PICKER_WIDTH, Math.max(180, panel.width - FACE_LEFT - CONTENT_RIGHT));
+        setPicking({anchor: {...anchor, x: panel.x + FACE_LEFT}, width, seat});
+      } else {
+        setPicking({anchor, seat});
+      }
+    });
+  }, []);
   const swap = useCallback((handle: string, anchor: Rect) => {
     const worker = /^worker-(\d+)$/.exec(handle);
-    setPicking({anchor, seat: worker ? Number(worker[1]) - 1 : handle === 'lead' ? 'lead' : 'reviewer'});
-  }, []);
+    openPicker(anchor, worker ? Number(worker[1]) - 1 : handle === 'lead' ? 'lead' : 'reviewer');
+  }, [openPicker]);
 
   const renderAgent = (agent: Agent, onRemove?: () => void) => {
     const status = agentStatus(agent, messages, live, working, leadWait);
@@ -202,7 +218,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const removeWorkerAt = (index: number) => { if (setup.workers.length > 1) set({workers: setup.workers.filter((_, at) => at !== index)}); };
   const workersRight = onSetTeam && <View style={styles.sectionActions}>
     <View style={styles.action}>
-      <SwapBadge label="Change every worker’s model" ring={colors.panel} size={SECTION_SWAP} onOpen={anchor => setPicking({anchor, seat: 'workers'})} />
+      <SwapBadge label="Change every worker’s model" ring={colors.panel} size={SECTION_SWAP} onOpen={anchor => openPicker(anchor, 'workers')} />
     </View>
     {workers.length > 1 ? <SectionButton icon="minus" label="Remove a worker" onPress={removeLastWorker} /> : null}
     {workers.length < MOST_WORKERS ? <SectionButton icon="plus" label="Add a worker" onPress={addWorker} /> : null}
@@ -212,7 +228,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
       : <SectionButton icon="plus" label="Add a reviewer" onPress={() => set({reviewer: lastReviewer ?? leadSeat, review: true})} />}
   </View>;
 
-  return <>
+  return <View ref={panelRef} collapsable={false} style={styles.panel}>
     <View style={styles.top}>
       <Text selectable={false} numberOfLines={1} style={styles.title}>Members</Text>
       <PanelHeaderButton icon="close" label="Hide members" onPress={onClose} />
@@ -224,26 +240,27 @@ export const Members = memo(function Members({channelId, team, userName, provide
         {workers.map((worker, index) => renderAgent(worker, workers.length > 1 ? () => removeWorkerAt(index) : undefined))}
       </Section>
       <Section title="Reviewer" color={roleColor('reviewer', colors)} right={reviewerRight}>
-        {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} fallback={leadSeat} onSwap={onSetTeam ? anchor => setPicking({anchor, seat: 'reviewer'}) : undefined} />}
+        {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} fallback={leadSeat} onSwap={onSetTeam ? anchor => openPicker(anchor, 'reviewer') : undefined} />}
       </Section>
       {subagents.length ? <Section title={`Subagents — ${subagents.length}`}>{subagents.map(renderSubagent)}</Section> : null}
     </FadingScroll>
-    {picking && picker ? <ModelPicker anchor={picking.anchor} label={picker.label} providers={providers} value={picker.value} current={picker.current} unset={picker.unset}
+    {picking && picker ? <ModelPicker anchor={picking.anchor} width={picking.width} label={picker.label} providers={providers} value={picker.value} current={picker.current} unset={picker.unset}
       actions={picker.actions} onPick={picker.pick} onClose={() => setPicking(null)} /> : null}
-  </>;
+  </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
-  top: {height: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 14, paddingRight: 10,
+  panel: {flex: 1, minWidth: 0},
+  top: {height: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 18, paddingRight: 15,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, gap: 6},
   title: {fontSize: 14, fontWeight: '600', color: colors.text, flexShrink: 1},
-  content: {paddingLeft: 10, paddingRight: 16, paddingTop: 12, paddingBottom: 24, gap: 2},
-  sectionHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 30, paddingLeft: 8, paddingTop: 10, paddingBottom: 2},
+  content: {paddingLeft: CONTENT_LEFT, paddingRight: CONTENT_RIGHT, paddingTop: 12, paddingBottom: 24, gap: 2},
+  sectionHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 30, paddingLeft: ROW_PAD_LEFT, paddingTop: 10, paddingBottom: 2},
   sectionTitle: {fontSize: 11, lineHeight: 14, fontWeight: '600', letterSpacing: 0.5, color: colors.muted, textTransform: 'uppercase', flexShrink: 1},
   sectionActions: {flexDirection: 'row', alignItems: 'center', gap: 6, marginVertical: -3},
   action: {width: ACTION, height: ACTION, borderRadius: 7, alignItems: 'center', justifyContent: 'center'},
   // Two presses side by side: the face (the model) and the words beside it (what the agent is doing).
-  member: {flexDirection: 'row', alignItems: 'center', height: ROW, paddingLeft: 8, borderRadius: 8},
+  member: {flexDirection: 'row', alignItems: 'center', height: ROW, paddingLeft: ROW_PAD_LEFT, borderRadius: 8},
   face: {width: FACE, height: FACE},
   halo: {position: 'absolute', left: -3, top: -3, width: FACE + 6, height: FACE + 6, borderRadius: (FACE + 6) / 2},
   badge: {position: 'absolute', left: BADGE_AT, top: BADGE_AT},

@@ -279,7 +279,7 @@ export function roleColor(role: Agent['role'], colors: Colors): string {
 export function RosterPerson({userName, size = 32}: {userName?: string; size?: number}) {
   const {colors} = useTheme(); const styles = useStyles();
   const trimmed = userName?.trim() || undefined;
-  return <View style={[styles.member, size > 32 && {height: size + 16}]}>
+  return <View style={[styles.member, {gap: 12}, size > 32 && {height: size + 16}]}>
     <Face userName={trimmed} size={size} />
     <View style={styles.memberBody}>
       <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleUser}]}>{trimmed ?? 'You'}</Text>
