@@ -30,7 +30,6 @@ import {__iconData as MonitorIcon} from 'lucide-react-native/icons/monitor';
 import {__iconData as ServerIcon} from 'lucide-react-native/icons/server';
 import {__iconData as SettingsIcon} from 'lucide-react-native/icons/settings';
 import {__iconData as ZapIcon} from 'lucide-react-native/icons/zap';
-import {__iconData as HashIcon} from 'lucide-react-native/icons/hash';
 import {__iconData as ListTodoIcon} from 'lucide-react-native/icons/list-todo';
 import {__iconData as PaperclipIcon} from 'lucide-react-native/icons/paperclip';
 import {__iconData as PauseIcon} from 'lucide-react-native/icons/pause';
@@ -164,7 +163,7 @@ const drawings = {
   archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,
-  hash: HashIcon, swap: SwapIcon, listTodo: ListTodoIcon,
+  swap: SwapIcon, listTodo: ListTodoIcon,
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, unplug: UnplugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
   monitor: MonitorIcon, server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,

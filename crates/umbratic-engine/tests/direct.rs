@@ -290,10 +290,10 @@ fn seat(provider: &str, model: &str) -> Value {
     json!({"provider": provider, "model": model, "effort": "default"})
 }
 
-/// A new chat with a model in a folder, or in a scratch folder of its own with none.
+/// A new direct chat with a model in a folder, or in a scratch folder of its own with none.
 async fn new_dm(engine: &Arc<Engine>, provider: &str, model: &str, folder: Option<&Path>) -> String {
-    let opened = ask(engine, "dms.open", json!({"provider": provider, "model": model, "folder": folder})).await;
-    let fresh = ask(engine, "dms.newSession", json!({"id": opened["id"]})).await;
+    let project = ask(engine, "projects.create", json!({"name": "test", "folder": folder})).await;
+    let fresh = ask(engine, "dms.create", json!({"projectId": project["id"], "provider": provider, "model": model})).await;
     fresh["id"].as_str().unwrap().to_owned()
 }
 
@@ -327,11 +327,13 @@ async fn effort_and_fast_mode_keep_the_session(engine: &Arc<Engine>, repo: &Path
     assert!(call.contains("--effort high"), "{call}");
 
     // Codex runs its fast tier; a model whose CLI lists no fast mode runs without one.
-    let codex = ask(engine, "dms.open", json!({"provider": "codex", "model": "gpt-stand-in", "folder": repo, "fast": true})).await;
+    let proj_codex = ask(engine, "projects.create", json!({"name": "codex", "folder": repo})).await;
+    let codex = ask(engine, "dms.create", json!({"projectId": proj_codex["id"], "provider": "codex", "model": "gpt-stand-in", "fast": true})).await;
     let codex = codex["id"].as_str().unwrap();
     turn(engine, state, codex, IMPLEMENT).await;
     assert!(last_call(state, "codex").contains(r#"-c service_tier="fast""#));
-    let haiku = ask(engine, "dms.open", json!({"provider": "claude", "model": "haiku", "folder": repo, "fast": true})).await;
+    let proj_haiku = ask(engine, "projects.create", json!({"name": "haiku", "folder": repo})).await;
+    let haiku = ask(engine, "dms.create", json!({"projectId": proj_haiku["id"], "provider": "claude", "model": "haiku", "fast": true})).await;
     turn(engine, state, haiku["id"].as_str().unwrap(), DOCUMENT).await;
     assert!(!last_call(state, "claude").contains("fastMode"));
 }
@@ -433,11 +435,14 @@ async fn a_failed_resume_starts_over(engine: &Arc<Engine>, repo: &Path, state: &
     assert!(!restarted.prompt.contains(ANALYZED));
 }
 
-/// A new session is a new chat with the same model, folder and workspace, and its CLI starts blank there.
-async fn a_new_session_is_a_new_chat(engine: &Arc<Engine>, repo: &Path, state: &Path) {
+/// A new direct chat takes the last one's model, and its CLI starts blank there.
+async fn a_new_direct_chat_starts_blank(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let dm = new_dm(engine, "claude", "opus", Some(repo)).await;
     let first = turn(engine, state, &dm, ANALYZE).await;
-    let fresh = ask(engine, "channels.newSession", json!({"id": dm})).await;
+    let snap = ask(engine, "snapshot", json!({})).await;
+    let from = snap["channels"].as_array().unwrap().iter().find(|chat| chat["id"] == dm).unwrap().clone();
+    let fresh = ask(engine, "dms.create", json!({"projectId": from["projectId"]})).await;
+    assert_eq!((&fresh["model"], &fresh["folder"]), (&from["model"], &from["folder"]));
     let fresh = fresh["id"].as_str().unwrap().to_owned();
     assert_ne!(fresh, dm);
     let blank = turn(engine, state, &fresh, SUMMARIZE).await;
@@ -447,30 +452,27 @@ async fn a_new_session_is_a_new_chat(engine: &Arc<Engine>, repo: &Path, state: &
     assert!(!blank.prompt.contains(ANALYZED));
 
     // The earlier chat is still there, and goes on in its own session.
-    let past = ask(engine, "dms.past", json!({"provider": "claude", "model": "opus"})).await;
-    assert!(past.as_array().unwrap().iter().any(|chat| chat["id"] == dm));
+    let snap = ask(engine, "snapshot", json!({})).await;
+    assert!(snap["channels"].as_array().unwrap().iter().any(|chat| chat["id"] == dm));
     let again = turn(engine, state, &dm, "Carry on with the analysis").await;
     assert!(again.resumed);
     assert_eq!(again.session, first.session);
 }
 
 /// A channel's lead goes on in its session while its seat stays, and starts a fresh one when another CLI or model sits
-/// in it: its brief then tells it the channel's Notes and the conversation so far.
+/// in it: its brief then tells it the conversation so far.
 async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: &Path, state: &Path) {
-    let created = ask(engine, "channels.create", json!({"name": "handoff", "folder": repo})).await;
+    let project = ask(engine, "projects.create", json!({"name": "handoff", "folder": repo})).await;
+    let created = ask(engine, "channels.create", json!({"projectId": project["id"]})).await;
     let channel = created["id"].as_str().unwrap();
-    assert_eq!(created["notes"], "");
+    ask(engine, "channels.rename", json!({"id": channel, "name": "handoff"})).await;
     let team = |lead: Value| json!({"lead": lead, "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "auto"});
     ask(engine, "team.set", team(seat("claude", "opus"))).await;
-    ask(engine, "channels.setNotes", json!({"id": channel, "notes": "Retries back off from 250 ms."})).await;
-    let too_long = engine.call("channels.setNotes", &json!({"id": channel, "notes": "x".repeat(8_001)})).await.unwrap_err();
-    assert!(too_long.contains("at most 8000 characters"), "{too_long}");
 
     let first = turn(engine, state, channel, ANALYZE).await;
     assert_eq!((first.provider.as_str(), first.resumed), ("claude", false));
     assert!(first.prompt.contains("You are lead, the front desk"), "{}", first.prompt);
-    assert!(first.prompt.contains("Notes:\nRetries back off from 250 ms."), "{}", first.prompt);
-    assert!(first.prompt.ends_with(&format!("You (in #handoff): {ANALYZE}")), "{}", first.prompt);
+    assert!(first.prompt.ends_with(&format!("You (in handoff): {ANALYZE}")), "{}", first.prompt);
     // With access: "auto", the channel lead can edit directly (`--permission-mode auto`), while Umbratic's tools stay allowed and CLI-internal subagents stay off.
     let call = last_call(state, "claude");
     assert!(call.contains("--permission-mode auto") && call.contains("--allowedTools mcp__umbratic"), "{call}");
@@ -486,7 +488,7 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
     let codex = turn(engine, state, channel, IMPLEMENT).await;
     assert_eq!((codex.provider.as_str(), codex.resumed), ("codex", false));
     assert!(codex.prompt.contains("The conversation so far"), "{}", codex.prompt);
-    assert!(codex.prompt.contains(ANALYZED) && codex.prompt.contains("Retries back off from 250 ms."), "{}", codex.prompt);
+    assert!(codex.prompt.contains(ANALYZED), "{}", codex.prompt);
     let call = last_call(state, "codex");
     assert!(call.contains("--sandbox workspace-write") && call.contains("mcp_servers.umbratic.tool_timeout_sec=3600"), "{call}");
 
@@ -621,7 +623,8 @@ async fn dms_end_to_end() {
 
     // 1. A DM in a folder runs one agent, which hands nothing on and works in the folder itself: what it writes is
     //    there, with no copy of the folder, no branch, no commit and no card. Its first message names it.
-    let opened = ask(&engine, "dms.open", json!({"provider": "claude", "model": "default", "folder": repo})).await;
+    let project = ask(&engine, "projects.create", json!({"name": "direct", "folder": repo})).await;
+    let opened = ask(&engine, "dms.create", json!({"projectId": project["id"], "provider": "claude", "model": "default"})).await;
     let dm = opened["id"].as_str().unwrap().to_owned();
     assert_eq!(opened["name"], "New chat");
     assert_eq!(opened["context"]["hasSession"], false);
@@ -663,7 +666,7 @@ async fn dms_end_to_end() {
     a_failed_resume_starts_over(&engine, &repo, &state).await;
     a_dm_asks_before_a_tool_needs_a_yes(&engine, &repo, &state).await;
     a_codex_dm_asks_through_its_hook(&engine, &repo, &state).await;
-    a_new_session_is_a_new_chat(&engine, &repo, &state).await;
+    a_new_direct_chat_starts_blank(&engine, &repo, &state).await;
     a_channel_lead_starts_fresh_with_its_brief(&engine, &repo, &state).await;
     a_dm_with_opencode(&engine, &repo, &state).await;
 }

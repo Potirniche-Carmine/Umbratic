@@ -27,7 +27,7 @@ const NOBODY: Record<string, Activity> = {};
 const MOST_PHOTOS = 4;
 
 function dmAgent(seat: Seat, name: string): Agent {
-  return {...seat, handle: 'lead', role: 'lead', name, auto: false};
+  return {...seat, handle: 'lead', role: 'lead', name};
 }
 
 export type ChatProps = {
@@ -41,17 +41,17 @@ export type ChatProps = {
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
-  /** A DM's model, as its bar offers it: another model opens a chat with it in the same folder. */
+  /** A direct chat's model, as its bar offers it: before the first message it switches this chat, after it starts a new direct chat. */
   onPickModel?: (seat: Seat) => void;
-  /** Opens the searchable model picker screen for a DM's model. */
+  /** Opens the searchable model picker screen for a direct chat's model. */
   onPickModelScreen?: () => void;
-  /** A DM's effort and Fast. */
+  /** A direct chat's effort and Fast. */
   onEffort?: (change: {effort?: string; fast?: boolean}) => void;
-  /** Opens the team & settings panel for a team channel. */
+  /** Opens the team & settings panel for a team chat. */
   onOpenTeam?: () => void;
 };
 
-/** A DM's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
+/** A direct chat's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
 function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void, onPickModelScreen?: () => void) {
   const seat = channel.kind === 'dm' ? channel.model : null;
   if (!seat) return {line: null, tune: undefined};
@@ -105,9 +105,10 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
   const noop = useCallback(() => undefined, []);
   const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort, props.onPickModelScreen);
-  const rightButton = channel.kind === 'channel' && props.onOpenTeam
-    ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} />
-    : props.onNewChat ? <GlyphButton name="plus" label="New chat" onPress={props.onNewChat} /> : null;
+  const rightButton = <>
+    {props.onNewChat ? <GlyphButton name="plus" label={channel.kind === 'dm' ? 'New direct chat' : 'New chat'} onPress={props.onNewChat} /> : null}
+    {channel.kind === 'channel' && props.onOpenTeam ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} /> : null}
+  </>;
   return <View style={styles.screen}>
     <Bar back title={channel.name} subtitle={tuning.line} onSubtitle={tuning.tune} subtitleLabel={tuning.line ? `${tuning.line}. Change model or effort` : undefined}
       right={rightButton} />

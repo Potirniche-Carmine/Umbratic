@@ -3,13 +3,14 @@ import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp
 import {CircleFill} from './Avatar';
 import {Hoverable} from './controls';
 import type {Size} from './aim';
-import {hoverProps, macos, noFocusRing, useCursorOver, windows} from './host';
+import {pressEscape} from './escape';
+import {desktop, hoverProps, macos, noFocusRing, pressedKey, useCursorOver, windows} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, PopoverSheet, SubmenuPanel, useSubmenuAim, type Rect, type SubmenuAim} from './Menu';
 import {Portal, useViewport} from './Portal';
 import {ProviderMark} from './ProviderMark';
 import type {Model, Provider, Seat} from './protocol';
-import {autoMatches, DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel} from './team';
+import {DEFAULT, effortLabel, modelLabel, modelsMatching, pickModel, resolvedModel, searchWords} from './team';
 import {themed, useTheme} from './theme';
 
 export type PickerAction = {label: string; danger?: boolean; onPress: () => void};
@@ -123,14 +124,15 @@ function Efforts({provider, model, current, value, onPick, onClose}: {
 
 type ModelPickerProps = {
   anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
-  /** The resolved seat currently active (e.g. when `value` is null on Auto), pinned first so changing effort is instant. */
+  /** The resolved seat currently active, pinned first so changing effort is instant. */
   current?: Seat | null;
-  auto?: boolean; autoLabel?: string; unset?: boolean; actions?: PickerAction[];
+  /** Offers a first row "Team" whose pick is null (used for automations that run with the chat's team). */
+  team?: boolean; unset?: boolean; actions?: PickerAction[];
   onPick: (seat: Seat | null) => void; onClose: () => void;
 };
 
 /**
- * The models of every signed-in CLI, with Auto first when `auto`, under a search field. A model with efforts or a
+ * The models of every signed-in CLI, with Team first when `team`, under a search field. A model with efforts or a
  * fast mode opens them in a submenu beside its row, and is taken only when an effort is; one without is taken at
  * once, and Enter takes the first model found. `actions` are rows at the foot, such as Remove or Off. With `unset`
  * nothing is checked: seats that differ, or a reviewer that is off; `value` is then only where a model's effort comes from.
@@ -140,7 +142,7 @@ export const ModelPicker = memo(function ModelPicker(props: ModelPickerProps) {
 });
 
 /** Kept inside the Portal subtree so the search field's value updates in the same pass as its typing on Windows. */
-function ModelPickerBody({anchor, label, providers, value, current, auto, autoLabel, unset, actions, onPick, onClose}: ModelPickerProps) {
+function ModelPickerBody({anchor, label, providers, value, current, team, unset, actions, onPick, onClose}: ModelPickerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   // While searching, the list keeps the height it had before, so the field does not move as rows go.
@@ -148,9 +150,11 @@ function ModelPickerBody({anchor, label, providers, value, current, auto, autoLa
   const fieldOver = useCursorOver('field');
   const searching = query.trim().length > 0;
   const found = modelsMatching(providers, query);
-  const showAuto = !!auto && autoMatches(query);
+  const showTeam = !!team && searchWords(query).every(word => 'team'.includes(word));
   const close = (action: () => void) => () => { onClose(); action(); };
-  const isOn = (provider: Provider['id'], model: Model) => !unset && !!value && value.provider === provider && value.model === model.id;
+  const activeModel = useMemo(() => (!unset && value ? resolvedModel(value, providers) : undefined), [unset, value, providers]);
+  const isOn = (provider: Provider['id'], model: Model) => !unset && !!value && value.provider === provider
+    && (value.model === model.id || activeModel?.id === model.id);
   // Pin the currently active model at the top of the list (when not searching) so changing its reasoning effort takes one click.
   const leadSeat = value ?? current ?? null;
   const pinned = useMemo(() => {
@@ -170,12 +174,12 @@ function ModelPickerBody({anchor, label, providers, value, current, auto, autoLa
         : group))
       .filter(group => group.models.length > 0);
   }, [found, pinned]);
-  const pickAuto = () => { if (unset || value) onPick(null); };
-  // Enter takes the first row the search left, as it is shown: Auto, else the first model found.
+  const pickTeam = () => { if (unset || value) onPick(null); };
+  // Enter takes the first row the search left, as it is shown: Team, else the first model found.
   const submit = () => {
     if (!searching) return;
     const first = found[0];
-    if (showAuto) close(pickAuto)();
+    if (showTeam) close(pickTeam)();
     else if (first) {
       const model = first.models[0];
       onClose();
@@ -208,25 +212,26 @@ function ModelPickerBody({anchor, label, providers, value, current, auto, autoLa
         <Icon name="search" color={colors.secondary} size={14} />
         <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
           value={query} onChangeText={text => { setQuery(text); aim.close(); }} onSubmitEditing={submit} placeholder="Search models…"
+          onKeyPress={event => { if (!desktop && pressedKey(event).key === 'Escape') pressEscape(); }}
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection} accessibilityLabel="Search models"
           style={styles.searchInput} />
       </View>
       <ScrollView {...noFocusRing} style={[{maxHeight}, searching && listHeight !== null && {height: Math.min(listHeight, maxHeight)}]}
         contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled" onScroll={onScroll} scrollEventThrottle={16}
         onLayout={event => { if (!searching) setListHeight(event.nativeEvent.layout.height); }}>
-        {showAuto ? <Plain id="auto" aim={aim}>
-          <MenuRow label={autoLabel ?? 'Auto'} selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
-            onPress={close(pickAuto)} />
+        {showTeam ? <Plain id="team" aim={aim}>
+          <MenuRow label="Team" selected={!unset && !value} right={!unset && !value ? <Icon name="check" color={colors.text} size={14} /> : null}
+            onPress={close(pickTeam)} />
         </Plain> : null}
         {pinned ? <>
-          {showAuto ? <MenuRule /> : null}
+          {showTeam ? <MenuRule /> : null}
           <ModelRow key={`${pinned.provider.id}/${pinned.model.id}`} id={`${pinned.provider.id}/${pinned.model.id}`}
             providerMark={pinned.provider.id} label={modelLabel(pinned.model)} local={pinned.model.local}
             on={isOn(pinned.provider.id, pinned.model)} more={hasSubmenu(pinned.model)} aim={aim}
             onPick={close(() => { if (!isOn(pinned.provider.id, pinned.model)) onPick(pickModel(value, pinned.provider.id, pinned.model)); })} />
         </> : null}
         {groups.map(({provider, models}, index) => <View key={provider.id}>
-          {showAuto || pinned || index > 0 ? <MenuRule /> : null}
+          {showTeam || pinned || index > 0 ? <MenuRule /> : null}
           <View style={styles.section}>
             <ProviderMark provider={provider.id} size={12} />
             <Text selectable={false} style={styles.sectionTitle}>{provider.name}</Text>
@@ -237,7 +242,7 @@ function ModelPickerBody({anchor, label, providers, value, current, auto, autoLa
               onPick={close(() => { if (!on) onPick(pickModel(value, provider.id, model)); })} />;
           })}
         </View>)}
-        {searching && !showAuto && !found.length ?<Text selectable={false} numberOfLines={2} style={styles.empty}>{`No models match “${query.trim()}”`}</Text> : null}
+        {!showTeam && !found.length ? <Text selectable={false} numberOfLines={2} style={styles.empty}>{searching ? `No models match “${query.trim()}”` : 'No models found'}</Text> : null}
       </ScrollView>
       {actions?.length ? <View style={styles.foot}>
         {actions.map(action => <Plain key={action.label} id={`action/${action.label}`} aim={aim}>

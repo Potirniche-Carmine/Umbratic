@@ -51,12 +51,14 @@ type BrowserViewerProps = {
   watch: (id: string) => () => void;
   /** Registers a listener for incoming `browserframe` events, returning the unsubscribe function. */
   listen: (heard: (frame: BrowserFrame) => void) => () => void;
+  /** Says a frame of `id` is shown: the engine sends the next only then. */
+  onShown: (id: string) => void;
   onClose: () => void;
 };
 
 type SlotFrame = {uri: string; size: Size};
 
-const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paused, watch, listen, onClose}: BrowserViewerProps) {
+const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paused, watch, listen, onShown, onClose}: BrowserViewerProps) {
   const {colors} = useTheme();
   const styles = useStyles();
   const viewport = useViewport();
@@ -68,15 +70,23 @@ const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paus
   const [shown, setShown] = useState<Slot | null>(null);
   const [frameMeta, setFrameMeta] = useState<{url: string; title: string} | null>(null);
   const shownRef = useRef<Slot | null>(null);
-  const lastUriRef = useRef<string | null>(null);
+  /** What each slot was last given. */
+  const urisRef = useRef<[string | null, string | null]>([null, null]);
 
   useEffect(() => {
     shownRef.current = null;
-    lastUriRef.current = null;
+    urisRef.current = [null, null];
     setSlots([null, null]);
     setShown(null);
     setFrameMeta(null);
   }, [session.id]);
+
+  const reveal = useCallback((slot: Slot) => {
+    shownRef.current = slot;
+    setShown(prev => (prev === slot ? prev : slot));
+  }, []);
+  const loaded = useCallback((slot: Slot) => { reveal(slot); onShown(session.id); }, [reveal, onShown, session.id]);
+  const failed = useCallback((slot: Slot) => { urisRef.current[slot] = null; onShown(session.id); }, [onShown, session.id]);
 
   useEffect(() => {
     if (!live) return;
@@ -85,9 +95,15 @@ const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paus
       if (frame.url || frame.title) {
         setFrameMeta(prev => (prev && prev.url === frame.url && prev.title === frame.title ? prev : {url: frame.url, title: frame.title}));
       }
-      if (!frame.uri || frame.uri === lastUriRef.current) return;
-      lastUriRef.current = frame.uri;
+      // A slot that has this very frame does not load it again: it is there to show.
+      const has = urisRef.current.indexOf(frame.uri);
+      if (!frame.uri || has >= 0) {
+        if (has >= 0) reveal(has as Slot);
+        onShown(session.id);
+        return;
+      }
       const target: Slot = shownRef.current === 0 ? 1 : 0;
+      urisRef.current[target] = frame.uri;
       const size: Size = {
         width: frame.width > 0 ? frame.width : DEFAULT_SIZE.width,
         height: frame.height > 0 ? frame.height : DEFAULT_SIZE.height,
@@ -99,12 +115,7 @@ const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paus
       unwatch();
       unlisten();
     };
-  }, [session.id, live, watch, listen]);
-
-  const reveal = useCallback((slot: Slot) => {
-    shownRef.current = slot;
-    setShown(prev => (prev === slot ? prev : slot));
-  }, []);
+  }, [session.id, live, watch, listen, onShown, reveal]);
 
   const activeFrame = shown !== null ? slots[shown] : (slots[0] ?? slots[1]);
   const stage = fitBrowserStage(viewport, activeFrame?.size.width ?? DEFAULT_SIZE.width, activeFrame?.size.height ?? DEFAULT_SIZE.height);
@@ -133,10 +144,10 @@ const BrowserViewerSheet = memo(function BrowserViewerSheet({session, live, paus
             <Text selectable={false} style={styles.stateText}>{live ? 'Loading\u2026' : 'Browser closed'}</Text>
           </View> : null}
           {slots[0] ? <Image source={{uri: slots[0].uri}} fadeDuration={0} resizeMode="contain"
-            onLoad={() => reveal(0)}
+            onLoad={() => loaded(0)} onError={() => failed(0)}
             style={[styles.frame, shown === 0 ? styles.front : styles.back]} /> : null}
           {slots[1] ? <Image source={{uri: slots[1].uri}} fadeDuration={0} resizeMode="contain"
-            onLoad={() => reveal(1)}
+            onLoad={() => loaded(1)} onError={() => failed(1)}
             style={[styles.frame, shown === 1 ? styles.front : styles.back]} /> : null}
         </View>
       </Appear>

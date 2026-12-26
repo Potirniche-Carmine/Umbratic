@@ -41,10 +41,10 @@ async fn titles_e2e() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
+    let proj = ask(&engine, "projects.create", json!({"name": "titles", "folder": project})).await;
     for at in chosen {
         let first = FIRST[at];
-        let opened = ask(&engine, "dms.open", json!({"provider": provider, "model": model, "folder": project})).await;
-        let id = ask(&engine, "dms.newSession", json!({"id": opened["id"]})).await["id"].as_str().unwrap().to_owned();
+        let id = ask(&engine, "dms.create", json!({"projectId": proj["id"], "provider": provider, "model": model})).await["id"].as_str().unwrap().to_owned();
         let started = Instant::now();
         ask(&engine, "send", json!({"channelId": id, "body": first})).await;
         let fallback: String = first.lines().next().unwrap().chars().take(60).collect::<String>().trim_end().to_owned();

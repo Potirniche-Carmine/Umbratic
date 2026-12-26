@@ -518,8 +518,8 @@ pub struct Seat {
     pub fast: bool,
 }
 
-/// The global team as the person set it on the members panel. A seat left `None` is Auto: `auto.rs` seats it on
-/// the best CLI that is signed in.
+/// The global team as the person set it on the members panel. A seat left `None` is not chosen yet: `seating.rs`
+/// seats a null lead on the first signed-in CLI's default, and a null worker or reviewer where the lead sits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TeamSetup {
@@ -568,8 +568,6 @@ pub struct Agent {
     pub effort: String,
     /// Runs in its model's fast mode.
     pub fast: bool,
-    /// Seated by Umbratic, not pinned by the person.
-    pub auto: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -644,7 +642,26 @@ pub struct Landing {
     pub error: Option<String>,
 }
 
-/// A channel runs the global team; a DM is a chat with one CLI on one model.
+/// A project, an icon down the left of the window: the folders its new chats work in, and all its chats.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// The folder its new chats work in. None: each new chat works in a scratch folder of its own.
+    pub folder: Option<String>,
+    /// Folders its new chats may read and change besides `folder`.
+    pub extra_folders: Vec<String>,
+    /// What its generated picture is drawn from (`projectArt.ts`): another seed is another picture.
+    pub seed: String,
+    /// The picture the person chose in place of the generated one: a file the engine keeps, read with `images.read`.
+    pub picture: Option<String>,
+    /// Milliseconds since 1970.
+    pub created_at: i64,
+}
+
+/// The two kinds of chat a project has: a `channel` is a chat with the lead of a team; a `dm`, a direct chat, is with
+/// one CLI on one model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
@@ -707,6 +724,8 @@ pub struct AskOption {
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
     pub id: String,
+    /// The project it is in.
+    pub project_id: String,
     pub kind: ChannelKind,
     pub name: String,
     /// The folder it works in. None works in a scratch folder of its own in Umbratic's data folder.
@@ -745,9 +764,7 @@ pub struct Channel {
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
-    /// What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM.
-    pub notes: String,
-    /// Until when its lead is paused at a usage limit, in milliseconds since 1970: no CLI could take its turn.
+    /// Until when its lead is paused at a usage limit, in milliseconds since 1970.
     pub paused_until: Option<i64>,
     /// The CLIs whose limits paused it.
     pub paused_by: Vec<ProviderId>,
@@ -925,8 +942,6 @@ pub struct Settings {
     pub efforts: BTreeMap<String, String>,
     /// The DM chat last open with a model, by `provider/model`: the one its row opens.
     pub last_chats: BTreeMap<String, String>,
-    /// The models the person keeps in the list of DMs.
-    pub dm_models: Vec<Seat>,
     /// Agents on local models may use the internet. Without it their sandbox lets them reach only their model and
     /// Umbratic's tools (`sandbox.rs`).
     pub local_internet: bool,
@@ -955,7 +970,6 @@ pub struct LocalModelSettings {
 impl Settings {
     const MOST_SHORTCUTS: usize = 64;
     const MOST_EFFORTS: usize = 256;
-    const MOST_DM_MODELS: usize = 64;
     const MOST_LAST_CHATS: usize = 1024;
     const MOST_LOCAL_MODELS: usize = 256;
     const LONGEST_MODEL: usize = 160;
@@ -1001,11 +1015,6 @@ impl Settings {
         }
         if self.last_chats.len() > Self::MOST_LAST_CHATS || !self.last_chats.iter().all(|(model, chat)| named(model, Self::LONGEST_MODEL) && named(chat, Self::LONGEST_NAME)) {
             return Err("Those chats cannot be kept.".to_owned());
-        }
-        if self.dm_models.len() > Self::MOST_DM_MODELS
-            || !self.dm_models.iter().all(|seat| named(&seat.model, Self::LONGEST_MODEL) && named(&seat.effort, Self::LONGEST_CHORD))
-        {
-            return Err("Those models cannot be kept.".to_owned());
         }
         if self.local_models.len() > Self::MOST_LOCAL_MODELS
             || !self.local_models.iter().all(|(id, chosen)| {
@@ -1054,7 +1063,6 @@ impl Default for Settings {
             queue_messages: false,
             efforts: BTreeMap::new(),
             last_chats: BTreeMap::new(),
-            dm_models: Vec::new(),
             local_internet: false,
             local_models: BTreeMap::new(),
             dictation_engine: DictationEngine::default(),
@@ -1095,6 +1103,8 @@ pub struct Snapshot {
     /// The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and
     /// none on a first start.
     pub looked: bool,
+    /// In the order the person put them, new ones last.
+    pub projects: Vec<Project>,
     pub channels: Vec<Channel>,
     pub team: Team,
     pub current: Option<String>,
@@ -1585,8 +1595,7 @@ pub const ANSWERS: &str = "answers";
 pub const LEAD: &str = "lead";
 pub const REVIEWER: &str = "reviewer";
 
-/// The agents of a team with their handles: the lead, `worker-1`…, then `reviewer`. Every one is pinned; the engine
-/// marks the ones `auto.rs` seated.
+/// The agents of a team with their handles: the lead, `worker-1`…, then `reviewer`.
 pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent> {
     let seat = |handle: String, role, seat: &Seat| Agent {
         handle,
@@ -1596,7 +1605,6 @@ pub fn agents(team: &Seating, name: impl Fn(ProviderId) -> String) -> Vec<Agent>
         model: seat.model.clone(),
         effort: seat.effort.clone(),
         fast: seat.fast,
-        auto: false,
     };
     let mut all = vec![seat(LEAD.into(), Role::Lead, &team.lead)];
     all.extend(team.workers.iter().enumerate().map(|(index, worker)| seat(format!("worker-{}", index + 1), Role::Worker, worker)));

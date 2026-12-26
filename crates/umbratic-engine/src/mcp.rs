@@ -878,7 +878,7 @@ fn peer_tools() -> Vec<Value> {
         }),
         json!({
             "name": "umbratic_read_peer",
-            "description": "Read the Notes and recent messages of another channel or direct message working in this same project.",
+            "description": "Read the recent messages of another channel or direct message working in this same project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -982,7 +982,13 @@ fn dm_tools(allow_subagents: bool) -> Value {
             }
         }));
     }
-    tools.push(json!({
+    tools.push(name_chat_tool());
+    tools.extend(peer_tools());
+    Value::Array(tools)
+}
+
+fn name_chat_tool() -> Value {
+    json!({
         "name": "umbratic_name_chat",
         "description": "Give this chat its title, as it is listed in Umbratic: a few words saying what the chat is about. A chat is named once.",
         "inputSchema": {
@@ -993,9 +999,7 @@ fn dm_tools(allow_subagents: bool) -> Value {
             "required": ["title"],
             "additionalProperties": false
         }
-    }));
-    tools.extend(peer_tools());
-    Value::Array(tools)
+    })
 }
 
 fn lead_tools() -> Value {
@@ -1121,6 +1125,7 @@ fn lead_tools() -> Value {
         }
     ]);
     if let Value::Array(ref mut list) = tools {
+        list.push(name_chat_tool());
         list.extend(peer_tools());
     }
     tools
@@ -1345,6 +1350,17 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
         };
     }
 
+    if params.name == "umbratic_name_chat" {
+        let request = match text_arg(&params.arguments, "title") {
+            Some(title) if !title.is_empty() => BridgeRequest::NameChat { token: token.clone(), title },
+            _ => return tool_result("`umbratic_name_chat` needs `title`.".to_owned(), true),
+        };
+        return match forward_to_engine(*port, &request, conn).await {
+            Ok(response) => tool_result(response.text, !response.ok),
+            Err(error) => tool_result(error, true),
+        };
+    }
+
     if *tools == Tools::Lead {
         return match lead_request(&params.name, &params.arguments, token) {
             Ok(request) => match forward_to_engine(*port, &request, conn).await {
@@ -1356,10 +1372,6 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
     }
     let request = match params.name.as_str() {
         "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.clone() },
-        "umbratic_name_chat" => match text_arg(&params.arguments, "title") {
-            Some(title) if !title.is_empty() => BridgeRequest::NameChat { token: token.clone(), title },
-            _ => return tool_result("`umbratic_name_chat` needs `title`.".to_owned(), true),
-        },
         "umbratic_spawn_agents" => {
             if *tools == Tools::DmNoSubagents {
                 return tool_result("Subagent spawning is disabled for this local model in Settings › Local models.".to_owned(), true);
@@ -1692,22 +1704,22 @@ mod tests {
         assert_eq!(server.await.expect("server join"), 3);
     }
 
-    /// A DM's agent may name its chat, with a title; a channel's lead has no such tool. Neither wrong call leaves the bridge.
+    /// Both a direct chat's agent and a team chat's lead may name their chat, with a title; a wrong call never leaves the bridge.
     #[tokio::test]
-    async fn only_a_dms_agent_names_its_chat() {
+    async fn agents_name_their_chat() {
         let call = |id: u32, arguments: Value| {
             json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "umbratic_name_chat", "arguments": arguments}}).to_string()
         };
         let input = [json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(), call(2, json!({})), call(3, json!({"title": "  "}))].join("\n") + "\n";
-        let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port: 1, token: "t".into(), tools: Tools::Dm }).await;
-        let tool = replies[0]["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "umbratic_name_chat").cloned().expect("the tool");
-        assert_eq!(tool["inputSchema"]["required"], json!(["title"]));
-        for reply in &replies[1..] {
-            assert_eq!(reply["result"]["isError"], true);
-            assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("needs `title`"));
+        for tools in [Tools::Dm, Tools::Lead] {
+            let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port: 1, token: "t".into(), tools }).await;
+            let tool = replies[0]["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "umbratic_name_chat").cloned().expect("the tool");
+            assert_eq!(tool["inputSchema"]["required"], json!(["title"]));
+            for reply in &replies[1..] {
+                assert_eq!(reply["result"]["isError"], true);
+                assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("needs `title`"));
+            }
         }
-        let replies = roundtrip_ndjson(&format!("{}\n", call(1, json!({"title": "Fix login"}))), BridgeConfig::Ready { port: 1, token: "t".into(), tools: Tools::Lead }).await;
-        assert!(replies[0]["result"]["content"][0]["text"].as_str().unwrap().contains("Unknown Umbratic tool `umbratic_name_chat`"));
     }
 
     /// A channel's lead gets its tools, each call forwarded with its token; a wrong call never leaves the bridge.
@@ -1760,6 +1772,7 @@ mod tests {
                 "schedule_models",
                 "unschedule",
                 "list_schedules",
+                "umbratic_name_chat",
                 "umbratic_list_peers",
                 "umbratic_read_peer",
                 "umbratic_message_peer",

@@ -1925,7 +1925,8 @@ mod tests {
 
     /// A channel in `repo` kept in `store`: its id.
     fn channel(store: &Store, repo: &Path, name: &str) -> String {
-        store.add_channel(ChannelKind::Channel, name, Some(repo.to_str().unwrap()), None, false).unwrap().id
+        let project = store.add_project(name, Some(repo.to_str().unwrap()), &[], "seed", None).unwrap();
+        store.add_channel(&project.id, ChannelKind::Channel, name, Some(repo.to_str().unwrap()), None, false).unwrap().id
     }
 
     #[test]

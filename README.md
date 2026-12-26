@@ -1,18 +1,18 @@
 # Umbratic
 
-A workspace like Slack or Discord for your coding agents — Claude Code, Codex, Antigravity, Grok Build, and OpenCode — in one native desktop app.
+A workspace like Discord for your coding agents — Claude Code, Codex, Antigravity, Grok Build, and OpenCode — in one native desktop app.
 
-Talk in a channel: the lead answers, hands the work to workers, a reviewer checks it, and the changes land in your folder. Or chat with one model directly, as in its own app. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools on the subscriptions you already pay for.
+Talk in a project's chat: the lead answers, hands the work to workers, a reviewer checks it, and the changes land in your folder. Or open a direct chat with one model, as in its own app. Every agent is a coding CLI you already have signed in on your machine, running headlessly with its own tools on the subscriptions you already pay for.
 
 ## What Umbratic does
 
-- **Channels.** Make a channel with **+** and tie it to a project folder if you like. Everything you write goes to the lead. It answers, asks with clickable choices, or starts tasks: each task is a thread under its message, with the worker, its model and where it stands. Open a thread to follow it or reply; you never have to. A yellow dot marks what waits on you.
-- **Direct Messages.** A plain chat with one model, as in its own app: pick the folder, **Local** or **Worktree**, the effort, and **Fast** where the CLI has a fast mode, with **Compact** and **New session**. Your earlier chats with that model sit on the right, grouped by folder.
-- **Members.** The panel on the right lists you, the lead, up to eight workers and the reviewer. Click the ⇄ on a picture to pick that member's model, or leave it on **Auto**. One team works in every channel.
-- **Auto across your subscriptions.** Auto members run on each CLI's own default model and sit where your usage limits have the most room. When a CLI reaches its limit partway through a task, the work moves to another CLI, or pauses and goes on by itself when the limit resets.
+- **Projects and Chats.** A rail on the left holds your projects, each with a picture (generated abstract art or one you set) and a folder. Inside a project, start a chat with **+**; it takes the team of the last one, and you can add extra folders to it. Everything you write goes to the lead, who answers, asks with clickable choices, or starts tasks: each task is a thread under its message, with the worker, its model and where it stands. Open a thread to follow it or reply; you never have to. A yellow dot marks what waits on you.
+- **Direct chats.** A plain chat with one model inside a project, as in its own app: each new one takes the model of the last one, and you can change the model before the first message, pick **Local** or **Worktree**, add extra folders, set the effort and **Fast** where the CLI has a fast mode, or **Compact** the session.
+- **Members.** The panel on the right lists you, the lead, up to eight workers and the reviewer. Click the ⇄ on a picture to pick that member's model. Each chat keeps its own team, and a new chat starts with the team of the last one.
+- **Usage limits.** When a CLI reaches its usage limit partway through a turn or task, the chat waits and goes on by itself when the limit resets.
 - **Changes land by themselves.** Workers that write work in their own git worktrees. Once the reviewer passes, a task's changes are applied to your folder's branch as one commit, with **View**, **Undo**, **Push**, and **Open PR**.
-- **Notes and Skills.** Each channel's **Notes** hold what the team keeps in mind there; the lead keeps them current, and you can edit them. Long chats start the lead afresh from them instead of relying on a CLI's own compaction. **Skills** are instructions any CLI can read, saved by the lead.
-- **Board and automations.** The **Board** (`⌘⇧H`) shows every task across channels under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
+- **Skills.** Instructions any CLI can read, saved by the lead.
+- **Board and automations.** The **Board** (`⌘⇧H`) shows every task across projects under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
 - **Always on.** Closing the window keeps Umbratic running in the menu bar on macOS or the notification area on Windows, with system notifications when something needs you and **Launch at login** in **Settings › General**: made for a Mac or a mini PC that runs all day.
 - **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
 - **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. **Send feedback** sends only what you write, when you click **Send**, encrypted on your computer so only Umbratic's maintainer can read it ([`feedback/`](feedback/README.md)). Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own on Cloudflare or a server of yours ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows, `~/.local/share/umbratic` on Linux) in a WAL-mode SQLite database that is copied to `backups/` before every schema upgrade (a file that cannot be read is moved there too, and Umbratic starts afresh), with automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
@@ -104,7 +104,7 @@ The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two f
 
 ## Later
 
-Syncing channels between devices.
+Syncing projects and chats between devices.
 
 ## License
 

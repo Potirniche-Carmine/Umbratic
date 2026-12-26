@@ -61,4 +61,7 @@ test('phoneConnectionBanner reports spinning and tappable states', () => {
   assert.deepEqual(phoneConnectionBanner({kind: 'connecting'}, null, false, null), {
     text: 'Connecting…', spinning: true, tappable: false,
   });
+  // A refusal shows on every screen but an open chat, which says it itself.
+  assert.equal(phoneConnectionBanner({kind: 'ready'}, null, true, 'No such folder')?.text, 'No such folder');
+  assert.equal(phoneConnectionBanner({kind: 'ready'}, null, true, 'No such folder', true), null);
 });

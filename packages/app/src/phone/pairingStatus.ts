@@ -47,8 +47,10 @@ export function phoneConnectionBanner(
   words: string | null,
   hasSnapshot: boolean,
   apiError: string | null,
+  /** An open chat says what went wrong itself, by the message box. */
+  inChat = false,
 ): PhoneBanner | null {
-  const text = words ?? (!hasSnapshot ? apiError ?? 'Connecting…' : null);
+  const text = words ?? (hasSnapshot && inChat ? null : apiError) ?? (hasSnapshot ? null : 'Connecting…');
   if (!text) return null;
   const tappable = state.kind === 'paused' || state.kind === 'replaced';
   const spinning = (!hasSnapshot && !apiError && state.kind === 'connecting' && !state.unreachable)

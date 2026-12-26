@@ -1,8 +1,8 @@
 import type {Browser, BrowserSettings, BrowserState, ComputerSettings, ProviderId} from './protocol';
 
-export type SettingsSection = 'general' | 'dms' | 'skills' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
+export type SettingsSection = 'general' | 'skills' | 'connections' | 'local' | 'remote' | 'keyboard' | 'updates' | 'about';
 
-const ALL_SECTIONS: readonly SettingsSection[] = ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'];
+const ALL_SECTIONS: readonly SettingsSection[] = ['general', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'];
 
 /** Which Settings sections show: all for this computer; for another computer, Remote only when wired (SSH servers). */
 export function settingsSections({awayName, hasLocal, hasRemote, hasUpdates}: {
@@ -11,7 +11,6 @@ export function settingsSections({awayName, hasLocal, hasRemote, hasUpdates}: {
   if (!awayName) return [...ALL_SECTIONS];
   return ALL_SECTIONS.filter(id =>
     id === 'general' ||
-    id === 'dms' ||
     id === 'skills' ||
     id === 'connections' ||
     (id === 'local' && hasLocal) ||

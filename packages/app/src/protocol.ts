@@ -376,8 +376,9 @@ export type Access = 'read' | 'auto' | 'full';
 export type Seat = {provider: ProviderId; model: string; effort: string; fast: boolean};
 
 /**
- * The one team every channel has, as the person set it: what "team.set" takes. A seat that is null is on Auto, and the
- * engine seats it on the best CLI that is signed in. With `review` off the team has no reviewer.
+ * The one team every channel has, as the person set it: what "team.set" takes. A lead that is null was not
+ * chosen yet and sits on the default model of the first signed-in CLI; a worker or a reviewer that is null sits where
+ * the lead does. No seat ever moves by itself. With `review` off the team has no reviewer.
  */
 export type TeamSetup = {lead: Seat | null; workers: (Seat | null)[]; reviewer: Seat | null; review: boolean; access: Access};
 
@@ -387,8 +388,6 @@ export type Agent = Seat & {
   role: Role;
   /** The provider's `agent` name. */
   name: string;
-  /** Seated by the engine, not pinned by the person. */
-  auto: boolean;
 };
 
 /**
@@ -449,17 +448,36 @@ export type TaskLanding = {
   error: string | null;
 };
 
-/** A channel runs the team; a DM is a chat with one CLI on one model. */
+/** A project, an icon down the left of the window: the folders its new chats work in, and all its chats. */
+export type Project = {
+  id: string;
+  name: string;
+  /** The folder its new chats work in. Null: each new chat works in a scratch folder of its own. */
+  folder: string | null;
+  /** Folders its new chats may read and change besides `folder`. */
+  extraFolders: string[];
+  /** What its generated picture is drawn from (`projectArt.ts`): another seed is another picture. */
+  seed: string;
+  /** The picture the person chose in place of the generated one: a file the engine keeps, read with `images.read`. */
+  picture: string | null;
+  /** Milliseconds since 1970. */
+  createdAt: number;
+};
+
+/** The two kinds of chat a project has: a `channel` is a chat with the lead of a team; a `dm`, a direct chat, is with one CLI on one model. */
 export type ChannelKind = 'channel' | 'dm';
 
+/** A chat of a project. */
 export type Channel = {
   id: string;
+  /** The project it is in. */
+  projectId: string;
   kind: ChannelKind;
   name: string;
   /** The folder it works in. Null works in a scratch folder of its own in Umbratic's data folder. */
   folder: string | null;
-  /** Folders its team may read and change besides `folder`, which stays the one it works and commits in. Each CLI is
-   * handed them as they are, with no worktree of their own. Always empty on a DM. */
+  /** Folders its agents may read and change besides `folder`, which stays the one it works and commits in. Each CLI is
+   * handed them as they are, with no worktree of their own. */
   extraFolders: string[];
   /** The model a DM chats with. Null on a channel. */
   model: Seat | null;
@@ -494,16 +512,14 @@ export type Channel = {
   context?: ContextUsage | null;
   /** Pending or completed end-of-task landing card for branch changes. */
   landing?: Landing | null;
-  /** What the channel's lead keeps in mind between sessions: decisions, preferences, what is where. Empty on a DM. */
-  notes: string;
   /** Until when its lead is paused at a usage limit no CLI had room past, in milliseconds since 1970. */
   pausedUntil: number | null;
   /** The CLIs whose limits paused it. */
   pausedBy: ProviderId[];
   /** Whether any task in this channel is paused at a usage limit (display-only; does not set `working`). */
   tasksPaused?: boolean;
-  /** A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and the
-   * Board. Writing in it brings it back. Always false on a channel. */
+  /** Put away: kept with everything in it, but left off its project's list of chats, its dot and the Board. Writing in
+   * it brings it back. */
   archived: boolean;
   /** A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone. */
   automation?: boolean;
@@ -651,10 +667,8 @@ export type Settings = {
   queueMessages: boolean;
   /** The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at. */
   efforts: Record<string, string>;
-  /** The DM chat last open with a model, by `provider/model`: the one its row opens. */
+  /** The chat last open in each project, by the project's id: the one its icon opens. */
   lastChats: Record<string, string>;
-  /** The models the person keeps in the list of DMs. */
-  dmModels: Seat[];
   /** Agents on local models may use the internet. Without it their sandbox (macOS only) lets them reach only their model and Umbratic's tools. */
   localInternet: boolean;
   /** How each local model runs, by its id: what is not set is its default. */
@@ -721,7 +735,9 @@ export type Snapshot = {
   providers: Provider[];
   /** The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and none on a first start. */
   looked: boolean;
-  /** Channels and DM chats, oldest first. */
+  /** In the order the person put them, new ones last. */
+  projects: Project[];
+  /** Every project's chats, oldest first. */
   channels: Channel[];
   /** The team every channel has, each seat resolved to a CLI and a model. */
   team: Team;
@@ -1089,25 +1105,30 @@ export type Methods = {
   'automations.remove': {params: {id: string}; result: null};
   /** Runs it now; its schedule stays as it is. */
   'automations.run': {params: {id: string}; result: null};
-  /** A channel in a folder on this computer, or with none in a scratch folder of its own. `extraFolders` are folders
-   * its team may read and change besides it: each is kept once, and none that is `folder`. */
-  'channels.create': {params: {name: string; folder?: string | null; extraFolders?: string[]}; result: Channel};
+  /** A project on a folder of this computer, or on none. `extraFolders` are kept once each, and none that is `folder`.
+   * Without `seed` the engine draws one. `picture` is the path of a picture file, which is copied. */
+  'projects.create': {params: {name: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}; result: Project};
+  /** Changes what is named and keeps the rest. Its folders are for new chats: those it has keep theirs. `picture` is the
+   * path of another picture file, or null for the generated one. */
+  'projects.update': {params: {id: string; name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}; result: Project};
+  /** A picture file as a `data:` URL, to see it before the project keeps it. */
+  'projects.readPicture': {params: {path: string}; result: string};
+  /** Takes it off with all its chats, as `channels.remove` does each. Nothing in the person's folders is touched. */
+  'projects.remove': {params: {id: string}; result: null};
+  /** Puts the projects in this order; one not named goes after them, by age. */
+  'projects.reorder': {params: {ids: string[]}; result: null};
+  /** A new chat with a lead in a project, named "New chat" until its first message names it: on the project's folders,
+   * with the team of the project's newest chat, or the default team in its first. One that is still empty is given again. */
+  'channels.create': {params: {projectId: string}; result: Channel};
   'channels.rename': {params: {id: string; name: string}; result: null};
-  /** Puts the channels in this order; one not named goes after them, by age. */
-  'channels.reorder': {params: {ids: string[]}; result: null};
   /** Takes it off the list with its chat, its worktrees and its scratch folder. Nothing in the person's folder is touched. */
   'channels.remove': {params: {id: string}; result: null};
-  /** Empties a channel's chat: stops its team, and removes its messages, its tasks and the worktrees they were in. Its
-   * name, folders, team, Notes and automations stay. Every window hears `cleared`. Not for a DM. */
-  'channels.clear': {params: {id: string}; result: null};
-  /** Moves a channel to an absolute folder on this computer, or to a scratch folder with null; its agents start
-   * over there. A DM keeps its folder once it has a message. `extraFolders`, on a channel only, replace the ones it
-   * had; left out, it keeps them. */
+  /** Moves a chat to an absolute folder on this computer, or to a scratch folder with null; its agents start over
+   * there. A direct chat keeps its `folder` once it has a message. `extraFolders` replace the ones it had, at any time
+   * and without starting over; left out, it keeps them. */
   'channels.setFolder': {params: {id: string; folder: string | null; extraFolders?: string[]}; result: Channel};
   /** Applies, pushes, or keeps separate a channel's branch changes in plain English. */
   'channels.land': {params: {id: string; action: LandingAction}; result: Channel};
-  /** Replaces what a channel's lead keeps in mind between sessions, at most 8000 characters. */
-  'channels.setNotes': {params: {id: string; notes: string}; result: null};
   /** Saves or clears a channel's unsent composer draft without broadcasting a snapshot. */
   'channels.setDraft': {params: {id: string; body: string}; result: null};
   /** Saves a channel's unsent composer images, each kept as a `data:` URL; an empty list clears them. No snapshot. */
@@ -1116,9 +1137,6 @@ export type Methods = {
   'channels.draftImages': {params: {id: string}; result: ImageAttachment[]};
   /** Compacts the lead's CLI session using its CLI's own compaction command. */
   'channels.compact': {params: {id: string}; result: ContextUsage};
-  /** A channel's agents start their next turns with an empty context; a DM goes on in a new chat with its model,
-   * folder and workspace, which is the result. */
-  'channels.newSession': {params: {id: string}; result: Channel};
   /** Its chat, oldest first, with its tasks' threads, what its agents are doing, its tasks, and optionally the `last`
    * tool each of them used. With `limit`, returns at most that many newest messages and sets `hasMore` when earlier
    * ones remain (`channels.earlier` pages them). Marks it read, and makes it `current` unless `setCurrent` is false
@@ -1134,15 +1152,13 @@ export type Methods = {
   };
   /** Marks it read, for replies that arrive while it is on screen. */
   'channels.read': {params: {id: string}; result: null};
-  /** The latest chat with a model in a folder (none: scratch) that is not archived, or a new one there named "New chat" until its first
-   * message names it. `effort` and `fast` also change an existing chat's. */
-  'dms.open': {params: {provider: ProviderId; model: string; effort?: string; fast?: boolean; folder?: string | null}; result: Channel};
-  /** A new chat with a DM's model, in its folder and workspace. */
-  'dms.newSession': {params: {id: string}; result: Channel};
-  /** Every chat with a model, newest first, the archived ones with them. */
-  'dms.past': {params: {provider: ProviderId; model: string}; result: Channel[]};
-  /** Archives the chats named: each is kept with everything in it, off the lists, the dots and the Board. Ids that are
-   * not DMs are left as they are. */
+  /** A new direct chat in a project, on its folders, named "New chat" until its first message names it. Without a model:
+   * with that of the project's newest direct chat, else of the newest one anywhere, else the first signed-in CLI's
+   * default. One that is still empty is given again, on the model asked for. */
+  'dms.create': {params: {projectId: string; provider?: ProviderId; model?: string; effort?: string; fast?: boolean}; result: Channel};
+  /** Puts a direct chat on another model. Only before its first message. */
+  'dms.setModel': {params: {id: string; provider: ProviderId; model: string; effort?: string; fast?: boolean}; result: Channel};
+  /** Archives the chats named, of either kind: each is kept with everything in it, off the lists, the dots and the Board. */
   'dms.archive': {params: {ids: string[]}; result: null};
   /** Brings archived chats back. */
   'dms.unarchive': {params: {ids: string[]}; result: null};
@@ -1156,11 +1172,13 @@ export type Methods = {
   'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
   /** Currently open headless browser sessions driven by running agents, oldest first. */
   'browser.list': {params: {}; result: BrowserSession[]};
-  /** Subscribes this window to live `browserframe` events for one browser session, or stops watching when `id` is null. */
+  /** Subscribes this window to live `browserframe` events for one browser session, or stops watching when `id` is null.
+   * Asked again with the same id once a frame is shown: the next one comes only then. */
   'browser.watch': {params: {id?: string | null}; result: null};
   /** Currently open background computer-use window sessions, oldest first. */
   'computer.list': {params: {}; result: ComputerSession[]};
-  /** Subscribes this window to live `computerframe` events for one computer-use session, or stops watching when `id` is null. */
+  /** Subscribes this window to live `computerframe` events for one computer-use session, or stops watching when `id` is null.
+   * Asked again with the same id once a frame is shown, as `browser.watch` is. */
   'computer.watch': {params: {id?: string | null}; result: null};
   /** The person writes in a channel: to its lead, whoever the message names. With `threadId`, in a task's thread: its
    * worker reads it, and the lead hears of it. `queue` decides for this one message what Queue messages decides
@@ -1249,8 +1267,6 @@ export type Events = {
   message: Message;
   /** One queued user message was cancelled before the lead read it and removed from chat. */
   messageremoved: {channelId: string; messageId: string};
-  /** A channel's chat was emptied: what a window keeps of its messages, tasks and steps is no more. */
-  cleared: {channelId: string};
   activity: Activity;
   /** Live context window usage update for a channel's lead session. */
   context: {channelId: string; context: ContextUsage};

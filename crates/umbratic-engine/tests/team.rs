@@ -31,7 +31,7 @@ case "$prompt" in
       'first try') reply='The tests are missing.\nVERDICT: FAIL' ;;
       *) reply='Ran the tests; they pass.\nVERDICT: PASS' ;;
     esac ;;
-  *'(in #general): Ship the feature'*)
+  *'(in general): Ship the feature'*)
     tool start_task '{"title":"Part one","prompt":"Do part one.","writes":true}'
     tool start_task '{"title":"Part one again","prompt":"Do part one again.","writes":true,"worker":"worker-2"}'
     tool start_task '{"title":"Part two","prompt":"Do part two.","writes":false}'
@@ -40,31 +40,31 @@ case "$prompt" in
     tool start_task '{"title":"Part three","prompt":"Do part three.","writes":false,"worker":"worker-9"}'
     tool start_task "{\"title\":\"Part three\",\"prompt\":\"$(printf '%40001s' '' | tr ' ' x)\",\"writes\":false}"
     reply='Two parts, one each.' ;;
-  *'(in #general): Ship part four'*) tool start_task '{"title":"Part four","prompt":"Do part four.","writes":true}'; reply='Starting part four.' ;;
-  *'(in #general): Ship part five'*) tool start_task '{"title":"Part five","prompt":"Do part five.","writes":true}'; reply='Starting part five.' ;;
-  *'(in #general): Ship part six'*) tool start_task '{"title":"Part six","prompt":"Do part six.","writes":true}'; reply='Starting part six.' ;;
-  *'(in #general): Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
-  *'(in #general): Take your time'*)
+  *'(in general): Ship part four'*) tool start_task '{"title":"Part four","prompt":"Do part four.","writes":true}'; reply='Starting part four.' ;;
+  *'(in general): Ship part five'*) tool start_task '{"title":"Part five","prompt":"Do part five.","writes":true}'; reply='Starting part five.' ;;
+  *'(in general): Ship part six'*) tool start_task '{"title":"Part six","prompt":"Do part six.","writes":true}'; reply='Starting part six.' ;;
+  *'(in general): Ship part seven'*) echo "error: the stand-in lead is overloaded" >&2; exit 1 ;;
+  *'(in general): Take your time'*)
     tool start_task '{"title":"Slow","prompt":"Take it slow.","writes":false}'
     echo $$ > "$UMBRATIC_STAND_IN/slow.pid"; sleep 30; reply='Done at last.' ;;
-  *'(in #general): Run gated task'*) tool start_task '{"title":"Gated","prompt":"Do the gated slow task.","writes":false}'; reply='Starting worker-1.' ;;
-  *'(in #general): Every Friday at 9, draft the weekly update'*)
+  *'(in general): Run gated task'*) tool start_task '{"title":"Gated","prompt":"Do the gated slow task.","writes":false}'; reply='Starting worker-1.' ;;
+  *'(in general): Every Friday at 9, draft the weekly update'*)
     tool schedule '{"title":"Weekly update","prompt":"Draft the weekly update from what shipped.","schedule":{"kind":"weekly","days":["fri"],"time":"09:00"}}'
     tool schedule '{"title":"Too often","prompt":"Check.","schedule":{"kind":"every","minutes":5}}'
     tool list_schedules '{}'
     reply='Scheduled the weekly update for Fridays at 9:00 AM.' ;;
-  *"Automation 'Weekly update' (in #general), on its schedule: Draft the weekly update from what shipped."*) reply='@You Here is the weekly update.' ;;
-  *'(in #general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
-  *'(in #general): Ship part eight'*) tool start_task '{"title":"Part eight","prompt":"Do part eight.","writes":false}'; reply='Starting part eight.' ;;
-  *'(in #general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
-  *'(in #general): Map the code in parts'*)
+  *"Automation 'Weekly update' (in general), on its schedule: Draft the weekly update from what shipped."*) reply='@You Here is the weekly update.' ;;
+  *'(in general): Steer check'*) reply='@You Heard you while worker-1 is still running.' ;;
+  *'(in general): Ship part eight'*) tool start_task '{"title":"Part eight","prompt":"Do part eight.","writes":false}'; reply='Starting part eight.' ;;
+  *'(in general): Start the long task'*) tool start_task '{"title":"Long","prompt":"Take it slow.","writes":false}'; reply='Starting the long task.' ;;
+  *'(in general): Map the code in parts'*)
     tool start_task '{"title":"Map part A","prompt":"Map part A.","writes":false}'
     tool start_task '{"title":"Map part B","prompt":"Map part B.","writes":false}'
     status='Splitting this in two: part A and part B.'; reply=NOTHING ;;
-  *'(in #general): Quiet then real'*) keep_open=1; reply=NOTHING ;;
-  *'(in #general): Finish quiet then real'*) reply='@You All done.' ;;
-  *'(in #general): Quiet twice'*) keep_open=1; reply=NOTHING ;;
-  *'(in #general): Finish quiet twice'*) reply=NOTHING ;;
+  *'(in general): Quiet then real'*) keep_open=1; reply=NOTHING ;;
+  *'(in general): Finish quiet then real'*) reply='@You All done.' ;;
+  *'(in general): Quiet twice'*) keep_open=1; reply=NOTHING ;;
+  *'(in general): Finish quiet twice'*) reply=NOTHING ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
     printf '%s\n' "$prompt" | grep -E "^worker-[0-9]+ (finished|asks about|could not go on with) task [0-9]+ '" > "$UMBRATIC_STAND_IN/heard"
@@ -716,14 +716,15 @@ async fn whole_run() {
     // It stays said when the window looks again and nothing about the CLI has changed.
     assert_eq!(ask(&engine, "providers.refresh", json!({})).await["providers"][1]["error"], failed["error"]);
 
-    // A channel works in a folder, with the one team every channel has.
-    let created = ask(&engine, "channels.create", json!({"name": "general", "folder": project})).await;
-    assert_eq!((&created["name"], &created["kind"]), (&json!("general"), &json!("channel")));
+    // A chat works in a project's folder, with the one team every chat has.
+    let proj = ask(&engine, "projects.create", json!({"name": "general", "folder": project})).await;
+    let created = ask(&engine, "channels.create", json!({"projectId": proj["id"]})).await;
+    assert_eq!((&created["name"], &created["kind"]), (&json!("New chat"), &json!("channel")));
     let channel = created["id"].as_str().unwrap().to_owned();
+    ask(&engine, "channels.rename", json!({"id": channel, "name": "general"})).await;
     std::fs::write(state.join("folder"), project.display().to_string()).unwrap();
-    // That team starts on Auto, each seat on its CLI's own default at its default effort: the lead on the first CLI of
-    // its order with room, the one worker on the CLI with the most room, and the reviewer on a CLI that neither is on.
-    // Claude Code says which model is its default; Antigravity and Codex do not, and pick theirs themselves.
+    // That team starts with unchosen seats: the lead on the first signed-in CLI in order (Claude Code, on its marked
+    // default at its default effort), and null workers and reviewer sitting where the lead does.
     let seats = |team: &Value| {
         let seat = |agent: &Value| ["handle", "provider", "model", "effort"].map(|field| agent[field].as_str().unwrap().to_owned()).join(" ");
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
@@ -731,23 +732,23 @@ async fn whole_run() {
     let automatic = ask(&engine, "snapshot", json!({})).await["team"].clone();
     assert_eq!(
         seats(&automatic),
-        ["lead claude opus default", "worker-1 antigravity default default", "reviewer codex default default"]
+        ["lead claude opus default", "worker-1 claude opus default", "reviewer claude opus default"]
     );
-    assert!(automatic["agents"].as_array().unwrap().iter().all(|agent| agent["auto"] == true));
+    assert!(automatic["agents"].as_array().unwrap().iter().all(|agent| agent.get("auto").is_none()));
     assert_eq!(automatic["access"], "auto");
-    // A seat the person pins stays as they pinned it, and the others stay the engine's choice.
+    // A seat the person pins stays as they pinned it, and null seats sit where the lead does.
     let pinned = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
     let mixed = ask(&engine, "team.set", json!({"lead": null, "workers": [null, pinned], "reviewer": null, "review": true, "access": "read"})).await;
     assert_eq!(
         seats(&mixed),
         [
             "lead claude opus default",
-            "worker-1 antigravity default default",
+            "worker-1 claude opus default",
             "worker-2 grok grok-small low",
-            "reviewer codex default default"
+            "reviewer claude opus default"
         ]
     );
-    assert_eq!(mixed["agents"].as_array().unwrap().iter().map(|agent| agent["auto"] == true).collect::<Vec<_>>(), [true, true, false, true]);
+    assert!(mixed["agents"].as_array().unwrap().iter().all(|agent| agent.get("auto").is_none()));
     assert_eq!(mixed["access"], "read");
     // Each seat has an effort; worker-2's is one its model does not take, and a seat kept without one has its model's.
     let team = json!({
@@ -852,9 +853,6 @@ async fn whole_run() {
             .count()
     );
     assert_eq!((&opened["tasks"][0]["request"], &opened["tasks"][0]["author"]["provider"]), (&json!("Do part one."), &json!("codex")));
-    // Notes are user-owned via channels.setNotes (not writable by agents).
-    ask(&engine, "channels.setNotes", json!({"id": channel, "notes": "Ships the feature in two parts."})).await;
-    assert_eq!(ask(&engine, "snapshot", json!({})).await["channels"][0]["notes"], "Ships the feature in two parts.");
     assert_eq!(answer["author"], json!({"name": "Antigravity", "role": "lead", "provider": "antigravity", "model": "default"}));
     assert_eq!(said("worker-1", "report")[0]["author"]["provider"], "codex");
     assert_eq!(said("reviewer", "review")[0]["author"]["model"], "haiku");
@@ -1088,8 +1086,8 @@ async fn whole_run() {
     );
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
     let brief = &told[told.rfind("You are lead,").unwrap()..];
-    assert!(brief.contains("Notes:\nShips the feature in two parts.") && brief.contains("The conversation so far:"), "{brief}");
-    assert!(brief.contains("Part six is on staging.") && brief.contains("You (in #general): Hello, team"), "{brief}");
+    assert!(brief.contains("The conversation so far:"), "{brief}");
+    assert!(brief.contains("Part six is on staging.") && brief.contains("You (in general): Hello, team"), "{brief}");
     request(&engine, &channel, "Hello once more").await;
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     for expected in ["grok agent --no-leader --model grok-stand-in stdio\n", "grok agent --no-leader --model grok-stand-in stdio resume grok-"] {

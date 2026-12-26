@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
+import {clockTime, movedLine, needsYou, openTaskOf, pausedLine, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
   withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
@@ -8,8 +8,8 @@ const message = (seq, from, extra = {}) => ({id: `m${seq}`, channelId: 'c', runI
   author: from === 'user' ? null : author, thread: null, at: seq, ...extra});
 const task = (id, more = {}) => ({id, channelId: 'c', handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '', author,
   replies: 1, rootSeq: 0, createdAt: Number(id), updatedAt: Number(id), ...more});
-const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
-  repliedAt: null, notes: '', createdAt: 0, ...more});
+const channel = (id, more = {}) => ({id, projectId: 'p1', kind: 'channel', name: id, folder: null, extraFolders: [], model: null, worktree: true, working: false, unread: 0, waiting: null,
+  repliedAt: null, archived: false, createdAt: 0, ...more});
 
 test('a task hangs under the lead message it names, else the newest lead message before it, else the message it was started after', () => {
   const main = [message(1, 'user'), message(2, 'lead'), message(5, 'user'), message(7, 'lead')];
@@ -94,12 +94,6 @@ test('the working line names the lead while it works, else only its team', () =>
   assert.deepEqual(workingWho(['worker-1', 'lead']), {text: 'Lead', handle: 'lead'});
   assert.deepEqual(workingWho(['worker-2']), {text: 'Team', handle: null});
   assert.deepEqual(workingWho(['worker-1', 'reviewer']), {text: 'Team', handle: null});
-});
-
-test('the Notes count shows only once they are near the most they hold', () => {
-  assert.equal(notesCount(''), null);
-  assert.equal(notesCount('x'.repeat(7000)), null);
-  assert.equal(notesCount('x'.repeat(7412)), '7,412 / 8,000');
 });
 
 test('a time reads as a clock says it, with its weekday when it is not today', () => {

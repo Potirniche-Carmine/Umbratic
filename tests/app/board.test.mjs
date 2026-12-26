@@ -7,8 +7,8 @@ const NOW = 100 * DAY;
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
 const task = (id, channelId, more = {}) => ({id, channelId, handle: 'worker-1', title: `Task ${id}`, status: 'working', writes: true, request: '',
   author, replies: 1, rootSeq: 0, landing: null, resumesAt: null, createdAt: NOW - 1000, updatedAt: NOW - 1000, ...more});
-const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, queued: 0, unread: 0,
-  waiting: null, question: null, repliedAt: null, notes: '', pausedUntil: null, pausedBy: [], createdAt: 0, ...more});
+const channel = (id, more = {}) => ({id, projectId: 'p1', kind: 'channel', name: id, folder: null, extraFolders: [], model: null, worktree: true, working: false, queued: 0, unread: 0,
+  waiting: null, question: null, repliedAt: null, pausedUntil: null, pausedBy: [], archived: false, createdAt: 0, ...more});
 const chat = (id, more = {}) => channel(id, {kind: 'dm', model: {provider: 'claude', model: 'opus', effort: 'default', fast: false}, worktree: false, ...more});
 const landing = (more = {}) => ({status: 'merged', filesChanged: 3, insertions: 17, deletions: 2, ...more});
 const ids = columns => columns.map(column => [column.id, column.cards.map(card => card.key)]);
@@ -156,13 +156,18 @@ test('DM chats share Done’s thirty with tasks', () => {
   assert.equal(done.cards[DONE_MOST - 1].key, `a/${DONE_MOST - 2}`);
 });
 
-test('an archived chat is no card, whatever it is doing', () => {
-  const columns = boardColumns({}, [
+test('an archived chat of either kind is no card, whatever it is doing', () => {
+  const automation = {id: 'a1', channelId: 'team-arch', title: 'Nightly', prompt: '', schedule: {kind: 'daily', time: '09:00'},
+    skills: [], nextRun: NOW + 1000, lastRun: null, paused: false, createdAt: 0};
+  const columns = boardColumns({
+    'team-arch': [task('1', 'team-arch', {status: 'working'})],
+  }, [
+    channel('team-arch', {waiting: 'question', question: 'Still here?', archived: true}),
     chat('asks', {waiting: 'question', archived: true}),
     chat('works', {working: true, archived: true}),
     chat('replied', {repliedAt: NOW - 1000, archived: true}),
     chat('shown', {repliedAt: NOW - 1000}),
-  ], NOW);
+  ], NOW, [automation]);
   assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
 });
 

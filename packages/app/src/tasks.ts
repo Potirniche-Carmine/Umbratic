@@ -236,14 +236,3 @@ export function workingWho(busy: string[]): {text: string; handle: string | null
   if (busy.includes('lead') || !busy.length) return {text: 'Lead', handle: 'lead'};
   return {text: 'Team', handle: null};
 }
-
-/** The most a channel's Notes hold: `channels.setNotes` takes no more. */
-export const NOTES_MOST = 8000;
-/** Past this many characters the Notes say how many they hold. */
-const NOTES_COUNTED = 7000;
-
-/** What the foot of the Notes says of their length: nothing until they are near the most they hold. */
-export function notesCount(notes: string): string | null {
-  const length = notes.length;
-  return length > NOTES_COUNTED ? `${length.toLocaleString('en-US')} / ${NOTES_MOST.toLocaleString('en-US')}` : null;
-}

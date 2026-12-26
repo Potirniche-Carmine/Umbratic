@@ -255,7 +255,8 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let engine = Engine::start(&data, false).unwrap();
     engine.ready().await;
 
-    let dm = ask(&engine, "dms.open", json!({"provider": "claude", "model": "default", "folder": repo})).await;
+    let project = ask(&engine, "projects.create", json!({"name": "bridge", "folder": repo})).await;
+    let dm = ask(&engine, "dms.create", json!({"projectId": project["id"], "provider": "claude", "model": "default"})).await;
     let ws_id = dm["id"].as_str().unwrap().to_owned();
     assert_eq!(dm["kind"], "dm");
 

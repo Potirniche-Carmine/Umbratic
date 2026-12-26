@@ -1,12 +1,12 @@
 // The engine of the website's demo. The interface's `useEngine` takes this in place of `packages/app/src/engine.ts`
 // (`apps/web/build.mjs --demo` swaps it in): the same calls and events, answered in the page from the sample world in
 // `world.ts`, with each run played from a script. Nothing is stored and nothing goes over the network.
-import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, LocalModels, Message, MessageKind, Methods, ProviderId, Role, Schedule, Seat, Settings,
+import type {Activity, Agent, Automation, Browser, BrowserState, Channel, Events, Extensions, FileView, Found, ImageAttachment, LocalModels, Message, MessageKind, Methods, Project, ProviderId, Role, Schedule, Seat, Settings,
   Snapshot, Step, Task, Team, TeamSetup} from '../../../../packages/app/src/protocol';
 import {baseName, rank} from '../../../../packages/app/src/lookup';
 import {question} from '../../../../packages/app/src/runs';
 import {beats, followUp, type Beat, type Changes, type Script} from './script';
-import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DICTATED, DISK, DRAFT, FILES, HOME, KV_TOKEN, LOCAL, place, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
+import {anything, AUTOMATIONS, CHANNELS, chatAnswer, DICTATED, DISK, DRAFT, FILES, HOME, KV_TOKEN, LOCAL, place, PROJECTS as START_PROJECTS, PROVIDERS, receipt, type Start, weeklyUpdate} from './world';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -15,16 +15,15 @@ const shown: Partial<Settings> = {};
 export function configure(settings: Partial<Settings>) { Object.assign(shown, settings); }
 
 const STOPPED = 'Stopped before the team finished.';
-const PROJECTS = `${HOME}/Projects`;
+const PROJECTS_DIR = `${HOME}/Projects`;
 
 const providerOf = (id: ProviderId) => PROVIDERS.find(item => item.id === id)!;
 
-/** Where the engine seats an Auto seat in the demo, by role: each on its CLI's own default model, at its own effort. */
-const AUTO: Record<Role, Seat> = {
-  lead: {provider: 'claude', model: 'opus', effort: 'default', fast: false},
-  worker: {provider: 'codex', model: 'default', effort: 'default', fast: false},
-  reviewer: {provider: 'antigravity', model: 'default', effort: 'default', fast: false},
-};
+function defaultSeat(): Seat {
+  const first = PROVIDERS.find(item => item.signedIn && item.models.length) ?? PROVIDERS[0];
+  const model = first.models.find(item => item.default) ?? first.models[0];
+  return {provider: first.id, model: model.id, effort: 'default', fast: false};
+}
 
 const WEEK = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
@@ -45,12 +44,13 @@ function nextRun(schedule: Schedule): number {
 }
 
 function teamOf(setup: TeamSetup): Team {
-  const agent = (handle: string, role: Role, chosen: Seat | null): Agent =>
-    ({...(chosen ?? AUTO[role]), handle, role, name: providerOf((chosen ?? AUTO[role]).provider).agent, auto: !chosen});
+  const lead = setup.lead ?? defaultSeat();
+  const agent = (handle: string, role: Role, chosen: Seat): Agent =>
+    ({...chosen, handle, role, name: providerOf(chosen.provider).agent});
   return {access: setup.access, agents: [
-    agent('lead', 'lead', setup.lead),
-    ...setup.workers.slice(0, 8).map((chosen, index) => agent(`worker-${index + 1}`, 'worker', chosen)),
-    ...(setup.review ? [agent('reviewer', 'reviewer', setup.reviewer)] : []),
+    agent('lead', 'lead', lead),
+    ...setup.workers.slice(0, 8).map((chosen, index) => agent(`worker-${index + 1}`, 'worker', chosen ?? lead)),
+    ...(setup.review ? [agent('reviewer', 'reviewer', setup.reviewer ?? lead)] : []),
   ]};
 }
 
@@ -82,10 +82,20 @@ export class Engine {
   status: EngineStatus = 'connecting';
   private listeners = new Map<keyof Events, Set<(data: never) => void>>();
   private statusListeners = new Set<(status: EngineStatus) => void>();
+  private projects: Project[] = [];
   private channels: Kept[] = [];
   /** What each done task changed, by channel and task. */
   private diffs = new Map<string, string>();
-  private team: Team = teamOf({lead: null, workers: [null, null], reviewer: null, review: true, access: 'auto'});
+  private team: Team = teamOf({
+    lead: {provider: 'claude', model: 'opus', effort: 'default', fast: false},
+    workers: [
+      {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false},
+      {provider: 'codex', model: 'gpt-6.2-sol', effort: 'default', fast: false},
+    ],
+    reviewer: {provider: 'antigravity', model: 'gemini-4-hydrogen', effort: 'default', fast: false},
+    review: true,
+    access: 'auto',
+  });
   private current: string | null = CHANNELS[0].id;
   private drafts: Record<string, string> = {[DRAFT.channel]: DRAFT.body};
   /** The pictures of unsent drafts, by channel, as the page has them. */
@@ -93,7 +103,7 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: 'off', boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null,
     notifications: {questions: true, tasks: true, automations: true, sound: true}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
@@ -114,6 +124,15 @@ export class Engine {
 
   constructor(_url: string, _key: string) {
     this.quiet = true;
+    this.projects = START_PROJECTS.map((project, index) => ({
+      id: project.id,
+      name: project.name,
+      folder: project.folder ? `${PROJECTS_DIR}/${project.folder}` : null,
+      extraFolders: [],
+      seed: project.seed,
+      picture: null,
+      createdAt: Date.now() - (START_PROJECTS.length - index) * 86_400_000,
+    }));
     for (const start of CHANNELS) this.begin(start);
     this.quiet = false;
   }
@@ -166,15 +185,16 @@ export class Engine {
     const context = item.kind === 'dm'
       ? {used: item.messages.length ? 18_400 + item.messages.length * 2_100 : 0, window: 200_000, cached: 0, compacting: false, hasSession: item.messages.length > 0}
       : null;
-    return {id: item.id, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model,
+    return {id: item.id, projectId: item.projectId, kind: item.kind, name: item.name, folder: item.folder, extraFolders: item.extraFolders, model: item.model,
       team: item.kind === 'channel' ? (item.team ?? this.team) : undefined, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      notes: item.notes, pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
+      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
-    return {providers: PROVIDERS, looked: true, channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
+    return {providers: PROVIDERS, looked: true, projects: this.projects.map(project => ({...project, extraFolders: [...project.extraFolders]})),
+      channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
       settings: {...this.settings}, browser: this.browser(), dictation: false, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
   }
 
@@ -200,30 +220,35 @@ export class Engine {
     setTimeout(step, 350);
   }
 
+  private project(id: string): Project {
+    const found = this.projects.find(item => item.id === id);
+    if (!found) throw new Error('That project is not there any more.');
+    return found;
+  }
+
   private find(id: string): Kept {
     const found = this.channels.find(item => item.id === id);
-    if (!found) throw new Error('That channel is not there any more.');
+    if (!found) throw new Error('That chat is not there any more.');
     return found;
   }
 
   private agents(kept: Kept): Agent[] {
-    if (kept.model) return [{...kept.model, handle: 'lead', role: 'lead', name: providerOf(kept.model.provider).agent, auto: false}];
+    if (kept.model) return [{...kept.model, handle: 'lead', role: 'lead', name: providerOf(kept.model.provider).agent}];
     return (kept.team ?? this.team).agents;
   }
 
-  private add(fields: Pick<Channel, 'id' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, notes: '', pausedUntil: null, pausedBy: [], archived: false, createdAt,
+  private add(fields: Pick<Channel, 'id' | 'projectId' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
   }
 
-  /** A channel of the sample world, with what was said in it before and the run it is in the middle of. */
+  /** A chat of the sample world, with what was said in it before and the run it is in the middle of. */
   private begin(start: Start) {
     const began = start.past[0]?.at ?? Date.now() - (start.live?.started ?? 0);
-    const kept = this.add({id: start.id, kind: start.model ? 'dm' : 'channel', name: start.name, folder: start.folder ? `${PROJECTS}/${start.folder}` : null,
+    const kept = this.add({id: start.id, projectId: start.projectId, kind: start.model ? 'dm' : 'channel', name: start.name, folder: start.folder ? `${PROJECTS_DIR}/${start.folder}` : null,
       model: start.model ?? null, worktree: !!start.worktree}, began - 60_000);
-    kept.notes = start.notes ?? '';
     for (const past of start.past) {
       const runId = this.id('run');
       const by = this.automations.find(automation => automation.id === past.automation);
@@ -548,11 +573,6 @@ export class Engine {
     for (const file of files) for (let cut = file.lastIndexOf('/'); cut > 0; cut = file.lastIndexOf('/', cut - 1)) folders.add(file.slice(0, cut));
     const listed: Found[] = [...[...files].map(path => ({path, folder: false})), ...[...folders].map(path => ({path, folder: true}))];
     return rank(query.trim(), listed, item => ({name: baseName(item).replace(/\/$/, ''), more: [item.path]})).slice(0, most);
-  }
-
-  /** A new DM chat with a model, named "New chat" until its first message names it. */
-  private chat(seat: Seat, folder: string | null, worktree: boolean): Kept {
-    return this.add({id: this.id('dm'), kind: 'dm', name: 'New chat', folder, model: seat, worktree});
   }
 
   /** A download that advances on its own: a few percent each half second, then checking, then ready. */
@@ -896,19 +916,81 @@ export class Engine {
         const {channelId, taskId} = params as Methods['tasks.diff']['params'];
         return this.diffs.get(`${channelId}/${taskId}`) ?? '';
       }
-      case 'channels.create': {
-        const {name, folder, extraFolders} = params as Methods['channels.create']['params'];
-        const kept = this.add({id: this.id('channel'), kind: 'channel', name, folder: folder ?? null, model: null, worktree: true});
-        kept.extraFolders = distinctExtraFolders(kept.folder, extraFolders ?? []);
+      case 'projects.create': {
+        const {name, folder, extraFolders, seed, picture} = params as Methods['projects.create']['params'];
+        const root = folder ?? null;
+        const created: Project = {
+          id: this.id('project'),
+          name: name.trim() || 'Project',
+          folder: root,
+          extraFolders: distinctExtraFolders(root, extraFolders ?? []),
+          seed: seed?.trim() || this.id('seed'),
+          picture: picture ?? null,
+          createdAt: Date.now(),
+        };
+        this.projects.push(created);
         this.changed();
-        return this.view(kept);
+        return {...created, extraFolders: [...created.extraFolders]};
       }
-      case 'channels.reorder': {
-        const {ids} = params as Methods['channels.reorder']['params'];
+      case 'projects.readPicture': throw new Error('The demo has no files to read.');
+      case 'projects.update': {
+        const {id, name, folder, extraFolders, seed, picture} = params as Methods['projects.update']['params'];
+        const project = this.project(id);
+        if (name !== undefined && name.trim()) project.name = name.trim();
+        if (folder !== undefined) project.folder = folder;
+        if (extraFolders !== undefined || folder !== undefined) {
+          project.extraFolders = distinctExtraFolders(project.folder, extraFolders ?? project.extraFolders);
+        }
+        if (seed !== undefined && seed.trim()) project.seed = seed.trim();
+        if (picture !== undefined) project.picture = picture;
+        this.changed();
+        return {...project, extraFolders: [...project.extraFolders]};
+      }
+      case 'projects.remove': {
+        const {id} = params as Methods['projects.remove']['params'];
+        this.project(id);
+        const removed = new Set(this.channels.filter(item => item.projectId === id).map(item => item.id));
+        for (const item of this.channels) {
+          if (item.projectId !== id) continue;
+          item.timers.forEach(clearTimeout);
+          delete this.drafts[item.id];
+          delete this.draftImages[item.id];
+        }
+        this.channels = this.channels.filter(item => item.projectId !== id);
+        this.projects = this.projects.filter(item => item.id !== id);
+        this.automations = this.automations.filter(automation => !removed.has(automation.channelId));
+        if (this.current && removed.has(this.current)) this.current = null;
+        this.changed();
+        this.emit('automations', this.automationList());
+        return null;
+      }
+      case 'projects.reorder': {
+        const {ids} = params as Methods['projects.reorder']['params'];
         const at = new Map(ids.map((id, index) => [id, index]));
-        this.channels = this.channels.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
+        this.projects = this.projects.slice().sort((a, b) => {
+          const orderA = at.get(a.id);
+          const orderB = at.get(b.id);
+          if (orderA !== undefined && orderB !== undefined) return orderA - orderB;
+          if (orderA !== undefined) return -1;
+          if (orderB !== undefined) return 1;
+          return a.createdAt - b.createdAt;
+        });
         this.changed();
         return null;
+      }
+      case 'channels.create': {
+        const {projectId} = params as Methods['channels.create']['params'];
+        const project = this.project(projectId);
+        const existingEmpty = this.channels.find(item => item.projectId === projectId && item.kind === 'channel' && !item.archived && !item.messages.length);
+        if (existingEmpty) return this.view(existingEmpty);
+        const newest = this.channels
+          .filter(item => item.projectId === projectId && item.kind === 'channel')
+          .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt))[0];
+        const kept = this.add({id: this.id('channel'), projectId, kind: 'channel', name: 'New chat', folder: project.folder, model: null, worktree: true});
+        kept.extraFolders = [...project.extraFolders];
+        kept.team = newest?.team ?? this.team;
+        this.changed();
+        return this.view(kept);
       }
       case 'channels.rename': {
         const {id, name} = params as Methods['channels.rename']['params'];
@@ -928,19 +1010,10 @@ export class Engine {
         this.emit('automations', this.automationList());
         return null;
       }
-      case 'channels.clear': {
-        const kept = this.find((params as Methods['channels.clear']['params']).id);
-        kept.timers.forEach(clearTimeout);
-        Object.assign(kept, {messages: [], steps: [], activity: new Map(), tasks: [], started: [], timers: [], run: null, queue: [], next: null});
-        this.emit('cleared', {channelId: kept.id});
-        this.changed();
-        return null;
-      }
       case 'channels.setFolder': {
         const {id, folder, extraFolders} = params as Methods['channels.setFolder']['params'];
         const kept = this.find(id);
-        if (kept.kind === 'dm' && extraFolders?.length) throw new Error('Only a channel has more than one folder.');
-        if (kept.kind === 'dm' && kept.messages.length) throw new Error('A chat keeps its folder once it has a message.');
+        if (kept.kind === 'dm' && kept.messages.length && folder !== kept.folder) throw new Error('A chat keeps its folder once it has a message.');
         kept.folder = folder;
         kept.extraFolders = distinctExtraFolders(folder, extraFolders ?? kept.extraFolders);
         this.emit('channel', this.view(kept));
@@ -977,58 +1050,63 @@ export class Engine {
         return this.draftImages[id] ?? [];
       }
       case 'channels.compact': return {used: 9_200, window: 200_000, cached: 0, compacting: false, hasSession: true};
-      case 'channels.newSession': case 'dms.newSession': {
-        const kept = this.find((params as Methods['dms.newSession']['params']).id);
-        if (kept.kind !== 'dm' || !kept.model) return this.view(kept);
-        const chat = this.chat(kept.model, kept.folder, kept.worktree);
-        this.changed();
-        return this.view(chat);
-      }
       case 'channels.open': {
         const {id, setCurrent} = params as Methods['channels.open']['params'];
         const kept = this.find(id);
-        if (setCurrent !== false) this.current = id;
+        if (setCurrent !== false) {
+          this.current = id;
+          this.settings.lastChats = {...this.settings.lastChats, [kept.projectId]: id};
+        }
         if (kept.unread) { kept.unread = 0; this.emit('channel', this.view(kept)); }
         const last = new Map<string, Step>();
         for (const step of kept.steps) if (step.kind === 'tool') last.set(step.handle, step);
         return {messages: [...kept.messages], activity: [...kept.activity.values()].filter(item => item.working), last: [...last.values()],
           tasks: kept.tasks.map(task => ({...task}))};
       }
-      case 'channels.setNotes': {
-        const {id, notes} = params as Methods['channels.setNotes']['params'];
-        const kept = this.find(id);
-        kept.notes = notes;
-        this.emit('channel', this.view(kept));
-        return null;
-      }
       case 'channels.read': {
         const kept = this.find((params as Methods['channels.read']['params']).id);
         if (kept.unread) { kept.unread = 0; this.emit('channel', this.view(kept)); }
         return null;
       }
-      case 'dms.open': {
-        const {provider, model, effort, fast, folder} = params as Methods['dms.open']['params'];
-        const at = folder ?? null;
-        const latest = this.channels.filter(item => item.kind === 'dm' && item.model?.provider === provider && item.model.model === model && item.folder === at && !item.archived)
-          .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt))[0];
-        const seat: Seat = {provider, model, effort: effort ?? this.settings.efforts[`${provider}/${model}`] ?? 'default', fast: !!fast};
-        const kept = latest ?? this.chat(seat, at, false);
-        if (latest && (effort !== undefined || fast !== undefined)) {
-          latest.model = {...latest.model!, ...(effort !== undefined ? {effort} : null), ...(fast !== undefined ? {fast} : null)};
+      case 'dms.create': {
+        const {projectId, provider, model, effort, fast} = params as Methods['dms.create']['params'];
+        const project = this.project(projectId);
+        const newestIn = (list: Kept[]) => list.filter(item => item.kind === 'dm' && item.model)
+          .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt))[0]?.model ?? null;
+        const base = provider && model
+          ? {provider, model, effort: effort ?? this.settings.efforts[`${provider}/${model}`] ?? 'default', fast: !!fast}
+          : (newestIn(this.channels.filter(item => item.projectId === projectId)) ?? newestIn(this.channels) ?? defaultSeat());
+        const seat: Seat = {
+          provider: base.provider,
+          model: base.model,
+          effort: effort ?? base.effort,
+          fast: fast ?? base.fast,
+        };
+        const existingEmpty = this.channels.find(item => item.projectId === projectId && item.kind === 'dm' && !item.archived && !item.messages.length);
+        if (existingEmpty) {
+          existingEmpty.model = seat;
+          this.changed();
+          return this.view(existingEmpty);
         }
+        const kept = this.add({id: this.id('dm'), projectId, kind: 'dm', name: 'New chat', folder: project.folder, model: seat, worktree: false});
+        kept.extraFolders = [...project.extraFolders];
         this.changed();
         return this.view(kept);
       }
-      case 'dms.past': {
-        const {provider, model} = params as Methods['dms.past']['params'];
-        return this.channels.filter(item => item.kind === 'dm' && item.model?.provider === provider && item.model.model === model)
-          .sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt)).map(item => this.view(item));
+      case 'dms.setModel': {
+        const {id, provider, model, effort, fast} = params as Methods['dms.setModel']['params'];
+        const kept = this.find(id);
+        if (kept.kind !== 'dm') throw new Error('Only a direct chat has one model.');
+        if (kept.messages.length) throw new Error('A direct chat keeps its model once it has a message.');
+        kept.model = {provider, model, effort: effort ?? this.settings.efforts[`${provider}/${model}`] ?? 'default', fast: !!fast};
+        this.emit('channel', this.view(kept));
+        return this.view(kept);
       }
       case 'dms.archive': case 'dms.unarchive': {
         const archived = method === 'dms.archive';
         for (const id of (params as Methods['dms.archive']['params']).ids) {
           const kept = this.channels.find(item => item.id === id);
-          if (!kept || kept.kind !== 'dm' || kept.archived === archived) continue;
+          if (!kept || kept.archived === archived) continue;
           kept.archived = archived;
           this.emit('channel', this.view(kept));
         }
@@ -1072,8 +1150,8 @@ export class Engine {
         // Writing in an archived chat brings it back.
         if (kept.archived) { kept.archived = false; this.emit('channel', this.view(kept)); }
         if (kept.pausedUntil) this.unpause(kept, 'working');
-        // A DM is named by its first message.
-        if (kept.kind === 'dm' && !kept.messages.length) kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;
+        // A new chat is named by its first message.
+        if (!kept.messages.length && kept.name === 'New chat') kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;
         // A pasted or chosen image stays in the page: its `data:` address is its path, and `images.read` gives it back.
         const pictures = images?.map(image => ({path: image.uri, mediaType: image.mediaType ?? 'image/png'}));
         const message = this.say(kept, runId, 'user', ['lead'], 'message', true, body, null, Date.now(), pictures);

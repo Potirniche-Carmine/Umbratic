@@ -3,8 +3,9 @@ import test from 'node:test';
 import {dot, jumpList, nextWaiting, outstanding, readable, sidebarOrder, since, staysAwake, summary} from '../../packages/app/src/attention.ts';
 import {configureDraftSaver, draftOf, draftsVersion, flushDrafts, hasDraft, hydrateDrafts, keepDraft, markDraftCleared, subscribeDrafts} from '../../packages/app/src/drafts.ts';
 
-const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
-  repliedAt: null, createdAt: 0, ...more});
+const project = (id, name = id) => ({id, name, folder: null, extraFolders: [], seed: id, picture: null, createdAt: 0});
+const channel = (id, more = {}) => ({id, projectId: 'p1', kind: 'channel', name: id, folder: null, extraFolders: [], model: null, worktree: true, working: false, unread: 0, waiting: null,
+  repliedAt: null, archived: false, createdAt: 0, ...more});
 const dm = (id, more = {}) => channel(id, {kind: 'dm', worktree: false, model: {provider: 'claude', model: 'opus', effort: 'default', fast: false}, ...more});
 
 test('a channel shows one dot: yellow before blue before grey', () => {
@@ -36,15 +37,16 @@ test('reading clears blue, but a question or a stop stays until the person write
   assert.equal(outstanding(channel('a', {working: true})), false);
 });
 
-test('the next waiting one goes round the channels, then the DMs newest first, skipping the open one', () => {
+test('the next waiting one goes round projects in order, team chats newest first then direct chats newest first, skipping the open one', () => {
+  const projects = [project('p1', 'Alpha'), project('p2', 'Beta')];
   const list = sidebarOrder([
-    dm('d-old', {waiting: 'question', repliedAt: 10}),
-    channel('a1'),
-    channel('a2', {waiting: 'stopped'}),
-    dm('d-new', {repliedAt: 90}),
-    channel('a3', {unread: 1}),
-  ]);
-  assert.deepEqual(list.map(item => item.id), ['a1', 'a2', 'a3', 'd-new', 'd-old']);
+    dm('d-old', {projectId: 'p1', waiting: 'question', repliedAt: 10}),
+    channel('a1', {projectId: 'p1', createdAt: 30}),
+    channel('a2', {projectId: 'p1', waiting: 'stopped', createdAt: 20}),
+    dm('d-new', {projectId: 'p1', repliedAt: 90}),
+    channel('b1', {projectId: 'p2', unread: 1, createdAt: 50}),
+  ], projects);
+  assert.deepEqual(list.map(item => item.id), ['a1', 'a2', 'd-new', 'd-old', 'b1']);
   assert.equal(nextWaiting(list, 'a1', 1).id, 'a2');
   assert.equal(nextWaiting(list, 'a2', 1).id, 'd-old');
   assert.equal(nextWaiting(list, 'd-old', 1).id, 'a2');
@@ -55,17 +57,19 @@ test('the next waiting one goes round the channels, then the DMs newest first, s
   assert.equal(nextWaiting([], null, 1), null);
 });
 
-test('⌘K lists channels and DMs in the sidebar’s order, found by name, folder or a DM’s model', () => {
+test('⌘K lists chats in the sidebar’s order, found by name, project name, folder or a direct chat’s model', () => {
+  const projects = [project('p1', 'Umbratic'), project('p2', 'Payments')];
   const list = [
-    dm('Rounding', {folder: '/Users/you/Projects/storefront', repliedAt: 5}),
-    channel('Release 0.2', {folder: '/Users/you/Projects/umbratic'}),
-    channel('Refunds', {folder: '/Users/you/Projects/payments-api'}),
+    dm('Rounding', {projectId: 'p2', folder: '/Users/you/Projects/storefront', repliedAt: 5}),
+    channel('Release 0.2', {projectId: 'p1', folder: '/Users/you/Projects/umbratic', createdAt: 10}),
+    channel('Refunds', {projectId: 'p2', folder: '/Users/you/Projects/payments-api', createdAt: 20}),
   ];
-  const names = query => jumpList(list, query, item => (item.model ? 'Claude Opus 5.5' : '')).map(item => item.name);
+  const names = query => jumpList(list, projects, query, item => (item.model ? 'Claude Opus 5.5' : '')).map(item => item.name);
   assert.deepEqual(names(''), ['Release 0.2', 'Refunds', 'Rounding']);
   assert.deepEqual(names('  REFU '), ['Refunds']);
+  assert.deepEqual(names('payments'), ['Refunds', 'Rounding']);
+  assert.deepEqual(names('umbratic'), ['Release 0.2']);
   assert.deepEqual(names('store'), ['Rounding']);
-  assert.deepEqual(names('payments'), ['Refunds']);
   assert.deepEqual(names('opus'), ['Rounding']);
   assert.deepEqual(names('nothing'), []);
 });
@@ -138,13 +142,19 @@ test('draft persistence coalesces edits, skips unchanged writes, and preserves u
   }
 });
 
-test('an archived chat raises no dot on the Board, and is left out of the sidebar\'s order and ⌘K', () => {
-  assert.equal(summary([dm('a', {unread: 1, archived: true}), dm('b', {waiting: 'question', archived: true})]), null);
+test('an archived chat of either kind raises no dot on the Board, and is left out of the sidebar\'s order and ⌘K', () => {
+  const projects = [project('p1', 'Main')];
+  assert.equal(summary([dm('a', {unread: 1, archived: true}), channel('b', {waiting: 'question', archived: true})]), null);
   assert.equal(summary([dm('a', {waiting: 'question', archived: true}), dm('b', {unread: 1})]), 'unread');
-  const list = [channel('c'), dm('kept', {createdAt: 1}), dm('away', {createdAt: 2, waiting: 'question', archived: true})];
-  assert.deepEqual(sidebarOrder(list).map(item => item.id), ['c', 'kept']);
-  assert.deepEqual(jumpList(list, 'away').map(item => item.id), []);
-  assert.equal(nextWaiting(sidebarOrder(list), null, 1), null);
+  const list = [
+    channel('c'),
+    channel('c-away', {waiting: 'question', archived: true}),
+    dm('kept', {createdAt: 1}),
+    dm('away', {createdAt: 2, waiting: 'question', archived: true}),
+  ];
+  assert.deepEqual(sidebarOrder(list, projects).map(item => item.id), ['c', 'kept']);
+  assert.deepEqual(jumpList(list, projects, 'away').map(item => item.id), []);
+  assert.equal(nextWaiting(sidebarOrder(list, projects), null, 1), null);
 });
 
 test('the computer stays awake always, or while working only as long as an agent on it works', () => {

@@ -77,14 +77,14 @@ test('draws chords as keycaps and in a line, for a Mac and for the rest', () => 
 test('refuses chords without ⌘/Ctrl or ⌥/Alt, chords another shortcut has, and chords the system keeps', () => {
   assert.equal(bindingError('threads.toggle', 'T', {}, true), 'Hold ⌘ or ⌥ as part of the chord.');
   assert.equal(bindingError('threads.toggle', 'Shift+T', {}, false), 'Hold Ctrl or Alt as part of the chord.');
-  assert.equal(bindingError('threads.toggle', 'Mod+N', {}, true), 'That chord already belongs to “New channel”.');
-  assert.equal(bindingError('threads.toggle', 'Mod+4', {}, true), 'That chord already belongs to “Go to channel 1–9”.');
+  assert.equal(bindingError('threads.toggle', 'Mod+N', {}, true), 'That chord already belongs to “New chat”.');
+  assert.equal(bindingError('threads.toggle', 'Mod+4', {}, true), 'That chord already belongs to “Go to project 1–9”.');
   assert.equal(bindingError('threads.toggle', 'Mod+Q', {}, true), 'That chord is kept for the system or for editing text.');
   assert.equal(bindingError('threads.toggle', 'Mod+Shift+T', {}, true), null, 'its own chord is no conflict');
   assert.equal(bindingError('threads.toggle', 'Alt+E', {}, true), null);
   // A chord freed by moving its shortcut can be taken; a moved shortcut's new chord cannot.
   assert.equal(bindingError('threads.toggle', 'Mod+N', {'channel.new': 'Mod+Alt+N'}, true), null);
-  assert.equal(bindingError('threads.toggle', 'Mod+Alt+N', {'channel.new': 'Mod+Alt+N'}, true), 'That chord already belongs to “New channel”.');
+  assert.equal(bindingError('threads.toggle', 'Mod+Alt+N', {'channel.new': 'Mod+Alt+N'}, true), 'That chord already belongs to “New chat”.');
 });
 
 test('only differences are stored, and resetting removes them', () => {

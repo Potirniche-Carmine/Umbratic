@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tower_http::services::ServeDir;
 
 use crate::engine::{BroadcastEvent, Engine};
@@ -26,6 +27,10 @@ use crate::link::Key;
 const LONGEST_FRAME: usize = 64 << 20;
 /// How long a new connection has to say its opening line.
 const OPENING: Duration = Duration::from_secs(10);
+/// How often a viewer that never says it has shown a frame (an Umbratic from before it did) is sent one.
+const UNANSWERED: Duration = Duration::from_secs(1);
+/// The longest a viewer is left alone after a frame, however long it took over it.
+const LONGEST_REST: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct Door {
@@ -156,8 +161,55 @@ impl Outbound for WindowOut {
     }
 }
 
+/// The live frames one connection watches. A frame is large, and an app may need longer to open and draw it than the
+/// next takes to come: they would pile up on the way, with everything after them, until that app stands still. So one
+/// is on its way at a time, the newest waits for the viewer to have shown it (it asks for the same session again), and
+/// the viewer then gets as long for everything else as the frame took it.
+#[derive(Default)]
+struct Frames {
+    id: Option<String>,
+    sent: Option<Instant>,
+    answers: bool,
+    rest: Option<Instant>,
+    held: Option<Arc<String>>,
+}
+
+impl Frames {
+    /// The viewer watches `id`, or nothing; the same one again says the last frame is shown.
+    fn watch(&mut self, id: Option<String>) {
+        if id.is_none() || self.id != id {
+            *self = Self { id, ..Self::default() };
+            return;
+        }
+        self.answers = true;
+        if let Some(sent) = self.sent.take() {
+            self.rest = Some(Instant::now() + sent.elapsed().min(LONGEST_REST));
+        }
+    }
+
+    /// When the next frame may go; `None` while the viewer has yet to show the last.
+    fn free_at(&self) -> Option<Instant> {
+        match self.sent {
+            Some(_) if self.answers => None,
+            Some(sent) => Some(sent + UNANSWERED),
+            None => Some(self.rest.unwrap_or_else(Instant::now)),
+        }
+    }
+
+    /// Resolves with the newest frame once it may go.
+    async fn next(&mut self) -> Arc<String> {
+        match (self.held.is_some(), self.free_at()) {
+            (true, Some(at)) => tokio::time::sleep_until(at).await,
+            _ => std::future::pending().await,
+        }
+        self.sent = Some(Instant::now());
+        self.held.take().unwrap_or_default()
+    }
+}
+
 enum Next {
     Event(Result<BroadcastEvent, RecvError>),
+    Frame(Arc<String>),
     Answer(String),
     Request(Option<Vec<u8>>),
 }
@@ -181,11 +233,11 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
     // and a list forwards only the steps of the agent logs it names, which is none while no log is open.
     let mut step_filter: Option<Vec<(String, String, String)>> = None;
     let mut step_watch: Option<crate::engine::StepWatchGuard> = None;
-    // Per-connection browser frame filter set by `browser.watch`: `None` forwards no frames until a window watches one.
-    let mut browser_filter: Option<String> = None;
+    // The browser this connection watches, set by `browser.watch`: no frames until a window watches one.
+    let mut browser_frames = Frames::default();
     let mut browser_watch: Option<crate::browser::BrowserWatchGuard> = None;
-    // Per-connection computer-use frame filter set by `computer.watch`: `None` forwards no frames until a window watches one.
-    let mut computer_filter: Option<String> = None;
+    // The same for computer use, set by `computer.watch`.
+    let mut computer_frames = Frames::default();
     let mut computer_watch: Option<crate::computer::ComputerWatchGuard> = None;
     // Last channel opened by this local window so background `stream` frames are skipped until switched to.
     let mut open_channel: Option<String> = None;
@@ -202,6 +254,8 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
             biased;
             Some(answer) = answers.recv() => Next::Answer(answer),
             request = inbound.receive() => Next::Request(request),
+            frame = browser_frames.next() => Next::Frame(frame),
+            frame = computer_frames.next() => Next::Frame(frame),
             event = heard => Next::Event(event),
         };
         let sent = match next {
@@ -221,15 +275,11 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                         continue;
                     }
                 }
-                if let Some(browser_id) = &event.browser {
-                    if browser_filter.as_deref() != Some(browser_id.as_str()) {
-                        continue;
+                if let Some((frames, id)) = event.browser.as_ref().map(|id| (&mut browser_frames, id)).or(event.computer.as_ref().map(|id| (&mut computer_frames, id))) {
+                    if frames.id.as_ref() == Some(id) {
+                        frames.held = Some(event.line);
                     }
-                }
-                if let Some(computer_id) = &event.computer {
-                    if computer_filter.as_deref() != Some(computer_id.as_str()) {
-                        continue;
-                    }
+                    continue;
                 }
                 match role {
                     Role::Window => outbound.send(Outgoing::Event { line: &event.line, subject: None }).await,
@@ -243,6 +293,7 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                     },
                 }
             }
+            Next::Frame(line) => outbound.send(Outgoing::Event { line: &line, subject: None }).await,
             // A window that fell behind gets told to ask for everything again.
             Next::Event(Err(RecvError::Lagged(skipped))) => {
                 crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
@@ -295,33 +346,25 @@ async fn converse_filtered<I: Inbound, O: Outbound>(
                 }
                 if method == "browser.watch" {
                     let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                    browser_filter = id.clone();
-                    let cached = browser_watch.as_mut().and_then(|guard| guard.set(id));
+                    browser_frames.watch(id.clone());
+                    if let Some(cached) = browser_watch.as_mut().and_then(|guard| guard.set(id)) {
+                        browser_frames.held = Some(Arc::new(json!({"event": "browserframe", "data": cached}).to_string()));
+                    }
                     let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
                     if !outbound.send(Outgoing::Answer(&reply)).await {
                         break;
-                    }
-                    if let Some(cached) = cached {
-                        let event = json!({"event": "browserframe", "data": cached}).to_string();
-                        if !outbound.send(Outgoing::Event { line: &event, subject: None }).await {
-                            break;
-                        }
                     }
                     continue;
                 }
                 if method == "computer.watch" {
                     let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                    computer_filter = id.clone();
-                    let cached = computer_watch.as_mut().and_then(|guard| guard.set(id));
+                    computer_frames.watch(id.clone());
+                    if let Some(cached) = computer_watch.as_mut().and_then(|guard| guard.set(id)) {
+                        computer_frames.held = Some(Arc::new(json!({"event": "computerframe", "data": cached}).to_string()));
+                    }
                     let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
                     if !outbound.send(Outgoing::Answer(&reply)).await {
                         break;
-                    }
-                    if let Some(cached) = cached {
-                        let event = json!({"event": "computerframe", "data": cached}).to_string();
-                        if !outbound.send(Outgoing::Event { line: &event, subject: None }).await {
-                            break;
-                        }
                     }
                     continue;
                 }
@@ -397,5 +440,43 @@ mod tests {
         assert!(!local(&from("http://example.com:4317")));
         assert!(!local(&from("http://127.0.0.1.example.com")));
         assert!(!local(&from("null")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_gets_the_newest_frame_once_it_has_shown_the_last() {
+        let line = |text: &str| Some(Arc::new(text.to_owned()));
+        let soon = Duration::from_millis(1);
+        let mut frames = Frames::default();
+        frames.watch(Some("b1".to_owned()));
+        frames.held = line("one");
+        assert_eq!(*frames.next().await, "one");
+        // The two that came while it was shown are one: the newest.
+        frames.held = line("two");
+        frames.held = line("three");
+        frames.watch(Some("b1".to_owned()));
+        assert_eq!(*frames.next().await, "three");
+        frames.held = line("four");
+        assert!(tokio::time::timeout(Duration::from_secs(60), frames.next()).await.is_err(), "the last is not shown yet");
+        frames.watch(Some("b1".to_owned()));
+        assert!(tokio::time::timeout(LONGEST_REST - soon, frames.next()).await.is_err(), "the viewer has its rest");
+        assert_eq!(*frames.next().await, "four");
+        // Another session starts over; nothing watched, nothing waits.
+        frames.held = line("five");
+        frames.watch(None);
+        assert!(frames.held.is_none() && frames.sent.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_that_never_answers_gets_a_frame_a_second() {
+        let mut frames = Frames::default();
+        frames.watch(Some("b1".to_owned()));
+        for _ in 0..3 {
+            frames.held = Some(Arc::new("frame".to_owned()));
+            frames.next().await;
+        }
+        frames.held = Some(Arc::new("frame".to_owned()));
+        let asked = Instant::now();
+        frames.next().await;
+        assert_eq!(asked.elapsed(), UNANSWERED);
     }
 }

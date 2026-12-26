@@ -15,16 +15,16 @@ const STROKE = 2;
 
 /**
  * Compact radial gauge of a DM's CLI session in its header. Opens a card below with token usage, prompt-cache hit
- * rate, Compact, and New session.
+ * rate, Compact, and New chat.
  */
 export const ContextRing = memo(function ContextRing({
-  context, working, onCompact, onNewSession, onOpenChange,
+  context, working, onCompact, onNewChat, onOpenChange,
 }: {
   context: ContextUsage;
   working: boolean;
   /** Absent where the session cannot be compacted from here: another computer's chat. */
   onCompact?: () => void;
-  onNewSession: () => void;
+  onNewChat: () => void;
   onOpenChange?: (open: boolean) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -103,8 +103,8 @@ export const ContextRing = memo(function ContextRing({
         <View style={styles.actions}>
           {onCompact ? <Button label={context.compacting ? 'Compacting…' : 'Compact'} icon="refresh" disabled={!canAct}
             onPress={onCompact} style={styles.actionBtn} /> : null}
-          <Button label="New session" icon="reset" quiet disabled={!canAct}
-            onPress={() => { setAnchor(null); onNewSession(); }} style={styles.actionBtn} />
+          <Button label="New chat" icon="plus" quiet disabled={!canAct}
+            onPress={() => { setAnchor(null); onNewChat(); }} style={styles.actionBtn} />
         </View>
       </View>
     </Popover>}
@@ -129,6 +129,6 @@ const useStyles = themed(colors => StyleSheet.create({
   cacheValue: {fontSize: 12, fontWeight: '500', fontVariant: ['tabular-nums']},
   cacheMuted: {fontSize: 12, color: colors.muted},
   actions: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2},
-  // As wide as their words at least, so New session stays on one line.
+  // As wide as their words at least, so New chat stays on one line.
   actionBtn: {flexGrow: 1, flexShrink: 0, flexBasis: 'auto', height: 28, paddingHorizontal: 8},
 }));

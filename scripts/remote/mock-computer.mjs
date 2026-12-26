@@ -43,7 +43,7 @@ const LIMITS = {maxFrameBytes: 65536, dailyFrames: 1_600_000, fastFrames: 800_00
 /** Events of which a batch keeps only the newest of each subject. */
 const LATEST = new Set(['stream', 'activity', 'snapshot', 'channel', 'context']);
 const ALLOWED = new Set(['snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps',
-  'steps.watch', 'dms.open', 'dms.newSession', 'dms.past', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow',
+  'steps.watch', 'projects.create', 'projects.update', 'channels.create', 'dms.create', 'dms.setModel', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow',
   'images.read', 'tasks.diff']);
 // A grey 1x1 PNG, for any picture a message names.
 const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN8+P9/PQAJYwPNh0V1JAAAAABJRU5ErkJggg==';
@@ -239,17 +239,30 @@ function answerTo(method, params) {
     }
     case 'steps': return state.steps(params.channelId, params.runId, params.handle);
     case 'steps.watch': return null;
-    case 'dms.open': {
-      const found = state.channels.find(item => item.kind === 'dm' && !item.archived && item.model?.provider === params.provider && item.model?.model === params.model);
-      if (found) return found;
-      return newDm({provider: params.provider, model: params.model, effort: params.effort ?? 'default', fast: !!params.fast});
+    case 'projects.create': {
+      if (!params.name?.trim()) return new Error('Give the project a name.');
+      const project = {id: `p-${Date.now().toString(36)}`, name: params.name.trim(), folder: params.folder ?? null, extraFolders: [], seed: `${Date.now()}`, picture: null, createdAt: Date.now()};
+      state.projects.push(project);
+      return project;
     }
-    case 'dms.newSession': {
-      const from = channelOf(params.id);
-      if (!from?.model) return new Error('There is no such chat.');
-      return newDm(from.model);
+    case 'projects.update': {
+      const project = state.projects.find(item => item.id === params.id);
+      if (!project) return new Error('There is no such project.');
+      project.name = params.name;
+      return project;
     }
-    case 'dms.past': return state.channels.filter(item => item.kind === 'dm' && item.model?.provider === params.provider && item.model?.model === params.model).reverse();
+    case 'channels.create': return newChat('c', params.projectId, {});
+    case 'dms.create': {
+      const last = newest(state.channels.filter(item => item.kind === 'dm' && item.projectId === params.projectId)) ?? channelOf('d-gpt');
+      return newChat('d', params.projectId, params.model ? {model: seatOf(params)} : {model: last.model});
+    }
+    case 'dms.setModel': {
+      const channel = channelOf(params.id);
+      if (!channel) return new Error('There is no such chat.');
+      channel.model = seatOf(params);
+      changed(channel);
+      return channel;
+    }
     case 'send': return send(params);
     case 'send.now': return null;
     case 'send.cancel': return null;
@@ -277,9 +290,15 @@ function answerTo(method, params) {
   return new Error('Not available from another device.');
 }
 
-function newDm(seat) {
-  const label = state.providers.find(item => item.id === seat.provider)?.models.find(item => item.id === seat.model)?.label ?? seat.model;
-  const channel = {...channelOf('d-gpt'), id: `d-${Date.now().toString(36)}`, name: label, model: seat, unread: 0, repliedAt: null, createdAt: Date.now()};
+const newest = chats => chats.reduce((last, item) => (!last || item.createdAt > last.createdAt ? item : last), null);
+const seatOf = ({provider, model, effort, fast}) => ({provider, model, effort: effort ?? 'default', fast: !!fast});
+
+/** A new chat in a project: with the lead ('c'), or a direct one ('d'). */
+function newChat(kind, projectId, extra) {
+  const project = state.projects.find(item => item.id === projectId);
+  if (!project) return new Error('There is no such project.');
+  const channel = {...channelOf(kind === 'c' ? 'c-website' : 'd-gpt'), id: `${kind}-${Date.now().toString(36)}`, projectId, folder: project.folder,
+    name: 'New chat', unread: 0, repliedAt: null, createdAt: Date.now(), ...extra};
   state.channels.push(channel);
   state.messages[channel.id] = [];
   state.tasks[channel.id] = [];

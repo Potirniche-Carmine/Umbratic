@@ -457,7 +457,8 @@ for raw in sys.stdin:
 "#;
 
 async fn grok_acp_scenarios(engine: &Arc<Engine>, repo: &Path, state: &Path) {
-    let dm = ask(engine, "dms.open", json!({"provider": "grok", "model": "grok-stand-in", "folder": repo})).await;
+    let project = ask(engine, "projects.create", json!({"name": "grok-acp", "folder": repo})).await;
+    let dm = ask(engine, "dms.create", json!({"projectId": project["id"], "provider": "grok", "model": "grok-stand-in"})).await;
     let dm_id = dm["id"].as_str().unwrap().to_owned();
 
     // 1. Normal turn + GROK_CONFIG retry overlay + usage + per-session mcpServers
@@ -542,7 +543,7 @@ async fn grok_acp_scenarios(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     assert_eq!(compacted["used"], 1200, "{compacted}");
 
     // 7. Lead with tools + worker (no bridge MCP on worker)
-    let ch = ask(engine, "channels.create", json!({"name": "grok-acp-team", "folder": repo})).await;
+    let ch = ask(engine, "channels.create", json!({"projectId": project["id"]})).await;
     let ch_id = ch["id"].as_str().unwrap().to_owned();
     let seat = json!({"provider": "grok", "model": "grok-stand-in", "effort": "default"});
     ask(engine, "team.set", json!({"lead": seat, "workers": [seat], "reviewer": null, "review": false, "access": "auto"})).await;
@@ -554,7 +555,8 @@ async fn grok_acp_scenarios(engine: &Arc<Engine>, repo: &Path, state: &Path) {
 
 async fn antigravity_acp_scenarios(engine: Arc<Engine>, repo: std::path::PathBuf, home: std::path::PathBuf, state: std::path::PathBuf) {
     // 1. Normal turn: streams steps, usage, and saves ACP session id.
-    let dm = ask(&engine, "dms.open", json!({"provider": "antigravity", "model": "stand-in-pro", "folder": repo})).await;
+    let project = ask(&engine, "projects.create", json!({"name": "agy-acp", "folder": repo})).await;
+    let dm = ask(&engine, "dms.create", json!({"projectId": project["id"], "provider": "antigravity", "model": "stand-in-pro"})).await;
     let dm_id = dm["id"].as_str().unwrap().to_owned();
     clear_rpcs(&state);
     ask(&engine, "send", json!({"channelId": dm_id, "body": "Say hello over ACP"})).await;
@@ -669,7 +671,7 @@ async fn antigravity_acp_scenarios(engine: Arc<Engine>, repo: std::path::PathBuf
     assert!(state.join("cancelled.flag").exists(), "stop did not send session/cancel");
 
     // 6. Lead with tools + worker (no bridge server in worker's mcpServers).
-    let ch = ask(&engine, "channels.create", json!({"name": "acp-team", "folder": repo})).await;
+    let ch = ask(&engine, "channels.create", json!({"projectId": project["id"]})).await;
     let ch_id = ch["id"].as_str().unwrap().to_owned();
     let seat = json!({"provider": "antigravity", "model": "stand-in-pro", "effort": "default"});
     ask(&engine, "team.set", json!({"lead": seat, "workers": [seat], "reviewer": null, "review": false, "access": "auto"})).await;
@@ -853,7 +855,8 @@ for raw in sys.stdin:
 "#;
 
 async fn opencode_acp_scenarios(engine: Arc<Engine>, repo: std::path::PathBuf, state: std::path::PathBuf) {
-    let dm = ask(&engine, "dms.open", json!({"provider": "opencode", "model": "ollama/qwen3-coder", "folder": repo})).await;
+    let oc_project = ask(&engine, "projects.create", json!({"name": "oc-acp", "folder": repo})).await;
+    let dm = ask(&engine, "dms.create", json!({"projectId": oc_project["id"], "provider": "opencode", "model": "ollama/qwen3-coder"})).await;
     let dm_id = dm["id"].as_str().unwrap().to_owned();
 
     // 1. Normal turn + usage + OPENCODE_CONFIG_CONTENT without MCP block
@@ -934,7 +937,7 @@ async fn opencode_acp_scenarios(engine: Arc<Engine>, repo: std::path::PathBuf, s
     assert!(state.join("oc_cancelled.flag").exists());
 
     // 6. Lead with tools + worker (no bridge MCP on worker)
-    let ch = ask(&engine, "channels.create", json!({"name": "oc-acp-team", "folder": repo})).await;
+    let ch = ask(&engine, "channels.create", json!({"projectId": oc_project["id"]})).await;
     let ch_id = ch["id"].as_str().unwrap().to_owned();
     let seat = json!({"provider": "opencode", "model": "ollama/qwen3-coder", "effort": "default"});
     ask(&engine, "team.set", json!({"lead": seat, "workers": [seat], "reviewer": null, "review": false, "access": "auto"})).await;

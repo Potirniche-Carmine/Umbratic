@@ -4,7 +4,6 @@
 
 pub mod apps;
 pub mod ask;
-pub mod auto;
 pub mod automations;
 pub mod browser;
 pub mod computer;
@@ -23,6 +22,7 @@ pub mod model;
 pub mod providers;
 pub mod remote;
 pub mod sandbox;
+pub mod seating;
 pub mod server;
 pub mod shell;
 pub mod skills;

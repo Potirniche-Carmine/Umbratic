@@ -60,7 +60,7 @@ export function binding(id: string, overrides: Overrides): string | null {
   return overrides[id] ?? null;
 }
 
-/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a channel. */
+/** Every chord a shortcut answers to: one, or Mod+1 to Mod+9 for the jump to a project. */
 export function chordsOf(id: string, overrides: Overrides): string[] {
   if (id === 'channel.jump') return JUMP_CHORDS.slice();
   const chord = binding(id, overrides);

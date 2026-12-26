@@ -74,13 +74,13 @@ test('the list is the engine’s own', () => {
 });
 
 test('the window keeps its own layout over another computer', () => {
-  const remote = {theme: 'dark', sendWithEnter: false, userName: 'Ada', sidebarWidth: 300, dmModels: ['x']};
+  const remote = {theme: 'dark', sendWithEnter: false, userName: 'Ada', sidebarWidth: 300, lastChats: {p1: 'c1'}};
   const merged = viewSettings(remote, {theme: 'light', sendWithEnter: true, userName: 'Bo', sidebarWidth: undefined});
   assert.equal(merged.theme, 'light');
   assert.equal(merged.sendWithEnter, true);
   assert.equal(merged.sidebarWidth, 300);
   assert.equal(merged.userName, 'Ada');
-  assert.deepEqual(merged.dmModels, ['x']);
+  assert.deepEqual(merged.lastChats, {p1: 'c1'});
 });
 
 test('the link says how it stands until it is up', () => {

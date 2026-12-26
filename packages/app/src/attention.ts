@@ -1,8 +1,8 @@
-import type {Channel, KeepAwake} from './protocol';
+import type {Channel, KeepAwake, Project} from './protocol';
 
 /**
- * The one dot a channel or DM shows, the most pressing first: yellow while it waits on the person (the lead asked a
- * question, or the run stopped with an error), blue while a reply to them is unread, grey while its agents work.
+ * The one dot a chat or direct chat shows, the most pressing first: yellow while it waits on the person (the lead asked
+ * a question, or the run stopped with an error), blue while a reply to them is unread, grey while its agents work.
  */
 export type Dot = 'waiting' | 'unread' | 'working';
 
@@ -12,7 +12,7 @@ export function dot(channel: Channel): Dot | null {
   return (channel.working || channel.tasksPaused) ? 'working' : null;
 }
 
-/** The dot of the Board for every channel and DM that is not archived: yellow before blue. Agents at work show none. */
+/** The dot of the Board for every chat and direct chat that is not archived: yellow before blue. Agents at work show none. */
 export function summary(channels: Channel[]): 'waiting' | 'unread' | null {
   if (channels.some(channel => channel.waiting && !channel.archived)) return 'waiting';
   return channels.some(channel => channel.unread > 0 && !channel.archived) ? 'unread' : null;
@@ -28,28 +28,44 @@ export function readable(channel: Channel): boolean {
   return !channel.waiting && channel.unread > 0;
 }
 
-/** Channels and DMs in the sidebar's order: the channels as they were made, then the DM chats that are not archived,
+/** Chats that are not archived in the projects' order: each project's team chats newest first, then its direct chats
  * newest first. */
-export function sidebarOrder(channels: Channel[]): Channel[] {
-  const dms = channels.filter(channel => channel.kind === 'dm' && !channel.archived);
-  dms.sort((a, b) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt));
-  return [...channels.filter(channel => channel.kind === 'channel'), ...dms];
+export function sidebarOrder(channels: Channel[], projects: Project[]): Channel[] {
+  const byProject = new Map<string, {chats: Channel[]; direct: Channel[]}>();
+  for (const channel of channels) {
+    if (channel.archived) continue;
+    let group = byProject.get(channel.projectId);
+    if (!group) { group = {chats: [], direct: []}; byProject.set(channel.projectId, group); }
+    (channel.kind === 'dm' ? group.direct : group.chats).push(channel);
+  }
+  const newest = (a: Channel, b: Channel) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt);
+  const out: Channel[] = [];
+  for (const project of projects) {
+    const group = byProject.get(project.id);
+    if (!group) continue;
+    group.chats.sort(newest);
+    group.direct.sort(newest);
+    out.push(...group.chats, ...group.direct);
+  }
+  return out;
 }
 
 /**
- * What ⌘K lists for what has been typed: every channel and DM in the sidebar's order whose name, folder or (for a DM)
- * model holds it. `model` names a DM's model.
+ * What ⌘K lists for what has been typed: every non-archived chat in the sidebar's order whose name, project name,
+ * folder or (for a direct chat) model holds it. `model` names a direct chat's model.
  */
-export function jumpList(channels: Channel[], query: string, model: (channel: Channel) => string = () => ''): Channel[] {
+export function jumpList(channels: Channel[], projects: Project[], query: string, model: (channel: Channel) => string = () => ''): Channel[] {
   const typed = query.trim().toLowerCase();
-  return sidebarOrder(channels).filter(channel => !typed
+  const projectName = new Map(projects.map(project => [project.id, project.name.toLowerCase()]));
+  return sidebarOrder(channels, projects).filter(channel => !typed
     || channel.name.toLowerCase().includes(typed)
+    || (projectName.get(channel.projectId) ?? '').includes(typed)
     || (channel.folder ?? '').toLowerCase().includes(typed)
     || (channel.kind === 'dm' && model(channel).toLowerCase().includes(typed)));
 }
 
 /**
- * The waiting channel after the open one (`direction` 1) or before it (-1), going round the end. From none open it
+ * The waiting chat after the open one (`direction` 1) or before it (-1), going round the end. From none open it
  * starts at the first, or at the last going back. The open one itself is never the answer.
  */
 export function nextWaiting(ordered: Channel[], currentId: string | null, direction: 1 | -1): Channel | null {

@@ -1,7 +1,7 @@
 {
   "name": "umbratic",
-  "version": "0.4.4",
-  "description": "A workspace like Slack or Discord for your coding agents: channels with a lead, workers and a reviewer, and direct messages, run through the Claude Code, Codex, Antigravity, Grok Build and OpenCode CLIs.",
+  "version": "0.5.0",
+  "description": "A workspace like Discord for your coding agents: projects with chats (a lead, workers and a reviewer) and direct chats, run through the Claude Code, Codex, Antigravity, Grok Build and OpenCode CLIs.",
   "private": true,
   "license": "MIT",
   "repository": {

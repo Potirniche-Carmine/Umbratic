@@ -53,12 +53,12 @@ fi
 printf '%s\n===END===\n' "$prompt" >> "$UMBRATIC_STAND_IN/prompts"
 session="claude-$$"
 case "$prompt" in
-  *'(in #general): Set up automations'*)
+  *'(in general): Set up automations'*)
     tool schedule_models '{}'
     tool schedule '{"title":"Weekly digest","prompt":"Summarize what shipped.","schedule":{"kind":"daily","time":"09:00"},"model":{"provider":"claude","model":"haiku"}}'
     tool schedule '{"title":"Fallback check","prompt":"Run with the team instead.","schedule":{"kind":"daily","time":"10:00"},"model":{"provider":"codex","model":"gpt-missing"}}'
     reply="Scheduled all." ;;
-  *'(in #general): Add bad skill automation'*)
+  *'(in general): Add bad skill automation'*)
     tool save_skill '{"name":"temp-skill","description":"Temporary","body":"Do the temp steps."}'
     tool schedule '{"title":"Bad skill run","prompt":"Try with a missing skill.","schedule":{"kind":"daily","time":"12:00"},"skills":["temp-skill"],"model":{"provider":"claude","model":"haiku"}}'
     reply="Scheduled bad skill." ;;
@@ -165,10 +165,12 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     assert!(ready, "providers did not settle");
 
     let folder = project.display().to_string();
-    let channel = ask(&engine, "channels.create", json!({"name": "general", "folder": folder})).await["id"]
+    let proj = ask(&engine, "projects.create", json!({"name": "general", "folder": folder})).await;
+    let channel = ask(&engine, "channels.create", json!({"projectId": proj["id"]})).await["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    ask(&engine, "channels.rename", json!({"id": channel, "name": "general"})).await;
 
     // Have the lead call `schedule_models` and create two automations.
     ask(&engine, "send", json!({"channelId": channel, "body": "Set up automations"})).await;

@@ -31,8 +31,7 @@ export type PanelView =
    * sub-agent of the agent's CLI's own did: the one that call in the agent's log of `runId` started. */
   | {kind: 'agent'; handle: string; runId?: string; call?: string; back?: PanelView}
   | {kind: 'task'; taskId: string}
-  | {kind: 'diff'; taskId: string}
-  | {kind: 'notes'};
+  | {kind: 'diff'; taskId: string};
 
 const NOBODY: Record<string, Activity> = {};
 
@@ -173,9 +172,9 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   agents: Agent[];
   /** A DM: its one agent is named as such. */
   direct?: boolean;
-  /** What the panel shows when no agent or thread is open: the members of a channel, or a DM's past chats. */
+  /** What the panel shows when no agent or thread is open: the members of a team chat. */
   home: React.ReactNode;
-  /** What it shows for a task's thread, its changes or the Notes: drawn by the caller. */
+  /** What it shows for a task's thread or its changes: drawn by the caller. */
   side?: React.ReactNode;
   providers: Provider[];
   activity: Record<string, Activity>;
@@ -248,7 +247,7 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
           doingLabel={agentDoingLabel} steps={steps} paused={paused}
           backLabel={view.back?.kind === 'threads' ? 'Back to sub-agent threads' : 'Back'}
           onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : (view.kind === 'task' || view.kind === 'diff' || view.kind === 'notes') && side ? side : home}
+      ) : (view.kind === 'task' || view.kind === 'diff') && side ? side : home}
     </View>
   </View>;
 });
@@ -382,13 +381,13 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
         <View style={styles.agentTitleCopy}>
           <View style={styles.agentTitleLine}>
             <Text selectable={false} numberOfLines={1} style={styles.title}>{displayName}</Text>
-            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'DM' : roleLabel(handle)}</Text></View>
+            <View style={styles.roleTag}><Text selectable={false} style={styles.roleTagText}>{direct && handle === 'lead' ? 'Direct' : roleLabel(handle)}</Text></View>
           </View>
           {headerSub ? <Text selectable={false} numberOfLines={1} style={styles.agentHeaderSub}>{headerSub}</Text> : null}
         </View>
       </View>
       <View style={styles.topActions}>
-        <PanelHeaderButton icon="close" label="Back" onPress={onDismiss} />
+        <PanelHeaderButton icon="close" label={direct ? 'Close' : 'Back'} onPress={onDismiss} />
       </View>
     </View>
     {run
@@ -397,7 +396,7 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
       : <View style={styles.emptyAgent}>
         {doingLabel
           ? <Now channelId={channelId} handle={handle} label={doingLabel} paused={paused} />
-          : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this channel.</Text>}
+          : <Text selectable={false} style={styles.emptyAgentText}>No activity yet in this chat.</Text>}
       </View>}
   </>;
 });

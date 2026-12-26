@@ -200,22 +200,22 @@ export function seatSummary(seat: Seat, providers: Provider[], name?: string): s
 }
 
 /**
- * A member's quiet second line while it is not at work: which worker it is, Auto when the engine seats it, and At limit
- * when its CLI is stopped at a usage limit ("Worker 1 · Auto", "Auto", "At limit"). Empty for a pinned lead or reviewer.
+ * A member's quiet second line while it is not at work: which worker it is, and At limit when its CLI is stopped at a
+ * usage limit ("Worker 1 · At limit", "At limit"). Empty for a lead or reviewer not at limit.
  */
-export function memberIdleLine(agent: Pick<Agent, 'handle' | 'role' | 'auto'>, limited: boolean): string {
-  return [agent.role === 'worker' ? roleLabel(agent.handle) : null, agent.auto ? 'Auto' : null, limited ? 'At limit' : null]
+export function memberIdleLine(agent: Pick<Agent, 'handle' | 'role'>, limited: boolean): string {
+  return [agent.role === 'worker' ? roleLabel(agent.handle) : null, limited ? 'At limit' : null]
     .filter(Boolean).join(' · ');
 }
 
 /**
- * A member's seat in words, under its model's name while it is not at work: which worker it is, then Auto or its
- * effort (Default too) when its model takes efforts, Fast when on, and At limit ("Worker 1 · High · Fast"). Empty when
- * there is nothing to say.
+ * A member's seat in words, under its model's name while it is not at work: which worker it is, its effort (Default
+ * too) when its model takes efforts, Fast when on, and At limit ("Worker 1 · High · Fast"). Empty when there is
+ * nothing to say.
  */
-export function memberSeatLine(agent: Pick<Agent, 'handle' | 'role' | 'auto' | 'provider' | 'model' | 'effort' | 'fast'>, providers: Provider[], limited: boolean): string {
+export function memberSeatLine(agent: Pick<Agent, 'handle' | 'role' | 'provider' | 'model' | 'effort' | 'fast'>, providers: Provider[], limited: boolean): string {
   const model = resolvedModel(agent, providers);
-  const effort = agent.auto ? 'Auto' : model?.efforts.length ? agentEffortLabel(agent, providers) ?? effortLabel(DEFAULT) : null;
+  const effort = model?.efforts.length ? agentEffortLabel(agent, providers) ?? effortLabel(DEFAULT) : null;
   return [agent.role === 'worker' ? roleLabel(agent.handle) : null, effort, agent.fast && model?.fast ? 'Fast' : null, limited ? 'At limit' : null]
     .filter(Boolean).join(' · ');
 }
@@ -239,11 +239,6 @@ export function modelsMatching<P extends Pick<Provider, 'name' | 'signedIn' | 'm
   return providers.filter(provider => provider.signedIn && provider.models.length)
     .map(provider => ({provider, models: provider.models.filter(model => modelMatches(words, provider, model))}))
     .filter(found => found.models.length);
-}
-
-/** Whether Auto stays in a searched picker: with no search, or one that spells it. */
-export function autoMatches(query: string): boolean {
-  return searchWords(query).every(word => 'auto'.includes(word));
 }
 
 /** While a channel is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
@@ -346,9 +341,9 @@ export function agentStatus(
   return {text: '', active: false};
 }
 
-/** The seat an agent is pinned to, or null when the engine seats it (Auto). */
-export function seatOf(agent: Agent): Seat | null {
-  return agent.auto ? null : {provider: agent.provider, model: agent.model, effort: agent.effort, fast: agent.fast};
+/** The seat an agent sits on. */
+export function seatOf(agent: Agent): Seat {
+  return {provider: agent.provider, model: agent.model, effort: agent.effort, fast: agent.fast};
 }
 
 export function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined): boolean {
@@ -358,8 +353,8 @@ export function sameSeat(a: Seat | null | undefined, b: Seat | null | undefined)
 
 /**
  * What "team.set" takes, from the team as the snapshot has it: the lead, the workers and the reviewer in order, each
- * null while it is on Auto. With review off there is no reviewer to read a pinned choice from: `lastReviewer`, the one
- * the person had before they turned it off, is kept for turning it back on.
+ * seat as it is. With review off there is no reviewer to read from: `lastReviewer`, the one the person had before they
+ * turned it off, is kept for turning it back on.
  */
 export function teamSetup(team: Team, lastReviewer: Seat | null = null): TeamSetup {
   const lead = team.agents.find(agent => agent.role === 'lead');
@@ -375,8 +370,8 @@ export function teamSetup(team: Team, lastReviewer: Seat | null = null): TeamSet
 }
 
 /**
- * The team a setup makes, shown at once while the engine keeps it: a pinned seat as chosen, a seat on Auto as the
- * agent that sat there before (or the last worker, for a worker just added). The engine's answer replaces it.
+ * The team a setup makes, shown at once while the engine keeps it: each seat as chosen, or for a null seat the agent
+ * that sat there before (or the last worker or lead, for a worker just added). The engine's answer replaces it.
  */
 export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[]): Team {
   const before = (handle: string) => team.agents.find(agent => agent.handle === handle);
@@ -385,16 +380,16 @@ export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[])
   const fallback = (): Agent => {
     const provider = providers.find(item => item.signedIn && !item.freeOnly) ?? providers[0];
     const id = provider?.id ?? 'claude';
-    return {provider: id, model: provider?.models.find(model => model.default)?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id, auto: true};
+    return {provider: id, model: provider?.models.find(model => model.default)?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id};
   };
   const seat = (handle: string, role: Role, chosen: Seat | null, was: Agent | undefined): Agent => chosen
-    ? {...chosen, handle, role, name: providers.find(item => item.id === chosen.provider)?.agent ?? chosen.provider, auto: false}
-    : {...(was ?? fallback()), handle, role, auto: true};
+    ? {...chosen, handle, role, name: providers.find(item => item.id === chosen.provider)?.agent ?? chosen.provider}
+    : {...(was ?? fallback()), handle, role};
   return {
     access: setup.access,
     agents: [
       seat('lead', 'lead', setup.lead, lead),
-      ...setup.workers.map((chosen, index) => seat(`worker-${index + 1}`, 'worker', chosen, before(`worker-${index + 1}`) ?? workers[workers.length - 1])),
+      ...setup.workers.map((chosen, index) => seat(`worker-${index + 1}`, 'worker', chosen, before(`worker-${index + 1}`) ?? workers[workers.length - 1] ?? lead)),
       ...(setup.review ? [seat('reviewer', 'reviewer', setup.reviewer, before('reviewer') ?? lead)] : []),
     ],
   };

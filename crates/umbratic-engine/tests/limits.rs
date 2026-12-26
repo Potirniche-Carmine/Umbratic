@@ -1,7 +1,7 @@
 //! Usage limits reached mid-work, with stand-ins for Claude Code and Codex that answer a turn with their CLI's limit
-//! error while a file in the stand-ins' folder says so: an Auto worker moves to the other CLI in the same worktree; a
-//! pinned one pauses and goes on at the reset; a lead on Auto is seated again and takes its turn afresh; with no CLI
-//! left the channel pauses and goes on; and what was paused goes on after a restart.
+//! error while a file in the stand-ins' folder says so: a worker pauses on its own CLI and goes on at the reset; a
+//! lead stays on its own CLI, pauses until its reset, and goes on by itself; changing the lead to another CLI while
+//! paused and writing answers at once with what was waiting; and what was paused goes on after a restart.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -32,10 +32,10 @@ case "$prompt" in
 esac
 if [ -f "$UMBRATIC_STAND_IN/$cli-limited" ]; then limited; exit 0; fi
 case "$prompt" in
-  *'): Do the limited part'*) tool start_task '{"title":"Limited part","prompt":"Edit the readme.","writes":true}'; reply='Starting.' ;;
   *'): Pinned part'*) tool start_task '{"title":"Pinned part","prompt":"Read the notes.","writes":false}'; reply='Starting.' ;;
-  *'): Lead limit check'*) reply='Answered after the move.' ;;
-  *'): Everyone is limited'*) reply='Answered after the pause.' ;;
+  *'): Lead limit check'*) reply='Answered after the pause.' ;;
+  *'): Waiting message'*) reply='Answered on the new lead.' ;;
+  *'): Follow up on new lead'*) reply='Answered on the new lead.' ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
     id=$(printf '%s\n' "$prompt" | sed -n "s/^worker-[0-9]* finished task \([0-9][0-9]*\) '.*/\1/p" | head -n 1)
@@ -165,7 +165,7 @@ fn answer(opened: &Value) -> Value {
 }
 
 #[test]
-fn work_moves_or_pauses_at_a_usage_limit_and_goes_on() {
+fn work_pauses_at_a_usage_limit_and_goes_on() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let run = std::thread::Builder::new().stack_size(16 << 20).spawn(move || runtime.block_on(whole_run())).unwrap();
     if let Err(panic) = run.join() {
@@ -213,57 +213,28 @@ async fn whole_run() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let general = ask(&engine, "channels.create", json!({"name": "general", "folder": repo})).await["id"].as_str().unwrap().to_owned();
-    let auto = json!({"lead": null, "workers": [null], "reviewer": null, "review": false, "access": "auto"});
-    let team = ask(&engine, "team.set", auto.clone()).await;
+    let proj_general = ask(&engine, "projects.create", json!({"name": "general", "folder": repo})).await;
+    let general = ask(&engine, "channels.create", json!({"projectId": proj_general["id"]})).await["id"].as_str().unwrap().to_owned();
+    let unchosen = json!({"lead": null, "workers": [null], "reviewer": null, "review": false, "access": "auto"});
+    let team = ask(&engine, "team.set", unchosen.clone()).await;
     let seats: Vec<String> = team["agents"].as_array().unwrap().iter().map(|agent| format!("{} {} {}", agent["handle"], agent["provider"], agent["model"])).collect();
-    // The lead on the first CLI of its order, on the model Claude Code says is its default; the worker on the CLI with
-    // the most room, which leaves the model to Codex.
-    assert_eq!(seats, [r#""lead" "claude" "opus""#, r#""worker-1" "codex" "default""#]);
+    // Null lead sits on the first signed-in CLI in order (Claude Code, on its marked default), regardless of limits;
+    // null worker sits where the lead does.
+    assert_eq!(seats, [r#""lead" "claude" "opus""#, r#""worker-1" "claude" "opus""#]);
 
-    // 1. An Auto worker whose CLI stops at its limit mid-task moves to the other CLI, in the same worktree, told where
-    // the task stands; its thread says so in one line, and the lead hears of it.
-    std::fs::write(state.join("codex-limited"), "2").unwrap();
-    ask(&engine, "send", json!({"channelId": general, "body": "Do the limited part"})).await;
-    let opened = until(&engine, &general, "the moved task is done", |opened| status(opened, "Limited part") == "done").await;
-    std::fs::remove_file(state.join("codex-limited")).unwrap();
-    let thread: Vec<&Value> = opened["messages"].as_array().unwrap().iter().filter(|message| message["thread"] == "1").collect();
-    let moved: Vec<&&Value> = thread.iter().filter(|message| message["kind"] == "moved").collect();
-    assert_eq!(moved.len(), 1, "{thread:#?}");
-    let line: Value = serde_json::from_str(moved[0]["body"].as_str().unwrap()).unwrap();
-    assert_eq!((&line["from"], &line["to"]), (&json!("codex"), &json!("claude")));
-    let until_ms = line["until"].as_i64().unwrap();
-    assert!((seconds() - 10) * 1000 < until_ms && until_ms < (seconds() + 10) * 1000, "{line}");
-    assert_eq!(task(&opened, "Limited part").unwrap()["author"]["provider"], "claude");
-    let cwds: Vec<String> = read(&state, "cwds").lines().map(str::to_owned).collect();
-    assert_eq!(cwds.len(), 2, "{cwds:?}");
-    assert!(cwds[0].starts_with("codex ") && cwds[1].starts_with("claude ") && cwds[0][6..] == cwds[1][7..], "{cwds:?}");
-    let told = read(&state, "prompts-claude");
-    let carried = told.split("\n---\n").find(|prompt| prompt.contains("Carry on from here")).unwrap_or_else(|| panic!("{told}"));
-    assert!(carried.contains("Your handle is worker-1.") && carried.contains("Task:\nEdit the readme."), "{carried}");
-    assert!(carried.contains("Another agent started this task and stopped at a usage limit. Carry on from here."), "{carried}");
-    assert!(carried.contains("README.md | 1 +"), "the worker is not shown what is done already: {carried}");
-    assert!(told.contains("worker-1 reached a usage limit on task 1 'Limited part' and carries on with it in a fresh session."), "{told}");
-    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "readme\nedited on codex\nedited on claude\n");
-    // Codex is at its limit until it resets, and has room again after.
-    let limited = ask(&engine, "snapshot", json!({})).await["providers"][1]["limitedUntil"].clone();
-    assert!(limited.is_null() || limited.as_i64().unwrap() <= (seconds() + 3) * 1000, "{limited}");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(ask(&engine, "snapshot", json!({})).await["providers"][1]["limitedUntil"], Value::Null);
-
-    // 2. A worker pinned to a CLI at its limit pauses, says until when, and goes on in a fresh session at the reset.
+    // 1. A worker at its CLI's limit pauses on its own CLI, says until when, and goes on in a fresh session at the reset.
     let pinned = json!({"lead": null, "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "default"}], "reviewer": null, "review": false, "access": "auto"});
     ask(&engine, "team.set", pinned.clone()).await;
     std::fs::write(state.join("codex-limited"), "3").unwrap();
     let sent = seconds();
     ask(&engine, "send", json!({"channelId": general, "body": "Pinned part"})).await;
-    let opened = until(&engine, &general, "the pinned task pauses", |opened| status(opened, "Pinned part") == "paused").await;
+    let opened = until(&engine, &general, "the task pauses", |opened| status(opened, "Pinned part") == "paused").await;
     let resumes = task(&opened, "Pinned part").unwrap()["resumesAt"].as_i64().unwrap();
     assert!((sent + 2) * 1000 <= resumes && resumes <= (seconds() + 4) * 1000, "{resumes}");
     assert_eq!(opened["channel"]["working"], false);
     assert_eq!(opened["channel"]["tasksPaused"], true);
     std::fs::remove_file(state.join("codex-limited")).unwrap();
-    let opened = until(&engine, &general, "the pinned task goes on and is done", |opened| status(opened, "Pinned part") == "done").await;
+    let opened = until(&engine, &general, "the paused task goes on and is done", |opened| status(opened, "Pinned part") == "done").await;
     assert!(seconds() * 1000 >= resumes - 1000);
     assert_eq!(task(&opened, "Pinned part").unwrap()["resumesAt"], Value::Null);
     assert_eq!(opened["channel"]["tasksPaused"], false);
@@ -271,38 +242,46 @@ async fn whole_run() {
     let resumed = codex.split("\n---\n").filter(|prompt| prompt.contains("Read the notes.")).collect::<Vec<_>>();
     assert_eq!(resumed.len(), 2, "{codex}");
     assert!(resumed[1].contains("Carry on from here."), "{}", resumed[1]);
-    assert!(read(&state, "prompts-claude").contains("task 2 'Pinned part' is paused: worker-1 reached a usage limit"));
+    assert!(read(&state, "prompts-claude").contains("task 1 'Pinned part' is paused: worker-1 reached a usage limit"));
 
-    // 3. A lead on Auto at its limit is seated again and takes the same turn afresh, from its brief.
-    ask(&engine, "team.set", auto.clone()).await;
+    // 2. A lead at its CLI's limit stays on its CLI and pauses (even when another CLI has room), naming only its own
+    // CLI, and goes on by itself at the reset.
+    ask(&engine, "team.set", unchosen.clone()).await;
     std::fs::write(state.join("claude-limited"), (seconds() + 3).to_string()).unwrap();
     ask(&engine, "send", json!({"channelId": general, "body": "Lead limit check"})).await;
-    let opened = until(&engine, &general, "the lead answers from Codex", |opened| answer(opened)["body"] == "Answered after the move.").await;
-    assert_eq!(answer(&opened)["author"]["provider"], "codex");
-    let codex = read(&state, "prompts-codex");
-    let retaken = codex.split("\n---\n").find(|prompt| prompt.contains("Lead limit check")).unwrap();
-    assert!(retaken.contains("You are lead,"), "{retaken}");
-    std::fs::remove_file(state.join("claude-limited")).unwrap();
-    tokio::time::sleep(Duration::from_millis(3500)).await;
-
-    // 4. With no CLI left with room, the channel pauses until the earliest reset, and goes on by itself then.
-    std::fs::write(state.join("claude-limited"), (seconds() + 3).to_string()).unwrap();
-    std::fs::write(state.join("codex-limited"), "5").unwrap();
-    ask(&engine, "send", json!({"channelId": general, "body": "Everyone is limited"})).await;
-    let opened = until(&engine, &general, "the channel pauses", |opened| !opened["channel"]["pausedUntil"].is_null()).await;
-    assert_eq!(opened["channel"]["pausedBy"], json!(["claude", "codex"]));
+    let opened = until(&engine, &general, "the channel pauses on claude", |opened| !opened["channel"]["pausedUntil"].is_null()).await;
+    assert_eq!(opened["channel"]["pausedBy"], json!(["claude"]));
     let paused_until = opened["channel"]["pausedUntil"].as_i64().unwrap();
     assert!(paused_until <= (seconds() + 4) * 1000, "{paused_until}");
     std::fs::remove_file(state.join("claude-limited")).unwrap();
-    std::fs::remove_file(state.join("codex-limited")).unwrap();
     let opened = until(&engine, &general, "the paused lead answers", |opened| answer(opened)["body"] == "Answered after the pause.").await;
     assert_eq!(opened["channel"]["pausedUntil"], Value::Null);
     assert_eq!(answer(&opened)["author"]["provider"], "claude");
 
-    // 5. What is paused when Umbratic closes goes on after it opens again.
-    let notes = ask(&engine, "channels.create", json!({"name": "notes", "folder": plain})).await["id"].as_str().unwrap().to_owned();
+    // 3. Changing the lead to another CLI while paused and writing answers at once with what was waiting.
+    std::fs::write(state.join("claude-limited"), (seconds() + 60).to_string()).unwrap();
+    ask(&engine, "send", json!({"channelId": general, "body": "Waiting message"})).await;
+    let opened = until(&engine, &general, "the channel pauses again on claude", |opened| !opened["channel"]["pausedUntil"].is_null()).await;
+    assert_eq!(opened["channel"]["pausedBy"], json!(["claude"]));
+    let codex_lead = json!({"lead": {"provider": "codex", "model": "gpt-stand-in", "effort": "default"}, "workers": [null], "reviewer": null, "review": false, "access": "auto"});
+    ask(&engine, "team.set", codex_lead).await;
+    ask(&engine, "send", json!({"channelId": general, "body": "Follow up on new lead"})).await;
+    let opened = until(&engine, &general, "the new lead answers at once", |opened| answer(opened)["body"] == "Answered on the new lead.").await;
+    assert_eq!(opened["channel"]["pausedUntil"], Value::Null);
+    assert_eq!(answer(&opened)["author"]["provider"], "codex");
+    let codex = read(&state, "prompts-codex");
+    let handed = codex.split("\n---\n").find(|prompt| prompt.contains("Follow up on new lead")).unwrap_or_else(|| panic!("{codex}"));
+    assert!(handed.contains("Waiting message"), "new lead did not receive what was waiting: {handed}");
+    std::fs::remove_file(state.join("claude-limited")).unwrap();
+
+    // 4. What is paused when Umbratic closes goes on after it opens again.
+    engine.shutdown();
+    let fresh_data = scratch.path().join("data-restart");
+    let engine = Engine::start(&fresh_data, false).unwrap();
+    engine.ready().await;
+    let notes_project = ask(&engine, "projects.create", json!({"name": "notes", "folder": plain})).await;
+    let notes = ask(&engine, "channels.create", json!({"projectId": notes_project["id"]})).await["id"].as_str().unwrap().to_owned();
     ask(&engine, "team.set", pinned).await;
-    tokio::time::sleep(Duration::from_millis(5500)).await;
     std::fs::write(state.join("codex-limited"), "4").unwrap();
     ask(&engine, "send", json!({"channelId": notes, "body": "Pinned part"})).await;
     until(&engine, &notes, "the task pauses before the restart", |opened| status(opened, "Pinned part") == "paused").await;
@@ -310,7 +289,7 @@ async fn whole_run() {
     engine.shutdown();
     let again = scratch.path().join("again");
     std::fs::create_dir_all(&again).unwrap();
-    std::fs::copy(data.join("umbratic.sqlite"), again.join("umbratic.sqlite")).unwrap();
+    std::fs::copy(fresh_data.join("umbratic.sqlite"), again.join("umbratic.sqlite")).unwrap();
     let restarted = Engine::start(&again, false).unwrap();
     restarted.ready().await;
     let opened = until(&restarted, &notes, "the paused task goes on after the restart", |opened| status(opened, "Pinned part") == "done").await;

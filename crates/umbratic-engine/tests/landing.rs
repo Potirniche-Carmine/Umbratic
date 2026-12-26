@@ -162,11 +162,11 @@ async fn on_task(engine: &Arc<Engine>, method: &str, ws_id: &str, task: &Value) 
 }
 
 async fn create_ws(engine: &Arc<Engine>, folder: &Path, name: &str) -> String {
-    ask(engine, "channels.create", json!({"folder": folder, "name": name}))
-        .await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    let proj = ask(engine, "projects.create", json!({"folder": folder, "name": name})).await;
+    let ch = ask(engine, "channels.create", json!({"projectId": proj["id"]})).await;
+    let id = ch["id"].as_str().unwrap().to_owned();
+    ask(engine, "channels.rename", json!({"id": id, "name": name})).await;
+    id
 }
 
 /// What the lead's finish_task calls answered, in order.
