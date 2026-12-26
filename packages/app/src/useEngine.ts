@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, localInternet: false, localModels: {},
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
 
@@ -279,6 +279,8 @@ function sameSettings(a: Settings, b: Settings): boolean {
   // An older engine keeps none.
   const ar = a.lastChats ?? {}, br = b.lastChats ?? {};
   if (Object.keys(ar).length !== Object.keys(br).length || Object.keys(ar).some(key => ar[key] !== br[key])) return false;
+  const ad = a.dmModels ?? [], bd = b.dmModels ?? [];
+  if (ad.length !== bd.length || ad.some((item, index) => !sameSeat(item, bd[index]))) return false;
   const ak = Object.keys(a.shortcuts), bk = Object.keys(b.shortcuts);
   if (ak.length !== bk.length) return false;
   for (let i = 0; i < ak.length; i++) {
@@ -1294,12 +1296,19 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       const offs = [engine.on('channel', channel => heard(channel)), engine.on('snapshot', () => heard(undefined))];
       return () => offs.forEach(off => off());
     },
-    async createProject(params: {name: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}): Promise<void> {
+    async createProject(params: {name: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}, open = true): Promise<Project | null> {
       try {
         const project = await call('projects.create', params);
         acceptProject(project);
-        openChannel(await call('channels.create', {projectId: project.id}));
-      } catch (cause) { fail(cause); }
+        const chat = await call('channels.create', {projectId: project.id});
+        if (open) openChannel(chat);
+        return project;
+      } catch (cause) { fail(cause); return null; }
+    },
+    async resetApp(): Promise<Project> {
+      const project = await call('app.reset', {});
+      await refresh();
+      return project;
     },
     updateProject(id: string, change: {name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}) {
       call('projects.update', {id, ...change}).then(acceptProject, fail);

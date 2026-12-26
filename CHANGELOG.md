@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](docs/releases/0.5.1.md)
+
+- **Model-based Direct Messages in each project.** Under **Direct Messages** in a project's sidebar, choose which models appear via the gear button or **Settings › Direct Messages**, drag them into the order you want, and click a model to return to your last chat with it in that project. Opening a direct chat shows its **Chats** sidebar on the right with **New chat**, past chats, and **Archived**; use the panel button at the top right to hide or show it. The iPhone app has the same **Direct Messages** settings and per-project model chats.
+- **Agents can update project Notes when asked.** Team leads and direct chat agents can read and write your project's **Notes** when you explicitly ask them to add, edit, or clear notes, without ever touching Notes on their own.
+- **Add extra folders from the message box.** Chats and direct chats no longer have a folder picker in the header—they work in their project's folders. To attach an extra folder for context in one chat, click **+** in the message box and choose **Add folder…**; attached folders appear as removable chips above the field.
+- **Cleaner project and folder sheets.** **New project**, **Edit project**, and the folder browser use a grouped inset folder list with two-line names and paths, inset dividers, and an integrated **Add folder…** row.
+- **Fresh start for 0.5.1 and the Default project.** Launching 0.5.1 for the first time over an earlier database shows a disclaimer, clears previous projects, chats, automations, skills, and saved environments to compact the database, creates a **Default** project with no folder, and lets you add your projects before entering Umbratic. Brand-new installs also start with **Default**.
+
 ## [0.5.0](docs/releases/0.5.0.md)
 
 - **Projects down the left.** Each project has its own picture on a rail at the left edge, with the **Board** above them and **+** (**New project**) below. Click one to see its chats, drag to rearrange them, or press `⌘1` to `⌘9` (`Ctrl+1` to `Ctrl+9` on Windows and Linux). Your channels and direct messages are now chats in projects, archived ones too.

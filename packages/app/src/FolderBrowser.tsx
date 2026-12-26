@@ -51,7 +51,7 @@ function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrow
     {!files && <Button label="Use this folder" primary disabled={!listing} onPress={() => { if (listing) { onClose(); onChoose(listing.path); } }} />}
   </>}>
     <View style={styles.pathRow}>
-      <Button label="Up" icon="up" disabled={!listing?.parent} onPress={() => go(listing?.parent ?? undefined)} accessibilityLabel="Up to the parent folder" />
+      <Button label="Up" icon="up" disabled={!listing?.parent} onPress={() => go(listing?.parent ?? undefined)} accessibilityLabel="Up to the parent folder" style={styles.upButton} />
       <SingleLineInput value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
         autoCorrect={false} autoCapitalize="none" spellCheck={false} style={styles.path} />
     </View>
@@ -73,11 +73,12 @@ export function FolderBrowser(props: FolderBrowserProps) {
 const useStyles = themed(colors => StyleSheet.create({
   card: {width: 520, height: 460, maxHeight: '90%'},
   pathRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  upButton: {height: 38, borderRadius: 10, paddingHorizontal: 11},
   path: {flex: 1},
   error: {flex: 1, fontSize: 12, lineHeight: 15, color: colors.danger, alignSelf: 'center'},
-  list: {flex: 1, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, borderRadius: 8},
-  listContent: {padding: 4},
-  entry: {flexDirection: 'row', alignItems: 'center', gap: 9, height: 30, paddingHorizontal: 8, borderRadius: 6},
+  list: {flex: 1, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, borderRadius: 11, backgroundColor: colors.panel},
+  listContent: {padding: 5},
+  entry: {flexDirection: 'row', alignItems: 'center', gap: 9, height: 34, paddingHorizontal: 9, borderRadius: 8},
   entryText: {flex: 1, fontSize: 13.5, color: colors.text},
-  nothing: {fontSize: 13, color: colors.muted, padding: 10},
+  nothing: {fontSize: 13, color: colors.muted, padding: 12},
 }));

@@ -3,7 +3,6 @@ import {StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot} from './Avatar';
 import {ContextRing} from './ContextRing';
 import {Checkbox, Hoverable, SteadyText, Tip} from './controls';
-import {folderName} from './projects';
 import {Icon, type IconName} from './Icon';
 import {measure, MenuRow, Popover, type Rect} from './Menu';
 import {ModelPicker, SwapBadge} from './ModelPicker';
@@ -85,27 +84,18 @@ function Unload({loaded, onUnload}: {loaded: LoadedLocal; onUnload: (id: string)
   return <Tip text="Unload the model from memory"><Chip label="Unload" accessibilityLabel={`Unload ${loaded.name} from memory`} onPress={() => onUnload(loaded.id)} /></Tip>;
 }
 
-/** Above a team chat: its name, its folder, a model of this computer its team has in memory with Unload,
+/** Above a team chat: its name, a model of this computer its team has in memory with Unload,
  * and the members panel's switch. */
-export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, loaded, onUnload, onFolders, onTogglePanel}: {
+export const ChannelHeader = memo(function ChannelHeader({channel, panelOpen, panelTip, loaded, onUnload, onTogglePanel}: {
   channel: Channel; panelOpen: boolean; panelTip: string; onTogglePanel: () => void;
-  /** Absent for another computer's chat, whose folders stay as they are. */
-  onFolders?: () => void;
   /** The local model in memory, when one of the chat's agents is on it. */
   loaded?: LoadedLocal | null; onUnload: (id: string) => void;
 }) {
   const styles = useStyles();
-  const more = channel.extraFolders.length;
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <Text selectable={false} numberOfLines={1} style={styles.title}>{channel.name}</Text>
     </View>
-    <Divider />
-    {channel.folder ? <Chip icon="folder" label={folderName(channel.folder)} count={more ? `+${more}` : undefined}
-      accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}${onFolders ? '. Change folders' : ''}`} onPress={onFolders} />
-      : more > 0 ? <Chip icon="folder" label="No folder" count={`+${more}`}
-        accessibilityLabel={`${more} extra ${more === 1 ? 'folder' : 'folders'}${onFolders ? '. Change folders' : ''}`} onPress={onFolders} />
-      : onFolders ? <Chip icon="folder" label="Add folder" onPress={onFolders} /> : null}
     {loaded ? <><Divider /><LoadedMark name={loaded.name} /><Unload loaded={loaded} onUnload={onUnload} /></> : null}
     <View style={styles.space} />
     <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
@@ -137,18 +127,18 @@ const DmContextRing = memo(function DmContextRing({channelId, initial, working, 
 
 /**
  * Above a direct chat: the model, which ⇄ changes, with a green dot while it is a model of this computer in memory;
- * where it works, its folders (all editable before the first message, extra folders after) and whether in a worktree
- * of its own; how it runs, its effort and Fast, and Unload for a model in memory; and how full its context is, with
- * Compact and New chat.
+ * whether in a git worktree of its own (when the project has a folder); how it runs, its effort and Fast, and Unload
+ * for a model in memory; how full its context is, with Compact and New chat; and the past chats panel switch.
  */
-export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, loaded, onUnload,
-  onPickModel, onFolders, onWorkspace, onEffort, onCompact, onNewChat}: {
+export const DmHeader = memo(function DmHeader({channel, fresh, providers, working, panelOpen, panelTip, loaded, onUnload,
+  onPickModel, onWorkspace, onEffort, onCompact, onNewChat, onTogglePanel}: {
   channel: Channel & {model: Seat}; fresh: boolean; providers: Provider[]; working: boolean;
+  panelOpen: boolean; panelTip: string;
   /** The local model in memory, when it is this chat's. */
   loaded?: LoadedLocal | null; onUnload: (id: string) => void;
-  onPickModel: (seat: Seat) => void; onNewChat: () => void;
-  /** Absent for another computer's chat, which keeps its folder, workspace, effort and context as they are. */
-  onFolders?: () => void; onWorkspace?: (worktree: boolean) => void; onEffort?: (change: {effort?: string; fast?: boolean}) => void; onCompact?: () => void;
+  onPickModel: (seat: Seat) => void; onNewChat: () => void; onTogglePanel: () => void;
+  /** Absent for another computer's chat, which keeps its workspace, effort and context as they are. */
+  onWorkspace?: (worktree: boolean) => void; onEffort?: (change: {effort?: string; fast?: boolean}) => void; onCompact?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [picker, setPicker] = useState<Rect | null>(null);
@@ -156,9 +146,8 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
   const provider = providers.find(item => item.id === seat.provider);
   const model = resolvedModel(seat, providers);
   const name = agentModelName({...seat, name: provider?.agent ?? seat.provider}, providers);
-  const folder = channel.folder ? folderName(channel.folder) : null;
-  const more = channel.extraFolders.length;
-  const tuning = !!model?.efforts.length || !!model?.fast || (!!loaded && !loaded.inUse);
+  const hasWorktree = !!channel.folder && ((fresh && !!onWorkspace) || !!channel.worktree);
+  const tuning = !!model?.efforts.length || !!(model?.fast && (onEffort || seat.fast)) || (!!loaded && !loaded.inUse);
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <View>
@@ -168,17 +157,12 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
       <Text selectable={false} numberOfLines={1} style={styles.title}>{name}</Text>
       {loaded ? <LoadedMark /> : null}
     </View>
-    <Divider />
-    {folder ? <Chip icon="folder" label={folder} count={more ? `+${more}` : undefined}
-      accessibilityLabel={`Folder ${channel.folder}${more ? ` and ${more} more` : ''}${onFolders ? '. Change folders' : ''}`} onPress={onFolders} />
-      : more > 0 ? <Chip icon="folder" label="No folder" count={`+${more}`}
-        accessibilityLabel={`${more} extra ${more === 1 ? 'folder' : 'folders'}${onFolders ? '. Change folders' : ''}`} onPress={onFolders} />
-      : <Chip icon="folder" label={fresh && onFolders ? 'Add folder' : 'No folder'}
-        accessibilityLabel={onFolders ? (fresh ? 'Add folder' : 'Add extra folders') : 'No folder'} onPress={onFolders} />}
-    {fresh && onWorkspace ? <Tip text="Work in a git worktree of its own">
-      <Checkbox label="Worktree" value={!!channel.worktree} onChange={onWorkspace} />
-    </Tip>
-      : channel.worktree ? <Chip icon="branch" label="Worktree" /> : null}
+    {hasWorktree ? <>
+      <Divider />
+      {fresh && onWorkspace ? <Tip text="Work in a git worktree of its own">
+        <Checkbox label="Worktree" value={!!channel.worktree} onChange={onWorkspace} />
+      </Tip> : <Chip icon="branch" label="Worktree" />}
+    </> : null}
     {tuning ? <Divider /> : null}
     {model?.efforts.length ? (onEffort ? <EffortMenu seat={seat} efforts={model.efforts} onPick={effort => onEffort({effort})} />
       : <Chip label={effortLabel(seat.effort)} accessibilityLabel={`Effort: ${effortLabel(seat.effort)}`} />) : null}
@@ -186,6 +170,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
     {loaded ? <Unload loaded={loaded} onUnload={onUnload} /> : null}
     <View style={styles.space} />
     <DmContextRing channelId={channel.id} initial={channel.context ?? null} working={working} onCompact={onCompact} onNewChat={onNewChat} />
+    <PanelToggle open={panelOpen} label={panelTip} onPress={onTogglePanel} />
     {picker ? <ModelPicker anchor={picker} label="Model" providers={providers} value={seat} onPick={next => { if (next) onPickModel(next); }}
       onClose={() => setPicker(null)} /> : null}
   </View>;

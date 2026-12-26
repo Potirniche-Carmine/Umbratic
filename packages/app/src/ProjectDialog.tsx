@@ -5,6 +5,7 @@ import {DialogSheet, SingleLineInput} from './Dialog';
 import {FolderBrowser} from './FolderBrowser';
 import {FolderList, type Browsing} from './FolderDialog';
 import {channelFolders, splitFolders} from './folders';
+import {Icon} from './Icon';
 import {measure, MenuRow, Popover, type Rect} from './Menu';
 import {Portal} from './Portal';
 import {newSeed} from './projectArt';
@@ -60,9 +61,9 @@ function ProjectDialogBody({project, home, browse, readPicture, onSubmit, onClos
     if (!editing && !typed && next.length > 0) setName(folderName(next[0]));
   };
 
-  const icon = <ProjectIcon project={{seed, picture: picture && (preview ?? picture), name: trimmed || 'Project'}} size={48} radius={14} />;
+  const icon = <ProjectIcon project={{seed, picture: picture && (preview ?? picture), name: trimmed || 'Project'}} size={52} radius={15} />;
 
-  return <DialogSheet title={editing ? 'Edit project' : 'New project'} onClose={onClose} actions={<>
+  return <DialogSheet title={editing ? 'Edit project' : 'New project'} onClose={onClose} style={styles.card} actions={<>
     <Button label="Cancel" onPress={onClose} />
     <Button label={editing ? 'Save' : 'Create'} primary disabled={!trimmed} onPress={submit} />
   </>}>
@@ -71,11 +72,16 @@ function ProjectDialogBody({project, home, browse, readPicture, onSubmit, onClos
         <Hoverable press={0.95} accessibilityRole="button" accessibilityLabel="Project picture" accessibilityState={{expanded: !!menuAnchor}}
           onPress={() => { measure(tileRef).then(setMenuAnchor); }}
           style={({hovered, pressed}) => [styles.tile, hovered && {borderColor: colors.muted}, pressed && {opacity: 0.85}]}>
-          {icon}
+          {({hovered}) => <>
+            {icon}
+            {hovered || menuAnchor ? <View pointerEvents="none" style={styles.tileBadge}>
+              <Icon name="pencil" color={colors.text} size={10} stroke={2} />
+            </View> : null}
+          </>}
         </Hoverable>
       </View> : <View style={styles.tile}>{icon}</View>}
       <View style={styles.nameField}>
-        <SingleLineInput autoFocus value={name} onChangeText={onNameChange} placeholder="Name" accessibilityLabel="Project name" onSubmitEditing={submit} />
+        <SingleLineInput autoFocus value={name} onChangeText={onNameChange} placeholder="Project name" accessibilityLabel="Project name" onSubmitEditing={submit} />
       </View>
     </View>
     {browse ? <FolderList folders={folders} home={home} browse={browse} onChange={onFoldersChange} /> : null}
@@ -98,8 +104,13 @@ export function ProjectDialog(props: ProjectDialogProps) {
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  identity: {flexDirection: 'row', alignItems: 'center', gap: 12},
-  tile: {width: 52, height: 52, borderRadius: 16, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: colors.inputBorder},
+  card: {width: 416},
+  identity: {flexDirection: 'row', alignItems: 'center', gap: 14},
+  tile: {width: 54, height: 54, borderRadius: 16, alignItems: 'center', justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, position: 'relative'},
+  tileBadge: {position: 'absolute', right: -3, bottom: -3, width: 20, height: 20, borderRadius: 10,
+    backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,
+    alignItems: 'center', justifyContent: 'center'},
   nameField: {flex: 1, minWidth: 0},
   menu: {paddingVertical: 6},
 }));

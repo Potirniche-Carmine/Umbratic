@@ -991,12 +991,12 @@ impl Engine {
         })
     }
 
-    /// Gives an install that starts afresh its first project, `General`, without a folder, holding one empty chat
+    /// Gives an install that starts afresh its first project, `Default`, without a folder, holding one empty chat
     /// named `New chat`. Only the app's start (`main.rs`) asks, so engines started by tests begin empty; the store
     /// makes it at most once, and only for a fresh database, so an install whose data was kept, or whose person
     /// removed the project, gets none.
     pub fn add_first_channel(&self) -> Answer<()> {
-        if let Some((project, chat)) = self.store.add_first_channel("General", NEW_CHAT)? {
+        if let Some((project, chat)) = self.store.add_first_channel("Default", NEW_CHAT)? {
             crate::log_info!("engine", "made the first project {} and chat {}", project.id, chat.id);
         }
         Ok(())
@@ -1826,6 +1826,7 @@ impl Engine {
             drafts,
             draft_images,
             recovered: self.store.recovered().is_some(),
+            fresh_start: data.fresh_start,
             home: self.home.clone(),
             data: self.data_display.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -2672,6 +2673,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "settings.set" => answer(self.set_settings(params)?),
+            "app.reset" => answer(self.reset_all(paths).await?),
             "team.set" => {
                 let channel_id = params["channelId"].as_str();
                 let setup: TeamSetup = serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?;
@@ -3328,6 +3330,34 @@ impl Engine {
         Ok(())
     }
 
+    /// Stops every active run, wipes the database, old data folders, skills and environments, vacuums SQLite, and
+    /// starts afresh with a `Default` project (no folder) and one empty chat.
+    async fn reset_all(self: &Arc<Self>, paths: &Paths) -> Answer<Project> {
+        let channels = self.store.channels().unwrap_or_default();
+        for stored in &channels {
+            self.let_go(stored, paths).await;
+        }
+        self.browsers.shutdown();
+        self.computers.shutdown();
+        held(&self.streams).clear();
+        held(&self.later).clear();
+        held(&self.asked_since).clear();
+        held(&self.contexts).clear();
+        held(&self.handoffs).clear();
+        held(&self.merge_locks).clear();
+        self.flush_steps_sync(Duration::from_secs(2));
+        let engine = self.clone();
+        let (project, _chat) = tokio::task::spawn_blocking(move || engine.store.reset_all("Default", NEW_CHAT, CURRENT))
+            .await
+            .unwrap_or_else(|e| Err(format!("Umbratic could not reset its data: {e}.")))?;
+        self.environments.clear();
+        self.emit("environments", &Vec::<crate::model::Environment>::new());
+        self.changed();
+        self.automations_changed();
+        self.skills_changed();
+        Ok(Project::from(&project))
+    }
+
     /// A new team chat in `project_id` on its folders, copying the stored team setup of the project's newest team chat.
     /// Reuses a still-empty team chat in the project as it is.
     fn create_team_chat(&self, project_id: &str) -> Answer<Channel> {
@@ -3433,6 +3463,7 @@ impl Engine {
                 && !ch.archived
                 && !ch.automation
                 && ch.name == NEW_CHAT
+                && ch.model.as_ref().is_some_and(|m| m.provider == seat.provider && m.model == seat.model)
                 && ch.draft.as_deref().is_none_or(|d| d.trim().is_empty())
                 && !ch.draft_images
                 && ch.last_seq == 0
@@ -7463,7 +7494,16 @@ impl Engine {
     async fn bridge_call(self: &Arc<Self>, grant: BridgeGrant, request: crate::mcp::BridgeRequest) -> crate::mcp::BridgeResponse {
         use crate::mcp::BridgeRequest as Asked;
         let context = grant.context.clone();
-        let shared_tool = matches!(request, Asked::ListPeers { .. } | Asked::ReadPeer { .. } | Asked::MessagePeer { .. } | Asked::AddServer { .. } | Asked::NameChat { .. });
+        let shared_tool = matches!(
+            request,
+            Asked::ListPeers { .. }
+                | Asked::ReadPeer { .. }
+                | Asked::MessagePeer { .. }
+                | Asked::AddServer { .. }
+                | Asked::NameChat { .. }
+                | Asked::ReadNotes { .. }
+                | Asked::WriteNotes { .. }
+        );
         let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. });
         if !shared_tool && lead_tool == context.direct {
             return crate::mcp::BridgeResponse::err("That tool is not available here.");
@@ -7472,6 +7512,8 @@ impl Engine {
             Asked::ListProviders { .. } => return self.bridge_list_providers(&context),
             Asked::SpawnAgents { agents, .. } => return self.bridge_spawn_agents(grant, agents).await,
             Asked::NameChat { title, .. } => self.agent_names_chat(&context.channel_id, &title),
+            Asked::ReadNotes { .. } => self.agent_reads_notes(&context.channel_id),
+            Asked::WriteNotes { content, append, .. } => self.agent_writes_notes(&context.channel_id, &content, append),
             Asked::ListPeers { .. } => self.bridge_list_peers(&context),
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
@@ -7826,6 +7868,44 @@ impl Engine {
         self.store.rename_channel(channel_id, &title)?;
         self.changed_channel(channel_id);
         Ok("Done.".to_owned())
+    }
+
+    fn agent_reads_notes(&self, channel_id: &str) -> Answer<String> {
+        let stored = self.store.channel(channel_id)?;
+        let project = self.store.project(&stored.project_id)?;
+        if project.notes.trim().is_empty() {
+            Ok("The project's Notes are currently empty.".to_owned())
+        } else {
+            Ok(project.notes)
+        }
+    }
+
+    fn agent_writes_notes(&self, channel_id: &str, content: &str, append: bool) -> Answer<String> {
+        let stored = self.store.channel(channel_id)?;
+        let project = self.store.project(&stored.project_id)?;
+        let next = if append {
+            let existing = project.notes.trim_end();
+            let added = content.trim();
+            if added.is_empty() {
+                project.notes.clone()
+            } else if existing.is_empty() {
+                added.to_owned()
+            } else {
+                format!("{existing}\n\n{added}")
+            }
+        } else {
+            content.trim().to_owned()
+        };
+        if next.chars().count() > MOST_NOTES {
+            return Err(format!("Notes can be at most {MOST_NOTES} characters."));
+        }
+        self.store.set_project_notes(&project.id, &next)?;
+        self.changed();
+        if next.is_empty() {
+            Ok("Cleared the project's Notes.".to_owned())
+        } else {
+            Ok("Updated the project's Notes.".to_owned())
+        }
     }
 
     /// Ends when the tool's side of a bridge connection has gone: it sends nothing while it waits for an answer, so
@@ -9366,11 +9446,16 @@ mod tests {
         let id = first["id"].as_str().unwrap().to_owned();
         assert!(scratch.path().join("data/scratch").join(&id).is_dir());
 
-        // Calling dms.create again while an empty direct chat exists reuses it and applies the asked model.
-        let reused = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "haiku", "effort": "low"})).await.unwrap();
+        // Calling dms.create again for the same model while an empty direct chat exists reuses it and updates effort;
+        // asking for a different model opens its own empty chat rather than hijacking the first model's chat.
+        let reused = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus", "effort": "low"})).await.unwrap();
         assert_eq!(reused["id"], first["id"]);
-        assert_eq!(reused["model"]["model"], "haiku");
+        assert_eq!(reused["model"]["model"], "opus");
         assert_eq!(reused["model"]["effort"], "low");
+        let other = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "haiku"})).await.unwrap();
+        assert_ne!(other["id"], first["id"]);
+        assert_eq!(other["model"]["model"], "haiku");
+        engine.call("channels.remove", &json!({"id": other["id"]})).await.unwrap();
 
         // dms.setModel changes the model before the first message.
         let switched = engine.call("dms.setModel", &json!({"id": id, "provider": "claude", "model": "opus", "effort": "default"})).await.unwrap();
@@ -9978,7 +10063,8 @@ mod tests {
         let channels = snap["channels"].as_array().unwrap();
         let projects = snap["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
-        assert_eq!((&projects[0]["name"], &projects[0]["folder"]), (&json!("General"), &Value::Null));
+        assert_eq!((&projects[0]["name"], &projects[0]["folder"]), (&json!("Default"), &Value::Null));
+        assert_eq!(snap["freshStart"], json!(false));
         assert_eq!(channels.len(), 1);
         assert_eq!((&channels[0]["name"], &channels[0]["kind"], &channels[0]["folder"], &channels[0]["projectId"]), (&json!(super::NEW_CHAT), &json!("channel"), &Value::Null, &projects[0]["id"]));
         let id = channels[0]["id"].as_str().unwrap().to_owned();
@@ -9997,6 +10083,57 @@ mod tests {
         let after = Engine::start(&data, false).unwrap();
         after.add_first_channel().unwrap();
         assert!(after.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agents_read_and_write_project_notes_when_asked() {
+        let (_scratch, _project, engine) = started().await;
+        let pid = project_in(&engine, "NotesProj", None).await;
+        let chat = engine.call("channels.create", &json!({"projectId": pid})).await.unwrap();
+        let cid = chat["id"].as_str().unwrap().to_owned();
+
+        assert!(engine.agent_reads_notes(&cid).unwrap().contains("empty"));
+        assert_eq!(engine.agent_writes_notes(&cid, "# Rules\n- Keep tests fast.", false).unwrap(), "Updated the project's Notes.");
+        assert_eq!(engine.agent_reads_notes(&cid).unwrap(), "# Rules\n- Keep tests fast.");
+        assert_eq!(engine.agent_writes_notes(&cid, "- Use Default project.", true).unwrap(), "Updated the project's Notes.");
+        assert_eq!(engine.agent_reads_notes(&cid).unwrap(), "# Rules\n- Keep tests fast.\n\n- Use Default project.");
+        assert!(engine.agent_writes_notes(&cid, &"x".repeat(super::MOST_NOTES + 1), false).is_err());
+        assert_eq!(engine.agent_writes_notes(&cid, "", false).unwrap(), "Cleared the project's Notes.");
+        assert_eq!(engine.store.project(&pid).unwrap().notes, "");
+    }
+
+    #[tokio::test]
+    async fn app_reset_wipes_old_data_and_creates_default_project() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("data");
+        let engine = Engine::start(&data, false).unwrap();
+        let old_proj = project_in(&engine, "OldProject", None).await;
+        let _old_chat = engine.call("channels.create", &json!({"projectId": old_proj})).await.unwrap();
+        engine.call("skills.save", &json!({"name": "demo-skill", "description": "Demo", "body": "Steps"})).await.unwrap();
+        engine.call("environments.add", &json!({"ssh": "ada@box.example", "name": "Box"})).await.unwrap();
+        std::fs::create_dir_all(data.join("backups")).unwrap();
+        std::fs::write(data.join("backups/old.sqlite"), b"old").unwrap();
+        // Simulate an upgraded database awaiting the 0.5.1 clean-slate confirmation.
+        engine.store.set_setting("fresh_start_0_5_1", "due").unwrap();
+        engine.store.invalidate_snapshot_for_test();
+        assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["freshStart"], json!(true));
+
+        let reset_project = engine.call("app.reset", &json!({})).await.unwrap();
+        assert_eq!(reset_project["name"], "Default");
+        assert_eq!(reset_project["folder"], Value::Null);
+
+        let snap = engine.call("snapshot", &json!({})).await.unwrap();
+        assert_eq!(snap["freshStart"], json!(false));
+        let projects = snap["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["name"], "Default");
+        assert_eq!(projects[0]["folder"], Value::Null);
+        let channels = snap["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0]["projectId"], projects[0]["id"]);
+        assert!(engine.call("skills.list", &json!({})).await.unwrap().as_array().unwrap().is_empty());
+        assert!(engine.call("environments.list", &json!({})).await.unwrap().as_array().unwrap().is_empty());
+        assert!(!data.join("backups").exists());
     }
 
     /// The orphan sweep that runs after the engine listens never takes the folders of a channel made since it started.

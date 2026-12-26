@@ -5,12 +5,14 @@ import {dot, since} from '../attention';
 import {Avatar} from '../Avatar';
 import {boardColumns, cardChanges, cardStatus, cardTitle, columnHeader, type BoardCard} from '../boardColumns';
 import {useNow} from '../Chat';
+import {dmModels, latestDm, modelDots, pastModelChats} from '../dms';
 import {Icon} from '../Icon';
 import {ProjectIcon} from '../ProjectIcon';
 import {lastAt, projectChats, projectDot} from '../projects';
-import type {Automation, Channel, Project, Provider, Settings, Task} from '../protocol';
+import type {Automation, Channel, Project, Provider, Seat, Settings, Task} from '../protocol';
 import type {RemoteState} from '../remote/client';
 import {clockTime} from '../tasks';
+import {agentModelName} from '../team';
 import {themed, useTheme} from '../theme';
 import {HomeLimitRings} from './LimitsScreen';
 import {Bar, DotMark, GlyphButton, Heading, Row} from './ui';
@@ -73,15 +75,31 @@ export const Home = memo(function Home({title, projects, channels, providers, bo
   </View>;
 });
 
-/** A project: its Notes, then its team chats and direct chats, newest first, with + on each section and a folded Archived list. */
-export const ProjectScreen = memo(function ProjectScreen({project, channels, onOpen, onNotes, onNewChat, onNewDirectChat, onChatMenu}: {
-  project: Project; channels: Channel[] | undefined; onOpen: (channel: Channel) => void; onNotes: () => void;
-  onNewChat: () => void; onNewDirectChat: () => void; onChatMenu?: (channel: Channel) => void;
+/** What a DM's model is called, as the sidebar calls it. */
+export function seatName(seat: Pick<Seat, 'provider' | 'model'>, providers: Provider[]): string {
+  return agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers);
+}
+
+/** A project: its Notes, its team chats, its Direct Messages models (configured in Settings), and folded Archived team chats. */
+export const ProjectScreen = memo(function ProjectScreen({
+  project, channels, providers, settings, onOpen, onNotes, onNewChat, onOpenDmModel, onManageDms, onChatMenu,
+}: {
+  project: Project; channels: Channel[] | undefined; providers: Provider[]; settings: Settings;
+  onOpen: (channel: Channel) => void; onNotes: () => void; onNewChat: () => void;
+  onOpenDmModel: (seat: Seat) => void; onManageDms?: () => void; onChatMenu?: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const [showArchived, setShowArchived] = useState(false);
-  const {chats, direct, archived} = useMemo(() => projectChats(channels ?? NO_CHANNELS, project.id), [channels, project.id]);
+  const all = channels ?? NO_CHANNELS;
+  const {chats, archived} = useMemo(() => projectChats(all, project.id), [all, project.id]);
+  const dms = useMemo(() => dmModels(settings.dmModels, providers), [settings.dmModels, providers]);
+  const dmKeySet = useMemo(() => new Set(dms.map(seat => `${seat.provider}/${seat.model}`)), [dms]);
+  const dots = useMemo(() => modelDots(all, project.id), [all, project.id]);
+  const archivedChats = useMemo(
+    () => archived.filter(item => item.kind !== 'dm' || !item.model || !dmKeySet.has(`${item.model.provider}/${item.model.model}`)),
+    [archived, dmKeySet],
+  );
   const chatRow = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
     onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
     <View style={styles.face}>
@@ -102,13 +120,53 @@ export const ProjectScreen = memo(function ProjectScreen({project, channels, onO
       </Row>
       <Heading text="Chats" action={<GlyphButton name="plus" label="New chat" size={18} onPress={onNewChat} />} />
       {chats.map(chatRow)}
-      <Heading text="Direct chats" action={<GlyphButton name="plus" label="New direct chat" size={18} onPress={onNewDirectChat} />} />
-      {direct.map(chatRow)}
+      <Heading text="Direct Messages"
+        action={onManageDms ? <GlyphButton name="settings" label="Manage direct messages" size={16} color={colors.muted} onPress={onManageDms} /> : undefined} />
+      {dms.map(seat => {
+        const key = `${seat.provider}/${seat.model}`;
+        const state = dots.get(key) ?? null;
+        const latest = latestDm(all, seat, project.id);
+        const name = seatName(seat, providers);
+        return <Row key={key} label={name} onPress={() => onOpenDmModel(seat)}>
+          <View style={styles.face}><Avatar provider={seat.provider} size={30} /></View>
+          <Text numberOfLines={1} style={[styles.name, styles.grow, (state === 'waiting' || state === 'unread') && styles.strong]}>{name}</Text>
+          {latest ? <Text style={styles.meta}>{since(lastAt(latest), now)}</Text> : null}
+          <DotMark dot={state} />
+        </Row>;
+      })}
+      {archivedChats.length ? <Row label="Archived" onPress={() => setShowArchived(open => !open)} style={styles.fold}>
+        <Text style={[styles.meta, styles.grow]}>Archived</Text>
+        <Icon name={showArchived ? 'chevronDown' : 'chevronRight'} size={16} color={colors.muted} />
+      </Row> : null}
+      {showArchived ? archivedChats.map(chatRow) : null}
+    </ScrollView>
+  </View>;
+});
+
+/** Every chat with a model inside a project, newest first, with folded Archived chats at the foot. */
+export const DmChats = memo(function DmChats({project, seat, channels, providers, onOpen, onNew, onChatMenu}: {
+  project: Project; seat: Seat; channels: Channel[] | undefined; providers: Provider[];
+  onOpen: (channel: Channel) => void; onNew: () => void; onChatMenu?: (channel: Channel) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const now = useNow();
+  const [showArchived, setShowArchived] = useState(false);
+  const {active, archived} = useMemo(() => pastModelChats(channels ?? NO_CHANNELS, seat, project.id), [channels, seat, project.id]);
+  const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
+    onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
+    <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
+    <Text style={styles.meta}>{since(lastAt(channel), now)}</Text>
+    <DotMark dot={dot(channel)} />
+  </Row>;
+  return <View style={styles.screen}>
+    <Bar back title={seatName(seat, providers)} subtitle={project.name} right={<GlyphButton name="plus" label="New chat" onPress={onNew} />} />
+    <ScrollView contentContainerStyle={styles.list}>
+      {active.map(chat)}
       {archived.length ? <Row label="Archived" onPress={() => setShowArchived(open => !open)} style={styles.fold}>
         <Text style={[styles.meta, styles.grow]}>Archived</Text>
         <Icon name={showArchived ? 'chevronDown' : 'chevronRight'} size={16} color={colors.muted} />
       </Row> : null}
-      {showArchived ? archived.map(chatRow) : null}
+      {showArchived ? archived.map(chat) : null}
     </ScrollView>
   </View>;
 });

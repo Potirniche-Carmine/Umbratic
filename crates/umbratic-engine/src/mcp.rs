@@ -156,6 +156,17 @@ pub enum BridgeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// Reads the current project's Notes.
+    ReadNotes {
+        token: String,
+    },
+    /// Replaces or appends to the current project's Notes, only when explicitly asked by the person.
+    WriteNotes {
+        token: String,
+        content: String,
+        #[serde(default)]
+        append: bool,
+    },
     /// Background computer-use tools (`--mcp-computer`, authorized only by a turn's computer token).
     ComputerListWindows {
         token: String,
@@ -289,9 +300,11 @@ impl BridgeRequest {
             | BridgeRequest::ListSchedules { token }
             | BridgeRequest::ScheduleModels { token }
             | BridgeRequest::ListPeers { token }
+            | BridgeRequest::ReadNotes { token }
             | BridgeRequest::ComputerListWindows { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::NameChat { token, .. }
+            | BridgeRequest::WriteNotes { token, .. }
             | BridgeRequest::StartTask { token, .. }
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
@@ -917,6 +930,28 @@ fn peer_tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "umbratic_read_notes",
+            "description": "Read the current project's Notes shared across all chats in this project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "umbratic_write_notes",
+            "description": "Write to, append to, or clear the current project's Notes. ONLY call this when the user explicitly asks you to write, add to, edit, or clear Notes. Never write to Notes on your own as a scratchpad.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "Markdown text to write to Notes (or append when `append` is true). Pass an empty string with `append: false` to clear Notes." },
+                    "append": { "type": "boolean", "description": "When true, append `content` to the end of the existing Notes instead of replacing them (default false)." }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1222,6 +1257,15 @@ fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<Bri
             },
             wait: arguments["wait"].as_bool(),
         }),
+        "umbratic_read_notes" => Ok(BridgeRequest::ReadNotes { token }),
+        "umbratic_write_notes" => match arguments["content"].as_str() {
+            Some(content) => Ok(BridgeRequest::WriteNotes {
+                token,
+                content: content.to_owned(),
+                append: arguments["append"].as_bool().unwrap_or(false),
+            }),
+            None => return Some(Err("`umbratic_write_notes` needs `content`.".to_owned())),
+        },
         _ => return None,
     })
 }
@@ -1777,6 +1821,8 @@ mod tests {
                 "umbratic_read_peer",
                 "umbratic_message_peer",
                 "umbratic_add_server",
+                "umbratic_read_notes",
+                "umbratic_write_notes",
             ]
         );
         assert_eq!(replies[1]["result"]["isError"], false);

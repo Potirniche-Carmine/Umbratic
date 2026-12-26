@@ -4,6 +4,8 @@ import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, since, type Dot} from './attention';
 import {Pulse, useNow} from './Chat';
 import {Hoverable, Tip} from './controls';
+import {chatsWith, modelDots} from './dms';
+import {DragList} from './DragList';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import type {EnvironmentPresence} from './environments';
 import {HEADER_HEIGHT} from './Header';
@@ -12,7 +14,8 @@ import {Icon, type IconName} from './Icon';
 import {hasRing, LimitRings} from './LimitRings';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import {lastAt, projectChats} from './projects';
-import type {Channel, Project, Provider, ProviderId} from './protocol';
+import type {Channel, Project, Provider, ProviderId, Seat} from './protocol';
+import {agentModelName} from './team';
 import {themed, useTheme} from './theme';
 import type {UpdateNotice} from './updateHost';
 
@@ -77,11 +80,11 @@ function visibleChats(list: Channel[], currentId: string | null, expanded: boole
 
 /** One row of the sidebar: an icon or a face, a name in bold while it waits on the person, a draft's pencil, a dot,
  * and how long ago (`age`) replaced by ⋯ on hover. */
-const Row = memo(function Row({label, icon, provider, state, presence, outdated, bold, draft, age, selected, open, paused, onPress, channelId, onOpenChannel, onOpenMenu}: {
+const Row = memo(function Row({label, icon, provider, state, presence, outdated, bold, draft, age, selected, open, paused, onPress, channelId, seat, onOpenChannel, onOpenDm, onOpenMenu}: {
   label: string; icon?: IconName; provider?: ProviderId; state: Dot | null; presence?: EnvironmentPresence; outdated?: boolean;
   bold: boolean; draft?: boolean; age?: string; selected: boolean; open?: boolean; paused?: boolean;
   onPress?: () => void;
-  channelId?: string; onOpenChannel?: (id: string) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
+  channelId?: string; seat?: Seat; onOpenChannel?: (id: string) => void; onOpenDm?: (seat: Seat) => void; onOpenMenu?: (id: string, anchor: Rect) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -98,8 +101,9 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
   const handlePress = useCallback((event: GestureResponderEvent) => {
     if (menuAt && isControlClick(event)) menuAt(pressedAt(event));
     else if (onPress) onPress();
+    else if (seat && onOpenDm) onOpenDm(seat);
     else if (channelId && onOpenChannel) onOpenChannel(channelId);
-  }, [menuAt, onPress, channelId, onOpenChannel]);
+  }, [menuAt, onPress, seat, onOpenDm, channelId, onOpenChannel]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${outdated ? ', update available' : ''}${draft ? ', draft' : ''}`}
@@ -148,19 +152,21 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 }
 
 /**
- * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats and Direct chats
- * (newest first, capped at 10 with Show all), folded Archived at the foot of the lists, Environments, and the foot
- * with any waiting update, CLI limit rings, the person and Settings. Resizable between 200 and 400 points; a
- * double-click on its right edge resets it to 240.
+ * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats (newest
+ * first, capped at 10 with Show all), Direct Messages (the models chosen in Settings › Direct Messages, drag to
+ * reorder, scoped per project), folded Archived team chats, Environments, and the foot with any waiting update, CLI
+ * limit rings, the person and Settings. Resizable between 200 and 400 points; double-clicking its right edge resets
+ * it to 240.
  */
 export const Sidebar = memo(function Sidebar({
-  project, channels, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
-  onResizeEnd, onOpen, onNewChat, onNewDirectChat, onRename, onMarkRead, onArchive, onDelete,
+  project, channels, dms, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
+  onResizeEnd, onOpen, onOpenDm, onDmSettings, onReorderDms, onNewChat, onRename, onMarkRead, onArchive, onDelete,
   notesOpen, onNotes, onEditProject, onMarkProjectRead, onRemoveProject,
   onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
 }: {
   project: Project | null;
   channels: Channel[];
+  dms: Seat[];
   currentId: string | null;
   width: number;
   providers: Provider[];
@@ -172,8 +178,10 @@ export const Sidebar = memo(function Sidebar({
   update?: UpdateNotice; onUpdate?: () => void;
   onResizeEnd: (width: number) => void;
   onOpen: (id: string) => void;
+  onOpenDm: (seat: Seat) => void;
+  onDmSettings?: () => void;
+  onReorderDms?: (keys: string[]) => void;
   onNewChat?: () => void;
-  onNewDirectChat?: () => void;
   onRename?: (channel: Channel) => void;
   onMarkRead: (channel: Channel) => void;
   onArchive?: (channel: Channel, archived: boolean) => void;
@@ -205,13 +213,11 @@ export const Sidebar = memo(function Sidebar({
   const [environmentMenu, setEnvironmentMenu] = useState<{id: string; anchor: Rect} | null>(null);
   const openEnvironmentMenu = useCallback((id: string, anchor: Rect) => setEnvironmentMenu({id, anchor}), []);
   const [showAllChats, setShowAllChats] = useState(false);
-  const [showAllDirect, setShowAllDirect] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
 
   const projectId = project?.id ?? null;
   useEffect(() => {
     setShowAllChats(false);
-    setShowAllDirect(false);
     setArchivedOpen(false);
     setProjectMenu(null);
   }, [projectId]);
@@ -299,8 +305,26 @@ export const Sidebar = memo(function Sidebar({
     () => (project ? projectChats(channels, project.id) : {chats: [], direct: [], archived: []}),
     [channels, project],
   );
+  const current = useMemo(
+    () => (currentId ? channels.find(item => item.id === currentId) ?? null : null),
+    [channels, currentId],
+  );
   const shownChats = useMemo(() => visibleChats(grouped.chats, currentId, showAllChats), [grouped.chats, currentId, showAllChats]);
-  const shownDirect = useMemo(() => visibleChats(grouped.direct, currentId, showAllDirect), [grouped.direct, currentId, showAllDirect]);
+  const dmKeys = useMemo(() => dms.map(seat => `${seat.provider}/${seat.model}`), [dms]);
+  const dmKeySet = useMemo(() => new Set(dmKeys), [dmKeys]);
+  const dmLabels = useMemo(
+    () => dms.map(seat => agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers)),
+    [dms, providers],
+  );
+  const dmDotMap = useMemo(
+    () => (project ? modelDots(channels, project.id) : new Map<string, Dot>()),
+    [channels, project],
+  );
+  // Archived team chats, plus any archived direct chat whose model is no longer listed in Direct Messages.
+  const sidebarArchived = useMemo(
+    () => grouped.archived.filter(item => item.kind !== 'dm' || !item.model || !dmKeySet.has(`${item.model.provider}/${item.model.model}`)),
+    [grouped.archived, dmKeySet],
+  );
   const projectReadable = useMemo(
     () => !!project && channels.some(c => c.projectId === project.id && !c.archived && readable(c)),
     [project, channels],
@@ -374,25 +398,26 @@ export const Sidebar = memo(function Sidebar({
         style={({hovered, pressed}) => [styles.showAll, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Text selectable={false} style={styles.showAllText}>Show all</Text>
       </Hoverable> : null}
-      <SectionHeader title="Direct chats">
-        {onNewDirectChat ? <Tip text="New direct chat"><SideButton icon="plus" label="New direct chat" size={16} box={26} onPress={onNewDirectChat} /></Tip> : null}
+      <SectionHeader title="Direct Messages">
+        {onDmSettings ? <Tip text="Direct Messages settings"><SideButton icon="settings" label="Direct Messages settings" size={15} box={26} onPress={onDmSettings} /></Tip> : null}
       </SectionHeader>
-      {shownDirect.items.map(renderChat)}
-      {shownDirect.hidden > 0 ? <Hoverable accessibilityRole="button" accessibilityLabel="Show all direct chats" onPress={() => setShowAllDirect(true)}
-        style={({hovered, pressed}) => [styles.showAll, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-        <Text selectable={false} style={styles.showAllText}>Show all</Text>
-      </Hoverable> : null}
-      {grouped.archived.length > 0 ? <View style={styles.archivedWrap}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={`Archived, ${grouped.archived.length}`} accessibilityState={{expanded: archivedOpen}}
+      <DragList keys={dmKeys} gap={1} lifted={styles.lifted} onReorder={onReorderDms}>{index => {
+        const seat = dms[index];
+        const state = dmDotMap.get(dmKeys[index]) ?? null;
+        return <Row seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
+          selected={!!current && chatsWith(current, seat, project.id)} paused={settingsOpen} onOpenDm={onOpenDm} />;
+      }}</DragList>
+      {sidebarArchived.length > 0 ? <View style={styles.archivedWrap}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={`Archived, ${sidebarArchived.length}`} accessibilityState={{expanded: archivedOpen}}
           onPress={() => setArchivedOpen(open => !open)}
           style={({hovered, pressed}) => [styles.archivedToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           {({hovered}) => <>
             <Icon name={archivedOpen ? 'chevronDown' : 'chevronRight'} size={13} color={hovered ? colors.text : colors.muted} />
             <Text selectable={false} style={[styles.archivedTitle, hovered && {color: colors.text}]}>Archived</Text>
-            <Text selectable={false} style={styles.archivedCount}>{grouped.archived.length}</Text>
+            <Text selectable={false} style={styles.archivedCount}>{sidebarArchived.length}</Text>
           </>}
         </Hoverable>
-        {archivedOpen ? grouped.archived.map(renderChat) : null}
+        {archivedOpen ? sidebarArchived.map(renderChat) : null}
       </View> : null}
       </> : null}
       </Animated.View>
@@ -478,6 +503,8 @@ const useStyles = themed(colors => StyleSheet.create({
   icon: {width: 20, height: 20, alignItems: 'center', justifyContent: 'center'},
   name: {flex: 1, minWidth: 0, fontSize: 14, color: colors.secondary},
   bold: {fontWeight: '600'},
+  // The row being dragged, over the others.
+  lifted: {zIndex: 1, borderRadius: 8, backgroundColor: colors.panel, opacity: 0.95},
   status: {flexDirection: 'row', alignItems: 'center', gap: 6},
   age: {fontSize: 11.5, color: colors.muted},
   hidden: {opacity: 0},

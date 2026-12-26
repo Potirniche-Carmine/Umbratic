@@ -10,6 +10,7 @@ import type {BoardCard} from '../boardColumns';
 import type {Channel, Project, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {EASE_OUT, useReducedMotion} from '../motion';
+import {dmModels} from '../dms';
 import {newSeed} from '../projectArt';
 import {automationTargetChannel} from '../projects';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
@@ -25,7 +26,7 @@ import {ChatScreen, TaskScreen} from './ChatScreen';
 import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
   switchComputer, updateComputer} from './computers';
 import {LimitsScreen} from './LimitsScreen';
-import {BoardList, Home, ProjectScreen, stateWords} from './Lists';
+import {BoardList, DmChats, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {NotesScreen} from './NotesScreen';
@@ -189,6 +190,7 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
 
 type Screen =
   | {kind: 'project'; projectId: string}
+  | {kind: 'dmChats'; projectId: string; seat: Seat}
   | {kind: 'notes'; projectId: string}
   | {kind: 'chat'}
   | {kind: 'team'; channelId: string}
@@ -447,13 +449,13 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       setPendingChat(count => Math.max(0, count - 1));
     });
   }, [actions, push]);
-  const startDirectChat = useCallback((projectId: string) => {
+  const startDirectChat = useCallback((projectId: string, seat?: Seat) => {
     setPendingChat(count => count + 1);
     push({kind: 'chat'});
-    void actions.newDirectChat(projectId).finally(() => {
+    void actions.newDirectChat(projectId, seat ? withEffort(seat) : undefined).finally(() => {
       setPendingChat(count => Math.max(0, count - 1));
     });
-  }, [actions, push]);
+  }, [actions, push, withEffort]);
   const steps = useMemo<StepsSource>(() => ({
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
@@ -489,8 +491,18 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'project') {
       const target = projects?.find(item => item.id === screen.projectId);
       if (!target) return <MissingFallback />;
-      return <ProjectScreen project={target} channels={channels} onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
-        onNewChat={() => startTeamChat(target.id)} onNewDirectChat={() => startDirectChat(target.id)} onChatMenu={chatMenu} />;
+      return <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
+        onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
+        onNewChat={() => startTeamChat(target.id)}
+        onOpenDmModel={seat => push({kind: 'dmChats', projectId: target.id, seat})}
+        onManageDms={() => push({kind: 'settings'})}
+        onChatMenu={chatMenu} />;
+    }
+    if (screen.kind === 'dmChats') {
+      const target = projects?.find(item => item.id === screen.projectId);
+      if (!target) return <MissingFallback />;
+      return <DmChats project={target} seat={screen.seat} channels={channels} providers={providers}
+        onOpen={openChannel} onNew={() => startDirectChat(target.id, screen.seat)} onChatMenu={chatMenu} />;
     }
     if (screen.kind === 'notes') {
       const target = projects?.find(item => item.id === screen.projectId);
@@ -501,9 +513,21 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'model') return <ModelSelectScreen {...screen.props} providers={providers} />;
     if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
     if (screen.kind === 'settings') {
-      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null}
+      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} providers={providers}
         connected={state.kind === 'ready'} prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename}
-        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})} />;
+        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})}
+        onAddDmModel={() => openModelPicker({
+          title: 'Add a model',
+          providers,
+          value: null,
+          tuning: false,
+          onPick: seat => {
+            const listed = dmModels(settings.dmModels, providers);
+            if (!listed.some(item => item.provider === seat.provider && item.model === seat.model)) {
+              actions.setSettings({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
+            }
+          },
+        })} />;
     }
     if (screen.kind === 'team') {
       const target = channels?.find(item => item.id === screen.channelId);

@@ -38,6 +38,12 @@ impl Environments {
         held(&self.list).clone()
     }
 
+    /// Removes every saved environment from memory and disk (used by the 0.5.1 clean-slate reset).
+    pub fn clear(&self) {
+        held(&self.list).clear();
+        let _ = std::fs::remove_file(&self.path);
+    }
+
     /// Answers `environments.resolve`: resolves a Tailscale IPv4 or MagicDNS hostname to its `100.64.0.0/10` IPv4.
     pub async fn resolve_host(&self, host: &str) -> Option<String> {
         direct::resolve_tailnet_host(host).await.map(|ip| ip.to_string())

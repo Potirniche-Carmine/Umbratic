@@ -2,17 +2,21 @@
  * The phone's Settings: the open computer (how it is reached, and the few of its settings a phone may change),
  * the phone's own notifications and appearance, and Unpair.
  */
-import React, {useEffect, useState, type ReactNode} from 'react';
+import React, {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {ActionSheetIOS, Alert, AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import {Avatar} from '../Avatar';
+import {dmModels} from '../dms';
 import {Icon} from '../Icon';
 import type {NoticeKind} from '../notify';
-import type {KeepAwake, Settings, Theme} from '../protocol';
+import type {KeepAwake, Provider, Settings, Theme} from '../protocol';
 import type {RemoteState, StoredPairing} from '../remote/client';
 import {relayHost} from '../remote/pairing';
 import {themed, useTheme} from '../theme';
+import {seatName} from './Lists';
 import {noticeStatus, type NoticeStatus} from './native';
 import type {PhonePrefs} from './prefs';
-import {Bar, Heading, WideButton} from './ui';
+import {removeDmModel} from './teamHelpers';
+import {Bar, GlyphButton, Heading, WideButton} from './ui';
 
 const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
 const BOARD_HOURS: {hours: number; label: string}[] = [{hours: 12, label: '12 hours'}, {hours: 24, label: '24 hours'}, {hours: 168, label: '7 days'}];
@@ -34,15 +38,15 @@ function choose<T>(title: string, choices: {label: string; value: T}[], chosen: 
   });
 }
 
-export function PhoneSettings({computer, pairing, state, settings, connected, prefs, onPrefs, onSet, onRename, onUnpair, onLimits}: {
-  computer: string; pairing: StoredPairing; state: RemoteState; settings: Settings | null;
+export function PhoneSettings({computer, pairing, state, settings, providers = [], connected, prefs, onPrefs, onSet, onRename, onUnpair, onLimits, onAddDmModel}: {
+  computer: string; pairing: StoredPairing; state: RemoteState; settings: Settings | null; providers?: Provider[];
   /** Whether the computer can be reached now: its settings are changed only then. */
   connected: boolean;
   prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void;
   onSet: (change: Partial<Settings>) => void; onRename: () => void; onUnpair: () => void;
-  onLimits?: () => void;
+  onLimits?: () => void; onAddDmModel?: () => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const [allowed, setAllowed] = useState<NoticeStatus | null>(null);
   useEffect(() => {
     const look = () => { noticeStatus().then(setAllowed, () => undefined); };
@@ -55,6 +59,7 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
   const anyNotice = NOTICES.some(({id}) => notices[id]);
   const setNotice = (change: Partial<PhonePrefs['notices']>) => onPrefs({...prefs, notices: {...notices, ...change}});
   const editable = connected && !!settings;
+  const listedDms = useMemo(() => (settings ? dmModels(settings.dmModels, providers) : []), [settings, providers]);
 
   return <View style={styles.screen}>
     <Bar back title="Settings" />
@@ -81,6 +86,22 @@ export function PhoneSettings({computer, pairing, state, settings, connected, pr
         <Line label="Board's Done shows" value={BOARD_HOURS.find(item => item.hours === settings.boardHours)?.label ?? `${settings.boardHours} hours`} disabled={!editable}
           onPress={() => choose("Board's Done shows", BOARD_HOURS.map(item => ({label: item.label, value: item.hours})), settings.boardHours, boardHours => onSet({boardHours}))} />
       </Group> : null}
+
+      {settings ? <>
+        <Heading text="Direct Messages" />
+        <Group>
+          {listedDms.map((seat, index) => {
+            const label = seatName(seat, providers);
+            return <View key={`${seat.provider}/${seat.model}`} style={[styles.setting, index > 0 && styles.rule]}>
+              <Avatar provider={seat.provider} size={24} />
+              <Text numberOfLines={1} style={[styles.name, styles.grow]}>{label}</Text>
+              <GlyphButton name="close" label={`Remove ${label}`} size={16} color={colors.muted} disabled={!editable}
+                onPress={() => onSet({dmModels: removeDmModel(listedDms, seat)})} />
+            </View>;
+          })}
+          {onAddDmModel ? <Line label="Add model…" first={listedDms.length === 0} chevron disabled={!editable} onPress={onAddDmModel} /> : null}
+        </Group>
+      </> : null}
 
       <Heading text="Notifications" />
       <Group>

@@ -81,7 +81,7 @@ export function pruneScreens<S extends {kind: string; projectId?: string; channe
   let prevKept = true;
   for (const screen of screens) {
     let keep = true;
-    if (screen.kind === 'project' || screen.kind === 'notes') keep = screen.projectId !== undefined && state.projectIds.has(screen.projectId);
+    if (screen.kind === 'project' || screen.kind === 'notes' || screen.kind === 'dmChats') keep = screen.projectId !== undefined && state.projectIds.has(screen.projectId);
     else if (screen.kind === 'chat') keep = state.hasOpenChannel || state.creatingChat;
     else if (screen.kind === 'team' || screen.kind === 'task') keep = screen.channelId !== undefined && state.channelIds.has(screen.channelId);
     else if (screen.kind === 'model') keep = prevKept;
@@ -89,4 +89,9 @@ export function pruneScreens<S extends {kind: string; projectId?: string; channe
     prevKept = keep;
   }
   return kept.length === screens.length ? screens : kept;
+}
+
+/** Removes a model from the Direct Messages list by provider and model id. */
+export function removeDmModel(list: Seat[], target: Pick<Seat, 'provider' | 'model'>): Seat[] {
+  return list.filter(seat => !(seat.provider === target.provider && seat.model === target.model));
 }

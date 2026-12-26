@@ -16,6 +16,7 @@ import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type 
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
 import {baseName, offersFor, offerText, rank, sectionOf, SECTIONS, type Offer} from './lookup';
+import {folderName} from './projects';
 import type {Access, Connector, Dictated, DictationDevice, DictationEngine, Found, ImageAttachment, ProviderId, Skill} from './protocol';
 import {ACCESS, type Mention} from './team';
 
@@ -83,6 +84,12 @@ export type ComposerProps = {
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
   onPickFolder?: (insert: (relative: string) => void) => void;
+  /** Extra context folders attached to this chat beyond its project's primary folder. */
+  extraFolders?: string[];
+  /** Attaches an extra context folder to this chat via the `+` menu. */
+  onAddFolder?: () => void;
+  /** Removes an attached extra context folder from this chat. */
+  onRemoveFolder?: (path: string) => void;
   /** The subagents at work: `@` offers them, and what opens with one's handle is written to it. */
   mentions?: Mention[];
   /** Enabled skills and slash commands of the lead's provider, shown under `+ -> Skills`. */
@@ -239,11 +246,11 @@ export function DictateGlyph({active, loading, hovered, available}: {active: boo
 
 type PlusMenuProps = {
   anchor: Rect; leadName: string; actions: Skill[]; goal?: string | null;
-  onPickFiles: () => void; onPickFolder: () => void; onPickGoal: () => void; onPickAction: (name: string) => void; onClose: () => void;
+  onPickFiles: () => void; onPickFolder?: () => void; folderLabel: string; onPickGoal: () => void; onPickAction: (name: string) => void; onClose: () => void;
 };
 
 /** Context menu body rendered inside its own Portal so hovering/filtering never churns PortalHost. */
-function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolder, onPickGoal, onPickAction, onClose}: PlusMenuProps) {
+function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolder, folderLabel, onPickGoal, onPickAction, onClose}: PlusMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [screen, setScreen] = useState<'root' | 'skills'>('root');
   const [query, setQuery] = useState('');
@@ -257,7 +264,7 @@ function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolde
   return <PopoverSheet above anchor={anchor} width={252} offset={8} label="Add context" onClose={onClose} style={styles.plusMenu}>
     {screen === 'root' ? <>
       <MenuRow label="Files" icon="paperclip" onPress={() => { onClose(); onPickFiles(); }} />
-      <MenuRow label="Folder" icon="folder" onPress={() => { onClose(); onPickFolder(); }} />
+      {onPickFolder ? <MenuRow label={folderLabel} icon="folder" onPress={() => { onClose(); onPickFolder(); }} /> : null}
       {goal ? <MenuRow label="Goal" icon="goal" accessibilityLabel={`Goal: ${leadName} works until it is met`}
         onPress={() => { onClose(); onPickGoal(); }} /> : null}
       <MenuRow label="Skills" icon="slash" onPress={() => setScreen('skills')}
@@ -477,7 +484,7 @@ function DictationMenu({anchor, controls, devices, onClose}: {
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   channelId, working, agentName, sendWithEnter, queueMessages, autoFocus, tips, onSend, onStop,
   queuedItems, onSendNow, onEditQueued, onCancelQueued, above, access, onAccess, connectors,
-  goal, onFindFiles, onPickFile, onPickFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, suggestion, disconnected,
+  goal, onFindFiles, onPickFile, onPickFolder, extraFolders, onAddFolder, onRemoveFolder, mentions, leadActions, onEnsureLeadActions, savedWidth, onSaveWidth, onHeld, onFocus, speech, dictation, remote, suggestion, disconnected,
 }, ref) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
@@ -1252,7 +1259,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     });
   };
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
-  const pickFolder = useCallback(() => (onPickFolder ?? onPickFile)(insertPath), [onPickFolder, onPickFile, insertPath]);
+  const pickFolder = useMemo(
+    () => (onAddFolder ?? (onPickFolder ? () => onPickFolder(insertPath) : undefined)),
+    [onAddFolder, onPickFolder, insertPath],
+  );
+  const folderLabel = onAddFolder ? 'Add folder…' : 'Folder';
 
   const isDirect = !!agentName;
   const leadName = agentName ?? 'Lead';
@@ -1311,6 +1322,26 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
+      {extraFolders && extraFolders.length > 0 ? (
+        <View style={styles.contextFolders}>
+          {extraFolders.map(path => {
+            const label = folderName(path);
+            return <Tip key={path} text={path}>
+              <View style={[styles.contextFolderChip, !onRemoveFolder && styles.contextFolderChipStatic]}>
+                <Icon name="folder" color={colors.secondary} size={13} />
+                <Text selectable={false} numberOfLines={1} style={styles.contextFolderName}>{label}</Text>
+                {onRemoveFolder && !working ? (
+                  <Hoverable accessibilityRole="button" accessibilityLabel={`Remove folder ${label}`} hitSlop={4}
+                    onPress={() => onRemoveFolder(path)}
+                    style={({hovered, pressed}) => [styles.contextFolderRemove, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.72}]}>
+                    {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={11} stroke={2.1} />}
+                  </Hoverable>
+                ) : null}
+              </View>
+            </Tip>;
+          })}
+        </View>
+      ) : null}
       {images.length > 0 && (
         <View style={styles.thumbs}>
           {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
@@ -1417,7 +1448,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </View>
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []} goal={goal}
-      onPickFiles={pickFiles} onPickFolder={pickFolder} onPickGoal={() => { if (goal) startWith(goal); }} onPickAction={insertAction} onClose={closePlus} />}
+      onPickFiles={pickFiles} onPickFolder={pickFolder} folderLabel={folderLabel} onPickGoal={() => { if (goal) startWith(goal); }} onPickAction={insertAction} onClose={closePlus} />}
     {accessAnchor && <AccessMenu anchor={accessAnchor} access={access} onPick={onAccess} onClose={closeAccess} />}
     {dictation && dictationAnchor && <DictationMenu anchor={dictationAnchor} controls={dictation} devices={dictationDevices} onClose={closeDictationMenu} />}
     {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
@@ -1442,6 +1473,12 @@ const useStyles = themed(colors => StyleSheet.create({
   sideRight: {right: -5},
   sideGrip: {width: 3, height: 24, borderRadius: 1.5, backgroundColor: colors.muted},
   text: {fontSize: 15, lineHeight: LINE, color: colors.text},
+  contextFolders: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginHorizontal: 14, marginBottom: 8},
+  contextFolderChip: {height: 26, maxWidth: 240, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 8, paddingRight: 4, borderRadius: 8,
+    backgroundColor: colors.fill, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  contextFolderChipStatic: {paddingRight: 9},
+  contextFolderName: {fontSize: 12.5, fontWeight: '500', color: colors.text, flexShrink: 1},
+  contextFolderRemove: {width: 18, height: 18, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
   thumbs: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8, marginHorizontal: 12, marginBottom: 8},
   thumbWrap: {position: 'relative'},
   thumbPress: {borderRadius: 8},

@@ -52,14 +52,14 @@ const METHODS: &[(&str, &[&str])] = &[
     ("dictation.feed", &["id", "audio", "end"]),
     // Only what the phone's Settings shows of the computer and the effort last chosen for a model:
     // nothing that reaches files, CLIs or the network.
-    ("settings.set", &["userName", "queueMessages", "suggestReplies", "keepAwake", "boardWorkers", "boardHours", "efforts"]),
+    ("settings.set", &["userName", "queueMessages", "suggestReplies", "keepAwake", "boardWorkers", "boardHours", "efforts", "dmModels"]),
 ];
 
 /// The events a phone hears.
 const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "projects", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "projects", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "freshStart", "home", "data", "version"];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
@@ -72,7 +72,7 @@ const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 /// Methods reserved for a window on this computer itself (and a desktop reaching a server over SSH, which connects to
 /// the engine's WebSocket door as `Role::Window` in `server.rs`): never allowed from another paired computer or phone.
 const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
-const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report"];
+const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report", "app.reset"];
 /// Events that stay on the host computer alone.
 const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation", "updateasked"];
 
@@ -335,6 +335,7 @@ mod tests {
             drafts: BTreeMap::from([("c1".to_owned(), "my unsent password idea".to_owned())]),
             draft_images: vec!["c1".to_owned()],
             recovered: false,
+            fresh_start: false,
             home: "/Users/ada".into(),
             data: "/Users/ada/data".into(),
             version: "0.3.0".into(),

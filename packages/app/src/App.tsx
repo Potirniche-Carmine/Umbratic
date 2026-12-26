@@ -13,6 +13,7 @@ import {GitActions} from './GitActions';
 import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {homeDictation} from './dictating';
+import {dmLastChatKey, dmModels, modelChat, nextModelChat} from './dms';
 import {chatAfter, projectChat} from './projects';
 import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
@@ -29,8 +30,9 @@ import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
 import {ShellRunnerContext, type ShellRunner} from './Markdown';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
-import {channelFolders, splitFolders} from './folders';
-import {FoldersDialog} from './FolderDialog';
+import {withFolder} from './folders';
+import {FreshStart} from './FreshStart';
+import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
 import {ProjectDialog} from './ProjectDialog';
 import {ProjectNotes} from './ProjectNotes';
@@ -67,7 +69,6 @@ type DialogState =
   | {kind: 'newProject'}
   | {kind: 'editProject' | 'removeProject'; project: Project}
   | {kind: 'renameChat' | 'deleteChat'; channel: Channel}
-  | {kind: 'folders'; channel: Channel; lockFirst?: boolean}
   | {kind: 'profile'}
   | {kind: 'jump'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void}
@@ -655,9 +656,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     else actions.setSettings(change);
   }, [away, actions]);
   const [connecting, setConnecting] = useState(false);
-  /** A sidebar or project rail menu is open. */
+  /** A sidebar, project rail, or PastChats menu is open. */
   const [menuOpen, setMenuOpen] = useState(false);
   const [railMenuOpen, setRailMenuOpen] = useState(false);
+  const [chatsMenuOpen, setChatsMenuOpen] = useState(false);
+  const [freshSetup, setFreshSetup] = useState(false);
   const [lastProjectId, setLastProjectId] = useState<string | null>(null);
   /** The project whose Notes are on screen: no chat is open meanwhile, as on the Board, so nothing is read behind them. */
   const [notesAt, setNotesAt] = useState<string | null>(null);
@@ -702,6 +705,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setNav({entries: [], index: -1});
     setViewed({});
     setConnecting(false);
+    setFreshSetup(false);
     setLastProjectId(null);
     setNotesAt(null);
   }, [envKey]);
@@ -903,7 +907,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     ? agentModelName({...dm.model, name: providers.find(item => item.id === dm.model.provider)?.agent ?? dm.model.provider}, providers) : null;
   const channelTeam = channel?.kind === 'channel' ? (channel.team ?? snapshot?.team) : snapshot?.team;
   const projects = snapshot?.projects ?? EMPTY_PROJECTS;
-  const noProjects = !!snapshot && !connect && !unlooked && projects.length === 0;
+  const freshStage: 'disclaimer' | 'projects' | null = !away && !!snapshot
+    ? (snapshot.freshStart ? 'disclaimer' : freshSetup ? 'projects' : null)
+    : null;
+  const noProjects = !!snapshot && !connect && !unlooked && !freshStage && projects.length === 0;
   useEffect(() => {
     if (channel?.projectId) setLastProjectId(channel.projectId);
   }, [channel?.projectId]);
@@ -1103,14 +1110,22 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   }, [actions, can]);
   const lastChatsRef = useRef(settings.lastChats);
   lastChatsRef.current = settings.lastChats;
-  // The open chat is the one its project's icon opens next, unless archived or made by an automation.
+  // The open chat is the one its project's icon opens next (and for a DM, its model's row in that project), unless
+  // archived or made by an automation.
   const keepsChats = can('settings.set') && (!away || fullControl);
   const openChatId = channel && !channel.archived && !channel.automation ? channel.id : null;
   const openChatProject = channel && !channel.archived && !channel.automation ? channel.projectId : null;
+  const openDmKey = dm && !dm.archived && !dm.automation ? dmLastChatKey(dm.projectId, dm.model) : null;
   useEffect(() => {
-    if (!keepsChats || !openChatId || !openChatProject || lastChatsRef.current?.[openChatProject] === openChatId) return;
-    actions.setSettings({lastChats: {...lastChatsRef.current, [openChatProject]: openChatId}});
-  }, [openChatId, openChatProject, keepsChats, actions]);
+    if (!keepsChats || !openChatId || !openChatProject) return;
+    const prev = lastChatsRef.current ?? {};
+    const projectSame = prev[openChatProject] === openChatId;
+    const dmSame = !openDmKey || prev[openDmKey] === openChatId;
+    if (projectSame && dmSame) return;
+    const next: Record<string, string> = {...prev, [openChatProject]: openChatId};
+    if (openDmKey) next[openDmKey] = openChatId;
+    actions.setSettings({lastChats: next});
+  }, [openChatId, openChatProject, openDmKey, keepsChats, actions]);
   const onSelectProject = useCallback((project: Project) => {
     onCloseSettings();
     setLastProjectId(project.id);
@@ -1150,12 +1165,6 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     switch (action.id) {
       case 'channel.remove': if (can('channels.remove')) setDialog({kind: 'deleteChat', channel}); break;
       case 'threads.toggle': {
-        if (dm) {
-          if (panelView.kind !== 'roster') { setPanelView(ROSTER_VIEW); break; }
-          const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
-          if (latest) openThreads(latest.id);
-          break;
-        }
         if (panelOpen && panelView.kind !== 'roster') { setPanelView(ROSTER_VIEW); break; }
         const latest = [...runs].reverse().find(item => subAgents(item).length > 0);
         if (latest && (!panelOpen || panelView.kind === 'roster')) openThreads(latest.id);
@@ -1181,7 +1190,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 
   // Which chords the host takes now. While a dialog or a menu is open only Settings does; while recording, every key.
   // Escape is also taken while any overlay can be dismissed, so it works on macOS even when no view holds focus.
-  const held = !!dialog || menuOpen || railMenuOpen || composerHeld || !!fileRef || !!skillFile || !!openBrowser || !!openComputer;
+  const held = !!dialog || menuOpen || railMenuOpen || chatsMenuOpen || composerHeld || !!fileRef || !!skillFile || !!openBrowser || !!openComputer || !!freshStage;
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
@@ -1296,17 +1305,32 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const land = useCallback((action: LandingAction) => (channelId ? actions.land(channelId, action) : Promise.resolve()), [actions, channelId]);
   const onOpenProvider = useCallback((id: ProviderId) => { if (hasSettings) openSettings('connections', id); }, [hasSettings, openSettings]);
   const folderPath = channel?.folder ?? null;
-  const pickPath = useCallback((files: boolean) => (insert: (relative: string) => void) => {
-    if (!folderPath) return;
-    setDialog({kind: 'browse', files, start: folderPath, choose: path => insert(relativePath(folderPath, path))});
-  }, [folderPath]);
-  const onPickFile = useMemo(() => pickPath(true), [pickPath]);
-  const onPickFolder = useMemo(() => pickPath(false), [pickPath]);
+  const onPickFile = useCallback((insert: (relative: string) => void) => {
+    const start = folderPath ?? homePath;
+    setDialog({
+      kind: 'browse',
+      files: true,
+      start,
+      choose: path => insert(folderPath ? relativePath(folderPath, path) : path),
+    });
+  }, [folderPath, homePath]);
   const dmFresh = !!dm && !loading && messages.length === 0;
-  const onFolders = useCallback(() => {
+  const onAddContextFolder = useCallback(() => {
     if (!channel) return;
-    setDialog({kind: 'folders', channel, lockFirst: !!dm && !dmFresh});
-  }, [channel, dm, dmFresh]);
+    setDialog({
+      kind: 'browse',
+      files: false,
+      start: channel.folder ?? homePath,
+      choose: path => {
+        if (path === channel.folder) return;
+        actions.setFolder(channel.id, channel.folder, withFolder(channel.extraFolders, path));
+      },
+    });
+  }, [channel, homePath, actions]);
+  const onRemoveContextFolder = useCallback((path: string) => {
+    if (!channel) return;
+    actions.setFolder(channel.id, channel.folder, channel.extraFolders.filter(item => item !== path));
+  }, [channel, actions]);
   const onResizeEnd = useCallback((nextWidth: number) => setView({panelWidth: nextWidth}), [setView]);
   const onEditProfile = useCallback(() => setDialog({kind: 'profile'}), []);
   const onClosePanel = useCallback(() => setPanelOpen(false), []);
@@ -1369,9 +1393,28 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onNewProjectChat = useCallback(() => {
     if (openProject) void actions.newChat(openProject.id);
   }, [openProject, actions]);
-  const onNewProjectDirectChat = useCallback(() => {
-    if (openProject) void actions.newDirectChat(openProject.id);
-  }, [openProject, actions]);
+  const dms = useMemo(
+    () => dmModels(settings.dmModels, snapshot?.providers ?? EMPTY_PROVIDERS),
+    [settings.dmModels, snapshot?.providers],
+  );
+  const onOpenDm = useCallback((seat: Seat) => {
+    if (!openProject) return;
+    onCloseSettings();
+    const existing = modelChat(channels ?? snapshot?.channels ?? EMPTY_CHANNELS, seat, openProject.id, lastChatsRef.current);
+    if (existing) { actions.open(existing.id); return; }
+    if (!can('dms.create')) return;
+    const effort = effortsRef.current[effortKey(seat)] ?? seat.effort;
+    void actions.newDirectChat(openProject.id, {...seat, effort});
+  }, [openProject, channels, snapshot?.channels, onCloseSettings, actions, can]);
+  const onDmSettings = useMemo(
+    () => (hasSettings && can('settings.set') ? () => openSettings('dms') : undefined),
+    [hasSettings, can, openSettings],
+  );
+  const onReorderDms = useCallback((keys: string[]) => {
+    const byKey = new Map(dms.map(seat => [`${seat.provider}/${seat.model}`, seat]));
+    const next = keys.flatMap(key => { const found = byKey.get(key); return found ? [found] : []; });
+    actions.setSettings({dmModels: next});
+  }, [dms, actions]);
   const automationActions = useMemo(() => ({run: actions.runAutomation, set: actions.setAutomation, remove: actions.removeAutomation}), [actions]);
   const onRenameChat = useCallback((item: Channel) => setDialog({kind: 'renameChat', channel: item}), []);
   const onDeleteChatPrompt = useCallback((item: Channel) => setDialog({kind: 'deleteChat', channel: item}), []);
@@ -1428,7 +1471,35 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   }, [dm, actions, keepEffort]);
   const onWorkspace = useCallback((worktree: boolean) => { if (channelId) actions.setWorkspace(channelId, worktree); }, [channelId, actions]);
   const onCompact = useCallback(() => { if (channelId) actions.compact(channelId); }, [channelId, actions]);
-  const onSameModelChat = useCallback(() => { if (dm) void actions.newDirectChat(dm.projectId, dm.model); }, [dm, actions]);
+  const onSameModelChat = useCallback(() => {
+    if (!dm) return;
+    const effort = effortsRef.current[effortKey(dm.model)] ?? dm.model.effort;
+    void actions.newDirectChat(dm.projectId, {...dm.model, effort});
+  }, [dm, actions]);
+  const onArchiveDmChats = useCallback((ids: string[], archived: boolean) => {
+    if (archived && dm && ids.includes(dm.id)) {
+      const next = nextModelChat(channels ?? snapshot?.channels ?? EMPTY_CHANNELS, dm, new Set(ids));
+      if (next) {
+        actions.open(next.id);
+        void actions.archiveChats(ids, true);
+      } else if (can('dms.create')) {
+        void actions.archiveChats(ids, true).then(ok => { if (ok) onSameModelChat(); });
+      } else {
+        actions.goHome();
+        void actions.archiveChats(ids, true);
+      }
+      return;
+    }
+    void actions.archiveChats(ids, archived);
+  }, [dm, channels, snapshot?.channels, actions, can, onSameModelChat]);
+  const onDeleteDmChats = useCallback((ids: string[]) => {
+    const remove = () => actions.removeChats(ids);
+    if (!dm || !ids.includes(dm.id)) { void remove(); return; }
+    const next = nextModelChat(channels ?? snapshot?.channels ?? EMPTY_CHANNELS, dm, new Set(ids));
+    if (next) { actions.open(next.id); void remove(); }
+    else if (can('dms.create')) void remove().then(ok => { if (ok) onSameModelChat(); });
+    else { actions.goHome(); void remove(); }
+  }, [dm, channels, snapshot?.channels, actions, can, onSameModelChat]);
 
   const openedTask = !dm && (panelView.kind === 'task' || panelView.kind === 'diff')
     ? tasks.find(item => item.id === panelView.taskId) ?? null
@@ -1449,6 +1520,22 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (channelId) actions.setTeam(setup, channelId);
   }, [actions, channelId]);
 
+  const dmPanelHome = useMemo(() => {
+    if (!dm) return null;
+    return <PastChats
+      chat={dm}
+      channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS}
+      paused={settingsPaused}
+      onOpen={onOpenChannel}
+      onNewChat={onSameModelChat}
+      onClose={onClosePanel}
+      onRename={can('channels.rename') ? actions.renameChannel : undefined}
+      onArchive={can('dms.archive') ? onArchiveDmChats : undefined}
+      onDelete={can('channels.remove') ? onDeleteDmChats : undefined}
+      onMenu={setChatsMenuOpen}
+    />;
+  }, [dm, channels, snapshot?.channels, settingsPaused, onOpenChannel, onSameModelChat, onClosePanel, actions.renameChannel, onArchiveDmChats, onDeleteDmChats, can]);
+
   const channelPanelHome = useMemo(() => {
     if (!snapshotTeam || !providers || !channel || dm) return null;
     return <Members channelId={channel.id} team={channelTeam ?? snapshotTeam} userName={settings.userName} providers={providers}
@@ -1456,7 +1543,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
   }, [snapshotTeam, providers, channel, channelTeam, dm, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, onClosePanel, can]);
 
-  const panelHome = hasSnapshot && !dm ? channelPanelHome : null;
+  const panelHome = hasSnapshot ? (dm ? dmPanelHome : channelPanelHome) : null;
 
   const panelSide = useMemo(() => {
     if (!providers || !channel) return null;
@@ -1507,9 +1594,27 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   } else if (connectionView && connectionView.kind === 'connecting') {
     const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : connectionView.label;
     body = <LoadingSpinner label={label} text={label} />;
-  } else if (!snapshot || unlooked) {
+  } else if (!snapshot || (!freshStage && unlooked)) {
     const label = elsewhere ? environmentLoadingLabel(elsewhere.name, elsewhere.state, status) : (status === 'reconnecting' ? 'Reconnecting' : 'Loading');
     body = <LoadingSpinner label={label} text={elsewhere ? label : undefined} />;
+  } else if (freshStage) {
+    body = <FreshStart
+      stage={freshStage}
+      projects={projects}
+      home={homePath}
+      browse={can('browse') ? actions.browse : undefined}
+      readPicture={can('projects.readPicture') ? actions.readProjectPicture : undefined}
+      onReset={async () => {
+        await actions.resetApp();
+        setFreshSetup(true);
+      }}
+      onCreateProject={draft => actions.createProject(draft, false)}
+      onRemoveProject={can('projects.remove') ? project => actions.removeProject(project.id) : undefined}
+      onFinish={target => {
+        setFreshSetup(false);
+        if (target) onSelectProject(target);
+      }}
+    />;
   } else if (connect) {
     body = <Connect providers={snapshot.providers} computer={away ? elsewhere?.name : undefined} {...providerActions} onContinue={() => setConnecting(false)} />;
   } else if (noProjects) {
@@ -1527,19 +1632,23 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       {feedbackLink ? <View style={styles.boardFeedback}>{feedbackLink}</View> : null}
     </View>;
   } else {
-    const panelTip = tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
-    const showPanel = dm ? panelView.kind !== 'roster' : panelOpen;
+    const panelTip = dm
+      ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle')
+      : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
+    const showPanel = panelOpen;
     const shownError = error ?? teamError;
     body = <View style={styles.workspace}>
       <View style={styles.chatColumn}>
         {dm ? <DmHeader channel={dm} fresh={dmFresh}
           providers={snapshot.providers} working={dm.working}
+          panelOpen={panelOpen} panelTip={panelTip}
           loaded={loadedHere} onUnload={actions.unloadLocalNow}
-          onPickModel={onPickModel} onFolders={can('channels.setFolder') ? onFolders : undefined} onWorkspace={can('dms.setWorkspace') ? onWorkspace : undefined}
-          onEffort={can('dms.setEffort') ? onDmEffort : undefined} onCompact={can('channels.compact') ? onCompact : undefined} onNewChat={onSameModelChat} />
+          onPickModel={onPickModel} onWorkspace={can('dms.setWorkspace') ? onWorkspace : undefined}
+          onEffort={can('dms.setEffort') ? onDmEffort : undefined} onCompact={can('channels.compact') ? onCompact : undefined}
+          onNewChat={onSameModelChat} onTogglePanel={onTogglePanel} />
           : <ChannelHeader channel={channel} panelOpen={panelOpen} panelTip={panelTip}
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
-            onFolders={can('channels.setFolder') ? onFolders : undefined} onTogglePanel={onTogglePanel} />}
+            onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
           <ShellRunnerContext.Provider value={shellRunner}>
           <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
@@ -1569,7 +1678,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={composerAbove} suggestion={suggestedReply(channel, settings.suggestReplies)} speech={speech} dictation={dictationControls}
-          onPickFile={onPickFile} onPickFolder={onPickFolder} remote={away && !fullControl} disconnected={composerDisconnected} />
+          onPickFile={onPickFile} extraFolders={channel.extraFolders}
+          onAddFolder={can('channels.setFolder') ? onAddContextFolder : undefined}
+          onRemoveFolder={can('channels.setFolder') ? onRemoveContextFolder : undefined}
+          remote={away && !fullControl} disconnected={composerDisconnected} />
       </View>
       <ThreadsPanel open={showPanel} channelId={channel.id} paused={!!settingsAt} view={panelView} width={panelWidth} runs={runs} agents={agents}
         direct={!!dm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={activity}
@@ -1586,7 +1698,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     : {opacity: settingsProgress, transform: [{scale: settingsScale}, {translateY: settingsTranslateY}]};
 
   const crumbs = useMemo(() => (settingsAt ? ['Settings'] : atHome ? ['Board'] : []), [settingsAt, atHome]);
-  const navShown = !!snapshot && !connect && !unlooked;
+  const navShown = !!snapshot && !connect && !unlooked && !freshStage;
 
   return <View style={styles.root}>
     <TitleBar crumbs={crumbs} notice={notice} onNotice={canRetryNotice && elsewhere ? elsewhere.resume : undefined}
@@ -1619,6 +1731,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
         <Sidebar
           project={openProject}
           channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS}
+          dms={dms}
           currentId={noChat ? null : channelId}
           notesOpen={!!notesProject}
           onNotes={can('projects.update') ? onNotes : undefined}
@@ -1632,8 +1745,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           onUpdate={hasSettings && !away ? onOpenUpdates : undefined}
           onResizeEnd={onSidebarWidth}
           onOpen={onOpenChannel}
+          onOpenDm={onOpenDm}
+          onDmSettings={onDmSettings}
+          onReorderDms={can('settings.set') ? onReorderDms : undefined}
           onNewChat={openProject && can('channels.create') ? onNewProjectChat : undefined}
-          onNewDirectChat={openProject && can('dms.create') ? onNewProjectDirectChat : undefined}
           onRename={can('channels.rename') ? onRenameChat : undefined}
           onMarkRead={onMarkRead}
           onArchive={can('dms.archive') ? onArchiveChat : undefined}
@@ -1704,18 +1819,6 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       onSubmit={draft => actions.updateProject(dialog.project.id, draft)} />}
     {dialog?.kind === 'removeProject' && <ConfirmDialog title={`Remove ${dialog.project.name}?`} confirm="Remove" onClose={close}
       body="Its chats go with it. Nothing in its folders is touched." onConfirm={() => actions.removeProject(dialog.project.id)} />}
-    {dialog?.kind === 'folders' && <FoldersDialog
-      initial={dialog.lockFirst && !dialog.channel.folder ? dialog.channel.extraFolders : channelFolders(dialog.channel)}
-      lockFirst={dialog.lockFirst && !!dialog.channel.folder}
-      home={homePath} browse={actions.browse} onClose={close}
-      onSave={folders => {
-        if (dialog.lockFirst && !dialog.channel.folder) {
-          actions.setFolder(dialog.channel.id, null, folders);
-        } else {
-          const {folder, extraFolders} = splitFolders(folders);
-          actions.setFolder(dialog.channel.id, folder, extraFolders);
-        }
-      }} />}
     {dialog?.kind === 'renameChat' && <PromptDialog title="Rename chat" initial={dialog.channel.name} confirm="Rename" onClose={close}
       onSubmit={name => actions.renameChannel(dialog.channel.id, name)} />}
     {dialog?.kind === 'deleteChat' && (() => {

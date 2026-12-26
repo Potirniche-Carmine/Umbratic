@@ -676,8 +676,10 @@ export type Settings = {
   queueMessages: boolean;
   /** The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at. */
   efforts: Record<string, string>;
-  /** The chat last open in each project, by the project's id: the one its icon opens. */
+  /** The chat last open in each project (keyed by project id) or with a model in a project (`projectId/provider/model`). */
   lastChats: Record<string, string>;
+  /** The models the person keeps under Direct Messages in the sidebar. */
+  dmModels: Seat[];
   /** Agents on local models may use the internet. Without it their sandbox (macOS only) lets them reach only their model and Umbratic's tools. */
   localInternet: boolean;
   /** How each local model runs, by its id: what is not set is its default. */
@@ -763,6 +765,8 @@ export type Snapshot = {
   draftImages: string[];
   /** The data could not be read when the engine started: it was moved to `backups` and Umbratic started afresh. */
   recovered: boolean;
+  /** True once on first launch of 0.5.1 over an earlier database with existing data, until `app.reset` finishes. */
+  freshStart: boolean;
   /** The person's home directory, where the folder browser starts. */
   home: string;
   /** The one folder Umbratic keeps its data in. */
@@ -1086,6 +1090,8 @@ export type Methods = {
   'browser.download': {params: {}; result: null};
   /** Changes the settings named and keeps the others. */
   'settings.set': {params: Partial<Settings>; result: Settings};
+  /** Wipes old projects, chats, skills, environments, and backups, compacts SQLite, and starts fresh with Default. */
+  'app.reset': {params: Record<string, never>; result: Project};
   /** Keeps the team for one channel (when `channelId` is given) or the global default team. A run at work goes on with the team it started with. */
   'team.set': {params: TeamSetup & {channelId?: string}; result: Team};
   /** Lists a directory, folders first. No path: the home directory. `files` also lists files. */

@@ -337,6 +337,22 @@ const MIGRATIONS: &[Migration] = &[
         // v38: partial index for `files_touched` so opening files outside a project skips non-read/edit steps.
         tx.execute_batch("create index steps_files_touched on steps (channel_id, id desc) where act in (0, 1) and detail is not null;")
     },
+    |tx| {
+        // v39: mark databases upgraded from before 0.5.1 as due the one-time clean-slate disclaimer when they already
+        // hold projects or chats. A brand-new database has `first_channel = 'due'` and skips it.
+        let fresh: bool = tx.query_row("select exists(select 1 from settings where key = 'first_channel')", [], |row| row.get(0))?;
+        if !fresh {
+            let has_data: bool = tx.query_row(
+                "select exists(select 1 from projects) or exists(select 1 from channels)",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_data {
+                tx.execute("insert or replace into settings (key, value) values ('fresh_start_0_5_1', 'due')", [])?;
+            }
+        }
+        Ok(())
+    },
 ];
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
@@ -512,6 +528,8 @@ fn migrate_v36(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
 
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
+/// The `settings` key set once when upgrading an existing pre-0.5.1 database until the person accepts the 0.5.1 reset.
+const FRESH_START_0_5_1: &str = "fresh_start_0_5_1";
 
 /// A picture larger than this is not kept with the reply that shows it: a phone is still sent one of this size whole.
 const SHOWN_PICTURE_BYTES: usize = 12 << 20;
@@ -894,6 +912,7 @@ pub struct SnapshotData {
     pub settings: Arc<Settings>,
     pub team_setup: Arc<TeamSetup>,
     pub current: Option<String>,
+    pub fresh_start: bool,
     pub projects: Vec<Arc<StoredProject>>,
     pub channels: Vec<Arc<StoredChannel>>,
     /// `channel_id -> set of provider strings` for channels holding saved lead CLI sessions.
@@ -1823,9 +1842,10 @@ impl Store {
             let mut settings: Settings = Settings::default();
             let mut team_setup: TeamSetup = TeamSetup::default();
             let mut current = None;
+            let mut fresh_start = false;
             {
-                let mut query = db.prepare_cached("select key, value from settings where key in (?1, ?2, 'team')").map_err(failed)?;
-                let mut rows = query.query(params![settings_key, current_key]).map_err(failed)?;
+                let mut query = db.prepare_cached("select key, value from settings where key in (?1, ?2, 'team', ?3)").map_err(failed)?;
+                let mut rows = query.query(params![settings_key, current_key, FRESH_START_0_5_1]).map_err(failed)?;
                 while let Some(row) = rows.next().map_err(failed)? {
                     let key = col_str(row, 0).map_err(failed)?;
                     if key == settings_key {
@@ -1840,6 +1860,8 @@ impl Store {
                         if let Ok(parsed) = serde_json::from_str::<TeamSetup>(raw) {
                             team_setup = parsed;
                         }
+                    } else if key == FRESH_START_0_5_1 {
+                        fresh_start = col_str(row, 1).map_err(failed)? == "due";
                     }
                 }
             }
@@ -1859,6 +1881,7 @@ impl Store {
                 settings: Arc::new(settings),
                 team_setup: Arc::new(team_setup),
                 current,
+                fresh_start,
                 projects,
                 channels,
                 lead_sessions: Arc::new(lead_sessions),
@@ -2319,6 +2342,80 @@ impl Store {
         self.cache_new_project(&project);
         self.cache_new_channel(&inserted);
         Ok(Some((project, inserted)))
+    }
+
+    /// Wipes every table, vacuums the database compactly, removes old owned data folders (including backups, images,
+    /// pictures, scratch, worktrees, automations, skills, and tmp), and creates a fresh `default_project` (without a
+    /// folder) holding one empty chat named `chat_name`.
+    pub fn reset_all(&self, default_project: &str, chat_name: &str, current_key: &str) -> Result<(StoredProject, StoredChannel)> {
+        let db = self.lock();
+        let _readers = self.readers.lock_all();
+        {
+            let tx = db.unchecked_transaction().map_err(failed)?;
+            tx.execute_batch(
+                "delete from automations;
+                 delete from worktree_seats;
+                 delete from agent_last_steps;
+                 delete from steps;
+                 delete from sessions;
+                 delete from tasks;
+                 delete from messages;
+                 delete from channel_draft_images;
+                 delete from channels;
+                 delete from projects;
+                 delete from authors;
+                 delete from settings;",
+            )
+            .map_err(failed)?;
+            tx.commit().map_err(failed)?;
+        }
+        let _ = db.execute_batch("vacuum; pragma wal_checkpoint(truncate); pragma optimize;");
+        for sub in ["backups", "images", "pictures", "scratch", "worktrees", "automations", "skills", "tmp"] {
+            let folder = self.data_dir.join(sub);
+            if folder.exists() {
+                remove_own_folder(&self.data_dir, &folder);
+            }
+        }
+        let project_id = random_id(8);
+        let seed = random_id(8);
+        let created_at = now();
+        let chat_id = random_id(8);
+        std::fs::create_dir_all(self.scratch(&chat_id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
+        let inserted = {
+            let tx = db.unchecked_transaction().map_err(failed)?;
+            tx.prepare_cached(
+                "insert into projects (id, name, folder, extra_folders, seed, picture, created_at)
+                 values (?1, ?2, null, '[]', ?3, null, ?4)",
+            )
+            .map_err(failed)?
+            .execute(params![project_id, default_project, seed, created_at])
+            .map_err(failed)?;
+            let inserted = Self::insert_channel(&tx, chat_id, &project_id, ChannelKind::Channel, chat_name, None, None, None, false, false)?;
+            tx.prepare_cached("insert or replace into settings (key, value) values (?1, ?2)")
+                .map_err(failed)?
+                .execute(params![current_key, &inserted.id])
+                .map_err(failed)?;
+            tx.commit().map_err(failed)?;
+            inserted
+        };
+        let project = StoredProject {
+            id: project_id,
+            name: default_project.to_owned(),
+            folder: None,
+            extra_folders: Vec::new(),
+            seed,
+            picture: None,
+            notes: String::new(),
+            created_at,
+        };
+        {
+            let mut reg = self.authors.write().unwrap_or_else(|p| p.into_inner());
+            reg.loaded = false;
+            reg.by_id.clear();
+            reg.by_key.clear();
+        }
+        self.mutate_snapshot(|snap| *snap = None);
+        Ok((project, inserted))
     }
 
     /// Inserts a new channel's row. The caller holds the writer and patches the cached snapshot once it is kept.
@@ -4367,6 +4464,12 @@ impl Store {
             .map_err(failed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn invalidate_snapshot_for_test(&self) {
+        let _db = self.lock();
+        self.mutate_snapshot(|slot| *slot = None);
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let db = self.lock();
         db.prepare_cached("insert into settings (key, value) values (?1, ?2) on conflict (key) do update set value = excluded.value")
@@ -6392,5 +6495,25 @@ mod tests {
         for handle in threads {
             handle.join().unwrap();
         }
+    }
+
+    /// Upgrading a pre-0.5.1 database that already has projects or chats marks `fresh_start`, while a brand-new
+    /// database (or an empty upgraded one) skips it.
+    #[test]
+    fn migration_v39_marks_upgraded_databases_with_existing_data_for_fresh_start() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            // Build a v38 database with an existing project and chat.
+            let pre = Store::open_with(&db_path, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+            let _ = pre.add_first_channel("General", "New chat").unwrap();
+        }
+        let upgraded = Store::open(&db_path).unwrap();
+        assert!(upgraded.snapshot_data("settings", "current").unwrap().fresh_start);
+
+        // Brand-new database has fresh_start = false.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = Store::open(&fresh_dir.path().join("umbratic.sqlite")).unwrap();
+        assert!(!fresh.snapshot_data("settings", "current").unwrap().fresh_start);
     }
 }

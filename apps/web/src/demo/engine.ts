@@ -103,7 +103,7 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, localInternet: false, localModels: {},
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null,
     notifications: {questions: true, tasks: true, automations: true, sound: true}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */
@@ -196,7 +196,7 @@ export class Engine {
   private snapshot(): Snapshot {
     return {providers: PROVIDERS, looked: true, projects: this.projects.map(project => ({...project, extraFolders: [...project.extraFolders]})),
       channels: this.channels.map(item => this.view(item)), team: this.team, current: this.current,
-      settings: {...this.settings}, browser: this.browser(), dictation: false, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.2.0'};
+      settings: {...this.settings}, browser: this.browser(), dictation: false, drafts: {...this.drafts}, draftImages: Object.keys(this.draftImages), recovered: false, freshStart: false, home: HOME, data: `${HOME}/Library/Application Support/Umbratic`, version: '0.5.1'};
   }
 
   private browser(): BrowserState {
@@ -824,6 +824,16 @@ export class Engine {
         if (this.settings.localModels !== before) this.settleLocal();
         if (this.settings.browser.chosen !== chosen) this.changed();
         return {...this.settings};
+      }
+      case 'app.reset': {
+        const project: Project = {id: this.id('proj'), name: 'Default', folder: null, extraFolders: [], seed: 'default', picture: null, notes: '', createdAt: Date.now()};
+        this.projects = [project];
+        this.channels = [];
+        const chat = this.add({id: this.id('chat'), projectId: project.id, kind: 'channel', name: 'New chat', folder: null, model: null, worktree: false});
+        this.current = chat.id;
+        this.automations = [];
+        this.changed();
+        return project;
       }
       case 'browser.download': this.download(); return null;
       case 'browser.list': return [];

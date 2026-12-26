@@ -952,8 +952,10 @@ pub struct Settings {
     pub queue_messages: bool,
     /// The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at.
     pub efforts: BTreeMap<String, String>,
-    /// The DM chat last open with a model, by `provider/model`: the one its row opens.
+    /// The chat last open in a project or with a model in a project: the one its icon or row opens.
     pub last_chats: BTreeMap<String, String>,
+    /// The models the person keeps in the list of Direct Messages.
+    pub dm_models: Vec<Seat>,
     /// Agents on local models may use the internet. Without it their sandbox lets them reach only their model and
     /// Umbratic's tools (`sandbox.rs`).
     pub local_internet: bool,
@@ -982,9 +984,10 @@ pub struct LocalModelSettings {
 impl Settings {
     const MOST_SHORTCUTS: usize = 64;
     const MOST_EFFORTS: usize = 256;
+    const MOST_DM_MODELS: usize = 64;
     const MOST_LAST_CHATS: usize = 1024;
     const MOST_LOCAL_MODELS: usize = 256;
-    const LONGEST_MODEL: usize = 160;
+    const LONGEST_MODEL: usize = 200;
     const LONGEST_CHORD: usize = 40;
     const LONGEST_NAME: usize = 80;
     const MIN_COMPOSER_WIDTH: u32 = 440;
@@ -1027,6 +1030,11 @@ impl Settings {
         }
         if self.last_chats.len() > Self::MOST_LAST_CHATS || !self.last_chats.iter().all(|(model, chat)| named(model, Self::LONGEST_MODEL) && named(chat, Self::LONGEST_NAME)) {
             return Err("Those chats cannot be kept.".to_owned());
+        }
+        if self.dm_models.len() > Self::MOST_DM_MODELS
+            || !self.dm_models.iter().all(|seat| named(&seat.model, Self::LONGEST_MODEL) && named(&seat.effort, Self::LONGEST_CHORD))
+        {
+            return Err("Those direct message models cannot be kept.".to_owned());
         }
         if self.local_models.len() > Self::MOST_LOCAL_MODELS
             || !self.local_models.iter().all(|(id, chosen)| {
@@ -1076,6 +1084,7 @@ impl Default for Settings {
             queue_messages: false,
             efforts: BTreeMap::new(),
             last_chats: BTreeMap::new(),
+            dm_models: Vec::new(),
             local_internet: false,
             local_models: BTreeMap::new(),
             dictation_engine: DictationEngine::default(),
@@ -1132,6 +1141,10 @@ pub struct Snapshot {
     pub draft_images: Vec<String>,
     /// The data could not be read when the engine started: it was moved to `backups/` and Umbratic started afresh.
     pub recovered: bool,
+    /// True once on the first launch of 0.5.1 over an earlier database with existing data, until the person continues
+    /// past the clean-slate disclaimer (`app.reset`).
+    #[serde(rename = "freshStart")]
+    pub fresh_start: bool,
     pub home: String,
     pub data: String,
     pub version: String,

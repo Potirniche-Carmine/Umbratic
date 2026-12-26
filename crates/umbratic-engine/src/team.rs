@@ -241,6 +241,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          You can schedule recurring work with `schedule` (`list_schedules`, `unschedule`); when the job has steps, save a skill for it and name it in `schedule`'s `skills`. \
          Before calling `schedule`, call `schedule_models` and ask {person} which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team.\n\n\
          {PEER_COMMS}\n\n\
+         {NOTES_TOOL}\n\n\
          {NAME_CHAT}\n\n\
          {PICTURES}\n\n\
          {SUGGEST}\n\n\
@@ -427,6 +428,11 @@ pub const PEER_COMMS: &str = "Other chats and direct chats may be working in thi
      Use `umbratic_list_peers` to see them, `umbratic_read_peer` to read their recent messages, and \
      `umbratic_message_peer` to ask or update one of them directly (it wakes that chat and returns its reply, or delivers without waiting when `wait` is false).";
 
+/// How a chat's lead or a direct chat's agent is told about reading and writing the project's Notes.
+pub const NOTES_TOOL: &str = "This project has shared Notes across its chats. You can read them with `umbratic_read_notes` and update them with `umbratic_write_notes` \
+     (`content`, optional `append: true`), ONLY when the person explicitly asks you to write, add to, edit, or clear Notes. \
+     Never write to Notes on your own as a scratchpad.";
+
 /// How a chat's agent is told to name its chat.
 pub const NAME_CHAT: &str = "As soon as you have understood the first request, call `umbratic_name_chat` once with a title for this chat: \
      two to six words saying what it is about, as a person would label it, in the language of the request, \
@@ -471,6 +477,7 @@ pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connec
          Do not write `@worker-1` style delegations in plain text.\n\n\
          {delegation}\n\n\
          {PEER_COMMS}\n\n\
+         {NOTES_TOOL}\n\n\
          {PICTURES}\n\n\
          {SUGGEST}\n\n\
          {NAME_CHAT}",

@@ -9,6 +9,7 @@ import {
   limitRingColor,
   modelEffortOptions,
   pruneScreens,
+  removeDmModel,
   removeWorkerSeat,
   setAllWorkersSeat,
   setReviewerSeat,
@@ -151,4 +152,20 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
     hasOpenChannel: false,
     creatingChat: false,
   }), []);
+
+  // Dropping a project also drops its dmChats screen.
+  assert.deepEqual(pruneScreens([{kind: 'project', projectId: 'p1'}, {kind: 'dmChats', projectId: 'p1'}], {
+    projectIds: new Set(['p2']),
+    channelIds: new Set(),
+    hasOpenChannel: false,
+    creatingChat: false,
+  }), []);
+});
+
+test('removeDmModel removes only the matching provider and model', () => {
+  const list = [
+    {provider: 'claude', model: 'opus', effort: 'default', fast: false},
+    {provider: 'codex', model: 'gpt', effort: 'default', fast: false},
+  ];
+  assert.deepEqual(removeDmModel(list, {provider: 'claude', model: 'opus'}), [list[1]]);
 });
