@@ -8,6 +8,7 @@
  */
 import type {EngineLink, EngineStatus} from '../engine';
 import type {Events, Methods} from '../protocol';
+import {READS} from '../unreachable';
 import {concat, fromBase64url, fromUtf8, toBase64url, utf8} from './bytes';
 import {Assembler, chunksOf, MAX_FROM_COMPUTER, MAX_FROM_PHONE} from './chunks';
 import {claimOf, devicePublic, sign} from './keys';
@@ -78,7 +79,7 @@ export type RemoteState = {
   until?: number | null;
   computer?: {name: string; version: string; role?: 'phone' | 'computer'} | null;
   message?: string;
-  /** True after a connect attempt failed without reaching the room (e.g. an offline Tailscale computer). */
+  /** True once attempts have failed for `GRACE` (e.g. an offline Tailscale computer): before that it is only connecting. */
   unreachable?: boolean;
   /** True while retrying after a failed claim response (HTTP 429 or 5xx). */
   retrying?: boolean;
@@ -121,20 +122,35 @@ export type RemoteOptions = {
 
 const UNREACHABLE = 'The computer is not reachable.';
 const EXPIRED = 'This pairing has expired or was already used. Make a new one on your computer.';
-const PING_EVERY = 25_000;
-const PONG_WITHIN = 10_000;
-const WAKE_PONG_WITHIN = 5_000;
+const PING_EVERY = 15_000;
+const PONG_WITHIN = 8_000;
+/** The same after the computer slept or the person came back, when the old socket is often dead without saying so. */
+const WAKE_PONG_WITHIN = 3_000;
 const JOIN_WITHIN = 15_000;
 const HANDSHAKE_WITHIN = 10_000;
+/** The wait after a lost connection, then after one more failure, then doubling up to the last. */
+const QUICK_DELAY = 500;
 const FIRST_DELAY = 1000;
-const LAST_DELAY = 60_000;
+const LAST_DELAY = 15_000;
+/** In the room this long, a connection was a good one: the next drop starts from the shortest wait again. */
+const STEADY_AFTER = 30_000;
+/** How long a lost connection may take to come back before the computer is said to be out of reach. */
+const GRACE = 10_000;
+/** How long the computer may be missing from the room, as while it joins again itself, before it is said to be offline. */
+const OFFLINE_AFTER = 5_000;
+/** A connect younger than this is left to finish when the person comes back. */
+const FRESH = 3_000;
+/** A timer this late: the device slept. */
+const SLEPT = 5_000;
 const NO_AD = new Uint8Array(0);
 
 /** Frame kinds, the first byte of every binary frame. */
 const PAIR_HELLO = 1, SESSION_HELLO = 2, HELLO_ANSWER = 3, SEALED = 4, PHRASE_HELLO = 5, PHRASE_ANSWER = 6, PHRASE_FINISH = 7;
 
 type Listener = (data: never) => void;
-type Pending = {resolve: (value: unknown) => void; reject: (error: Error) => void};
+type Pending = {method: keyof Methods; params: unknown; resolve: (value: unknown) => void; reject: (error: Error) => void;
+  /** It was already asked a second time. */
+  again?: boolean};
 type Session = {handshake: Handshake; pairing: boolean; phrase: boolean; send?: CipherState; receive?: CipherState; assembler: Assembler};
 
 const defaultTimers: Timers = {
@@ -151,6 +167,8 @@ export class RemoteEngine implements EngineLink {
   private joined = false;
   private session: Session | null = null;
   private pending = new Map<number, Pending>();
+  /** Asked while the connection was coming back: sent once it is, or refused once it is said not to be. */
+  private queue: Pending[] = [];
   private next = 1;
   private listeners = new Map<string, Set<Listener>>();
   private statusListeners = new Set<(status: EngineStatus) => void>();
@@ -161,6 +179,11 @@ export class RemoteEngine implements EngineLink {
   private pong: unknown = null;
   private joinTimer: unknown = null;
   private handshakeTimer: unknown = null;
+  private awayTimer: unknown = null;
+  /** Since when there is no session; null while there is one. */
+  private lostAt: number | null;
+  private joinedAt = 0;
+  private connectingAt = 0;
   private attempt = 0;
   private faults = 0;
   private drops = 0;
@@ -178,26 +201,44 @@ export class RemoteEngine implements EngineLink {
     this.pairing = options.pairing;
     this.timers = options.timers ?? defaultTimers;
     this.jitter = options.jitter ?? Math.random;
+    this.lostAt = this.timers.now();
     this.connect();
   }
 
   // The interface's side, as `Engine` has it.
 
   call<M extends keyof Methods>(method: M, params: Methods[M]['params']): Promise<Methods[M]['result']> {
-    const session = this.session, socket = this.socket;
-    if (!session?.send || !socket) return Promise.reject(new Error(UNREACHABLE));
+    // Using a paused link is the touch it waits for.
+    if (this.state.kind === 'paused') this.resume();
+    return new Promise((resolve, reject) => {
+      const asked: Pending = {method, params, resolve: resolve as (value: unknown) => void, reject};
+      if (this.session?.send && this.socket) this.ask(asked);
+      else if (this.comingBack()) this.queue.push(asked);
+      else reject(new Error(UNREACHABLE));
+    });
+  }
+
+  private ask(asked: Pending) {
     const id = this.next++;
     let message: Uint8Array;
     try {
-      message = utf8(JSON.stringify({id, method, params}));
+      message = utf8(JSON.stringify({id, method: asked.method, params: asked.params}));
       if (message.length > MAX_FROM_PHONE) throw new Error('That is too much to send to the computer at once.');
     } catch (cause) {
-      return Promise.reject(cause instanceof Error ? cause : new Error(String(cause)));
+      asked.reject(cause instanceof Error ? cause : new Error(String(cause)));
+      return;
     }
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, {resolve: resolve as (value: unknown) => void, reject});
-      for (const chunk of chunksOf(message)) this.sendFrame(socket, SEALED, session.send!.encryptWithAd(NO_AD, chunk));
-    });
+    this.pending.set(id, asked);
+    for (const chunk of chunksOf(message)) this.sendFrame(this.socket!, SEALED, this.session!.send!.encryptWithAd(NO_AD, chunk));
+  }
+
+  /** Whether the connection is on its way and not yet given up on. */
+  private comingBack(): boolean {
+    return this.active && !this.stopped && !this.held && this.state.kind === 'connecting' && !this.state.unreachable;
+  }
+
+  private refuseQueue() {
+    for (const asked of this.queue.splice(0)) asked.reject(new Error(UNREACHABLE));
   }
 
   on<E extends keyof Events>(event: E, listener: (data: Events[E]) => void): () => void {
@@ -225,24 +266,31 @@ export class RemoteEngine implements EngineLink {
 
   /** The app came to the front (join again at once) or went to the background (leave the room). */
   setActive(active: boolean) {
-    if (active === this.active) return;
+    // Back before the room was left: the socket may have died meanwhile.
+    if (active === this.active) { if (active) this.wake(); return; }
     this.active = active;
     if (!active) {
       this.clearRetry();
       this.leave(1000);
+      this.refuseQueue();
       return;
     }
+    if (this.state.kind === 'paused') { this.resume(); return; }
     if (this.stopped || this.held) return;
     const until = this.state.kind === 'limited' ? this.state.until : null;
     if (until && until > this.timers.now()) { this.schedule(until - this.timers.now()); return; }
     this.attempt = 0;
+    this.lostAt = this.timers.now();
+    this.setState({kind: 'connecting'});
     this.clearRetry();
     this.connect();
   }
 
-  /** Wakes a desktop link after sleep, window focus, or switching to this environment: reconnects immediately if
-   * disconnected or hung before joining, retries a stalled handshake, or probes an open socket. */
+  /** The person came back, the network did, or a desktop switched to this environment: goes on after a pause,
+   * reconnects immediately if disconnected or hung before joining, retries a stalled handshake, or probes an open
+   * socket. */
   wake() {
+    if (this.state.kind === 'paused' && this.active) { this.resume(); return; }
     if (this.stopped || this.held || !this.active) return;
     const until = this.state.kind === 'limited' ? this.state.until : null;
     if (until && until > this.timers.now()) return;
@@ -253,6 +301,7 @@ export class RemoteEngine implements EngineLink {
       return;
     }
     if (this.socket && !this.joined) {
+      if (this.timers.now() - this.connectingAt < FRESH) return;
       this.leave(1000);
       this.attempt = 0;
       this.clearRetry();
@@ -263,21 +312,19 @@ export class RemoteEngine implements EngineLink {
       this.begin(this.socket);
       return;
     }
-    if (this.socket && this.joined && this.pong === null) {
-      const socket = this.socket;
-      try {
-        socket.send('ping');
-      } catch {
-        return;
-      }
-      this.pong = this.timers.set(() => {
-        if (this.socket !== socket) return;
-        this.leave(1000);
-        this.setState({kind: 'connecting', unreachable: true});
-        this.attempt = 0;
-        this.connect();
-      }, WAKE_PONG_WITHIN);
-    }
+    if (this.socket && this.joined) this.probe(this.socket, WAKE_PONG_WITHIN);
+  }
+
+  /** Asks the room to answer within `ms`: a socket that does not is of no use, though it has not said so. */
+  private probe(socket: WebSocketLike, ms: number) {
+    this.clearPong();
+    try { socket.send('ping'); } catch { /* No answer comes, as from a dead one. */ }
+    this.pong = this.timers.set(() => {
+      if (this.socket !== socket) return;
+      this.leave(1000);
+      this.lost();
+      this.schedule(this.backoff());
+    }, ms);
   }
 
   /** The person touched to go on after a pause, or after this pairing joined from elsewhere. */
@@ -285,6 +332,7 @@ export class RemoteEngine implements EngineLink {
     if (this.stopped || !this.held) return;
     this.held = false;
     this.attempt = 0;
+    this.lostAt = this.timers.now();
     this.setState({kind: 'connecting'});
     this.connect();
   }
@@ -293,6 +341,7 @@ export class RemoteEngine implements EngineLink {
     this.stopped = true;
     this.clearRetry();
     this.leave(1000);
+    this.refuseQueue();
   }
 
   // Joining the room.
@@ -310,13 +359,14 @@ export class RemoteEngine implements EngineLink {
     }
     socket.binaryType = 'arraybuffer';
     this.socket = socket;
+    this.connectingAt = this.timers.now();
     this.joined = false;
     this.clearJoinTimer();
     this.joinTimer = this.timers.set(() => {
       if (this.socket !== socket || this.joined) return;
       this.leave(1000);
       this.drops++;
-      this.setState({kind: 'connecting', unreachable: true});
+      this.lost();
       this.tryResolveDns();
       this.schedule(this.backoff());
     }, JOIN_WITHIN);
@@ -362,7 +412,7 @@ export class RemoteEngine implements EngineLink {
       this.claiming = false;
       if (this.stopped) return;
       this.drops++;
-      this.setState({kind: 'connecting', unreachable: true});
+      this.lost();
       this.tryResolveDns();
       this.schedule(this.backoff());
     });
@@ -419,15 +469,30 @@ export class RemoteEngine implements EngineLink {
     } else if (said.type === 'joined') {
       this.clearJoinTimer();
       this.joined = true;
-      this.attempt = 0;
+      this.joinedAt = this.timers.now();
       this.drops = 0;
       this.startPing(socket);
       if (said.peer === true) this.begin(socket);
-      else this.setState({kind: 'offline', unreachable: false});
+      else this.away();
     } else if (said.type === 'peer' && this.joined) {
       if (said.here === true) this.begin(socket);
-      else { this.end(); this.setState({kind: 'offline', unreachable: false}); }
+      else { this.end(); this.away(); }
     }
+  }
+
+  /** In the room without the computer, which may only be joining again itself: said once it has not for a while. */
+  private away() {
+    if (this.state.kind === 'offline' || this.awayTimer !== null) return;
+    if (this.lostAt === null) this.lostAt = this.timers.now();
+    this.setState({kind: 'connecting'});
+    this.awayTimer = this.timers.set(() => { this.awayTimer = null; this.setState({kind: 'offline'}); }, OFFLINE_AFTER);
+  }
+
+  /** An attempt failed or the connection was lost: connecting again, and out of reach once that has taken too long. */
+  private lost() {
+    const now = this.timers.now();
+    if (this.lostAt === null) this.lostAt = now;
+    this.setState({kind: 'connecting', unreachable: now - this.lostAt >= GRACE});
   }
 
   /** The computer is here: a new session, all earlier keys dropped. */
@@ -454,7 +519,7 @@ export class RemoteEngine implements EngineLink {
       if (this.socket !== socket || !this.session || this.session.send) return;
       // Relay pings still succeed while a peer ignores or drops our handshake, so recycle the room socket.
       this.leave(1000);
-      this.setState({kind: 'connecting'});
+      this.lost();
       this.schedule(this.backoff());
     }, HANDSHAKE_WITHIN);
     const kind = phrase ? PHRASE_HELLO : psk ? PAIR_HELLO : SESSION_HELLO;
@@ -501,7 +566,9 @@ export class RemoteEngine implements EngineLink {
       }
       this.clearHandshakeTimer();
       this.faults = 0;
+      this.lostAt = null;
       this.setState({kind: 'ready', computer, unreachable: false});
+      for (const asked of this.queue.splice(0)) this.ask(asked);
       this.setStatus('open');
       return;
     }
@@ -549,13 +616,19 @@ export class RemoteEngine implements EngineLink {
     else this.schedule(this.backoff());
   }
 
-  /** The session ends: whatever waits on it fails. */
+  /** The session ends: what only asked is asked once more in the next, and whatever else waits on it fails, as the
+   * computer may have done it already. */
   private end() {
     this.clearHandshakeTimer();
+    if (this.awayTimer !== null) this.timers.clear(this.awayTimer);
+    this.awayTimer = null;
     this.session = null;
     const waiting = Array.from(this.pending.values());
     this.pending.clear();
-    waiting.forEach(item => item.reject(new Error(UNREACHABLE)));
+    for (const asked of waiting) {
+      if (READS.has(asked.method) && !asked.again) this.queue.push({...asked, again: true});
+      else asked.reject(new Error(UNREACHABLE));
+    }
     if (this.status === 'open') this.setStatus('reconnecting');
   }
 
@@ -563,7 +636,7 @@ export class RemoteEngine implements EngineLink {
   private leave(code: number) {
     const socket = this.socket;
     this.socket = null;
-    this.joined = false;
+    this.left();
     this.clearJoinTimer();
     this.stopPing();
     this.end();
@@ -573,11 +646,18 @@ export class RemoteEngine implements EngineLink {
     try { socket.close(code); } catch { try { socket.close(); } catch { /* Gone already. */ } }
   }
 
+  /** Out of the room. After a connection that held, waits start from the shortest again; one that keeps dropping goes
+   * on where it was. */
+  private left() {
+    if (this.joined && this.timers.now() - this.joinedAt >= STEADY_AFTER) this.attempt = 0;
+    this.joined = false;
+  }
+
   /** The room or the network closed the socket. */
   private closed(code: number, reason: string) {
     const wasJoined = this.joined;
     this.socket = null;
-    this.joined = false;
+    this.left();
     this.clearJoinTimer();
     this.stopPing();
     this.end();
@@ -599,7 +679,7 @@ export class RemoteEngine implements EngineLink {
       this.schedule(wait > 0 ? wait + Math.floor(this.jitter() * FIRST_DELAY) : this.backoff());
     } else {
       if (!wasJoined) this.drops++;
-      this.setState({kind: 'connecting', unreachable: !wasJoined || this.state.unreachable === true});
+      this.lost();
       if (!wasJoined) this.tryResolveDns();
       this.schedule(this.backoff());
     }
@@ -607,9 +687,9 @@ export class RemoteEngine implements EngineLink {
 
   // Timers.
 
-  /** 1 s doubling to 60 s, with equal jitter: half the delay, plus up to as much again. */
+  /** Half a second, then 1 s doubling to 15 s, with equal jitter: half the delay, plus up to as much again. */
   private backoff(): number {
-    const delay = Math.min(FIRST_DELAY * 2 ** this.attempt, LAST_DELAY);
+    const delay = this.attempt === 0 ? QUICK_DELAY : Math.min(FIRST_DELAY * 2 ** (this.attempt - 1), LAST_DELAY);
     this.attempt = Math.min(this.attempt + 1, 16);
     return delay / 2 + Math.floor(this.jitter() * (delay / 2));
   }
@@ -617,7 +697,13 @@ export class RemoteEngine implements EngineLink {
   private schedule(ms: number) {
     this.clearRetry();
     if (this.stopped || !this.active) return;
-    this.retry = this.timers.set(() => { this.retry = null; this.connect(); }, ms);
+    const due = this.timers.now() + ms;
+    this.retry = this.timers.set(() => {
+      this.retry = null;
+      // What was lost before a sleep starts over after it.
+      if (this.timers.now() - due > SLEPT) { this.attempt = 0; this.lostAt = this.timers.now(); }
+      this.connect();
+    }, ms);
   }
 
   private clearRetry() {
@@ -637,16 +723,11 @@ export class RemoteEngine implements EngineLink {
 
   private startPing(socket: WebSocketLike) {
     this.stopPing();
+    let due = this.timers.now() + PING_EVERY;
     const tick = () => {
       if (this.socket !== socket) return;
-      socket.send('ping');
-      this.pong = this.timers.set(() => {
-        // No answer: the socket is of no use, though it has not said so.
-        if (this.socket !== socket) return;
-        this.leave(1000);
-        this.setState({kind: 'connecting'});
-        this.schedule(this.backoff());
-      }, PONG_WITHIN);
+      this.probe(socket, this.timers.now() - due > SLEPT ? WAKE_PONG_WITHIN : PONG_WITHIN);
+      due = this.timers.now() + PING_EVERY;
       this.ping = this.timers.set(tick, PING_EVERY);
     };
     this.ping = this.timers.set(tick, PING_EVERY);
@@ -680,6 +761,7 @@ export class RemoteEngine implements EngineLink {
       ...(change.retrying ? {retrying: true} : null),
     };
     this.state = next;
+    if (next.kind !== 'ready' && (next.kind !== 'connecting' || next.unreachable)) this.refuseQueue();
     this.stateListeners.forEach(listener => listener(next));
   }
 

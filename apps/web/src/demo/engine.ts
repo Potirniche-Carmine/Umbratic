@@ -131,6 +131,7 @@ export class Engine {
       extraFolders: [],
       seed: project.seed,
       picture: null,
+      notes: project.notes ?? '',
       createdAt: Date.now() - (START_PROJECTS.length - index) * 86_400_000,
     }));
     for (const start of CHANNELS) this.begin(start);
@@ -189,7 +190,7 @@ export class Engine {
       team: item.kind === 'channel' ? (item.team ?? this.team) : undefined, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, archived: item.archived, createdAt: item.createdAt};
+      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, autoContinue: item.autoContinue, archived: item.archived, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -238,7 +239,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'projectId' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], archived: false, createdAt,
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], autoContinue: true, archived: false, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -267,7 +268,11 @@ export class Engine {
       this.run(kept, runId, start.live.script, start.live.started);
     }
     kept.unread = start.unread ?? 0;
-    if (start.paused) { kept.pausedUntil = Date.now() + start.paused.minutes * 60_000; kept.pausedBy = start.paused.by; }
+    if (start.paused) {
+      kept.pausedUntil = Date.now() + start.paused.minutes * 60_000;
+      kept.pausedBy = start.paused.by;
+      kept.timers.push(setTimeout(() => this.limitReset(kept), start.paused.minutes * 60_000));
+    }
     if (start.id === DRAFT.channel) kept.next = body => (body.trim() === DRAFT.body ? receipt : null);
   }
 
@@ -464,7 +469,7 @@ export class Engine {
           this.taskChanged(kept, task, at);
         }
         break;
-      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, undefined, taskId, beat.author); break;
+      case 'post': this.say(kept, runId, beat.from, beat.to, beat.kind, beat.main, beat.body, beat.verdict, at, beat.images, taskId, beat.author); break;
       case 'done': this.finish(kept); break;
     }
   }
@@ -499,6 +504,15 @@ export class Engine {
     kept.working = false;
     kept.run = null;
     if (runId) this.say(kept, runId, 'lead', ['user'], 'error', true, STOPPED, null, Date.now());
+    this.changed();
+  }
+
+  /** The limit a chat paused at is over: it goes on by itself, or waits for **Continue**. */
+  private limitReset(kept: Kept) {
+    if (!kept.pausedUntil) return;
+    this.unpause(kept, 'working');
+    if (kept.autoContinue) return;
+    kept.waiting = 'limit';
     this.changed();
   }
 
@@ -926,6 +940,7 @@ export class Engine {
           extraFolders: distinctExtraFolders(root, extraFolders ?? []),
           seed: seed?.trim() || this.id('seed'),
           picture: picture ?? null,
+          notes: '',
           createdAt: Date.now(),
         };
         this.projects.push(created);
@@ -934,7 +949,7 @@ export class Engine {
       }
       case 'projects.readPicture': throw new Error('The demo has no files to read.');
       case 'projects.update': {
-        const {id, name, folder, extraFolders, seed, picture} = params as Methods['projects.update']['params'];
+        const {id, name, folder, extraFolders, seed, picture, notes} = params as Methods['projects.update']['params'];
         const project = this.project(id);
         if (name !== undefined && name.trim()) project.name = name.trim();
         if (folder !== undefined) project.folder = folder;
@@ -943,6 +958,7 @@ export class Engine {
         }
         if (seed !== undefined && seed.trim()) project.seed = seed.trim();
         if (picture !== undefined) project.picture = picture;
+        if (notes !== undefined) project.notes = notes;
         this.changed();
         return {...project, extraFolders: [...project.extraFolders]};
       }
@@ -991,6 +1007,18 @@ export class Engine {
         kept.team = newest?.team ?? this.team;
         this.changed();
         return this.view(kept);
+      }
+      case 'channels.autoContinue': {
+        const {id, on} = params as Methods['channels.autoContinue']['params'];
+        this.find(id).autoContinue = on;
+        this.changed();
+        return null;
+      }
+      case 'channels.continue': {
+        const kept = this.find((params as Methods['channels.continue']['params']).id);
+        kept.waiting = null;
+        this.unpause(kept, 'working');
+        return null;
       }
       case 'channels.rename': {
         const {id, name} = params as Methods['channels.rename']['params'];

@@ -44,7 +44,7 @@ export function mockState(now = Date.now()) {
   const worker2 = author({...opus, model: 'claude-sonnet-5', effort: 'medium'}, 'Claude', 'worker');
 
   const project = (id, name, seed) => ({
-    id, name, folder: `/Users/you/Projects/${name.toLowerCase()}`, extraFolders: [], seed, picture: null, createdAt: now - 3 * 24 * 60 * MIN,
+    id, name, folder: `/Users/you/Projects/${name.toLowerCase()}`, extraFolders: [], seed, picture: null, notes: id === 'p-website' ? '## Website\n\n- Plain words, short sentences.\n- Check every page on a phone.' : '', createdAt: now - 3 * 24 * 60 * MIN,
   });
   const projects = [project('p-umbratic', 'Umbratic', '3f1c9a5e7b2d4860'), project('p-website', 'Website', 'a94b27d10c6e8f35')];
 
@@ -52,12 +52,12 @@ export function mockState(now = Date.now()) {
     id, projectId, kind, name, folder: projects.find(item => item.id === projectId).folder, extraFolders: [],
     model: null, worktree: kind === 'channel', working: false, queued: [], sent: [], read: [], sendNow: true, unread: 0,
     waiting: null, question: null, asking: null, repliedAt: null, context: null, landing: null,
-    pausedUntil: null, pausedBy: [], archived: false, createdAt: now - 3 * 24 * 60 * MIN, ...extra,
+    pausedUntil: null, pausedBy: [], autoContinue: true, archived: false, createdAt: now - 3 * 24 * 60 * MIN, ...extra,
   });
   const channels = [
     channel('c-umbratic', 'p-umbratic', 'channel', 'Hide workers on the Board', {team, repliedAt: now - 12 * MIN,
       context: {used: 182_000, window: 1_000_000, cached: 150_000, compacting: false, hasSession: true}}),
-    channel('c-website', 'p-website', 'channel', 'Privacy page', {team, unread: 1, repliedAt: now - 95 * MIN}),
+    channel('c-website', 'p-website', 'channel', 'Privacy page', {team, unread: 1, repliedAt: now - 95 * MIN, pausedUntil: now + 38 * MIN, pausedBy: ['claude']}),
     channel('d-opus', 'p-umbratic', 'dm', 'Noise IK over TLS', {model: opus, repliedAt: now - 30 * MIN, worktree: false}),
     channel('d-gpt', 'p-umbratic', 'dm', 'New chat', {model: gpt, repliedAt: null, worktree: false}),
   ];
@@ -76,7 +76,9 @@ export function mockState(now = Date.now()) {
     ],
     'c-website': [
       message('c-website', 'r2', 'user', ['lead'], 'Check the privacy page still says no account is needed.', now - 100 * MIN),
-      message('c-website', 'r2', 'lead', ['user'], 'It does, but it should mention that remote control is optional and needs an account. I left a draft in `privacy.md`.', now - 95 * MIN),
+      message('c-website', 'r2', 'lead', ['user'], 'It does, but it should mention that remote control is optional and needs an account. I left a draft in `privacy.md`. This is how it looks:\n\n![The privacy page](/Users/you/Projects/website/privacy.png)', now - 95 * MIN,
+        {images: [{path: 'mock/privacy.png', mediaType: 'image/png', source: '/Users/you/Projects/website/privacy.png'}]}),
+      message('c-website', 'r4', 'user', ['lead'], 'Good. Put it on the page.', now - 4 * MIN),
     ],
     'd-opus': [
       message('d-opus', 'r3', 'user', [], 'What does Noise IK give us over a plain TLS link through the relay?', now - 32 * MIN, {to: ['lead']}),

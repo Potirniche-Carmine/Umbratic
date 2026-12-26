@@ -14,6 +14,7 @@ import {newSeed} from '../projectArt';
 import {automationTargetChannel} from '../projects';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
+import {useLinkState} from '../remote/useLinkState';
 import {onNotificationClick} from '../host';
 import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
@@ -27,6 +28,7 @@ import {LimitsScreen} from './LimitsScreen';
 import {BoardList, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
+import {NotesScreen} from './NotesScreen';
 import {Pair} from './Pair';
 import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
 import {parsePrefs, type PhonePrefs} from './prefs';
@@ -34,7 +36,7 @@ import {PhoneSettings} from './Settings';
 import {Stack} from './Stack';
 import {NewProjectScreen, TeamScreen} from './TeamScreen';
 import {pruneScreens} from './teamHelpers';
-import {Bar, WideButton} from './ui';
+import {BAR, Bar, WideButton} from './ui';
 
 let randomError: string | null = null;
 try { installSystemRandom(); } catch (cause) { randomError = cause instanceof Error ? cause.message : String(cause); }
@@ -172,6 +174,7 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
 
 type Screen =
   | {kind: 'project'; projectId: string}
+  | {kind: 'notes'; projectId: string}
   | {kind: 'chat'}
   | {kind: 'team'; channelId: string}
   | {kind: 'newProject'}
@@ -201,12 +204,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pairing.pairingId]);
   useEffect(() => () => link.close(), [link]);
-  const [state, setState] = useState<RemoteState>(link.state);
-  useEffect(() => {
-    const off = link.onState(setState);
-    setState(link.state);
-    return off;
-  }, [link]);
+  const state = useLinkState(link);
   // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
   const notices = prefs.notices;
   const linger = notices.questions || notices.tasks || notices.replies || notices.automations;
@@ -436,8 +434,12 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'project') {
       const target = projects?.find(item => item.id === screen.projectId);
       if (!target) return <MissingFallback />;
-      return <ProjectScreen project={target} channels={channels} onOpen={openChannel}
+      return <ProjectScreen project={target} channels={channels} onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
         onNewChat={() => startTeamChat(target.id)} onNewDirectChat={() => startDirectChat(target.id)} onChatMenu={chatMenu} />;
+    }
+    if (screen.kind === 'notes') {
+      const target = projects?.find(item => item.id === screen.projectId);
+      return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
     }
     if (screen.kind === 'newProject') return <NewProjectScreen projects={projects ?? []} channels={channels ?? []} onCreate={createProject} />;
     if (screen.kind === 'limits') return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;
@@ -471,6 +473,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       userName={settings.userName} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
       loading={!!api.loadingById[channel.id]} hasMoreEarlier={!!api.hasMoreById[channel.id]} loadingEarlier={!!api.loadingEarlierById[channel.id]}
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
+      onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
       onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
       onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
@@ -515,7 +518,7 @@ function MissingFallback() {
   </View>;
 }
 
-/** Animated status banner overlaid at the top so the screen underneath never jumps. */
+/** Animated status banner overlaid under the title bar, so the screen underneath never jumps and Back stays in reach. */
 function ConnectionBanner({banner, onResume}: {banner: PhoneBanner | null; onResume: () => void}) {
   const styles = useStyles();
   const reduce = useReducedMotion();
@@ -564,7 +567,7 @@ const useStyles = themed(colors => StyleSheet.create({
   padded: {paddingHorizontal: 24, alignItems: 'stretch'},
   why: {fontSize: 15, color: colors.secondary, textAlign: 'center'},
   big: {fontSize: 20, fontWeight: '600', color: colors.text, textAlign: 'center'},
-  bannerOverlay: {position: 'absolute', top: 0, left: 0, right: 0, zIndex: 10},
+  bannerOverlay: {position: 'absolute', top: BAR, left: 0, right: 0, zIndex: 10},
   banner: {minHeight: 36, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: colors.panel, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline},
   bannerText: {fontSize: 14, color: colors.secondary, textAlign: 'center'},
   pressed: {opacity: 0.6},

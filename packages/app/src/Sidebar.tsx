@@ -148,7 +148,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 }
 
 /**
- * Beside the project rail: a 52-point header naming the open project with its menu, then Chats and Direct chats
+ * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats and Direct chats
  * (newest first, capped at 10 with Show all), folded Archived at the foot of the lists, Environments, and the foot
  * with any waiting update, CLI limit rings, the person and Settings. Resizable between 200 and 400 points; a
  * double-click on its right edge resets it to 240.
@@ -156,7 +156,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 export const Sidebar = memo(function Sidebar({
   project, channels, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
   onResizeEnd, onOpen, onNewChat, onNewDirectChat, onRename, onMarkRead, onArchive, onDelete,
-  onEditProject, onMarkProjectRead, onRemoveProject,
+  notesOpen, onNotes, onEditProject, onMarkProjectRead, onRemoveProject,
   onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
 }: {
   project: Project | null;
@@ -178,6 +178,8 @@ export const Sidebar = memo(function Sidebar({
   onMarkRead: (channel: Channel) => void;
   onArchive?: (channel: Channel, archived: boolean) => void;
   onDelete?: (channel: Channel) => void;
+  /** The project's Notes are on screen, and what opens them. */
+  notesOpen?: boolean; onNotes?: (project: Project) => void;
   onEditProject?: (project: Project) => void;
   onMarkProjectRead?: (project: Project) => void;
   onRemoveProject?: (project: Project) => void;
@@ -363,7 +365,8 @@ export const Sidebar = memo(function Sidebar({
         <View style={[styles.skeletonBar, {width: '60%'}]} />
         <View style={[styles.skeletonBar, {width: '48%'}]} />
       </View> : project ? <>
-      <SectionHeader title="Chats" first>
+      {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={() => onNotes(project)} /> : null}
+      <SectionHeader title="Chats" first={!onNotes}>
         {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}
       </SectionHeader>
       {shownChats.items.map(renderChat)}

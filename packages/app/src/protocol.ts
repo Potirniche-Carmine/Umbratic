@@ -460,6 +460,8 @@ export type Project = {
   seed: string;
   /** The picture the person chose in place of the generated one: a file the engine keeps, read with `images.read`. */
   picture: string | null;
+  /** What every agent in its chats keeps in mind, as Markdown. Only the person writes it. */
+  notes: string;
   /** Milliseconds since 1970. */
   createdAt: number;
 };
@@ -499,9 +501,10 @@ export type Channel = {
   unread: number;
   /**
    * Why it waits on the person, read from the lead's latest reply to them and cleared when they write back:
-   * `question` when the reply ends with a question and its choices, `stopped` when the run ended with an error.
+   * `question` when the reply ends with a question and its choices, `stopped` when the run ended with an error,
+   * `limit` when the usage limit that paused it has reset and `autoContinue` is off.
    */
-  waiting: 'question' | 'stopped' | null;
+  waiting: 'question' | 'stopped' | 'limit' | null;
   /** The line of the lead's reply that asks, while `waiting` is a question. */
   question: string | null;
   /** What an agent's CLI asks before it goes on, the oldest of what is asked: `channels.allow` answers it. */
@@ -518,6 +521,8 @@ export type Channel = {
   pausedBy: ProviderId[];
   /** Whether any task in this channel is paused at a usage limit (display-only; does not set `working`). */
   tasksPaused?: boolean;
+  /** Whether what a usage limit paused goes on by itself when the limit resets. Off, it waits for the person. */
+  autoContinue: boolean;
   /** Put away: kept with everything in it, but left off its project's list of chats, its dot and the Board. Writing in
    * it brings it back. */
   archived: boolean;
@@ -820,6 +825,8 @@ export type ImageAttachment = {
 export type MessageImage = {
   path: string;
   mediaType: string;
+  /** The address a reply's Markdown shows it by. Absent on a picture the person attached. */
+  source?: string;
 };
 
 export type Message = {
@@ -1110,7 +1117,7 @@ export type Methods = {
   'projects.create': {params: {name: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}; result: Project};
   /** Changes what is named and keeps the rest. Its folders are for new chats: those it has keep theirs. `picture` is the
    * path of another picture file, or null for the generated one. */
-  'projects.update': {params: {id: string; name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}; result: Project};
+  'projects.update': {params: {id: string; name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null; notes?: string}; result: Project};
   /** A picture file as a `data:` URL, to see it before the project keeps it. */
   'projects.readPicture': {params: {path: string}; result: string};
   /** Takes it off with all its chats, as `channels.remove` does each. Nothing in the person's folders is touched. */
@@ -1126,6 +1133,10 @@ export type Methods = {
   /** Moves a chat to an absolute folder on this computer, or to a scratch folder with null; its agents start over
    * there. A direct chat keeps its `folder` once it has a message. `extraFolders` replace the ones it had, at any time
    * and without starting over; left out, it keeps them. */
+  /** Whether what a usage limit pauses here goes on by itself; turned on, what is due goes on at once. */
+  'channels.autoContinue': {params: {id: string; on: boolean}; result: null};
+  /** What a usage limit paused here goes on now. */
+  'channels.continue': {params: {id: string}; result: null};
   'channels.setFolder': {params: {id: string; folder: string | null; extraFolders?: string[]}; result: Channel};
   /** Applies, pushes, or keeps separate a channel's branch changes in plain English. */
   'channels.land': {params: {id: string; action: LandingAction}; result: Channel};

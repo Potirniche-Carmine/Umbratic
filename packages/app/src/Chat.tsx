@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncE
 import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
-import {Button, Hoverable} from './controls';
+import {Button, Checkbox, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
 import {copyText, cursorStyle, desktop, hoverProps, ios, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
 import {Icon} from './Icon';
@@ -301,7 +301,7 @@ export function useNow(enabled = true): number {
 }
 
 /** Where a task stands: a pulse while it works or waits on the lead, the yellow dot while git refused its changes, else a word or two. */
-export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task: Pick<Task, 'status' | 'resumesAt' | 'landing'>; paused?: boolean}) {
+export const TaskStatusMark = memo(function TaskStatusMark({task, now, paused}: {task: Pick<Task, 'status' | 'resumesAt' | 'landing'>; now?: number; paused?: boolean}) {
   const {colors} = useTheme(); const styles = useStyles();
   const status = task.status;
   const blocked = task.landing?.status === 'blocked';
@@ -311,7 +311,7 @@ export const TaskStatusMark = memo(function TaskStatusMark({task, paused}: {task
       : blocked ? <CircleDot size={7} color={colors.waiting} /> : null}
     <Text selectable={false} numberOfLines={1}
       style={[styles.taskStatusText, blocked && {color: colors.text}, status === 'failed' && {color: colors.danger}]}>
-      {taskStatusLabel(task)}
+      {taskStatusLabel(task, now)}
     </Text>
   </View>;
 });
@@ -322,14 +322,14 @@ const TaskRow = memo(function TaskRow({task, name, now, paused, onOpen}: {
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const handleOpen = useCallback(() => onOpen(task.id), [onOpen, task.id]);
-  return <Hoverable accessibilityRole="button" accessibilityLabel={`Task ${task.id}: ${task.title}. ${taskStatusLabel(task)}. Open the thread`}
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`Task ${task.id}: ${task.title}. ${taskStatusLabel(task, now)}. Open the thread`}
     onPress={handleOpen}
     style={({hovered, pressed}) => [styles.taskRow, hovered && styles.taskRowHovered, pressed && {opacity: 0.72}]}>
     <Avatar provider={task.author.provider} size={16} />
     <Text selectable={false} numberOfLines={1} style={styles.taskWho}>{name}</Text>
     <Text selectable={false} numberOfLines={1} style={styles.taskTitle}>{task.title}</Text>
     {task.replies > 0 ? <Text selectable={false} numberOfLines={1} style={[styles.taskReplies, {color: colors.link}]}>{repliesLabel(task.replies)}</Text> : null}
-    <TaskStatusMark task={task} paused={paused} />
+    <TaskStatusMark task={task} now={now} paused={paused} />
     <Text selectable={false} numberOfLines={1} style={styles.taskTime}>{since(task.updatedAt, now)}</Text>
   </Hoverable>;
 });
@@ -365,6 +365,7 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
   // An automation's run shows its prompt, under a clock and its title.
   const run = useMemo(() => automationRun(message), [message]);
   const body = run ? run.prompt : message.body;
+  const {attached, shown} = useMemo(() => ({attached: message.images?.filter(image => !image.source) ?? [], shown: message.images?.filter(image => image.source)}), [message.images]);
   const above = first ? 0 : head ? ROW : 8;
   const showCopy = !!body && (hovered || keepCopy || (ios && head));
   return <View {...hover} style={[styles.message, {paddingTop: above}, !head && {paddingLeft: GUTTER}]}>
@@ -381,18 +382,18 @@ const ChatMessage = memo(function ChatMessage({message, head, first, last, userN
         </Text>
         {showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} /> : null}
       </View> : (showCopy ? <MessageCopyButton body={body} onKeepVisible={setKeepCopy} floating /> : null)}
-      {message.images?.length ? (
+      {attached.length ? (
         <View style={[styles.thumbs, !!message.body && styles.thumbsBefore]}>
-          {message.images.map((image, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={MESSAGE_PICTURE} label="View attached image" onPreview={onPreviewImage} />)}
+          {attached.map((image, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={MESSAGE_PICTURE} label="View attached image" onPreview={onPreviewImage} />)}
         </View>
       ) : null}
       {asked ? <>
-        {asked.before ? <Markdown body={asked.before} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
+        {asked.before || shown?.length ? <Markdown body={asked.before} pictures={shown} onPreviewImage={onPreviewImage} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         <InlineQuestionCard questions={asked.questions} answer={answer} onChoose={onChoose} />
       </> : (message.kind === 'error'
         ? <View style={styles.error}><Markdown body={message.body} style={styles.errorText} surface={colors.dangerTint} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /></View>
         : <>
-          {body ? <Markdown body={body} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
+          {body ? <Markdown body={body} pictures={shown} onPreviewImage={onPreviewImage} userName={userName} onMentionPress={openAgent} onFilePress={onOpenFile} /> : null}
         </>)}
       {tasks?.length && onOpenTask ? <TaskRows tasks={tasks} paused={paused} onOpen={onOpenTask} /> : null}
       {author?.speed ? <Text selectable={false} style={styles.speed}>{speedWords(author.speed)}</Text> : null}
@@ -429,6 +430,20 @@ const Line = memo(function Line({text, live, paused, onPress}: {text: string; li
       <View style={!hovered && styles.unseen}><Icon name="chevronRight" color={colors.muted} size={13} /></View>
     </>}
   </Hoverable>;
+});
+
+/** What a usage limit holds in a chat: the line that says so, whether it goes on by itself at the reset, and, once the
+ * limit has reset without it, what has it go on. */
+export type ChatLimit = {line: string; auto: boolean; over: boolean; onAuto?: (on: boolean) => void; onContinue?: () => void};
+
+/** The foot of a chat a usage limit paused. */
+const LimitFoot = memo(function LimitFoot({limit}: {limit: ChatLimit}) {
+  const styles = useStyles();
+  return <>
+    <Line text={limit.line} />
+    {limit.over ? limit.onContinue ? <Button label="Continue" onPress={limit.onContinue} style={styles.limitContinue} /> : null
+      : limit.onAuto ? <Checkbox label="Continue when the limit resets" value={limit.auto} onChange={limit.onAuto} style={styles.limitAuto} /> : null}
+  </>;
 });
 
 /** One quiet line naming the model that starts there in a DM. */
@@ -694,10 +709,11 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limitLine, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, onOpenSkill, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limit, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, onOpenSkill, queued, sent, read, onSendNow}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
-  limitLine?: string | null;
+  /** What a usage limit holds in this chat. */
+  limit?: ChatLimit | null;
   /** A DM's landing card. */
   landing?: Landing | null;
   providers: Provider[]; activity: Record<string, Activity>; userName?: string; direct?: boolean; paused?: boolean; loading?: boolean;
@@ -1098,7 +1114,7 @@ export const Chat = memo(function Chat({channelId, working, limitLine, agents, m
       })}
       {bottomSpacer > 0 ? <View style={{height: bottomSpacer}} /> : null}
       {nextModel ? <ModelLine name={nextModel} last /> : null}
-      {limitLine && !working ? <View style={styles.steps}><Line text={limitLine} /></View> : null}
+      {limit && !working ? <View style={styles.steps}><LimitFoot limit={limit} /></View> : null}
     </View>
     {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
   </ScrollView>;
@@ -1179,6 +1195,8 @@ const useStyles = themed(colors => StyleSheet.create({
   peerBody: {paddingTop: 2, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   answered: {paddingBottom: 4, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   nodeLive: {position: 'absolute', left: -(GUTTER - FACE / 2) - 5.5, top: 7.5, width: 11, height: 11, alignItems: 'center', justifyContent: 'center'},
+  limitAuto: {alignSelf: 'flex-start', marginLeft: -6},
+  limitContinue: {alignSelf: 'flex-start', marginTop: 4},
   stepText: {fontSize: 13, lineHeight: 18, color: colors.muted, flexShrink: 1},
   liveText: {color: colors.secondary},
   unseen: {opacity: 0},

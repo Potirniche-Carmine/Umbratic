@@ -3,18 +3,19 @@ import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp
 import {mono, sans, type Colors} from './colors';
 import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web, windows} from './host';
 import {Icon} from './Icon';
-import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, prepareShellCommand,
+import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, placePictures, prepareShellCommand,
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
 import {holdsPress, proseRuns} from './pressable';
-import type {ShellEvent} from './protocol';
+import type {MessageImage, ShellEvent} from './protocol';
 import {detectLanguage, linkAddress, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
+import {ReplyPictures, type ImagePreview} from './Thumb';
 
 /**
  * The part of Markdown agents write in chat, drawn with plain Text: paragraphs, **bold**, *italic*, ~~struck~~, `code`
  * on a gray ground, a file's name or path in blue without one, fenced code, nested and task lists, quotes, rules,
  * headings, pipe tables, links that open in the browser, and a teammate's @handle in blue on a blue ground, which
- * opens what it did. Written here rather than taken from a library so it stays small and draws the same on every host.
+ * opens what it did. A picture is drawn when the engine kept it for the message, and is a link otherwise. Written here rather than taken from a library so it stays small and draws the same on every host.
  */
 export {parseBlocks};
 
@@ -258,7 +259,7 @@ export function inline(
     } else if (match[6] || match[7]) {
       out.push(<Text key={id} style={styles.italic}>{nested(token.slice(1, -1), id, next)}</Text>);
     } else if (match[8]) {
-      // A link draws as its text; an image, which a chat cannot show, as its description, linked to the picture.
+      // A link draws as its text; an image that is not drawn (`placePictures`), as its description, linked to the picture.
       const image = token.charCodeAt(0) === 33;
       const split = token.indexOf('](');
       const label = token.slice(image ? 2 : 1, split);
@@ -689,14 +690,17 @@ const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, s
 });
 
 /** `surface` is the colour the text sits on, laid on the window: the window's own unless it says otherwise. */
-export const Markdown = memo(function Markdown({body, style, surface, userName, streaming = false, onMentionPress, onFilePress}: {
+export const Markdown = memo(function Markdown({body, style, surface, userName, streaming = false, onMentionPress, onFilePress, pictures, onPreviewImage}: {
   body: string; style?: StyleProp<TextStyle>; surface?: string; userName?: string; streaming?: boolean; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
+  /** The pictures the engine kept for this text, drawn where it shows them. */
+  pictures?: MessageImage[]; onPreviewImage?: (preview: ImagePreview) => void;
 }) {
   const {colors} = useTheme();
   const base = useStyles();
   const ground = macos ? opaqueOver(surface ?? colors.bg, colors.bg) : colors.bg;
   const styles = onSurface(base, colors, ground);
-  const sections = sectionsOf(body, !streaming);
+  const sections = useMemo(() => (pictures?.length ? groupMarkdownSections(placePictures(parseBlocks(body), pictures), ios) : sectionsOf(body, !streaming)),
+    [body, pictures, streaming]);
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
   const metrics = useMemo<Metrics>(() => {
@@ -719,6 +723,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
       if (section.type === 'list') {
         return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
+      if (section.type === 'pictures') return <ReplyPictures key={sectionIndex} pictures={section.pictures} marginTop={gap} onPreview={onPreviewImage} />;
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap}
           streaming={streaming && sectionIndex === sections.length - 1} hideRun={streaming} />;

@@ -53,8 +53,8 @@ const Card = memo(function Card({card, channel, project, lead, agents, providers
       <Text selectable={false} numberOfLines={1} style={styles.where}>
         {where}{changes ? <Text style={styles.changes}>{` · ${changes}`}</Text> : null}
       </Text>
-      {card.kind === 'task' ? <TaskStatusMark task={card.task} paused={paused} />
-        : <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>Question</Text></View>}
+      {card.kind === 'task' ? <TaskStatusMark task={card.task} now={now} paused={paused} />
+        : <View style={styles.asked}><CircleDot size={7} color={colors.waiting} /><Text selectable={false} style={styles.askedText}>{cardStatus(card, now)}</Text></View>}
       <Text selectable={false} style={styles.time}>{since(card.at, now)}</Text>
     </View>
   </Hoverable>;

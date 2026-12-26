@@ -6,7 +6,7 @@
 //   node scripts/remote/mock-computer.mjs [--port 8787] [--host 127.0.0.1] [--link-file <path>]
 // It prints a pairing link; open it in the Simulator: xcrun simctl openurl booted "<link>". Type `help` for commands.
 import {createServer} from 'node:http';
-import {mkdtempSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -43,7 +43,7 @@ const LIMITS = {maxFrameBytes: 65536, dailyFrames: 1_600_000, fastFrames: 800_00
 /** Events of which a batch keeps only the newest of each subject. */
 const LATEST = new Set(['stream', 'activity', 'snapshot', 'channel', 'context']);
 const ALLOWED = new Set(['snapshot', 'board', 'automations.list', 'channels.open', 'channels.earlier', 'channels.read', 'steps',
-  'steps.watch', 'projects.create', 'projects.update', 'channels.create', 'dms.create', 'dms.setModel', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow',
+  'steps.watch', 'projects.create', 'projects.update', 'channels.create', 'channels.autoContinue', 'channels.continue', 'dms.create', 'dms.setModel', 'send', 'send.now', 'send.cancel', 'stop', 'channels.allow',
   'images.read', 'tasks.diff']);
 // A grey 1x1 PNG, for any picture a message names.
 const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN8+P9/PQAJYwPNh0V1JAAAAABJRU5ErkJggg==';
@@ -62,7 +62,9 @@ let computerHere = true;
 let phone = null;
 
 const state = mockState();
-const pictures = new Map();
+// What a reply of the canned state shows: the app's icon, or the PNG `MOCK_PICTURE` names.
+const shown = process.env.MOCK_PICTURE ?? new URL('../../packages/app/assets/umbratic.png', import.meta.url);
+const pictures = new Map([['mock/privacy.png', `data:image/png;base64,${readFileSync(shown).toString('base64')}`]]);
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts);
 
 // ---- Relay: the claim, and the room ----
@@ -241,15 +243,24 @@ function answerTo(method, params) {
     case 'steps.watch': return null;
     case 'projects.create': {
       if (!params.name?.trim()) return new Error('Give the project a name.');
-      const project = {id: `p-${Date.now().toString(36)}`, name: params.name.trim(), folder: params.folder ?? null, extraFolders: [], seed: `${Date.now()}`, picture: null, createdAt: Date.now()};
+      const project = {id: `p-${Date.now().toString(36)}`, name: params.name.trim(), folder: params.folder ?? null, extraFolders: [], seed: `${Date.now()}`, picture: null, notes: '', createdAt: Date.now()};
       state.projects.push(project);
       return project;
     }
     case 'projects.update': {
       const project = state.projects.find(item => item.id === params.id);
       if (!project) return new Error('There is no such project.');
-      project.name = params.name;
+      if (params.name !== undefined) project.name = params.name;
+      if (params.notes !== undefined) project.notes = params.notes;
       return project;
+    }
+    case 'channels.autoContinue': case 'channels.continue': {
+      const channel = channelOf(params.id);
+      if (!channel) return new Error('There is no such chat.');
+      if (method === 'channels.autoContinue') channel.autoContinue = params.on;
+      else Object.assign(channel, {pausedUntil: null, pausedBy: [], waiting: null});
+      changed(channel);
+      return null;
     }
     case 'channels.create': return newChat('c', params.projectId, {});
     case 'dms.create': {
@@ -361,6 +372,7 @@ const HELP = `Commands:
   ask      a tool's permission question on "umbratic"
   stream   a reply from the lead of "umbratic" without a prompt
   task     a new task on "umbratic"
+  reset    the limit "Privacy page" paused at resets: it goes on, or waits for Continue
   offline  the computer leaves the room          online   it comes back
   pause    close the phone 4408 (idle pause)     limit    close 4429 until two hours from now
   revoke   close 4403 (pairing revoked)          replace  close 4409 (joined from elsewhere)
@@ -380,6 +392,10 @@ const commands = {
       createdAt: Date.now(), updatedAt: Date.now()};
     list.push(task);
     event('task', task);
+  },
+  reset() {
+    const channel = channelOf('c-website');
+    changed(Object.assign(channel, {pausedUntil: null, pausedBy: [], waiting: channel.autoContinue ? null : 'limit'}));
   },
   offline() { computerHere = false; if (phone) { phone.session = null; say(phone.ws, {type: 'peer', here: false}); } },
   online() { computerHere = true; if (phone) say(phone.ws, {type: 'peer', here: true}); },

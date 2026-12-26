@@ -70,6 +70,8 @@ pub struct LeadBrief<'a> {
     pub skills: &'a [UmbraticSkill],
     /// The handles of the team's agents that have no internet, the lead's among them when it has none.
     pub offline: &'a [String],
+    /// The project's notes, as the person wrote them.
+    pub notes: &'a str,
 }
 
 /// The line that names a channel's folders besides the one an agent works in, after a space; empty when it has none.
@@ -154,7 +156,7 @@ fn seats(team: &[Agent], offline: &[String]) -> String {
 /// What a channel's lead is told at the start of a session: its role, the channel, the tasks still open
 /// and the conversation so far. Ordered from most-static to most-dynamic to preserve prompt-cache prefixes.
 pub fn lead_brief(brief: &LeadBrief) -> String {
-    let LeadBrief { person, channel, folder, extra_folders, team, open_tasks, recent, skills, offline } = brief;
+    let LeadBrief { person, channel, folder, extra_folders, team, open_tasks, recent, skills, offline, notes } = brief;
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the chat {channel}, \
          on the folder {folder}.{also} {person} talks only to you, and only what you write to them reaches them.\n\n\
@@ -178,10 +180,12 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Before calling `schedule`, call `schedule_models` and ask {person} which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team.\n\n\
          {PEER_COMMS}\n\n\
          {NAME_CHAT}\n\n\
+         {PICTURES}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         seats = seats(team, offline),
         also = also_folders(extra_folders),
     );
+    out.push_str(&project_notes(notes));
     if !skills.is_empty() {
         let mut listed: Vec<String> = skills.iter().take(MOST_LISTED_SKILLS).map(|skill| format!("- {}: {}", skill.name, skill.description)).collect();
         if skills.len() > MOST_LISTED_SKILLS {
@@ -197,6 +201,31 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
     }
     out
 }
+
+/// A project's notes as an agent's brief says them, after a blank line; empty when there are none.
+pub fn project_notes(notes: &str) -> String {
+    let notes = notes.trim();
+    if notes.is_empty() { String::new() } else { format!("\n\nThe project's notes, which the person wrote for every agent in it. Follow them:\n{notes}") }
+}
+
+/// What a session that goes on after the project's notes changed is told, once.
+pub fn notes_changed(notes: &str) -> String {
+    let notes = notes.trim();
+    if notes.is_empty() { "The project's notes were cleared.".to_owned() } else { format!("The project's notes changed. Follow them as they are now:\n{notes}") }
+}
+
+/// What a session was last told of its team and of the project's notes, as one text kept with it.
+pub fn heard(roster: &str, notes: &str) -> String {
+    let notes = notes.trim();
+    if notes.is_empty() { roster.to_owned() } else { format!("{roster}{NOTES_FROM}{notes}") }
+}
+
+/// The team and the notes that `heard` put together.
+pub fn split_heard(heard: &str) -> (&str, &str) {
+    heard.split_once(NOTES_FROM).unwrap_or((heard, ""))
+}
+
+const NOTES_FROM: char = '\u{1e}';
 
 /// Tail notification appended to the next prompt when a chat's extra folders change mid-session, keeping the
 /// session's cached prefix intact.
@@ -293,7 +322,7 @@ pub fn with_sandbox(brief: String, sandbox: Option<Sandboxed>) -> String {
 /// variable-last (handle, worktree path, task prompt) so local KV caches and provider prompt caches share the prefix
 /// across parallel and consecutive worker tasks.
 #[allow(clippy::too_many_arguments)]
-pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktree: bool, writes: bool, prompt: &str, skills: &[SkillText]) -> String {
+pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
     let place = if !writes {
         format!("You work in {folder}. Read and research without editing anything.")
     } else if worktree {
@@ -302,6 +331,7 @@ pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktr
         format!("You work in {folder}. Others may be working in this folder at the same time, so keep to the files of your task.")
     };
     let place = format!("{place}{}", also_folders(extra_folders));
+    let notes = project_notes(notes);
     let skills = skills.iter().map(|skill| format!("Follow the skill {}:\n{}\n\n", skill.name, skill.body.trim())).collect::<String>();
     format!(
         "You are a worker on a team of coding agents in Umbratic. {LEAD} gave you this task.\n\n\
@@ -309,7 +339,7 @@ pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktr
          Only open the named files (and direct neighbors if strictly needed) to apply and verify the change. \
          Reply with a concise, structured report: what you did, the files you changed, the checks you ran, and anything left open. \
          Your report goes to {LEAD}. To ask {LEAD} something before you finish, start your reply with `QUESTION:` and what you ask.\n\n\
-         Everyone on the team goes by their handle alone: do not write which model or product you are.\n\n\
+         Everyone on the team goes by their handle alone: do not write which model or product you are.{notes}\n\n\
          {skills}Your handle is {handle}. {place}\n\n\
          Task:\n{prompt}"
     )
@@ -339,6 +369,10 @@ pub const NAME_CHAT: &str = "As soon as you have understood the first request, c
      two to six words saying what it is about, as a person would label it, in the language of the request, \
      without quotes or a full stop, and not a copy of its first sentence. The person sees it in their list of chats: \
      say nothing about it in your reply.";
+
+/// How an agent that writes to the person is told to show pictures.
+pub const PICTURES: &str = "To show a picture that is a file on this computer, such as a screenshot, write `![what it shows](/full/path.png)` on a line of its own in your reply: \
+     it is drawn there, on the person's phone too. PNG, JPEG, GIF and WebP work.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
 pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connected_providers: &[&str], self_provider: &str, self_model: &str, allow_subagents: bool) -> String {
@@ -374,6 +408,7 @@ pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connec
          Do not write `@worker-1` style delegations in plain text.\n\n\
          {delegation}\n\n\
          {PEER_COMMS}\n\n\
+         {PICTURES}\n\n\
          {NAME_CHAT}",
         also = also_folders(extra_folders),
     )
@@ -655,6 +690,69 @@ pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
     }
 }
 
+/// The files a reply shows as pictures, `![what it shows](address)`, each address once, as the chat reads them
+/// (`linkAddress` in `syntax.ts`). One in code, or from the web, is not among them.
+pub fn pictures(body: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in body.lines() {
+        let start = line.trim_start();
+        match fence {
+            Some(mark) => {
+                if start.starts_with(mark) {
+                    fence = None;
+                }
+                continue;
+            }
+            None => {
+                if let Some(mark) = ["```", "~~~"].into_iter().find(|mark| start.starts_with(mark)) {
+                    fence = Some(mark);
+                    continue;
+                }
+            }
+        }
+        let mut rest = line;
+        while let Some(at) = rest.find(['`', '!']) {
+            let here = &rest[at..];
+            if let Some(code) = here.strip_prefix('`') {
+                rest = code.find('`').map_or(code, |end| &code[end + 1..]);
+                continue;
+            }
+            let after = here.strip_prefix("![").and_then(|label| label.split_once("](")).filter(|(label, _)| !label.contains(']'));
+            let Some((_, target)) = after else {
+                rest = &here[1..];
+                continue;
+            };
+            let (inside, left) = match target.strip_prefix('<') {
+                Some(angled) => match angled.split_once('>') {
+                    Some((inside, left)) => (inside, left),
+                    None => break,
+                },
+                None => match target.split_once(')') {
+                    Some((inside, left)) => {
+                        let whole = inside.trim();
+                        let titled = whole.contains('"');
+                        (if titled || !whole.contains('.') { whole.split_whitespace().next().unwrap_or("") } else { whole }, left)
+                    }
+                    None => break,
+                },
+            };
+            rest = left;
+            let scheme = inside.split_once(':').is_some_and(|(name, _)| name.len() > 1 && name.chars().all(|c| c.is_ascii_alphabetic()));
+            let address = match inside.strip_prefix("file://") {
+                Some(path) => path,
+                None if scheme => continue,
+                None => inside,
+            };
+            let address = crate::store::percent_decode(address);
+            if !address.is_empty() && !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    found
+}
+
 /// Whether a reply asks the person something, read from how it ends, as the agent wrote it: with a line that ends in
 /// a question mark and two choices or more under it as a list, or with a `QUESTION:` line, with choices under it or
 /// none. Either line may be dressed in markdown, as `**Which one?**`; a heading is a title, and asks nothing. The
@@ -851,11 +949,12 @@ mod tests {
             recent: "Recent turns:\n- User: Fix the login.",
             skills: &skills,
             offline: &[],
+            notes: "Ships Fridays.",
         });
         let read = [
             lead.clone(),
-            worker_brief("worker-1", "/work/project", &[], true, true, "Build the parser.", &[]),
-            worker_brief("worker-2", "/work/project", &[], false, false, "Read the docs.", &[]),
+            worker_brief("worker-1", "/work/project", &[], true, true, "", "Build the parser.", &[]),
+            worker_brief("worker-2", "/work/project", &[], false, false, "", "Read the docs.", &[]),
             reviewer_brief("/work/project", &[]),
             completion_review_prompt("Add export.", " 1 file changed", "+pub fn export() {}", 2),
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
@@ -878,6 +977,7 @@ mod tests {
         assert!(lead.contains("Your 2 workers are worker-1, worker-2."), "{lead}");
         assert!(lead.contains("reviewer checks its diff"), "{lead}");
         assert!(lead.contains("Open tasks:\n- task 3 'Fix login': worker-1, working"), "{lead}");
+        assert!(lead.contains("Follow them:\nShips Fridays."), "{lead}");
         assert!(lead.contains("- User: Fix the login."), "{lead}");
         assert!(lead.contains("Skills:\n- weekly-update: Write the weekly update."), "{lead}");
         assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
@@ -886,8 +986,8 @@ mod tests {
         }
         assert!(!lead.contains("update_notes"), "lead should not have update_notes:\n{lead}");
         // Static shared prefix comes before per-worker handle/folder so KV caches share it across workers.
-        let w1 = worker_brief("worker-1", "/work/wt-1", &[], true, true, "Task A.", &[]);
-        let w2 = worker_brief("worker-2", "/work/wt-2", &[], true, true, "Task B.", &[]);
+        let w1 = worker_brief("worker-1", "/work/wt-1", &[], true, true, "", "Task A.", &[]);
+        let w2 = worker_brief("worker-2", "/work/wt-2", &[], true, true, "", "Task B.", &[]);
         let prefix_end = w1.find("Your handle is ").unwrap();
         assert_eq!(&w1[..prefix_end], &w2[..prefix_end]);
     }
@@ -939,7 +1039,7 @@ mod tests {
         assert!(nobody.ends_with(" Nobody on the team has internet: work from what is on this computer, and say what needs looking up."), "{nobody}");
         // The reviewer is handed no work by the lead: whether it has internet is not the lead's to know.
         assert_eq!(roster(&team[0], &team, &offline(&["reviewer"])), all);
-        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]) });
+        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]), notes: "" });
         assert!(brief.contains("worker-2 has no internet"), "{brief}");
     }
 
@@ -1003,8 +1103,8 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[] });
-        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "Build it.", &[]);
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
+        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
         let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
             for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check", "(recommended)"] {
@@ -1070,9 +1170,9 @@ mod tests {
         let team = team();
         let extra = ["/work/docs".to_owned(), "/work/api".to_owned()];
         let line = "The folders /work/docs, /work/api are part of the job too.";
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[] });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
         assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
-        let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "Build it.", &[]);
+        let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
         assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
         assert!(reviewer_brief("/work", &extra).contains(line));
         assert!(reviewer_brief("/work", &extra[..1]).contains("The folder /work/docs is part of the job too."));
@@ -1085,7 +1185,7 @@ mod tests {
     #[test]
     fn skills_go_under_the_task_and_into_the_leads_brief() {
         let given = [SkillText { name: "triage-bug".to_owned(), description: "Triage a bug.".to_owned(), body: "Reproduce it first.\n".to_owned() }];
-        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "Fix the crash.", &given);
+        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Fix the crash.", &given);
         assert!(worker.contains("Follow the skill triage-bug:\nReproduce it first."), "{worker}");
         assert!(worker.ends_with("Task:\nFix the crash."), "{worker}");
         assert!(worker.find("Follow the skill triage-bug:").unwrap() < worker.find("Your handle is worker-1.").unwrap(), "{worker}");
@@ -1093,7 +1193,7 @@ mod tests {
         let team = team();
         let many: Vec<UmbraticSkill> =
             (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}.") }).collect();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &many, offline: &[] });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &many, offline: &[], notes: "" });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");
     }
@@ -1114,9 +1214,9 @@ mod tests {
         for brief in [
             direct_brief("/work", &[], "Carmine", &[], "claude", "claude-fable-5-2", true),
             subagent_brief("subagent-1", "/work", false),
-            worker_brief("worker-1", "/work", &[], true, true, "Fix it.", &[]),
+            worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
             reviewer_brief("/work", &[]),
-            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[] }),
+            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" }),
         ] {
             assert!(!brief.contains("umbratic_browser"));
             let on = with_browser(brief.clone(), true);
@@ -1139,7 +1239,7 @@ mod tests {
         assert!(direct.contains("in this same folder"));
         // Both a direct chat's agent and a team chat's lead are told to name their chat.
         assert!(direct.ends_with(NAME_CHAT) && NAME_CHAT.contains("umbratic_name_chat"));
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[] });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
         assert!(lead.contains(NAME_CHAT) && lead.contains("umbratic_name_chat"));
 
         let ro = subagent_brief("subagent-1", "/work/project", true);
@@ -1162,5 +1262,24 @@ mod tests {
                 assert!(!text.contains(banned), "unexpected `{banned}` in:\n{text}");
             }
         }
+    }
+
+    #[test]
+    fn finds_the_pictures_a_reply_shows() {
+        let body = "Done:\n\n![The rail](/work/build/rail.png)\n![Dark](<shots/dark (1).png> \"Dark\") and ![same](/work/build/rail.png)\n\
+            - ![Spaces](my shots/a b.png)\n- ![Home](file:///home/ada/My%20Shot.webp) ![Titled](b.png \"B\")\n![Windows](C:\\shots\\c.png)\n\
+            `![code](code.png)` [a link](link.png) ![web](https://example.com/x.png) ![data](data:image/png;base64,AA==)\n\
+            ```md\n![fenced](fenced.png)\n```\n![open](never.png";
+        assert_eq!(pictures(body), ["/work/build/rail.png", "shots/dark (1).png", "my shots/a b.png", "/home/ada/My Shot.webp", "b.png", "C:\\shots\\c.png"]);
+        assert!(pictures("No pictures! Not `here` either ![").is_empty());
+    }
+
+    #[test]
+    fn a_projects_notes_are_told_in_each_brief_and_kept_apart_from_the_team() {
+        let worker = worker_brief("worker-1", "/work", &[], false, true, " Ships Fridays.\n", "Fix it.", &[]);
+        assert!(worker.contains("Follow them:\nShips Fridays.\n\nYour handle is worker-1."), "{worker}");
+        assert!(!worker_brief("worker-1", "/work", &[], false, true, "", "Fix it.", &[]).contains("notes"));
+        assert_eq!(split_heard(&heard("The team.", "Ships Fridays.\n")), ("The team.", "Ships Fridays."));
+        assert_eq!((heard("The team.", " ").as_str(), split_heard("The team.")), ("The team.", ("The team.", "")));
     }
 }

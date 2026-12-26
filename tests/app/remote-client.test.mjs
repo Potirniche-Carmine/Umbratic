@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {RemoteEngine, newPairing, readPairing} from '../../packages/app/src/remote/client.ts';
+import {followLink} from '../../packages/app/src/remote/useLinkState.ts';
 import {responder, responderPhrase} from '../../packages/app/src/remote/noise.ts';
 import {Assembler, chunksOf, CHUNK} from '../../packages/app/src/remote/chunks.ts';
 import {claimOf, devicePublic, sessionPublic, verify} from '../../packages/app/src/remote/keys.ts';
@@ -154,7 +155,7 @@ test('pairing: claim, hello, the first handshake with the secret, then a later s
   assert.deepEqual(room.phoneKey, devicePublic(fromBase64url(paired.deviceKey)));
   // The computer leaves and comes back: a new session, now plain IK.
   room.peer(false);
-  assert.equal(engine.state.kind, 'offline');
+  assert.equal(engine.state.kind, 'connecting');
   assert.equal(engine.status, 'reconnecting');
   room.peer(true);
   await flush(); await flush();
@@ -167,7 +168,7 @@ test('pairing: claim, hello, the first handshake with the secret, then a later s
 
 test('requests, chunked answers, events and behind', async () => {
   const room = new Room();
-  const {engine} = start(room);
+  const {engine, timers} = start(room);
   for (let i = 0; i < 4; i++) await flush();
   const big = 'x'.repeat(CHUNK * 2 + 10);
   room.answers.snapshot = {big};
@@ -186,9 +187,10 @@ test('requests, chunked answers, events and behind', async () => {
   const refused = engine.call('board', {});
   room.send(room.current, {id: 2, ok: false, error: 'Not available from another device.'});
   await assert.rejects(refused, /Not available from another device/);
-  // A request when the computer leaves fails; one made while it is away fails at once.
+  // A request when the computer leaves fails once it is said to be offline; one made after that fails at once.
   const waiting = engine.call('board', {});
   room.peer(false);
+  timers.advance(5_000);
   await assert.rejects(waiting, /not reachable/);
   await assert.rejects(engine.call('board', {}), /not reachable/);
   engine.close();
@@ -277,7 +279,7 @@ test('each close code does what the page says', async () => {
     engine.setActive(false); engine.setActive(true); engine.resume();
     assert.equal(room.sockets.length, 1);
   }
-  // 4408 and 4409: wait for a touch.
+  // 4408 and 4409: wait for the person; coming back to the app goes on after a pause, but does not take a room back.
   for (const [code, kind] of [[4408, 'paused'], [4409, 'replaced']]) {
     const room = new Room();
     const {engine, timers} = start(room);
@@ -285,8 +287,9 @@ test('each close code does what the page says', async () => {
     room.current.shut(code);
     assert.equal(engine.state.kind, kind);
     timers.advance(120_000);
-    engine.setActive(false); engine.setActive(true);
     assert.equal(room.sockets.length, 1);
+    engine.setActive(false); engine.setActive(true);
+    assert.equal(room.sockets.length, code === 4408 ? 2 : 1);
     engine.resume();
     for (let i = 0; i < 4; i++) await flush();
     assert.equal(room.sockets.length, 2);
@@ -314,15 +317,15 @@ test('each close code does what the page says', async () => {
     for (let i = 0; i < 4; i++) await flush();
     room.current.shut(code);
     assert.equal(engine.state.kind, 'connecting');
-    timers.advance(499);
+    timers.advance(249);
     assert.equal(room.sockets.length, 1);
-    timers.advance(300);
+    timers.advance(200);
     assert.equal(room.sockets.length, 2);
     engine.close();
   }
 });
 
-test('backoff doubles from 1 s to 60 s, with jitter within half to all of it', async () => {
+test('waits half a second, then 1 s doubling to 15 s, with jitter within half to all of it', async () => {
   const room = new Room();
   const timers = new FakeTimers();
   const {engine} = start(room, {timers});
@@ -336,7 +339,7 @@ test('backoff doubles from 1 s to 60 s, with jitter within half to all of it', a
     // The socket opens but the room never answers: no join, so the backoff keeps growing.
     room.current.onmessage = null;
   }
-  const bases = [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000, 60000];
+  const bases = [500, 1000, 2000, 4000, 8000, 15000, 15000, 15000, 15000];
   delays.forEach((delay, index) => {
     assert.ok(delay >= bases[index] / 2 && delay <= bases[index], `${delay} for ${bases[index]}`);
   });
@@ -360,19 +363,19 @@ test('going to the background leaves the room, coming back joins again at once',
   engine.close();
 });
 
-test('pings every 25 s, and a missing pong counts as a drop', async () => {
+test('pings every 15 s, and a missing pong counts as a drop', async () => {
   const room = new Room();
   const {engine, timers} = start(room);
   for (let i = 0; i < 4; i++) await flush();
-  timers.advance(25_000);
+  timers.advance(15_000);
   await flush();
-  timers.advance(10_000);
+  timers.advance(8_000);
   assert.equal(room.sockets.length, 1);
   // No more pongs.
   room.fromPhone = (socket, data) => { if (data !== 'ping') Room.prototype.fromPhone.call(room, socket, data); };
-  timers.advance(15_000);
+  timers.advance(7_000);
   await flush();
-  timers.advance(10_000);
+  timers.advance(8_000);
   assert.equal(room.sockets[0].closedWith, 1000);
   assert.equal(engine.state.kind, 'connecting');
   engine.close();
@@ -399,6 +402,9 @@ test('a refused claim fails with the relay\'s words, a gone pairing says so, and
   const away = new Room({computerHere: false});
   const second = start(away);
   for (let i = 0; i < 4; i++) await flush();
+  // It may only be joining again itself.
+  assert.equal(second.engine.state.kind, 'connecting');
+  second.timers.advance(5_000);
   assert.equal(second.engine.state.kind, 'offline');
   assert.equal(second.engine.status, 'connecting');
   second.engine.close();
@@ -412,10 +418,12 @@ test('a claim that cannot reach the computer says so and tries again until it ca
   const {engine, timers} = start(room);
   await flush(); await flush();
   assert.equal(engine.state.kind, 'connecting');
+  assert.equal(engine.state.unreachable, undefined);
+  for (let i = 0; i < 6; i++) { timers.advance(2_500); await flush(); await flush(); }
   assert.equal(engine.state.unreachable, true);
   assert.equal(room.sockets.length, 0);
   reachable = true;
-  timers.advance(1000);
+  timers.advance(15_000);
   for (let i = 0; i < 4; i++) await flush();
   assert.equal(room.sockets.length, 1);
   assert.equal(engine.status, 'open');
@@ -576,4 +584,139 @@ test('hung pre-join sockets and stalled Noise handshakes time out and recover vi
     assert.equal(engine.state.kind, 'ready');
     engine.close();
   }
+});
+
+const settle = async () => { for (let i = 0; i < 4; i++) await flush(); };
+
+test('what is asked while the connection comes back waits for it, and what only reads is asked once more', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  await settle();
+  const read = engine.call('channels.open', {id: 'c'});
+  const sent = engine.call('send', {channelId: 'c', body: 'Hello'}).then(() => 'sent', error => error.message);
+  await settle();
+  // Lost before either answer: the message may have arrived already, so only the read is asked again.
+  room.current.shut(1006);
+  assert.equal(await sent, 'The computer is not reachable.');
+  assert.equal(engine.state.kind, 'connecting');
+  const late = engine.call('stop', {channelId: 'c'});
+  room.answers = {'channels.open': {ok: 'open'}, stop: null};
+  const before = room.requests.length;
+  timers.advance(500);
+  await settle();
+  assert.deepEqual(await read, {ok: 'open'});
+  assert.equal(await late, null);
+  assert.deepEqual(room.requests.slice(before).map(item => item.method), ['channels.open', 'stop']);
+  engine.close();
+});
+
+test('the computer is out of reach only after 10 s of trying, and then what waits is refused', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  await settle();
+  room.accept = socket => { queueMicrotask(() => socket.shut(1006)); };
+  room.current.shut(1006);
+  const waits = engine.call('board', {}).then(() => 'answered', error => error.message);
+  for (let i = 0; i < 9; i++) { timers.advance(1_000); await flush(); }
+  assert.deepEqual([engine.state.kind, engine.state.unreachable], ['connecting', undefined]);
+  for (let i = 0; i < 12; i++) { timers.advance(1_000); await flush(); }
+  assert.equal(engine.state.unreachable, true);
+  assert.equal(await waits, 'The computer is not reachable.');
+  await assert.rejects(engine.call('board', {}), /not reachable/);
+  engine.close();
+});
+
+test('a computer that joins again itself is never said to be offline', async () => {
+  const room = new Room();
+  const {engine, timers, states} = start(room);
+  await settle();
+  room.peer(false);
+  timers.advance(4_000);
+  room.peer(true);
+  await settle();
+  timers.advance(10_000);
+  assert.equal(engine.state.kind, 'ready');
+  assert.ok(!states.includes('offline'), states.join());
+  engine.close();
+});
+
+test('waits start over only after a connection that held for 30 s', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  await settle();
+  const drop = async () => { room.current.shut(1006); const {ms} = timers.next(); timers.advance(ms); await settle(); return ms; };
+  assert.deepEqual([await drop(), await drop(), await drop()], [375, 750, 1500]);
+  assert.equal(engine.state.kind, 'ready');
+  for (let i = 0; i < 31; i++) { timers.advance(1_000); await flush(); }
+  assert.equal(await drop(), 375);
+  engine.close();
+});
+
+test('coming back to an app that never left the room finds a dead socket in 3 s', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  await settle();
+  const real = room.fromPhone;
+  room.fromPhone = () => {};
+  engine.setActive(true);
+  await flush();
+  timers.advance(3_000);
+  assert.equal(room.sockets[0].closedWith, 1000);
+  room.fromPhone = real;
+  timers.advance(500);
+  await settle();
+  assert.equal(engine.state.kind, 'ready');
+  engine.close();
+});
+
+test('after a sleep the tries and the time without a connection start over', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  await settle();
+  const accept = room.accept;
+  room.accept = socket => { queueMicrotask(() => socket.shut(1006)); };
+  room.current.shut(1006);
+  for (let i = 0; i < 3; i++) { timers.advance(timers.next().ms); await flush(); }
+  // The timer that was due fires eight hours late, before the network is back.
+  timers.time += 8 * 3_600_000;
+  const late = timers.next();
+  timers.clear(late.id); late.run();
+  await flush();
+  assert.equal(engine.state.unreachable, undefined);
+  room.accept = accept;
+  assert.equal(timers.next().ms, 375);
+  timers.advance(375);
+  await settle();
+  assert.equal(engine.state.kind, 'ready');
+  engine.close();
+});
+
+test('using a paused link goes on', async () => {
+  const room = new Room();
+  room.answers = {board: {tasks: []}};
+  const {engine} = start(room);
+  await settle();
+  room.current.shut(4408);
+  assert.equal(engine.state.kind, 'paused');
+  const asked = engine.call('board', {});
+  await settle();
+  assert.deepEqual(await asked, {tasks: []});
+  engine.close();
+});
+
+test('the screen hears of a drop only once it has lasted a second', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  let hear;
+  const link = {state: {kind: 'ready'}, onState: listener => { hear = listener; return () => { hear = null; }; }};
+  const shown = [];
+  const say = state => { link.state = state; hear(state); };
+  const stop = followLink(link, state => shown.push(state.kind));
+  say({kind: 'connecting'}); t.mock.timers.tick(900); say({kind: 'ready'}); t.mock.timers.tick(2_000);
+  assert.ok(!shown.includes('connecting'), shown.join());
+  say({kind: 'connecting'}); t.mock.timers.tick(1_000);
+  assert.equal(shown.at(-1), 'connecting');
+  say({kind: 'ready'}); say({kind: 'offline'});
+  assert.equal(shown.at(-1), 'offline');
+  stop();
+  assert.equal(hear, null);
 });

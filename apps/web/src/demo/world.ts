@@ -317,7 +317,7 @@ const changed = (...files: string[]): Changes => ({diff: `${files.join('\n')}\n`
 export type Past = {body: string; script: Script; at: number; skill?: string; scheduled?: string; automation?: string};
 
 /** A project as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
-export type StartProject = {id: string; name: string; folder: string | null; seed: string};
+export type StartProject = {id: string; name: string; folder: string | null; seed: string; notes?: string};
 
 /** A chat or direct chat as the demo starts with it. `folder` is the name of a folder in `~/Projects`, or null. */
 export type Start = {id: string; projectId: string; name: string; folder: string | null; past: Past[]; unread?: number; model?: Seat; worktree?: boolean;
@@ -327,7 +327,7 @@ export type Start = {id: string; projectId: string; name: string; folder: string
   live?: {body: string; script: Script; started: number}};
 
 /** The checkout page with its new discount field, as a browser's screenshot of it. */
-const CHECKOUT_SHOT = `data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
+const CHECKOUT_SHOT = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
 <rect width="480" height="300" fill="#f6f6f4"/><rect x="40" y="28" width="400" height="244" rx="12" fill="#fff" stroke="#e2e2de"/>
 <text x="64" y="68" font-family="Helvetica,Arial" font-size="18" font-weight="600" fill="#1d1d1b">Order summary</text>
 <text x="64" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f">Linen shirt</text><text x="416" y="102" font-family="Helvetica,Arial" font-size="14" fill="#55554f" text-anchor="end">$68.00</text>
@@ -421,7 +421,8 @@ const discountCode: Script = {
   },
   answer: {
     does: [],
-    says: '@You Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.',
+    says: '@You Done. Checkout has a discount code field.\n\n- **In checkout:** the field sits under the order summary and the total changes as soon as a code applies (`src/checkout/DiscountField.tsx`).\n- **On the server:** the discount is applied again when the order is placed, so the price never comes from the browser (`src/server/discounts.ts`).\n- **Checked:** the reviewer ran all 58 tests. They pass.\n\n![The checkout with a code applied](shots/checkout.png)',
+    shows: [{path: CHECKOUT_SHOT, mediaType: 'image/svg+xml', source: 'shots/checkout.png'}],
   },
 };
 
@@ -787,7 +788,8 @@ const pickle: Seat = {provider: 'opencode', model: 'opencode/big-pickle', effort
 /** The projects the demo opens with, in rail order. */
 export const PROJECTS: StartProject[] = [
   {id: 'proj-umbratic', name: 'Umbratic', folder: 'umbratic', seed: 'umbratic-studio-1'},
-  {id: 'proj-storefront', name: 'Storefront', folder: 'storefront', seed: 'storefront-shop-2'},
+  {id: 'proj-storefront', name: 'Storefront', folder: 'storefront', seed: 'storefront-shop-2',
+    notes: '## Storefront\n\n- Prices are kept in cents. Round only when showing them.\n- Run `npm test` before saying a change is done.\n- **Never** touch `src/server/payments` without asking first.\n\n## Words\n\nWe say *basket*, not cart.'},
   {id: 'proj-trail', name: 'Trail', folder: 'trail-app', seed: 'trail-maps-3'},
   {id: 'proj-invoice', name: 'Invoice API', folder: 'invoice-api', seed: 'invoice-api-4'},
 ];

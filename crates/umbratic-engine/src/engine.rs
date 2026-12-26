@@ -514,6 +514,11 @@ struct ActiveReview {
     cancel: Arc<Notify>,
 }
 
+/// The most characters a project's notes may have: they go into every agent's brief.
+const MOST_NOTES: usize = 20_000;
+/// The most pictures one reply shows.
+const MOST_SHOWN: usize = 20;
+
 /// A word of a command, quoted where it would otherwise not be told from its neighbours, or would break out of its line.
 fn command_word(word: &str) -> String {
     if word.is_empty() || word.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '"') {
@@ -1550,7 +1555,7 @@ impl Engine {
         lead: Option<(ProviderId, &str, u64)>,
         team: Option<Team>,
         working: bool,
-        tasks_paused: bool,
+        tasks_paused: Option<i64>,
         pending: Pending,
         handoffs: &HashMap<String, String>,
         contexts: &HashMap<String, KeptContext>,
@@ -1570,6 +1575,7 @@ impl Engine {
             }
             ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
         });
+        let limit_over = !stored.auto_continue && stored.paused_until.into_iter().chain(tasks_paused).any(|until| until <= crate::store::now());
         Channel {
             id: stored.id.clone(),
             project_id: stored.project_id.clone(),
@@ -1586,8 +1592,9 @@ impl Engine {
             read: pending.read,
             send_now: pending.send_now,
             unread: stored.unread,
-            // A lead paused at a usage limit goes on by itself: it waits on no one.
-            waiting: stored.waiting.filter(|_| stored.paused_until.is_none()),
+            // What a usage limit paused goes on by itself once it resets, and waits on no one until then; when it does not
+            // go on by itself, it waits for the person from then on.
+            waiting: if limit_over { Some(Waiting::Limit) } else { stored.waiting.filter(|_| stored.paused_until.is_none()) },
             question: stored.question.clone().filter(|_| stored.waiting == Some(Waiting::Question) && stored.paused_until.is_none()),
             asking: pending.asking,
             replied_at: stored.replied_at,
@@ -1595,7 +1602,8 @@ impl Engine {
             landing: stored.landing.clone(),
             paused_until: stored.paused_until,
             paused_by: stored.paused_by.clone(),
-            tasks_paused,
+            tasks_paused: tasks_paused.is_some(),
+            auto_continue: stored.auto_continue,
             archived: stored.archived,
             automation: stored.automation,
             created_at: stored.created_at,
@@ -1720,7 +1728,7 @@ impl Engine {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
         let working = self.busy(id);
-        let tasks_paused = self.store.channel_has_paused_task(id).unwrap_or(false);
+        let tasks_paused = self.store.channel_paused_task(id).unwrap_or_default();
         let pending = self.pending_for(id);
         let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
@@ -1781,16 +1789,16 @@ impl Engine {
                     }
                 };
                 let lead = Some((seat.provider, seat.model.as_str(), window));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), false, pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), None, pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             } else if stored.team.is_some() {
                 let channel_team = Self::team_of(stored, &data.team_setup, &connected_list);
                 let lead = channel_team
                     .agents
                     .first()
                     .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), paused_tasks.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), paused_tasks.get(&stored.id).copied(), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             } else {
-                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), paused_tasks.contains(&stored.id), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), paused_tasks.get(&stored.id).copied(), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
             }
         }
         drop(observed_windows);
@@ -2607,6 +2615,24 @@ impl Engine {
                 Ok(Value::Null)
             }
             "channels.create" => answer(self.create_team_chat(&given::<String>(params, "projectId")?)?),
+            // What a usage limit pauses in a chat goes on by itself once the limit resets, or waits for `channels.continue`.
+            "channels.autoContinue" => {
+                let id: String = given(params, "id")?;
+                let on: bool = given(params, "on")?;
+                self.store.set_auto_continue(&id, on)?;
+                if on {
+                    self.go_on(self.store.channel(&id)?, crate::store::now());
+                }
+                self.changed_channel(&id);
+                Ok(Value::Null)
+            }
+            "channels.continue" => {
+                let stored = self.store.channel(&given::<String>(params, "id")?)?;
+                let id = stored.id.clone();
+                self.go_on(stored, i64::MAX);
+                self.changed_channel(&id);
+                Ok(Value::Null)
+            }
             "channels.rename" => {
                 let id: String = given(params, "id")?;
                 self.store.rename_channel(&id, &named(params, "chat")?)?;
@@ -3152,6 +3178,12 @@ impl Engine {
             existing.extra_folders.clone()
         };
         let extra = distinct_extra_folders(folder.as_deref(), extra);
+        let notes = match params.get("notes") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(notes)) if notes.chars().count() > MOST_NOTES => return Err(format!("Notes can be at most {MOST_NOTES} characters.")),
+            Some(Value::String(notes)) => Some(notes.as_str()),
+            Some(_) => return Err("That `notes` value is not the right shape.".to_owned()),
+        };
         let seed = match params.get("seed") {
             None | Some(Value::Null) => existing.seed.clone(),
             Some(Value::String(seed)) if !seed.trim().is_empty() => seed.trim().to_owned(),
@@ -3188,8 +3220,13 @@ impl Engine {
         if let Some(old) = old_picture_to_remove {
             self.store.remove_project_picture(&old);
         }
+        let mut updated = Project::from(&updated);
+        if let Some(notes) = notes {
+            self.store.set_project_notes(&id, notes)?;
+            updated.notes = notes.to_owned();
+        }
         self.changed();
-        Ok(Project::from(&updated))
+        Ok(updated)
     }
 
     /// Removes a project and all its chats, letting go of each chat as `channels.remove` does.
@@ -3243,18 +3280,22 @@ impl Engine {
         }) {
             return self.single_channel(&empty.id);
         }
-        let inherited_team = data
+        let last = data
             .channels
             .iter()
             .filter(|ch| ch.project_id == project_id && ch.kind == ChannelKind::Channel)
-            .max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at))
-            .and_then(|ch| ch.team.clone());
+            .max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at));
+        let auto_continue = last.is_none_or(|ch| ch.auto_continue);
+        let inherited_team = last.and_then(|ch| ch.team.clone());
         let created = self.store.add_channel(project_id, ChannelKind::Channel, NEW_CHAT, project.folder.as_deref(), None, false)?;
         if !project.extra_folders.is_empty() {
             self.store.set_extra_folders(&created.id, &project.extra_folders)?;
         }
         if let Some(team) = inherited_team {
             self.store.set_channel_team(&created.id, &team)?;
+        }
+        if !auto_continue {
+            self.store.set_auto_continue(&created.id, false)?;
         }
         self.changed();
         self.single_channel(&created.id)
@@ -3337,7 +3378,11 @@ impl Engine {
             }
             return self.single_channel(&empty.id);
         }
+        let last = data.channels.iter().filter(|ch| ch.project_id == project_id && ch.kind == ChannelKind::Dm && !ch.automation).max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at));
         let created = self.store.add_channel(&project_id, ChannelKind::Dm, NEW_CHAT, project.folder.as_deref(), Some(&seat), false)?;
+        if last.is_some_and(|ch| !ch.auto_continue) {
+            self.store.set_auto_continue(&created.id, false)?;
+        }
         if !project.extra_folders.is_empty() {
             self.store.set_extra_folders(&created.id, &project.extra_folders)?;
         }
@@ -3764,13 +3809,27 @@ impl Engine {
         if !reset.is_empty() {
             self.changed();
         }
+        let paused_tasks = self.store.paused_task_channels().unwrap_or_default();
+        for stored in self.store.channels().unwrap_or_default() {
+            if stored.paused_until.into_iter().chain(paused_tasks.get(&stored.id).copied()).any(|until| until <= now) {
+                if stored.auto_continue {
+                    self.go_on(stored, now);
+                } else {
+                    // It waits for the person from now on (`Waiting::Limit`).
+                    self.changed_channel(&stored.id);
+                }
+            }
+        }
+    }
+
+    /// What a usage limit paused in a chat until `by` or before goes on: its tasks, then its lead.
+    fn go_on(self: &Arc<Self>, stored: StoredChannel, by: i64) {
         for kept in self.store.paused_tasks().unwrap_or_default() {
-            if kept.task.resumes_at.is_some_and(|at| at <= now) {
+            if kept.task.channel_id == stored.id && kept.task.resumes_at.is_none_or(|at| at <= by) {
                 self.resume_task(kept);
             }
         }
-        let channels = self.store.channels().unwrap_or_default();
-        for stored in channels.into_iter().filter(|stored| stored.paused_until.is_some_and(|until| until <= now)) {
+        if stored.paused_until.is_some_and(|until| until <= by) {
             self.resume_lead(stored);
         }
     }
@@ -3800,7 +3859,7 @@ impl Engine {
         // A skill removed since the task started is left out.
         let folder = self.skills_folder();
         let given: Vec<SkillText> = kept.skills.iter().filter_map(|name| skills::get(&folder, name).ok()).collect();
-        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), &context.extra_folders, kept.worktree.is_some(), kept.task.writes, &kept.task.request, &given);
+        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), &context.extra_folders, kept.worktree.is_some(), kept.task.writes, &self.notes_for(&context.channel_id), &kept.task.request, &given);
         let thread: Vec<Message> = self
             .store
             .thread_messages(&context.channel_id, &kept.task.id)
@@ -4576,7 +4635,28 @@ impl Engine {
             recent: &recent,
             skills: &skills::list(&self.skills_folder()),
             offline: &offline(&context.team, context.access, context.internet),
+            notes: &self.notes_for(id),
         })
+    }
+
+    /// The notes of the project a chat is in, as they are now.
+    fn notes_for(&self, channel_id: &str) -> String {
+        self.store.channel(channel_id).and_then(|stored| self.store.project(&stored.project_id)).map(|project| project.notes).unwrap_or_default()
+    }
+
+    /// The pictures a reply shows, each kept with it: files named from the folder the agent works in, or in full.
+    fn shown_in(&self, context: &Context, body: &str) -> Vec<MessageImage> {
+        let home = providers::home();
+        team::pictures(body)
+            .into_iter()
+            .take(MOST_SHOWN)
+            .filter_map(|address| {
+                let from_home = address.strip_prefix("~/").map(|rest| home.join(rest));
+                let mut places = from_home.into_iter().chain([&context.team_cwd, &context.folder].into_iter().map(|folder| folder.join(&address)));
+                let path = places.find(|path| path.is_file())?;
+                self.store.keep_shown(&context.channel_id, path, &address)
+            })
+            .collect()
     }
 
     /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
@@ -5614,7 +5694,7 @@ impl Engine {
         self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, &kept.task.request, None, lead_author);
 
         let (cwd, _) = self.task_place(context, &kept).await;
-        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, has_worktree, kept.task.writes, &kept.task.request, task_skills);
+        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, has_worktree, kept.task.writes, &self.notes_for(&context.channel_id), &kept.task.request, task_skills);
         self.tell_worker(context.clone(), &kept, brief, Vec::new(), true);
         Ok(())
     }
@@ -6042,7 +6122,7 @@ impl Engine {
 
         let prompt = format!(
             "{}\n\n{}",
-            team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders),
+            team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders) + &team::project_notes(&self.notes_for(&context.channel_id)),
             team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
         );
         let reviewed = tokio::select! {
@@ -6576,10 +6656,20 @@ impl Engine {
         // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
         // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
         let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
-        let retell = !unbriefed && !roster.is_empty() && told.as_deref() != Some(roster.as_str());
-        let retold = (retell && !command).then(|| format!("{roster}\n\n{prompt}"));
+        // The project's notes likewise: a session hears them again only when they changed.
+        let notes = self.notes_for(&context.channel_id);
+        let (told_roster, told_notes) = team::split_heard(told.as_deref().unwrap_or_default());
+        let mut news = Vec::new();
+        if !unbriefed && !roster.is_empty() && told_roster != roster {
+            news.push(roster.clone());
+        }
+        if !unbriefed && told_notes != notes.trim() {
+            news.push(team::notes_changed(&notes));
+        }
+        let retell = !news.is_empty();
+        let retold = (retell && !command).then(|| format!("{}\n\n{prompt}", news.join("\n\n")));
         let retold = retold.as_deref();
-        let heard_roster = if retell && command { told.unwrap_or_default() } else { roster };
+        let heard_roster = if retell && command { told.unwrap_or_default() } else { team::heard(&roster, &notes) };
         let (effort, fast) = self.takes(agent);
         let told = AtomicBool::new(false);
         let told = &told;
@@ -6620,7 +6710,7 @@ impl Engine {
                     agent.provider.as_str(),
                     &agent.model,
                     allow_subagents,
-                );
+                ) + &team::project_notes(&notes);
                 // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
                 let writes = writable(cwd, &context.extra_folders, access);
                 let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
@@ -6909,7 +6999,7 @@ impl Engine {
             kind,
             main,
             body,
-            images: Vec::new(),
+            images: if main && kind == MessageKind::Message { self.shown_in(context, body) } else { Vec::new() },
             verdict,
             author: context.agent(from).map(|agent| Author::from(agent).at(speed)),
             thread: None,
@@ -7953,7 +8043,7 @@ impl Engine {
         let access = if spec.read_only { Access::Read } else { context.access };
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
-        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only);
+        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only) + &team::project_notes(&self.notes_for(&context.channel_id));
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
@@ -10499,6 +10589,27 @@ mod tests {
         let heard = std::iter::from_fn(|| events.try_recv().ok()).any(|event| event.as_ref().contains("\"event\":\"automations\""));
         assert!(heard, "no automations event");
         assert!(engine.call("automations.remove", &json!({"id": automation.id})).await.is_err());
+    }
+
+    /// A picture a reply shows is kept with the reply, so it stays as it was and any device may be sent it; a file that
+    /// is no picture, or is not there, is left as the link it is.
+    #[tokio::test]
+    async fn a_reply_keeps_the_pictures_it_shows() {
+        let (_scratch, project, engine, _time) = started_at(crate::store::now()).await;
+        let id = channel_in(&engine, &project).await;
+        std::fs::create_dir_all(project.join("shots")).unwrap();
+        std::fs::write(project.join("shots/rail.png"), b"\x89PNG\r\n\x1a\nrail").unwrap();
+        std::fs::write(project.join("secret.png"), "not a picture").unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &engine.settings().unwrap(), "run".to_owned());
+        let body = "Here:\n\n![Rail](shots/rail.png)\n![Secret](secret.png) ![Gone](gone.png)";
+        let said = engine.say_with_snapshot(&context, LEAD, &["user"], MessageKind::Message, true, body, None, false).unwrap();
+        assert_eq!(said.images.iter().map(|image| image.source.as_deref()).collect::<Vec<_>>(), [Some("shots/rail.png")]);
+        std::fs::remove_file(project.join("shots/rail.png")).unwrap();
+        let shown = engine.call("images.read", &json!({"path": said.images[0].path})).await.unwrap();
+        assert!(shown.as_str().unwrap().starts_with("data:image/png;base64,"));
+        let opened = engine.call("channels.open", &json!({"id": id})).await.unwrap();
+        assert_eq!(opened["messages"][0]["images"][0]["source"], "shots/rail.png");
+        assert!(engine.call("projects.update", &json!({"id": engine.store.channel(&id).unwrap().project_id, "notes": "x".repeat(super::MOST_NOTES + 1)})).await.is_err());
     }
 
     /// Each single-model automation creates its own dedicated DM chat the first time it runs, reuses only that chat

@@ -8,6 +8,8 @@ import {useBack} from './Stack';
 
 /** Room for a finger: Apple's 44 points. */
 export const TARGET = 44;
+/** How high a screen's title bar is. */
+export const BAR = TARGET + 8;
 
 /** A screen's bar: back (or what `left` holds), the title, and what `right` holds. With `onSubtitle` its second line
  * is a button. */
@@ -81,7 +83,7 @@ export function WideButton({label, onPress, plain, danger}: {label: string; onPr
 }
 
 const useStyles = themed(colors => StyleSheet.create({
-  bar: {height: TARGET + 8, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, backgroundColor: colors.bg},
+  bar: {height: BAR, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, backgroundColor: colors.bg},
   side: {minWidth: 88, flexDirection: 'row', alignItems: 'center'},
   right: {justifyContent: 'flex-end'},
   middle: {flex: 1, alignItems: 'center', justifyContent: 'center', minWidth: 0},

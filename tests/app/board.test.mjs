@@ -194,3 +194,11 @@ test('the hours chosen cut Done only: what needs the person, works or is schedul
   assert.deepEqual(at(24), [...kept, ['done', ['a/1', 'a/2', 'c/chat']]]);
   assert.deepEqual(at(168), [...kept, ['done', ['a/1', 'a/2', 'c/chat', 'a/3']]]);
 });
+
+test('a chat whose limit has reset waits for the person to continue it', () => {
+  const paused = {waiting: 'limit', pausedUntil: NOW - 1000, pausedBy: ['claude'], repliedAt: NOW - 5000};
+  const columns = boardColumns({}, [channel('a', paused), chat('b', paused)], NOW);
+  assert.deepEqual(columns[0].cards.map(card => [card.kind, cardTitle(card), cardStatus(card, NOW)]), [['question', 'a', 'Limit reset'], ['chat', 'b', 'Limit reset']]);
+  const waits = boardColumns({}, [chat('c', {...paused, waiting: null, pausedUntil: NOW + 60_000})], NOW);
+  assert.match(cardStatus(waits[1].cards[0], NOW), /^Paused until /);
+});

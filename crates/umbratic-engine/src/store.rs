@@ -328,6 +328,7 @@ const MIGRATIONS: &[Migration] = &[
         tx.execute_batch("alter table channels add column position integer;")
     },
     migrate_v35,
+    migrate_v36,
 ];
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
@@ -469,9 +470,43 @@ fn migrate_v35(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// v36: a project's notes for its agents, from what its channels' Notes said, and whether what a usage limit paused in a
+/// chat goes on by itself.
+fn migrate_v36(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "alter table projects add column notes text not null default '';
+         alter table channels add column auto_continue integer not null default 1 check (auto_continue in (0, 1));",
+    )?;
+    let mut by_project: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("select project_id, name, notes from channels where kind = 0 and project_id is not null and trim(notes) <> '' order by project_id, created_at, rowid")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (project, name, notes): (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let notes = notes.trim().to_owned();
+            match by_project.last_mut().filter(|(id, _)| *id == project) {
+                Some((_, kept)) if kept.iter().any(|(_, same)| *same == notes) => {}
+                Some((_, kept)) => kept.push((name, notes)),
+                None => by_project.push((project, vec![(name, notes)])),
+            }
+        }
+    }
+    for (project, kept) in by_project {
+        // Notes of several channels go one after the other, each under its channel's name.
+        let notes = match kept.as_slice() {
+            [(_, one)] => one.clone(),
+            many => many.iter().map(|(name, notes)| format!("## {name}\n\n{notes}")).collect::<Vec<_>>().join("\n\n"),
+        };
+        tx.execute("update projects set notes = ?2 where id = ?1", params![project, notes])?;
+    }
+    Ok(())
+}
+
 /// The `settings` key a fresh database is made with, until the app's engine gives it its first channel.
 const FIRST_CHANNEL: &str = "first_channel";
 
+/// A picture larger than this is not kept with the reply that shows it: a phone is still sent one of this size whole.
+const SHOWN_PICTURE_BYTES: usize = 12 << 20;
 /// At most this many images are kept with a channel's unsent draft.
 pub const MAX_DRAFT_IMAGES: usize = 16;
 /// At most this many bytes of `data:` URLs are kept with a channel's unsent draft.
@@ -762,6 +797,7 @@ pub struct StoredProject {
     pub extra_folders: Vec<String>,
     pub seed: String,
     pub picture: Option<String>,
+    pub notes: String,
     pub created_at: i64,
 }
 
@@ -774,6 +810,7 @@ impl From<&StoredProject> for Project {
             extra_folders: stored.extra_folders.clone(),
             seed: stored.seed.clone(),
             picture: stored.picture.clone(),
+            notes: stored.notes.clone(),
             created_at: stored.created_at,
         }
     }
@@ -828,6 +865,8 @@ pub struct StoredChannel {
     pub team: Option<TeamSetup>,
     /// A DM chat an automation made for itself: never one a new direct chat is made from.
     pub automation: bool,
+    /// Whether what a usage limit paused in it goes on by itself once the limit resets.
+    pub auto_continue: bool,
     pub created_at: i64,
 }
 
@@ -893,7 +932,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, created_at,
-           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id
+           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue
          from channels"
     };
 }
@@ -1021,6 +1060,7 @@ fn waiting_code(waiting: Waiting) -> i64 {
     match waiting {
         Waiting::Question => 0,
         Waiting::Stopped => 1,
+        Waiting::Limit => unreachable!("worked out from the pause, never stored"),
     }
 }
 
@@ -1660,8 +1700,8 @@ impl Store {
         self.data_dir.join("automations").join(id)
     }
 
-    const PROJECTS_ALL: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at from projects order by position is null, position, created_at, rowid";
-    const PROJECT_ONE: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at from projects where id = ?1";
+    const PROJECTS_ALL: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at, notes from projects order by position is null, position, created_at, rowid";
+    const PROJECT_ONE: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at, notes from projects where id = ?1";
 
     fn project_row(row: &Row) -> rusqlite::Result<StoredProject> {
         let extra_folders = col_str(row, 3)?;
@@ -1673,6 +1713,7 @@ impl Store {
             seed: row.get(4)?,
             picture: row.get(5)?,
             created_at: row.get(6)?,
+            notes: row.get(7)?,
         })
     }
 
@@ -1731,6 +1772,7 @@ impl Store {
             extra_folders: serde_json::from_str(extra_folders).unwrap_or_default(),
             team: team.and_then(|raw| serde_json::from_str(raw).ok()),
             automation: row.get(24)?,
+            auto_continue: row.get(26)?,
         })
     }
 
@@ -2037,6 +2079,7 @@ impl Store {
             extra_folders: extra_folders.to_vec(),
             seed: seed.to_owned(),
             picture,
+            notes: String::new(),
             created_at,
         };
         self.cache_new_project(&inserted);
@@ -2063,10 +2106,10 @@ impl Store {
         if updated == 0 {
             return Err("That project no longer exists.".to_owned());
         }
-        let created_at: i64 = db
-            .prepare_cached("select created_at from projects where id = ?1")
+        let (created_at, notes): (i64, String) = db
+            .prepare_cached("select created_at, notes from projects where id = ?1")
             .map_err(failed)?
-            .query_row([id], |row| row.get(0))
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(failed)?;
         let project = StoredProject {
             id: id.to_owned(),
@@ -2075,10 +2118,22 @@ impl Store {
             extra_folders: extra_folders.to_vec(),
             seed: seed.to_owned(),
             picture: picture.map(str::to_owned),
+            notes,
             created_at,
         };
         self.patch_project(id, |stored| *stored = project.clone());
         Ok(project)
+    }
+
+    /// Keeps what a project's agents are to follow.
+    pub fn set_project_notes(&self, id: &str, notes: &str) -> Result<()> {
+        let db = self.lock();
+        let updated = db.prepare_cached("update projects set notes = ?2 where id = ?1").map_err(failed)?.execute([id, notes]).map_err(failed)?;
+        if updated == 0 {
+            return Err("That project no longer exists.".to_owned());
+        }
+        self.patch_project(id, |stored| stored.notes = notes.to_owned());
+        Ok(())
     }
 
     /// Removes a project (its channels cascade in SQLite), its cached snapshot entry, and its `images/<id>` folder.
@@ -2210,6 +2265,7 @@ impl Store {
             extra_folders: Vec::new(),
             seed,
             picture: None,
+            notes: String::new(),
             created_at,
         };
         let chat_id = random_id(8);
@@ -2265,6 +2321,7 @@ impl Store {
             extra_folders: Vec::new(),
             team: None,
             automation: false,
+            auto_continue: true,
             created_at,
         })
     }
@@ -2602,6 +2659,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether what a usage limit paused in a channel goes on by itself once the limit resets.
+    pub fn set_auto_continue(&self, id: &str, on: bool) -> Result<()> {
+        let db = self.lock();
+        db.prepare_cached("update channels set auto_continue = ?2 where id = ?1").map_err(failed)?.execute(params![id, on]).map_err(failed)?;
+        self.patch_channel(id, |channel| channel.auto_continue = on);
+        Ok(())
+    }
+
     fn may_have_draft_images(&self, id: &str) -> bool {
         match self.snapshot_read().as_ref().and_then(|cached| cached.channels.iter().find(|ws| ws.id == id)) {
             Some(ws) => ws.draft_images,
@@ -2849,27 +2914,23 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
-    /// Whether a channel has any task paused at a usage limit.
-    pub fn channel_has_paused_task(&self, channel_id: &str) -> Result<bool> {
+    /// When the first of a channel's tasks paused at a usage limit may go on; `None` when it has none.
+    pub fn channel_paused_task(&self, channel_id: &str) -> Result<Option<i64>> {
         let db = self.read_lock();
         let mut query = db
-            .prepare_cached("select 1 from tasks where channel_id = ?1 and status = 5 limit 1")
+            .prepare_cached("select min(coalesce(resumes_at, 0)) from tasks where channel_id = ?1 and status = 5")
             .map_err(failed)?;
-        Ok(query.exists([channel_id]).map_err(failed)?)
+        query.query_row([channel_id], |row| row.get(0)).map_err(failed)
     }
 
-    /// Every channel that has a task paused at a usage limit.
-    pub fn paused_task_channels(&self) -> Result<HashSet<String>> {
+    /// Every channel that has a task paused at a usage limit, with when the first of them may go on.
+    pub fn paused_task_channels(&self) -> Result<HashMap<String, i64>> {
         let db = self.read_lock();
         let mut query = db
-            .prepare_cached("select distinct channel_id from tasks where status = 5")
+            .prepare_cached("select channel_id, min(coalesce(resumes_at, 0)) from tasks where status = 5 group by channel_id")
             .map_err(failed)?;
-        let mut rows = query.query([]).map_err(failed)?;
-        let mut out = HashSet::new();
-        while let Some(row) = rows.next().map_err(failed)? {
-            out.insert(row.get(0).map_err(failed)?);
-        }
-        Ok(out)
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
@@ -4328,7 +4389,7 @@ impl Store {
                 cleanup(&saved);
                 return Err(format!("Could not write image: {error}."));
             }
-            saved.push(MessageImage { path: target.display().to_string(), media_type });
+            saved.push(MessageImage { path: target.display().to_string(), media_type, source: None });
         }
         Ok(saved)
     }
@@ -4338,29 +4399,36 @@ impl Store {
     /// larger than `STEP_PICTURE_BYTES`, or cannot be read or written is left out, and the step reads as it would
     /// without it.
     fn keep_pictures(&self, channel_id: &str, seen: Vec<Seen>) -> Vec<MessageImage> {
-        let mut kept = Vec::new();
-        for picture in seen {
-            let bytes = match picture {
-                Seen::Bytes { data, .. } => data,
-                Seen::File(path) => match std::fs::metadata(&path) {
-                    Ok(meta) if meta.is_file() && meta.len() <= STEP_PICTURE_BYTES as u64 => std::fs::read(&path).unwrap_or_default(),
-                    _ => continue,
-                },
-            };
-            let Some(media_type) = media_type_from_bytes(&bytes).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp")) else {
-                continue;
-            };
-            if bytes.len() > STEP_PICTURE_BYTES {
-                continue;
-            }
-            let dir = self.images_dir.join(channel_id);
-            let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &bytes)) {
-                Ok(()) => kept.push(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned() }),
-                Err(error) => crate::log_debug!("store", "could not keep a step's picture: {error}"),
+        seen.into_iter().filter_map(|picture| self.keep_picture(channel_id, picture, STEP_PICTURE_BYTES)).collect()
+    }
+
+    /// Keeps a copy of a picture a reply shows by `source`, as `keep_pictures` does a step's: what the person sees stays
+    /// as it was, and a phone can be shown it without reading the computer's files.
+    pub fn keep_shown(&self, channel_id: &str, path: PathBuf, source: &str) -> Option<MessageImage> {
+        self.keep_picture(channel_id, Seen::File(path), SHOWN_PICTURE_BYTES).map(|kept| MessageImage { source: Some(source.to_owned()), ..kept })
+    }
+
+    fn keep_picture(&self, channel_id: &str, picture: Seen, most: usize) -> Option<MessageImage> {
+        let bytes = match picture {
+            Seen::Bytes { data, .. } => data,
+            Seen::File(path) => match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() <= most as u64 => std::fs::read(&path).unwrap_or_default(),
+                _ => return None,
+            },
+        };
+        let media_type = media_type_from_bytes(&bytes).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp"))?;
+        if bytes.len() > most {
+            return None;
+        }
+        let dir = self.images_dir.join(channel_id);
+        let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &bytes)) {
+            Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None }),
+            Err(error) => {
+                crate::log_debug!("store", "could not keep a picture: {error}");
+                None
             }
         }
-        kept
     }
 
     /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL.
@@ -4409,7 +4477,7 @@ fn decode_attachment(attachment: &ImageAttachment) -> Result<(Vec<u8>, String)> 
     Ok((bytes, media_type))
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -5819,14 +5887,14 @@ mod tests {
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Queued).unwrap();
         store.set_task_status(&c.id, &t_c.task.id, TaskStatus::Reviewing).unwrap();
 
-        assert!(!store.channel_has_paused_task(&a.id).unwrap());
-        assert!(store.channel_has_paused_task(&b.id).unwrap());
-        assert!(!store.channel_has_paused_task(&c.id).unwrap());
+        assert_eq!(store.channel_paused_task(&a.id).unwrap(), None);
+        assert_eq!(store.channel_paused_task(&b.id).unwrap(), Some(0));
+        assert_eq!(store.channel_paused_task(&c.id).unwrap(), None);
 
         let paused = store.paused_task_channels().unwrap();
-        assert!(!paused.contains(&a.id));
-        assert!(paused.contains(&b.id));
-        assert!(!paused.contains(&c.id));
+        assert!(!paused.contains_key(&a.id));
+        assert!(paused.contains_key(&b.id));
+        assert!(!paused.contains_key(&c.id));
     }
 
     fn test_project(store: &Store) -> String {
@@ -5904,6 +5972,38 @@ mod tests {
         assert_eq!(projects2.len(), 1);
         assert_eq!((projects2[0].name.as_str(), projects2[0].folder.as_deref()), ("General", None));
         assert_eq!(store2.channel("dm-only").unwrap().project_id, projects2[0].id);
+    }
+
+    /// Migration v36 brings what the channels' Notes said to their projects, several under their channels' names.
+    #[test]
+    fn migration_v36_carries_notes_into_projects() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            let store = Store::open_with(&db_path, &MIGRATIONS[..5]).unwrap();
+            store
+                .lock()
+                .execute_batch(
+                    "delete from settings where key = 'first_channel';
+                     insert into channels (id, kind, name, folder, extra_folders, notes, created_at) values
+                       ('a', 0, 'Site',   '/work/site', '[]', 'Ships Fridays.', 100),
+                       ('b', 0, 'Blog',   '/work/site', '[]', '  ', 200),
+                       ('c', 0, 'App',    '/work/app',  '[]', 'Use tabs.', 300),
+                       ('d', 0, 'Server', '/work/app',  '[]', 'Port 4100.', 400),
+                       ('e', 0, 'Copy',   '/work/app',  '[]', 'Use tabs.', 500),
+                       ('f', 0, 'Bare',   '/work/bare', '[]', '', 600);",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db_path).unwrap();
+        let mut notes: Vec<(String, String)> = store.projects().unwrap().into_iter().map(|project| (project.name, project.notes)).collect();
+        notes.sort();
+        assert_eq!(notes, [
+            ("App".to_owned(), "## App\n\nUse tabs.\n\n## Server\n\nPort 4100.".to_owned()),
+            ("Bare".to_owned(), String::new()),
+            ("Site".to_owned(), "Ships Fridays.".to_owned()),
+        ]);
+        assert!(store.channels().unwrap().iter().all(|channel| channel.auto_continue));
     }
 
     /// Migration v35 compares folders without trailing separators (keeping roots `/` and `C:\` intact) and keeps the

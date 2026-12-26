@@ -5,7 +5,7 @@ import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLin
 import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
-import {Chat} from '../Chat';
+import {Chat, type ChatLimit} from '../Chat';
 import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
@@ -13,7 +13,7 @@ import {Markdown, SelectableText} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
-import {statusWord, taskName, taskThread} from '../tasks';
+import {pausedLine, statusWord, taskName, taskThread} from '../tasks';
 import {agentModelName, authorModelSummary, effortLabel, modelLabel, resolvedModel, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
@@ -38,6 +38,8 @@ export type ChatProps = {
   connected: boolean;
   error: string | null; onDismissError: () => void;
   onLoadEarlier: () => void; onSend: (body: string, images?: ImageAttachment[]) => Promise<boolean>; onStop: () => void;
+  /** What a usage limit paused: whether it goes on by itself at the reset, and what has it go on after it. */
+  onAutoContinue: (channelId: string, on: boolean) => void; onContinue: (channelId: string) => void;
   onAllow: (id: string, allow: boolean, answers?: Record<string, string>) => void; onOpenTask: (taskId: string) => void; onFeed?: Feed; onNewChat?: () => void;
   /** Where the chat's branch stands, for the buttons over the message box. */
   loadGit: (channelId: string) => Promise<GitState | null>;
@@ -104,6 +106,12 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   }, [tasks, props.onOpenTask]);
   const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
   const noop = useCallback(() => undefined, []);
+  const {onAutoContinue, onContinue} = props;
+  const limit = useMemo<ChatLimit | null>(() => {
+    const line = pausedLine(channel, providers, tasks);
+    return line ? {line, auto: channel.autoContinue, over: channel.waiting === 'limit',
+      onAuto: on => onAutoContinue(channel.id, on), onContinue: () => onContinue(channel.id)} : null;
+  }, [channel, providers, tasks, onAutoContinue, onContinue]);
   const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort, props.onPickModelScreen);
   const rightButton = <>
     {props.onNewChat ? <GlyphButton name="plus" label={channel.kind === 'dm' ? 'New direct chat' : 'New chat'} onPress={props.onNewChat} /> : null}
@@ -113,7 +121,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     <Bar back title={channel.name} subtitle={tuning.line} onSubtitle={tuning.tune} subtitleLabel={tuning.line ? `${tuning.line}. Change model or effort` : undefined}
       right={rightButton} />
     <View style={styles.chat}>
-      <Chat channelId={channel.id} working={channel.working} agents={agents} messages={messages} runs={runs} tasks={tasks}
+      <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}
         loading={props.loading} hasMoreEarlier={props.hasMoreEarlier} loadingEarlier={props.loadingEarlier} onLoadEarlier={props.onLoadEarlier}
         steps={direct ? props.steps : undefined} onSend={sendText} onOpenThreads={noop} onOpenAgent={openAgent}

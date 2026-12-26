@@ -163,7 +163,7 @@ counted as twenty frames. The count is for one UTC day and begins again with the
 - At `dailyFrames` every phone's socket closes with 4429 and the reason `{"until": <the next UTC day, ms>}`, and none
   joins until then. The computers stay.
 - After `pauseAfterSeconds` without a frame from the phone, the next frame from the computer closes the phone's socket
-  with 4408. The phone shows that it is paused and joins again when touched.
+  with 4408. The phone shows that it is paused and joins again when touched or returned to.
 
 Why these fit Cloudflare's free plan, whose limits are for one UTC day and are refused past, never billed:
 
@@ -182,11 +182,23 @@ account share its free plan.
 | --- | --- | --- |
 | 4401 | not proved | stops; a phone says it is no longer paired |
 | 4403 | the pairing was removed | forgets the pairing |
-| 4408 | idle pause | the phone waits for a touch |
+| 4408 | idle pause | the phone waits for the person: a touch, or coming back to the app or the window |
 | 4409 | joined from elsewhere | stops; does not join again by itself |
 | 4413 | frame too long | a fault: reconnects |
 | 4429 | over a limit | waits; the reason is JSON `{"until": <ms>}` where there is a time |
-| others | network | reconnects, 1 s doubling to 60 s with jitter, at once when the app opens or the computer wakes |
+| others | network | reconnects (below) |
+
+**Reconnecting.** A device that loses the room joins again after half a second, then 1 s doubling to 15 s, with jitter.
+The waits start over once a connection has held for 30 s, and at once when the app opens, the window is returned to, the
+network comes back (where the host says so) or the computer wakes. It pings every 15 s and gives a pong 8 s, or 3 s
+after a sleep or a return, when a socket is often dead without saying so. The computer pings every 10 s, joins again
+after 25 s of silence, and at once after a sleep.
+
+What the person sees follows the outage, not each attempt: nothing for the first second, then **Reconnecting…**; that
+the computer can't be reached only after 10 s without a connection, and that it is offline once it has been missing from
+the room for 5 s. Until then what the interface asks waits for the connection, and what only reads (`READS` in
+`unreachable.ts`) is asked once more when the connection is lost before the answer; anything else in flight fails, since the
+computer may have done it.
 
 ## Over Tailscale
 
@@ -322,12 +334,12 @@ another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `skills.list`, `skills.get`, `projects.create`, `projects.update`,
 `projects.remove`, `channels.open`, `channels.earlier`, `channels.read`, `channels.create`, `channels.rename`,
-`channels.remove`, `channels.git`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `dms.create`, `dms.setModel`,
+`channels.remove`, `channels.git`, `channels.autoContinue`, `channels.continue`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `dms.create`, `dms.setModel`,
 `dms.setEffort`, `dms.archive`, `dms.unarchive`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
 `images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `projects.create` takes only `name` and a
-`folder` that a project or chat already has (or none). `projects.update` takes only `id` and `name`. `settings.set`
+`folder` that a project or chat already has (or none). `projects.update` takes only `id`, `name` and `notes`. `settings.set`
 takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `keepAwake`, `boardWorkers`,
 `boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes
 images only as `data:` URLs, never paths.
@@ -448,7 +460,7 @@ agent, the usual keys.
 The engine then opens `ssh -N -L 127.0.0.1:<free port>:127.0.0.1:<server's port>`, waits for that port, and answers
 `{url: "ws://127.0.0.1:<port>/ws", key}`. The window talks to that engine as to its own, with the limits of a paired
 computer with full control (`LOCAL_ONLY_METHODS`). When the tunnel closes, the engine sets the server up again and
-reopens it on the same port, waiting from 1 up to 30 seconds between tries; the key stays, so the window's link resumes.
+reopens it on the same port, waiting from 1 up to 15 seconds between tries; the key stays, so the window's link resumes.
 `environments.disconnect {id}`, removing the environment, or this engine stopping closes the tunnel. The server's
 engine and its agents go on. The Linux package keeps ALSA, which the engine links for dictation, in `lib/` beside the
 engine (`$ORIGIN/lib`), so a server without sound runs it.

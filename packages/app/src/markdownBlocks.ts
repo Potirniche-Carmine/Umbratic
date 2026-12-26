@@ -3,6 +3,9 @@
  * quotes, rules and pipe tables. Pure, so the interface's tests load it without React Native, and hand-rolled line by
  * line because a long reply is parsed again each time it grows while streaming.
  */
+import type {MessageImage} from './protocol';
+import {linkAddress} from './syntax';
+
 export type Align = 'left' | 'center' | 'right' | null;
 /** `task` is set only on a `[ ]` / `[x]` item: false while open, true when done. */
 export type ListItem = {marker: string; text: string; depth: number; task?: boolean};
@@ -13,7 +16,10 @@ export type Block =
   | {type: 'list'; ordered: boolean; items: ListItem[]}
   | {type: 'quote'; text: string}
   | {type: 'rule'}
-  | {type: 'table'; align: Align[]; header: string[]; rows: string[][]};
+  | {type: 'table'; align: Align[]; header: string[]; rows: string[][]}
+  | PicturesBlock;
+/** Pictures a reply shows, where it shows them: each is a picture the engine kept for the message. */
+export type PicturesBlock = {type: 'pictures'; pictures: {image: MessageImage; label: string}[]};
 
 const DETAILS = /^(?:<details(?:\s[^>]*)?>)?\s*(?:<summary>(.*?)<\/summary>)?\s*(?:<\/details>)?$/i;
 const DELIMITER_CELL = /^:?-+:?$/;
@@ -348,12 +354,67 @@ export function prepareShellCommand(text: string, lang?: string): string {
 }
 
 export type TableBlock = Extract<Block, {type: 'table'}>;
-export type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock>;
+export type ProseBlock = Exclude<Block, {type: 'code'} | TableBlock | PicturesBlock>;
 export type MarkdownSection =
   | {type: 'prose'; blocks: ProseBlock[]}
   | {type: 'list'; items: ListItem[]}
   | {type: 'code'; text: string; lang?: string}
+  | PicturesBlock
   | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
+
+const PICTURE = /!\[([^\]]*)\]\((<[^>]*>[^)]*|[^)]*)\)/g;
+
+/**
+ * Puts the pictures a reply shows among its blocks: a paragraph or a list is split where its text names one, and one
+ * named where nothing can be drawn between the words (a table, a quote, a heading) comes last.
+ */
+export function placePictures(blocks: Block[], images: MessageImage[]): Block[] {
+  const bySource = new Map(images.flatMap(image => (image.source ? [[image.source, image] as const] : [])));
+  if (!bySource.size) return blocks;
+  const placed = new Set<string>();
+  /** The words and the pictures of a text, in turn. */
+  const parts = (text: string): (string | PicturesBlock)[] => {
+    const out: (string | PicturesBlock)[] = [];
+    let at = 0;
+    for (const match of text.matchAll(PICTURE)) {
+      const image = bySource.get(linkAddress(match[2]));
+      if (!image) continue;
+      const words = text.slice(at, match.index).trim();
+      const last = out[out.length - 1];
+      const picture = {image, label: match[1].trim()};
+      if (!words && last && typeof last !== 'string') last.pictures.push(picture);
+      else out.push(...(words ? [words] : []), {type: 'pictures' as const, pictures: [picture]});
+      placed.add(image.source!);
+      at = match.index + match[0].length;
+    }
+    const rest = at ? text.slice(at).trim() : text;
+    if (rest) out.push(rest);
+    return out;
+  };
+  const out: Block[] = [];
+  for (const block of blocks) {
+    if (block.type === 'paragraph') {
+      for (const part of parts(block.text)) out.push(typeof part === 'string' ? {type: 'paragraph', text: part} : part);
+    } else if (block.type === 'list') {
+      let items: ListItem[] = [];
+      for (const item of block.items) {
+        const [first, ...rest] = parts(item.text);
+        // An item that is only a picture is only that picture.
+        if (first === undefined || typeof first === 'string') items.push({...item, text: first ?? ''});
+        for (const part of first === undefined || typeof first === 'string' ? rest : [first, ...rest]) {
+          if (typeof part === 'string') { items.push({...item, marker: '', task: undefined, text: part}); continue; }
+          if (items.length) out.push({...block, items});
+          items = [];
+          out.push(part);
+        }
+      }
+      if (items.length) out.push({...block, items});
+    } else out.push(block);
+  }
+  const left = [...bySource.values()].filter(image => !placed.has(image.source!));
+  if (left.length) out.push({type: 'pictures', pictures: left.map(image => ({image, label: ''}))});
+  return out;
+}
 
 /**
  * Groups contiguous prose blocks so native text selection spans across paragraphs, headings, and quotes in one drag.
@@ -366,6 +427,12 @@ export function groupMarkdownSections(blocks: Block[], mergeLists = false): Mark
     const block = blocks[i];
     if (block.type === 'code') {
       sections.push({type: 'code', text: block.text, lang: block.lang});
+      continue;
+    }
+    if (block.type === 'pictures') {
+      const last = sections[sections.length - 1];
+      if (last?.type === 'pictures') last.pictures.push(...block.pictures);
+      else sections.push({type: 'pictures', pictures: [...block.pictures]});
       continue;
     }
     if (block.type === 'table') {

@@ -600,6 +600,9 @@ pub enum Waiting {
     Question,
     /// The run ended with an error: the lead's turn failed.
     Stopped,
+    /// The usage limit that paused it has reset, and it goes on only when the person says so. Worked out from the pause,
+    /// never stored.
+    Limit,
 }
 
 /// End-of-task landing card status when changes remain isolated on a channel's branch.
@@ -656,6 +659,8 @@ pub struct Project {
     pub seed: String,
     /// The picture the person chose in place of the generated one: a file the engine keeps, read with `images.read`.
     pub picture: Option<String>,
+    /// What the person wrote for every agent in its chats to follow, as an AGENTS.md is; empty when there is nothing.
+    pub notes: String,
     /// Milliseconds since 1970.
     pub created_at: i64,
 }
@@ -771,6 +776,8 @@ pub struct Channel {
     /// Whether any task in this channel is paused at a usage limit (display-only; does not set `working`).
     #[serde(default)]
     pub tasks_paused: bool,
+    /// Whether what a usage limit paused in it goes on by itself once the limit resets.
+    pub auto_continue: bool,
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,
@@ -1199,6 +1206,9 @@ pub struct ImageAttachment {
 pub struct MessageImage {
     pub path: String,
     pub media_type: String,
+    /// The address the reply shows it by, `![what it shows](address)`: it is drawn there. None for a picture that was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

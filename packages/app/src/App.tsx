@@ -3,7 +3,7 @@ import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {nextWaiting, readable, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
-import {Chat} from './Chat';
+import {Chat, type ChatLimit} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
 import {ComputerViewer} from './ComputerViewer';
 import {AskRow} from './AskRow';
@@ -20,8 +20,8 @@ import {FolderBrowser, relativePath} from './FolderBrowser';
 import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
-import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
-import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverMayAnswer, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
+import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onOnline, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
@@ -33,6 +33,8 @@ import {channelFolders, splitFolders} from './folders';
 import {FoldersDialog} from './FolderDialog';
 import {PortalHost} from './Portal';
 import {ProjectDialog} from './ProjectDialog';
+import {ProjectNotes} from './ProjectNotes';
+import {useLasting, useLinkState} from './remote/useLinkState';
 import {ProjectRail} from './ProjectRail';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
@@ -454,13 +456,12 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [id]);
   useEffect(() => () => { link.close(); onReportRef.current(id, null); }, [link, id]);
-  useEffect(() => onReturn(() => link.wake()), [link]);
-  const [state, setState] = useState<RemoteState>(link.state);
   useEffect(() => {
-    const off = link.onState(setState);
-    setState(link.state);
-    return off;
+    const wake = () => link.wake();
+    const offs = [onReturn(wake), onOnline(wake)];
+    return () => offs.forEach(off => off());
   }, [link]);
+  const state = useLinkState(link);
   // Switching to this environment wakes a stalled or backing-off link immediately instead of waiting for the next retry timer.
   const wasActiveRef = useRef(active);
   useEffect(() => {
@@ -513,9 +514,20 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   useEffect(() => {
     let live = true;
     setWhy(null);
-    connect(id).then(found => { if (live) setReached(found); }, cause => { if (live) setWhy(failure(cause)); });
+    connect(id).then(found => { if (live) { failedRef.current = 0; setReached(found); } }, cause => { if (live) { failedRef.current++; setWhy(failure(cause)); } });
     return () => { live = false; };
   }, [connect, id, attempt]);
+  // A server that did not answer may only be missing its network: tried again, sooner when the person or the network
+  // comes back. One that refused, or a question the person cancelled, waits for them.
+  const failedRef = useRef(0);
+  const retrying = why !== null && serverMayAnswer(why);
+  useEffect(() => {
+    if (!retrying) return;
+    const again = () => setAttempt(count => count + 1);
+    const timer = setTimeout(again, Math.min(5_000 * 2 ** Math.max(0, failedRef.current - 1), 60_000));
+    const offs = [onReturn(again), onOnline(again)];
+    return () => { clearTimeout(timer); offs.forEach(off => off()); };
+  }, [retrying, attempt]);
   useEffect(() => () => { disconnect(id); onReportRef.current(id, null); }, [disconnect, id]);
   const link = useMemo(() => (reached ? new Engine(reached.url, reached.key) : null), [reached?.url, reached?.key]);
   useEffect(() => () => link?.close(), [link]);
@@ -582,7 +594,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   return null;
 }
 
-type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string};
+type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes'; id: string};
 
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
@@ -599,7 +611,7 @@ const MAX_NAV_HISTORY = 50;
 
 function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
   if (!a || a.kind !== b.kind) return false;
-  return a.kind === 'home' || (b.kind === 'channel' && a.id === b.id);
+  return a.kind === 'home' || (b.kind !== 'home' && a.id === b.id);
 }
 
 /** A direct chat's one agent, as the chat and the panel show it. */
@@ -641,6 +653,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [menuOpen, setMenuOpen] = useState(false);
   const [railMenuOpen, setRailMenuOpen] = useState(false);
   const [lastProjectId, setLastProjectId] = useState<string | null>(null);
+  /** The project whose Notes are on screen: no chat is open meanwhile, as on the Board, so nothing is read behind them. */
+  const [notesAt, setNotesAt] = useState<string | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The automation opened from the line in a channel saying the lead made it.
   const [editingAutomation, setEditingAutomation] = useState<Automation | null>(null);
@@ -683,6 +697,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setViewed({});
     setConnecting(false);
     setLastProjectId(null);
+    setNotesAt(null);
   }, [envKey]);
   const composer = useRef<ComposerHandle>(null);
   const update = useUpdateNotice();
@@ -920,12 +935,22 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   );
   const loadedHere = useMemo(() => loadedIn(loaded, {direct: !!dm, agents, messages, tasks}), [loaded, !!dm, agents, messages, tasks]);
 
+  const limit = useMemo<ChatLimit | null>(() => {
+    const line = channel && providers ? pausedLine(channel, providers, tasks) : null;
+    return line && channel ? {
+      line, auto: channel.autoContinue, over: channel.waiting === 'limit',
+      onAuto: can('channels.autoContinue') ? on => actions.setAutoContinue(channel.id, on) : undefined,
+      onContinue: can('channels.continue') ? () => actions.continueChat(channel.id) : undefined,
+    } : null;
+  }, [channel, providers, tasks, actions, can]);
+
   // The open channel's steps, for the panel beside it. A new source each time the channel or reconnect generation
   // changes: an open log asks for its steps again.
   const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
 
   // Another computer's link while it is not up, said once: over its last snapshot in the title bar, in the window before one.
   const disconnectedNow = elsewhere ? elsewhere.state.kind !== 'ready' : status === 'reconnecting';
+  const lagging = useLasting(!elsewhere && status === 'reconnecting');
   const [retryElapsed, setRetryElapsed] = useState(false);
   useEffect(() => {
     if (!disconnectedNow) { setRetryElapsed(false); return; }
@@ -934,8 +959,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     return () => clearTimeout(timer);
   }, [disconnectedNow, envKey]);
   const connectionView = elsewhere ? desktopConnectionView(elsewhere.state, elsewhere.name, !!snapshot, {server: elsewhere.server, retryElapsed}) : null;
-  const dimmed = connectionView?.kind === 'ready' ? connectionView.dimmed : (!elsewhere && !!snapshot && status === 'reconnecting');
-  const composerDisconnected = connectionView?.kind === 'ready' ? connectionView.composerReason : (!elsewhere && status === 'reconnecting' ? 'Reconnecting…' : null);
+  const dimmed = connectionView?.kind === 'ready' ? connectionView.dimmed : (!!snapshot && lagging);
+  const composerDisconnected = connectionView?.kind === 'ready' ? connectionView.composerReason : lagging ? 'Reconnecting…' : null;
   const canRetryNotice = connectionView?.kind === 'ready' && connectionView.retry;
   const notice = connectionView
     ? (connectionView.kind === 'ready' && connectionView.notice
@@ -943,7 +968,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             ? `${connectionView.notice} · ${connectionView.retryLabel}`
             : connectionView.notice)
         : null)
-    : status === 'reconnecting' ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
+    : lagging ? 'Reconnecting…' : snapshot?.recovered ? 'Your old data could not be read and is kept in backups.' : null;
   const close = useCallback(() => setDialog(null), []);
   const homePath = snapshot?.home;
   const openSettings = useCallback((section: SettingsSection, provider: ProviderId | null = null) => {
@@ -980,25 +1005,31 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
-  const atHome = !!snapshot && !connect && !noProjects && (homeChosen || !channel);
-  const inMain = !!snapshot && !connect && !noProjects && !atHome && !!channel;
+  const noChat = !!snapshot && !connect && !noProjects && (homeChosen || !channel);
+  const notesProject = noChat && notesAt ? projects.find(item => item.id === notesAt) ?? null : null;
+  const atHome = noChat && !notesProject;
+  const inMain = !!snapshot && !connect && !noProjects && !noChat && !!channel;
+  useEffect(() => { if (!noChat) setNotesAt(null); }, [noChat]);
   const openProject = useMemo(() => {
     if (!projects.length) return null;
-    if (!atHome && channel) return projects.find(p => p.id === channel.projectId) ?? projects[0];
+    if (notesProject) return notesProject;
+    if (!noChat && channel) return projects.find(p => p.id === channel.projectId) ?? projects[0];
     if (lastProjectId) return projects.find(p => p.id === lastProjectId) ?? projects[0];
     return projects[0];
-  }, [projects, atHome, channel, lastProjectId]);
+  }, [projects, notesProject, noChat, channel, lastProjectId]);
 
   // Track visited Home/channel destinations for Back / Forward toolbar navigation and prune removed channels.
   useEffect(() => {
     if (!channels || connect) return;
     const liveIds = new Set(channels.map(item => item.id));
+    const liveProjects = new Set(projects.map(item => item.id));
     setNav(state => {
       const pruned: NavEntry[] = [];
       let nextIndex = -1;
       for (let i = 0; i < state.entries.length; i++) {
         const entry = state.entries[i];
         if (entry.kind === 'channel' && !liveIds.has(entry.id)) continue;
+        if (entry.kind === 'notes' && !liveProjects.has(entry.id)) continue;
         if (!sameNav(pruned[pruned.length - 1], entry)) {
           pruned.push(entry);
         }
@@ -1007,11 +1038,12 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       if (pruned.length === state.entries.length && nextIndex === state.index) return state;
       return {entries: pruned, index: Math.max(-1, Math.min(pruned.length - 1, nextIndex))};
     });
-  }, [channels, connect]);
+  }, [channels, projects, connect]);
 
+  const notesId = notesProject?.id ?? null;
   useEffect(() => {
     if (!hasSnapshot || connect) return;
-    const entry: NavEntry | null = atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
+    const entry: NavEntry | null = notesId ? {kind: 'notes', id: notesId} : atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
     if (!entry) return;
     if (navSkipRef.current) {
       navSkipRef.current = false;
@@ -1024,7 +1056,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       const trimmed = head.length > MAX_NAV_HISTORY ? head.slice(head.length - MAX_NAV_HISTORY) : head;
       return {entries: trimmed, index: trimmed.length - 1};
     });
-  }, [hasSnapshot, connect, atHome, channelId]);
+  }, [hasSnapshot, connect, notesId, atHome, channelId]);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -1038,8 +1070,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     navSkipRef.current = true;
     setNav({...state, index: targetIndex});
     onCloseSettings();
-    if (target.kind === 'home') actions.goHome();
-    else actions.open(target.id);
+    if (target.kind === 'channel') { actions.open(target.id); return; }
+    setNotesAt(target.kind === 'notes' ? target.id : null);
+    actions.goHome();
   }, [onCloseSettings, actions]);
   const onBack = useCallback(() => navigateHistory(-1), [navigateHistory]);
   const onForward = useCallback(() => navigateHistory(1), [navigateHistory]);
@@ -1047,6 +1080,13 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onToggleSidebar = useCallback(() => setSidebarOpen(open => !open), []);
   const onTogglePanel = useCallback(() => setPanelOpen(open => !open), []);
   const onOpenChannel = useCallback((id: string) => { onCloseSettings(); actions.open(id); }, [onCloseSettings, actions]);
+
+  const onNotes = useCallback((project: Project) => {
+    onCloseSettings();
+    setLastProjectId(project.id);
+    setNotesAt(project.id);
+    actions.goHome();
+  }, [onCloseSettings, actions]);
 
   /** The effort a model was last put on in a DM: where a new chat with it starts. */
   const effortsRef = useRef(settings.efforts);
@@ -1083,12 +1123,12 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     if (!hasSettings && ALWAYS.includes(action.id)) return;
     if (action.id === 'settings.open') { openSettings(settingsAt ?? 'general', settingsAt ? providerAt : null); return; }
     if (action.id === 'shortcuts.open') { openSettings('keyboard'); return; }
-    if (!snapshot || (!atHome && !inMain)) return;
+    if (!snapshot || (!noChat && !inMain)) return;
     switch (action.id) {
-      case 'home.open': onCloseSettings(); actions.goHome(); return;
+      case 'home.open': onHome(); return;
       case 'channel.switch': setDialog({kind: 'jump'}); return;
       case 'waiting.next': case 'waiting.previous': {
-        const target = nextWaiting(sidebarOrder(channels ?? snapshot.channels, snapshot.projects), atHome ? null : channelId, action.id === 'waiting.next' ? 1 : -1);
+        const target = nextWaiting(sidebarOrder(channels ?? snapshot.channels, snapshot.projects), noChat ? null : channelId, action.id === 'waiting.next' ? 1 : -1);
         if (target) onOpenChannel(target.id);
         return;
       }
@@ -1139,12 +1179,12 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const wanted = useMemo(() => {
     const base = held ? activeChords(overrides, ALWAYS)
       : settingsAt ? activeChords(overrides, [...ALWAYS, ...MOVE])
-        : inMain ? activeChords(overrides) : activeChords(overrides, atHome ? OUTSIDE : ALWAYS);
+        : inMain ? activeChords(overrides) : activeChords(overrides, noChat ? OUTSIDE : ALWAYS);
     const extra: string[] = [];
     if (escapeActive) extra.push('Escape');
     if (confirmActive) extra.push('Enter');
     return extra.length ? [...base, ...extra] : base;
-  }, [held, settingsAt, inMain, atHome, overrides, escapeActive, confirmActive]);
+  }, [held, settingsAt, inMain, noChat, overrides, escapeActive, confirmActive]);
   useEffect(() => {
     // Every chord here holds ⌘/Ctrl or ⌥/Alt; those that type no character also work from a text field.
     // While a confirm dialog is open, Enter also confirms even if a text field behind the backdrop still held focus.
@@ -1291,7 +1331,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const atWorkKey = useMemo(() => atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n'), [atWork]);
   const mentions = useMemo(() => atWork, [atWorkKey]);
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
-  const onHome = useCallback(() => { onCloseSettings(); actions.goHome(); }, [onCloseSettings, actions]);
+  const onHome = useCallback(() => { onCloseSettings(); setNotesAt(null); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
   const onOpenBoardTask = useCallback((id: string, taskId: string) => {
     if (id === channelId) openTask(taskId);
@@ -1470,6 +1510,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     body = <View style={styles.centered}>
       {can('projects.create') ? <Button label="New project" primary onPress={onNewProject} /> : null}
     </View>;
+  } else if (notesProject) {
+    body = <ProjectNotes key={notesProject.id} project={notesProject} onSave={actions.saveNotes} error={error} onDismissError={actions.dismissError} />;
   } else if (atHome || !channel) {
     body = <View style={styles.main}>
       <Board channels={snapshot.channels} projects={snapshot.projects} tasksById={tasksById} automations={automations} skills={skills} agents={snapshot.team.agents} providers={snapshot.providers}
@@ -1494,7 +1536,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             onFolders={can('channels.setFolder') ? onFolders : undefined} onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
           <ShellRunnerContext.Provider value={shellRunner}>
-          <Chat channelId={channel.id} working={channel.working} limitLine={pausedLine(channel, snapshot.providers)} agents={agents} messages={messages} runs={runs} tasks={tasks}
+          <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={dm ? stepsSource : undefined} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
@@ -1571,7 +1613,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
         <Sidebar
           project={openProject}
           channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS}
-          currentId={atHome ? null : channelId}
+          currentId={noChat ? null : channelId}
+          notesOpen={!!notesProject}
+          onNotes={can('projects.update') ? onNotes : undefined}
           width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
           providers={snapshot?.providers ?? EMPTY_PROVIDERS}
           userName={settings.userName}

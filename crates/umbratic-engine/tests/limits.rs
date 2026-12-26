@@ -1,7 +1,7 @@
 //! Usage limits reached mid-work, with stand-ins for Claude Code and Codex that answer a turn with their CLI's limit
 //! error while a file in the stand-ins' folder says so: a worker pauses on its own CLI and goes on at the reset; a
 //! lead stays on its own CLI, pauses until its reset, and goes on by itself; changing the lead to another CLI while
-//! paused and writing answers at once with what was waiting; and what was paused goes on after a restart.
+//! paused and writing answers at once with what was waiting; a chat that does not go on by itself waits for the person; and what was paused goes on after a restart.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -257,6 +257,40 @@ async fn whole_run() {
     let opened = until(&engine, &general, "the paused lead answers", |opened| answer(opened)["body"] == "Answered after the pause.").await;
     assert_eq!(opened["channel"]["pausedUntil"], Value::Null);
     assert_eq!(answer(&opened)["author"]["provider"], "claude");
+
+    // 2b. In a chat that does not go on by itself, the reset only has it wait for the person, until they say so. The
+    // project's notes, changed before it, reach the lead's session once.
+    let answers = |opened: &Value| opened["messages"].as_array().unwrap().iter().filter(|message| message["body"] == "Answered after the pause.").count();
+    let before = answers(&opened);
+    let notes = json!({"id": proj_general["id"], "notes": "Ships Fridays."});
+    assert_eq!(ask(&engine, "projects.update", notes).await["notes"], "Ships Fridays.");
+    ask(&engine, "channels.autoContinue", json!({"id": general, "on": false})).await;
+    std::fs::write(state.join("claude-limited"), (seconds() + 2).to_string()).unwrap();
+    std::fs::write(state.join("prompts-claude"), "").unwrap();
+    ask(&engine, "send", json!({"channelId": general, "body": "Lead limit check, again"})).await;
+    let opened = until(&engine, &general, "the channel pauses and does not go on by itself", |opened| !opened["channel"]["pausedUntil"].is_null()).await;
+    assert_eq!(opened["channel"]["autoContinue"], false);
+    std::fs::remove_file(state.join("claude-limited")).unwrap();
+    let opened = until(&engine, &general, "the reset has it wait for the person", |opened| opened["channel"]["waiting"] == "limit").await;
+    assert!(!opened["channel"]["pausedUntil"].is_null() && opened["channel"]["working"] == false);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(channel(&engine, &general).await["waiting"], "limit");
+    assert_eq!(answers(&ask(&engine, "channels.open", json!({"id": general})).await), before);
+    ask(&engine, "channels.continue", json!({"id": general})).await;
+    let opened = until(&engine, &general, "the lead answers once the person continues it", |opened| answers(opened) > before).await;
+    assert_eq!((&opened["channel"]["pausedUntil"], &opened["channel"]["waiting"]), (&Value::Null, &Value::Null));
+    let told = read(&state, "prompts-claude");
+    assert!(told.contains("The project's notes changed. Follow them as they are now:\nShips Fridays."), "{told}");
+    std::fs::write(state.join("prompts-claude"), "").unwrap();
+    let before = answers(&opened);
+    ask(&engine, "send", json!({"channelId": general, "body": "Lead limit check, a third time"})).await;
+    until(&engine, &general, "the lead answers again", |opened| answers(opened) > before).await;
+    let told = read(&state, "prompts-claude");
+    assert!(!told.contains("Ships Fridays."), "{told}");
+    // A new chat of the project keeps the choice; ticked again, it goes on by itself.
+    let next = ask(&engine, "channels.create", json!({"projectId": proj_general["id"]})).await;
+    assert_eq!(next["autoContinue"], false);
+    ask(&engine, "channels.autoContinue", json!({"id": general, "on": true})).await;
 
     // 3. Changing the lead to another CLI while paused and writing answers at once with what was waiting.
     std::fs::write(state.join("claude-limited"), (seconds() + 60).to_string()).unwrap();

@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type NativeSyntheticEvent} from 'react-native';
+import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type LayoutChangeEvent, type NativeSyntheticEvent} from 'react-native';
 import {Hoverable} from './controls';
 import {fileUri, secondaryProps, web} from './host';
 import {ImageContextMenu, openImageContextMenu, suggestedImageName} from './ImageLightbox';
@@ -11,6 +11,8 @@ import {themed} from './theme';
 export type PictureBounds = {width: number; height: number};
 /** A picture in a sent message, as a chat app shows an attachment. */
 export const MESSAGE_PICTURE: PictureBounds = {width: 200, height: 140};
+/** A picture an agent shows in its reply: large enough to read a screenshot. */
+export const REPLY_PICTURE: PictureBounds = {width: 520, height: 420};
 /** A picture a step looked at, under the step's line: small, as a glance at what the agent saw. */
 export const STEP_PICTURE: PictureBounds = {width: 200, height: 96};
 /** A picture in the message box: a strip as tall as the row, a panorama kept from taking all of it. */
@@ -205,7 +207,30 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
   </View>;
 });
 
+/** `REPLY_PICTURE` for each narrower room, kept so a size known for one stays known (`KNOWN`). */
+const REPLY_BOUNDS = new Map<number, PictureBounds>();
+let replyRoom = REPLY_PICTURE.width;
+
+/** Pictures an agent shows in its reply, side by side where they fit, none wider than the reply. */
+export const ReplyPictures = memo(function ReplyPictures({pictures, marginTop, onPreview}: {
+  pictures: {image: MessageImage; label: string}[]; marginTop: number; onPreview?: (preview: ImagePreview) => void;
+}) {
+  const styles = useStyles();
+  const [room, setRoom] = useState(replyRoom);
+  const onLayout = useCallback((event: LayoutChangeEvent) => {
+    replyRoom = Math.max(SMALLEST, Math.min(REPLY_PICTURE.width, Math.floor(event.nativeEvent.layout.width)));
+    setRoom(replyRoom);
+  }, []);
+  let bounds = REPLY_BOUNDS.get(room);
+  if (!bounds) REPLY_BOUNDS.set(room, bounds = {width: room, height: REPLY_PICTURE.height});
+  const drawn = bounds;
+  return <View onLayout={onLayout} style={[styles.replyPictures, {marginTop}]}>
+    {pictures.map(({image, label}, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={drawn} label={label || 'View picture'} onPreview={onPreview} />)}
+  </View>;
+});
+
 const useStyles = themed(colors => StyleSheet.create({
   picture: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   thumbPress: {borderRadius: 8},
+  replyPictures: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
 }));

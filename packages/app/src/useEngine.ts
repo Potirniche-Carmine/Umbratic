@@ -2,6 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore}
 import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
+import {saysUnreachable} from './unreachable';
 import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
@@ -209,6 +210,7 @@ function sameProject(a: Project, b: Project): boolean {
     && sameStrings(a.extraFolders, b.extraFolders)
     && a.seed === b.seed
     && a.picture === b.picture
+    && a.notes === b.notes
     && a.createdAt === b.createdAt;
 }
 
@@ -234,6 +236,7 @@ function sameChannel(a: Channel, b: Channel): boolean {
     && a.createdAt === b.createdAt
     && a.pausedUntil === b.pausedUntil
     && a.tasksPaused === b.tasksPaused
+    && a.autoContinue === b.autoContinue
     && a.archived === b.archived
     && sameStrings(a.pausedBy, b.pausedBy)
     && sameContext(a.context, b.context)
@@ -976,7 +979,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     const offs = [
       engine.onStatus(next => {
         setStatus(next);
-        if (next === 'open') reload();
+        if (next === 'open') { setError(said => (saysUnreachable(said) ? null : said)); reload(); }
       }),
       engine.onBehind(reload),
       engine.on('snapshot', next => {
@@ -1282,6 +1285,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     updateProject(id: string, change: {name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}) {
       call('projects.update', {id, ...change}).then(acceptProject, fail);
     },
+    /** Keeps a project's notes; fails when the engine would not take them. */
+    saveNotes(id: string, notes: string): Promise<void> {
+      return call('projects.update', {id, notes}).then(acceptProject, cause => { fail(cause); throw cause; });
+    },
     removeProject(id: string) {
       call('projects.remove', {id}).then(refresh, fail);
     },
@@ -1320,6 +1327,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     archiveChats(ids: string[], archived: boolean): Promise<boolean> {
       return call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).then(() => true, cause => { fail(cause); return false; });
     },
+    /** Whether what a usage limit pauses in a chat goes on by itself. */
+    setAutoContinue(id: string, on: boolean) { call('channels.autoContinue', {id, on}).catch(fail); },
+    /** Has what a usage limit paused in a chat go on now. */
+    continueChat(id: string) { call('channels.continue', {id}).catch(fail); },
     /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
     setFolder(id: string, folder: string | null, extraFolders?: string[]) { call('channels.setFolder', {id, folder, extraFolders}).then(acceptChannel, fail); },
     /** Keeps the team for one channel (when `channelId` is given) or the global default, shown at once and taken back if refused. */

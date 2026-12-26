@@ -73,9 +73,9 @@ export const Home = memo(function Home({title, projects, channels, providers, bo
   </View>;
 });
 
-/** A project's chats: team chats and direct chats, newest first, with + on each section and a folded Archived list. */
-export const ProjectScreen = memo(function ProjectScreen({project, channels, onOpen, onNewChat, onNewDirectChat, onChatMenu}: {
-  project: Project; channels: Channel[] | undefined; onOpen: (channel: Channel) => void;
+/** A project: its Notes, then its team chats and direct chats, newest first, with + on each section and a folded Archived list. */
+export const ProjectScreen = memo(function ProjectScreen({project, channels, onOpen, onNotes, onNewChat, onNewDirectChat, onChatMenu}: {
+  project: Project; channels: Channel[] | undefined; onOpen: (channel: Channel) => void; onNotes: () => void;
   onNewChat: () => void; onNewDirectChat: () => void; onChatMenu?: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -96,6 +96,10 @@ export const ProjectScreen = memo(function ProjectScreen({project, channels, onO
   return <View style={styles.screen}>
     <Bar back title={project.name} />
     <ScrollView contentContainerStyle={styles.list}>
+      <Row label="Notes" onPress={onNotes}>
+        <View style={styles.face}><Icon name="notes" size={18} color={colors.muted} /></View>
+        <Text numberOfLines={1} style={[styles.name, styles.grow]}>Notes</Text>
+      </Row>
       <Heading text="Chats" action={<GlyphButton name="plus" label="New chat" size={18} onPress={onNewChat} />} />
       {chats.map(chatRow)}
       <Heading text="Direct chats" action={<GlyphButton name="plus" label="New direct chat" size={18} onPress={onNewDirectChat} />} />

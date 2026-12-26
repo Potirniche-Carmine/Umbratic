@@ -2,14 +2,16 @@ import {appVerb} from './asking';
 import {lastAt} from './projects';
 import type {Automation, Channel, Task, TaskLanding} from './protocol';
 import {byNextRun, nextRunWords} from './schedules';
-import {clockTime, taskStatusLabel} from './tasks';
+import {pausedUntil, taskStatusLabel} from './tasks';
 
 /** How far back Done goes, in hours, as chosen over the lanes, and the most cards it shows. */
 export const DONE_HOURS = [{id: 12, label: '12 hours'}, {id: 24, label: '24 hours'}, {id: 168, label: '7 days'}];
 export const DONE_MOST = 30;
 
-/** A card on the Board: a task, a chat whose lead asked the person something, a direct chat, or an
- * automation. `at` is what its time says: for an automation, when it runs next. */
+const WAITS = {question: 'Question', stopped: 'Stopped', limit: 'Limit reset'};
+
+/** A card on the Board: a task, a chat whose lead asked the person something or waits for them to continue it after a
+ * usage limit, a direct chat, or an automation. `at` is what its time says: for an automation, when it runs next. */
 export type BoardCard =
   | {kind: 'task'; key: string; task: Task; at: number}
   | {kind: 'question'; key: string; channel: Channel; at: number}
@@ -55,7 +57,7 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       continue;
     }
     live.add(channel.id);
-    if (channel.waiting === 'question' || channel.asking) {
+    if (channel.waiting === 'question' || channel.waiting === 'limit' || channel.asking) {
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
@@ -103,14 +105,14 @@ export function cardStatus(card: BoardCard, now = Date.now()): string {
   if (card.kind === 'question') {
     const asking = card.channel.waiting !== 'question' ? card.channel.asking : null;
     if (asking && !asking.questions?.length) return 'Approval';
-    return 'Question';
+    return !asking && card.channel.waiting === 'limit' ? WAITS.limit : WAITS.question;
   }
   if (card.kind === 'task') return taskStatusLabel(card.task, now);
   const {channel} = card;
-  if (channel.waiting) return channel.waiting === 'question' ? 'Question' : 'Stopped';
+  if (channel.waiting) return WAITS[channel.waiting];
   if (channel.asking) return channel.asking.questions?.length ? 'Question' : 'Approval';
   if (channel.working) return 'Working';
-  return channel.pausedUntil ? `Paused until ${clockTime(channel.pausedUntil, now)}` : '';
+  return channel.pausedUntil ? pausedUntil(channel.pausedUntil, now) : '';
 }
 
 /** What a card's title is: the task's, the line of the lead's question that asks, the automation's, or for a chat the
@@ -126,7 +128,7 @@ export function cardTitle(card: BoardCard): string {
   if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
   const asking = card.channel.asking;
   if (asking) return asking.questions?.[0]?.question || (asking.app && `${appVerb(asking) === 'use' ? 'Use' : 'Open'} ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
-  return 'Question';
+  return card.channel.waiting === 'limit' ? card.channel.name : 'Question';
 }
 
 /** What a landed task's card says when git would not take its changes: "Not applied". */
