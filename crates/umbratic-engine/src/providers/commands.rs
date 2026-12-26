@@ -6,7 +6,11 @@
 
 /// Whether every command `line` runs only reads.
 pub(super) fn only_reads(line: &str) -> bool {
-    commands(line, cfg!(windows)).is_some_and(|commands| !commands.is_empty() && commands.iter().all(|words| reads(words)))
+    only_reads_in(line, cfg!(windows))
+}
+
+fn only_reads_in(line: &str, windows: bool) -> bool {
+    commands(line, windows).is_some_and(|commands| !commands.is_empty() && commands.iter().all(|words| reads(words)))
 }
 
 /// Whether the shell puts something else in place of a `$` before `next`.
@@ -290,21 +294,31 @@ mod tests {
     /// The searches agents write, each of which was once refused, and ended its whole task with it.
     #[test]
     fn ordinary_searches_only_read() {
-        for line in [
+        let quoted_separators = [
             "grep -nE 'fn git|fn git_with_timeout|fn gh' crates/umbratic-engine/src/providers.rs",
             r#"grep -n "fn preview\|files\.\|html" src/engine.rs | head -n 40"#,
             r#"rg -n "log_(error|warn|info)!" crates/umbratic-engine/src/"#,
-            "ls -la relay relay/src packages/app/src/remote tests/app/remote-*.test.mjs 2>&1",
-            "ls -la src/remote/ relay/src/ 2>&1; ls -la relay/",
             r##"grep -n "^    fn \|^fn \|#\[test\]" /p/local.rs | tail -n 60"##,
             r#"rg -n "^(pub )?(async )?(fn |struct Running)|config\.json" /p/providers.rs | head -n 120"#,
-            "cd crates && git -C .. --no-pager log --oneline -5",
             "sed -n '10,20p;30p' a.rs",
+        ];
+        let portable = [
+            "ls -la relay relay/src packages/app/src/remote tests/app/remote-*.test.mjs 2>&1",
+            "ls -la src/remote/ relay/src/ 2>&1; ls -la relay/",
+            "cd crates && git -C .. --no-pager log --oneline -5",
             "sed -n '/^fn a/,/^}/p' a.rs",
             "sed -E 's/[a-z]+/x/g' a.rs",
             "find . -name '*.rs' 2>/dev/null | sort -u",
             "echo '---'",
-        ] {
+        ];
+        for line in quoted_separators {
+            assert!(only_reads_in(line, false), "{line}");
+            // Windows shells do not agree on quotes around `|` or `;`, so these stay refused on Windows.
+            assert!(!only_reads_in(line, true), "{line}");
+        }
+        for line in portable {
+            assert!(only_reads_in(line, false), "{line}");
+            assert!(only_reads_in(line, true), "{line}");
             assert!(only_reads(line), "{line}");
         }
     }
@@ -351,6 +365,8 @@ mod tests {
             "PATH=. ls",
             "./ls",
         ] {
+            assert!(!only_reads_in(line, false), "{line}");
+            assert!(!only_reads_in(line, true), "{line}");
             assert!(!only_reads(line), "{line}");
         }
     }
