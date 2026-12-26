@@ -720,3 +720,90 @@ test('the screen hears of a drop only once it has lasted a second', t => {
   stop();
   assert.equal(hear, null);
 });
+
+test('a hung claim times out and recovers, and setActive(false) cancels an in-flight claim', async () => {
+  const room = new Room();
+  const realFetch = room.fetch;
+  let hang = true;
+  let calls = 0;
+  room.fetch = (url, init) => {
+    calls++;
+    if (hang) return new Promise(() => undefined);
+    return realFetch(url, init);
+  };
+  const {engine, timers} = start(room);
+  assert.equal(calls, 1);
+  // Stalling past 15 s cancels the hung claim and retries.
+  hang = false;
+  timers.advance(15_000);
+  assert.equal(engine.state.unreachable, true);
+  timers.advance(500);
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(engine.status, 'open');
+  engine.close();
+
+  // Backgrounding during a hung claim cancels it so returning immediately starts a fresh claim.
+  const room2 = new Room();
+  const realFetch2 = room2.fetch;
+  let hang2 = true;
+  let calls2 = 0;
+  room2.fetch = (url, init) => {
+    calls2++;
+    if (hang2) return new Promise(() => undefined);
+    return realFetch2(url, init);
+  };
+  const {engine: engine2} = start(room2);
+  assert.equal(calls2, 1);
+  engine2.setActive(false);
+  hang2 = false;
+  engine2.setActive(true);
+  await settle();
+  assert.equal(calls2, 2);
+  assert.equal(engine2.status, 'open');
+  engine2.close();
+});
+
+test('a throwing or closed socket on probe/send recovers immediately and periodic ping keeps wake 3 s deadline', async () => {
+  // 1. Periodic ping tick shortly after wake() does not stretch wake's 3 s pong deadline to 8 s.
+  {
+    const room = new Room();
+    const {engine, timers} = start(room);
+    await settle();
+    room.fromPhone = () => {};
+    timers.advance(14_000);
+    engine.wake();
+    // 1 s later, startPing ticks (15 s since join) and would try to probe for 8 s; 3 s deadline must win.
+    timers.advance(1_000);
+    assert.equal(room.sockets[0].closedWith, null);
+    timers.advance(2_000);
+    assert.equal(room.sockets[0].closedWith, 1000);
+    engine.close();
+  }
+
+  // 2. probe() on a socket whose send throws drops it at once without waiting 3 s.
+  {
+    const room = new Room();
+    const {engine} = start(room);
+    await settle();
+    room.current.send = () => { throw new Error('broken pipe'); };
+    engine.wake();
+    assert.equal(room.sockets[0].closedWith, 1000);
+    engine.close();
+  }
+
+  // 3. A send failure inside call() drops cleanly, retries reads on reconnect, and rejects writes.
+  {
+    const room = new Room();
+    room.answers = {board: {tasks: []}};
+    const {engine, timers} = start(room);
+    await settle();
+    room.current.send = () => { throw new Error('socket closed'); };
+    const read = engine.call('board', {});
+    assert.equal(room.sockets[0].closedWith, 1000);
+    timers.advance(500);
+    await settle();
+    assert.deepEqual(await read, {tasks: []});
+    engine.close();
+  }
+});

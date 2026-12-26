@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use super::{b64, cut, key32, noise, now, random32, relay, unb64, write_private};
 
@@ -38,6 +38,14 @@ const MAX_BODY: usize = 16 * 1024;
 /// How long a socket has to prove its device, and how many of a pairing may be proving at once.
 const PROVES_WITHIN: Duration = Duration::from_secs(10);
 const MAX_WAITING: usize = 4;
+/// A joined socket that sends nothing for this long (not even `ping`) is treated as dead so half-open Tailscale peers
+/// never linger as connected. Both desktop (10 s) and phone (15 s) ping well within this window.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest a single outbound WebSocket write may stall before the dead peer's writer gives up.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-socket outbound frame buffer: comfortably holds multiple full-size chunked messages without letting a wedged
+/// peer grow memory without bound.
+const OUTBOUND_CAPACITY: usize = 2048;
 
 /// Whether an address is one Tailscale gives a device: 100.64.0.0/10.
 pub fn in_tailnet(ip: Ipv4Addr) -> bool {
@@ -288,12 +296,30 @@ struct KeptPairing {
     paired_at: i64,
 }
 
-type Sender = mpsc::UnboundedSender<Message>;
+#[derive(Clone)]
+struct Peer {
+    tx: mpsc::Sender<Message>,
+    cancel: Arc<Notify>,
+}
+
+impl Peer {
+    fn send(&self, message: Message) {
+        if self.tx.try_send(message).is_err() {
+            // Channel full or closed: wake the peer's reader so a wedged/dead socket disconnects cleanly.
+            self.cancel.notify_one();
+        }
+    }
+
+    fn close_with(&self, code: u16) {
+        let _ = self.tx.try_send(close(code));
+        self.cancel.notify_one();
+    }
+}
 
 #[derive(Default)]
 struct Room {
-    desktop: Option<Sender>,
-    phone: Option<Sender>,
+    desktop: Option<Peer>,
+    phone: Option<Peer>,
     /// Sockets that have not proved their device yet.
     waiting: usize,
 }
@@ -354,7 +380,7 @@ impl Direct {
         inner.shut = true;
         for (_, room) in inner.rooms.drain() {
             for end in [room.desktop, room.phone].into_iter().flatten() {
-                let _ = end.send(close(1001));
+                end.close_with(1001);
             }
         }
     }
@@ -440,7 +466,7 @@ impl Direct {
         let known = inner.pairings.remove(id).is_some();
         if let Some(room) = inner.rooms.remove(id) {
             for end in [room.desktop, room.phone].into_iter().flatten() {
-                let _ = end.send(close(4403));
+                end.close_with(4403);
             }
         }
         known
@@ -558,17 +584,22 @@ async fn room(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, Q
 /// One device's socket: its proof, then its frames passed to the other end as they come.
 async fn in_room(direct: Arc<Direct>, id: String, role: String, socket: WebSocket) {
     let (mut out, mut incoming) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    let writer = tokio::spawn(async move {
+    let (tx, mut rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+    let cancel = Arc::new(Notify::new());
+    let writer_cancel = Arc::clone(&cancel);
+    let mut writer = tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             let closing = matches!(message, Message::Close(_));
-            if out.send(message).await.is_err() || closing {
+            let sent = tokio::time::timeout(WRITE_TIMEOUT, out.send(message)).await;
+            if !matches!(sent, Ok(Ok(()))) || closing {
                 break;
             }
         }
+        writer_cancel.notify_one();
     });
+    let me = Peer { tx: tx.clone(), cancel: Arc::clone(&cancel) };
     let nonce = b64(random32().as_ref());
-    let _ = tx.send(Message::Text(json!({"type": "challenge", "nonce": nonce}).to_string().into()));
+    let _ = tx.try_send(Message::Text(json!({"type": "challenge", "nonce": nonce}).to_string().into()));
     // The hello, and nothing else, until the device is proved; a socket gets one try, and not long for it.
     let proved = match tokio::time::timeout(PROVES_WITHIN, incoming.next()).await {
         Ok(Some(Ok(Message::Text(text)))) if text.len() <= 512 => {
@@ -594,39 +625,49 @@ async fn in_room(direct: Arc<Direct>, id: String, role: String, socket: WebSocke
             let room = inner.rooms.entry(id.clone()).or_default();
             let (mine, other) = if role == "desktop" { (&mut room.desktop, &room.phone) } else { (&mut room.phone, &room.desktop) };
             // A device that joins again takes the place of its earlier socket.
-            if let Some(earlier) = mine.replace(tx.clone()) {
-                let _ = earlier.send(close(4409));
+            if let Some(earlier) = mine.replace(me.clone()) {
+                earlier.close_with(4409);
             }
             if let Some(other) = other {
-                let _ = other.send(Message::Text(json!({"type": "peer", "here": true}).to_string().into()));
+                other.send(Message::Text(json!({"type": "peer", "here": true}).to_string().into()));
             }
             Some(other.is_some())
         }
     };
     let Some(peer) = joined else {
-        let _ = tx.send(close(if proved { 4403 } else { 4401 }));
-        let _ = writer.await;
+        let _ = tx.try_send(close(if proved { 4403 } else { 4401 }));
+        drop(tx);
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+            writer.abort();
+        }
         return;
     };
-    let _ = tx.send(Message::Text(json!({"type": "joined", "peer": peer, "limits": {"maxFrameBytes": MAX_FRAME_BYTES}}).to_string().into()));
-    while let Some(Ok(message)) = incoming.next().await {
+    me.send(Message::Text(json!({"type": "joined", "peer": peer, "limits": {"maxFrameBytes": MAX_FRAME_BYTES}}).to_string().into()));
+    loop {
+        let message = tokio::select! {
+            _ = cancel.notified() => break,
+            received = tokio::time::timeout(IDLE_TIMEOUT, incoming.next()) => match received {
+                Ok(Some(Ok(message))) => message,
+                _ => break,
+            },
+        };
         match message {
             Message::Binary(bytes) if bytes.len() > MAX_FRAME_BYTES => {
-                let _ = tx.send(close(4413));
+                let _ = tx.try_send(close(4413));
                 break;
             }
             Message::Binary(bytes) => {
                 let inner = held(&direct);
                 let Some(room) = inner.rooms.get(&id) else { break };
                 match if role == "desktop" { &room.phone } else { &room.desktop } {
-                    Some(other) => drop(other.send(Message::Binary(bytes))),
-                    None => drop(tx.send(Message::Text(json!({"type": "peer", "here": false}).to_string().into()))),
+                    Some(other) => other.send(Message::Binary(bytes)),
+                    None => me.send(Message::Text(json!({"type": "peer", "here": false}).to_string().into())),
                 }
             }
-            Message::Text(text) if text.as_str() == "ping" => drop(tx.send(Message::Text("pong".into()))),
+            Message::Text(text) if text.as_str() == "ping" => me.send(Message::Text("pong".into())),
             // After joining, the only text a device sends is `ping`.
             Message::Text(_) => {
-                let _ = tx.send(close(1008));
+                let _ = tx.try_send(close(1008));
                 break;
             }
             Message::Close(_) => break,
@@ -637,16 +678,19 @@ async fn in_room(direct: Arc<Direct>, id: String, role: String, socket: WebSocke
         let mut inner = held(&direct);
         if let Some(room) = inner.rooms.get_mut(&id) {
             let (mine, other) = if role == "desktop" { (&mut room.desktop, &room.phone) } else { (&mut room.phone, &room.desktop) };
-            if mine.as_ref().is_some_and(|mine| mine.same_channel(&tx)) {
+            if mine.as_ref().is_some_and(|mine| mine.tx.same_channel(&tx)) {
                 *mine = None;
                 if let Some(other) = other {
-                    let _ = other.send(Message::Text(json!({"type": "peer", "here": false}).to_string().into()));
+                    other.send(Message::Text(json!({"type": "peer", "here": false}).to_string().into()));
                 }
             }
         }
     }
+    drop(me);
     drop(tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
 #[cfg(test)]
@@ -734,5 +778,80 @@ mod tests {
 
         let ip = tailscale_address_with(&[first, second]).await;
         assert_eq!(ip, Some(Ipv4Addr::new(100, 119, 21, 116)));
+    }
+
+    #[tokio::test]
+    async fn peer_replace_and_shut_close_rooms_cleanly() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let folder = tempfile::tempdir().unwrap();
+        let owner = SigningKey::from_bytes(&[3u8; 32]);
+        let phone = SigningKey::from_bytes(&[4u8; 32]);
+        let direct = Direct::new(owner.verifying_key().to_bytes(), folder.path());
+        let (pairing_id, _) = direct.create_pairing(&[5u8; 32], None);
+        {
+            let mut inner = held(&direct);
+            inner.pairings.get_mut(&pairing_id).unwrap().phone_key = Some(phone.verifying_key().to_bytes());
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(direct.clone().serve(listener));
+
+        let join = |role: &'static str, signer: SigningKey, pairing: String| async move {
+            let url = format!("ws://{addr}/v1/rooms/{pairing}?role={role}");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            let challenge: Value = match ws.next().await.unwrap().unwrap() {
+                ClientMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+                other => panic!("expected challenge, got {other:?}"),
+            };
+            let nonce = challenge["nonce"].as_str().unwrap();
+            let sig = signer.sign(noise::hello_text(&pairing, role, nonce).as_bytes());
+            ws.send(ClientMessage::Text(json!({"type": "hello", "signature": b64(&sig.to_bytes())}).to_string().into())).await.unwrap();
+            let joined: Value = match ws.next().await.unwrap().unwrap() {
+                ClientMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+                other => panic!("expected joined, got {other:?}"),
+            };
+            assert_eq!(joined["type"], "joined");
+            ws
+        };
+
+        let mut desktop = join("desktop", owner, pairing_id.clone()).await;
+        let mut phone1 = join("phone", phone.clone(), pairing_id.clone()).await;
+        // Desktop learns the phone arrived.
+        let peer_here: Value = match desktop.next().await.unwrap().unwrap() {
+            ClientMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("expected peer here, got {other:?}"),
+        };
+        assert_eq!(peer_here, json!({"type": "peer", "here": true}));
+
+        // A second phone socket replaces the first with 4409 without hanging the first.
+        let mut phone2 = join("phone", phone, pairing_id.clone()).await;
+        let closed = tokio::time::timeout(Duration::from_secs(3), phone1.next()).await.unwrap();
+        assert!(matches!(closed, Some(Ok(ClientMessage::Close(Some(ref frame)))) if u16::from(frame.code) == 4409), "expected 4409 close, got {closed:?}");
+
+        // `shut()` closes both remaining sockets with 1001.
+        direct.shut();
+        let mut saw_1001 = false;
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(3), phone2.next()).await {
+            if let ClientMessage::Close(Some(frame)) = msg {
+                if u16::from(frame.code) == 1001 {
+                    saw_1001 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_1001, "expected 1001 close on shut()");
+        let mut desktop_1001 = false;
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(3), desktop.next()).await {
+            if let ClientMessage::Close(Some(frame)) = msg {
+                if u16::from(frame.code) == 1001 {
+                    desktop_1001 = true;
+                    break;
+                }
+            }
+        }
+        assert!(desktop_1001, "expected 1001 close for desktop on shut()");
+        server.abort();
     }
 }

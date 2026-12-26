@@ -431,7 +431,13 @@ impl Computers {
 
         let background = backend.is_background();
         let entry = self.register_session(id, lease_id, channel_id, handle, app_label, width, height, background, backend);
-        self.capture_entry(&entry).await
+        match self.capture_entry(&entry).await {
+            Ok(captured) => Ok(captured),
+            Err(error) => {
+                let _ = self.close_session(lease_id, &entry.id);
+                Err(error)
+            }
+        }
     }
 
     /// Attaches to an existing desktop window by `window_id` or `app`/`title` filter without capturing the full desktop.
@@ -456,7 +462,13 @@ impl Computers {
         {
             held(&entry.meta).title = matched.title;
         }
-        self.capture_entry(&entry).await
+        match self.capture_entry(&entry).await {
+            Ok(captured) => Ok(captured),
+            Err(error) => {
+                let _ = self.close_session(lease_id, &entry.id);
+                Err(error)
+            }
+        }
     }
 
     pub async fn screenshot(&self, lease_id: &str, session_id: &str) -> Result<CapturedWindow, String> {
@@ -621,22 +633,24 @@ impl Computers {
 
     async fn capture_entry(&self, entry: &Arc<SessionEntry>) -> Result<CapturedWindow, String> {
         let target = Arc::clone(entry);
-        let shot = tokio::task::spawn_blocking(move || held(&target.backend).capture())
-            .await
-            .map_err(|error| format!("Screenshot failed: {error}"))??;
-        let jpeg_base64 = BASE64.encode(&shot.jpeg);
+        let (jpeg_base64, width, height, title) = tokio::task::spawn_blocking(move || {
+            let shot = held(&target.backend).capture()?;
+            Ok::<_, String>((BASE64.encode(&shot.jpeg), shot.width, shot.height, shot.title))
+        })
+        .await
+        .map_err(|error| format!("Screenshot failed: {error}"))??;
         let mut meta_changed = false;
         let (session, frame) = {
             let mut meta = held(&entry.meta);
-            if let Some(title) = shot.title.filter(|t| !t.trim().is_empty()) {
+            if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
                 if meta.title != title {
                     meta.title = title;
                     meta_changed = true;
                 }
             }
-            if shot.width > 0 && (meta.width != shot.width || meta.height != shot.height) {
-                meta.width = shot.width;
-                meta.height = shot.height;
+            if width > 0 && (meta.width != width || meta.height != height) {
+                meta.width = width;
+                meta.height = height;
                 meta_changed = true;
             }
             let session = ComputerSession {
@@ -682,21 +696,24 @@ async fn stream_loop(inner: Arc<Inner>, entry: Arc<SessionEntry>) {
             }
         }
         let target = Arc::clone(&entry);
-        let shot = tokio::task::spawn_blocking(move || held(&target.backend).capture()).await;
-        if let Ok(Ok(shot)) = shot {
-            let jpeg_base64 = BASE64.encode(&shot.jpeg);
+        let shot = tokio::task::spawn_blocking(move || {
+            let shot = held(&target.backend).capture()?;
+            Ok::<_, String>((BASE64.encode(&shot.jpeg), shot.width, shot.height, shot.title))
+        })
+        .await;
+        if let Ok(Ok((jpeg_base64, width, height, title))) = shot {
             let mut meta_changed = false;
             let frame = {
                 let mut meta = held(&entry.meta);
-                if let Some(title) = shot.title.filter(|t| !t.trim().is_empty()) {
+                if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
                     if meta.title != title {
                         meta.title = title;
                         meta_changed = true;
                     }
                 }
-                if shot.width > 0 && (meta.width != shot.width || meta.height != shot.height) {
-                    meta.width = shot.width;
-                    meta.height = shot.height;
+                if width > 0 && (meta.width != width || meta.height != height) {
+                    meta.width = width;
+                    meta.height = height;
                     meta_changed = true;
                 }
                 let frame = ComputerFrame {

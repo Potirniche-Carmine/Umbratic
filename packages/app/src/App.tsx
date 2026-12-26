@@ -531,6 +531,12 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   useEffect(() => () => { disconnect(id); onReportRef.current(id, null); }, [disconnect, id]);
   const link = useMemo(() => (reached ? new Engine(reached.url, reached.key) : null), [reached?.url, reached?.key]);
   useEffect(() => () => link?.close(), [link]);
+  useEffect(() => {
+    if (!link) return;
+    const wake = () => link.wake();
+    const offs = [onReturn(wake), onOnline(wake)];
+    return () => offs.forEach(off => off());
+  }, [link]);
   const [status, setStatus] = useState<EngineStatus>(() => link?.status ?? 'connecting');
   useEffect(() => {
     if (!link) { setStatus('connecting'); return; }

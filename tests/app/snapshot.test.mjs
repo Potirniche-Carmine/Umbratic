@@ -60,3 +60,14 @@ test('stabilizeSnapshot returns a new snapshot when only dictation changes', () 
   assert.notEqual(off, result);
   assert.equal(off.dictation, false);
 });
+
+test('stabilizeSnapshot returns a new snapshot when looked or recovered changes', () => {
+  const prev = baseSnapshot({looked: false, recovered: false});
+  const looked = stabilizeSnapshot(prev, baseSnapshot({looked: true, recovered: false}));
+  assert.notEqual(looked, prev);
+  assert.equal(looked.looked, true);
+
+  const recovered = stabilizeSnapshot(looked, baseSnapshot({looked: true, recovered: true}));
+  assert.notEqual(recovered, looked);
+  assert.equal(recovered.recovered, true);
+});

@@ -3700,7 +3700,15 @@ mod tests {
 
     fn alive(pid: u32) -> bool {
         // SAFETY: signal 0 only asks whether the process is there.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        if unsafe { libc::kill(pid as libc::pid_t, 0) != 0 } {
+            return false;
+        }
+        // In container PID namespaces, reparented grandchildren remain as zombies (`State: Z`) after being killed.
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            return !status.lines().any(|line| line.starts_with("State:") && line.contains('Z'));
+        }
+        true
     }
 
     /// The same three models on a Mac and on Windows, and on a Mac Muse Glimmer too, which only Splash runs; each

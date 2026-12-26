@@ -2188,6 +2188,80 @@ impl Engine {
                     .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
                 return encode(id, res);
             }
+            "images.read" => {
+                let engine = self.clone();
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => path,
+                    Err(error) => return encode::<String>(id, Err(error)),
+                };
+                let res = tokio::task::spawn_blocking(move || engine.store.read_image(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
+            "projects.readPicture" => {
+                let engine = self.clone();
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => path,
+                    Err(error) => return encode::<String>(id, Err(error)),
+                };
+                let res = tokio::task::spawn_blocking(move || engine.store.preview_project_picture(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
+            "channels.setDraft" => {
+                let engine = self.clone();
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let body = match given::<String>(params, "body") {
+                    Ok(body) => body,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let body = if body.len() > 262_144 { body.chars().take(65_536).collect::<String>() } else { body };
+                let res = tokio::task::spawn_blocking(move || engine.store.set_draft(&ch_id, &body).map(|()| Value::Null))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")));
+                return encode(id, res);
+            }
+            "channels.setDraftImages" => {
+                let engine = self.clone();
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let images = match given::<Vec<ImageAttachment>>(params, "images") {
+                    Ok(images) => images,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let res = tokio::task::spawn_blocking(move || engine.store.set_draft_images(&ch_id, &images).map(|()| Value::Null))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")));
+                return encode(id, res);
+            }
+            "channels.draftImages" => {
+                let engine = self.clone();
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Vec<ImageAttachment>>(id, Err(error)),
+                };
+                let res = tokio::task::spawn_blocking(move || engine.store.draft_images(&ch_id))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
+            "logs.read" => {
+                let folder = crate::logging::folder(&self.data_dir);
+                let res = tokio::task::spawn_blocking(move || {
+                    let text = crate::logging::tail(&folder, 512 * 1024);
+                    Ok(json!({"path": folder.to_string_lossy(), "text": text}))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                return encode(id, res);
+            }
             _ => {}
         }
         encode(id, self.call(method, params).await)
@@ -2309,6 +2383,8 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
+            "images.read" => return answer(self.store.read_image(&given::<String>(params, "path")?)?),
+            "projects.readPicture" => return answer(self.store.preview_project_picture(&given::<String>(params, "path")?)?),
             // For the window on this computer alone, as remote control below: a phone's session never reaches these.
             "logs.read" => {
                 let folder = crate::logging::folder(&self.data_dir);
@@ -2603,7 +2679,6 @@ impl Engine {
             }
             "projects.create" => answer(self.create_project(params)?),
             "projects.update" => answer(self.update_project(params)?),
-            "projects.readPicture" => answer(self.store.preview_project_picture(&given::<String>(params, "path")?)?),
             "projects.remove" => {
                 let id: String = given(params, "id")?;
                 self.remove_project(&id, paths).await?;
@@ -2766,7 +2841,6 @@ impl Engine {
                 self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?, answers.as_ref());
                 Ok(Value::Null)
             }
-            "images.read" => answer(self.store.read_image(&given::<String>(params, "path")?)?),
             "tasks.apply" => answer(self.apply_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
             "tasks.undo" => answer(self.undo_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
             "tasks.push" => answer(self.push_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
@@ -3209,7 +3283,7 @@ impl Engine {
             }
             Some(_) => return Err("That `picture` value is not the right shape.".to_owned()),
         };
-        let updated = match self.store.update_project(&id, &name, folder.as_deref(), &extra, &seed, picture.as_deref()) {
+        let updated = match self.store.update_project(&id, &name, folder.as_deref(), &extra, &seed, picture.as_deref(), notes) {
             Ok(updated) => updated,
             Err(error) => {
                 if let Some(copied) = picture.as_deref().filter(|p| existing.picture.as_deref() != Some(*p)) {
@@ -3221,11 +3295,7 @@ impl Engine {
         if let Some(old) = old_picture_to_remove {
             self.store.remove_project_picture(&old);
         }
-        let mut updated = Project::from(&updated);
-        if let Some(notes) = notes {
-            self.store.set_project_notes(&id, notes)?;
-            updated.notes = notes.to_owned();
-        }
+        let updated = Project::from(&updated);
         self.changed();
         Ok(updated)
     }
@@ -3246,15 +3316,9 @@ impl Engine {
         }
         let engine = self.clone();
         let project_id = id.to_owned();
-        let chat_ids: Vec<String> = chats.into_iter().map(|ch| ch.id).collect();
-        let deleted = tokio::task::spawn_blocking(move || -> Answer<bool> {
-            for ch_id in &chat_ids {
-                engine.store.remove_channel_fast(ch_id)?;
-            }
-            engine.store.remove_project_fast(&project_id)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
+        let deleted = tokio::task::spawn_blocking(move || engine.store.remove_project_fast(&project_id))
+            .await
+            .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
         self.changed();
         self.automations_changed();
         if deleted {
@@ -3277,7 +3341,7 @@ impl Engine {
                 && ch.name == NEW_CHAT
                 && ch.draft.as_deref().is_none_or(|d| d.trim().is_empty())
                 && !ch.draft_images
-                && self.store.newest(&ch.id).unwrap_or(1) == 0
+                && ch.last_seq == 0
         }) {
             return self.single_channel(&empty.id);
         }
@@ -3371,7 +3435,7 @@ impl Engine {
                 && ch.name == NEW_CHAT
                 && ch.draft.as_deref().is_none_or(|d| d.trim().is_empty())
                 && !ch.draft_images
-                && self.store.newest(&ch.id).unwrap_or(1) == 0
+                && ch.last_seq == 0
         }) {
             if empty.model.as_ref() != Some(&seat) {
                 self.store.set_channel_model(&empty.id, &seat)?;

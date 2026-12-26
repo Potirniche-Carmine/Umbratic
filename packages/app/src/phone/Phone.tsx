@@ -44,6 +44,8 @@ try { installSystemRandom(); } catch (cause) { randomError = cause instanceof Er
 /** How long the link stays up after the app is left, so what finishes meanwhile is told: less than the half minute iOS
  * gives an app that was left. */
 const LINGER_MS = 25_000;
+/** Brief window after closing the WebSocket so iOS flushes the close frame before ending its background task. */
+const FLUSH_CLOSE_MS = 250;
 
 export default function Phone() {
   // The phone's own settings: the same for every computer, kept on the phone.
@@ -64,6 +66,7 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   const [pairingNow, setPairingNow] = useState(false);
   // Null until the Keychain was read: nothing is written over what it holds before then.
   const computersRef = useRef<Computers | null>(null);
+  const pendingUrlRef = useRef<string | null>(null);
   const pairTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (pairTimerRef.current) clearTimeout(pairTimerRef.current); }, []);
 
@@ -117,11 +120,23 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
   }, [change]);
 
   // umbratic://pair?… from the camera, Safari or another app: asked about, never taken by itself.
+  // If a cold launch opens via a pairing link while Face ID is still unlocking the Keychain, wait until unlocked.
   useEffect(() => {
-    Linking.getInitialURL().then(url => { if (url) offer(url); }, () => undefined);
-    const listening = Linking.addEventListener('url', ({url}) => { offer(url); });
+    const incoming = (url: string) => {
+      if (computersRef.current) offer(url);
+      else pendingUrlRef.current = url;
+    };
+    Linking.getInitialURL().then(url => { if (url) incoming(url); }, () => undefined);
+    const listening = Linking.addEventListener('url', ({url}) => { incoming(url); });
     return () => listening.remove();
   }, [offer]);
+
+  useEffect(() => {
+    if (kept.kind !== 'kept' || !pendingUrlRef.current) return;
+    const url = pendingUrlRef.current;
+    pendingUrlRef.current = null;
+    offer(url);
+  }, [kept.kind, offer]);
 
   const remove = useCallback((id: string) => change(computers => removeComputer(computers, id)), [change]);
   const rename = useCallback((id: string) => {
@@ -212,19 +227,59 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   lingerRef.current = linger;
   useEffect(() => {
     let away = false;
+    let gen = 0;
+    let lingerTimer: ReturnType<typeof setTimeout> | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimers = () => {
+      if (lingerTimer !== null) { clearTimeout(lingerTimer); lingerTimer = null; }
+      if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
+    };
+    const disconnectAndEnd = (token: number, releaseAfterFlush: boolean) => {
+      if (token !== gen || !away || AppState.currentState === 'active') return;
+      clearTimers();
+      link.setActive(false);
+      if (!releaseAfterFlush) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        if (token === gen) endAwhile();
+      }, FLUSH_CLOSE_MS);
+    };
     // `inactive` is Control Center or a system question over the app: the room is kept.
     const listening = AppState.addEventListener('change', next => {
       if (next === 'inactive') return;
-      if (next === 'active') { away = false; endAwhile(); link.setActive(true); return; }
-      away = true;
-      if (!lingerRef.current) { link.setActive(false); return; }
-      const waited = new Promise<void>(resolve => setTimeout(resolve, LINGER_MS));
-      void Promise.race([keepAwhile(), waited]).then(() => {
-        if (away) link.setActive(false);
+      if (next === 'active') {
+        gen++;
+        away = false;
+        clearTimers();
         endAwhile();
+        link.setActive(true);
+        return;
+      }
+      if (away) return;
+      const token = ++gen;
+      away = true;
+      clearTimers();
+      const expiring = keepAwhile();
+      if (!lingerRef.current) {
+        // Hold the background task briefly so iOS flushes the WebSocket close frame before suspending.
+        disconnectAndEnd(token, true);
+        return;
+      }
+      lingerTimer = setTimeout(() => {
+        lingerTimer = null;
+        disconnectAndEnd(token, true);
+      }, LINGER_MS);
+      void expiring.then(() => {
+        // Native expirationHandler already ended its background task: only close if still away in this generation.
+        disconnectAndEnd(token, false);
       });
     });
-    return () => { listening.remove(); endAwhile(); };
+    return () => {
+      gen++;
+      clearTimers();
+      listening.remove();
+      endAwhile();
+    };
   }, [link]);
   // Asked once, the first time a computer is open with a notification wanted; iOS remembers the answer.
   useEffect(() => {

@@ -228,7 +228,7 @@ room" describe, itself, and a phone or another computer on the same tailnet join
   kept in `remote/direct.json`, readable by the person alone; a pairing waiting to be claimed is kept in memory only.
 - It tells no pace and counts no frames: `joined` is `{"type":"joined","peer":<…>,"limits":{maxFrameBytes}}`,
   with `maxFrameBytes = 65536`, and it pairs as many devices as the person pairs. A socket that does not prove its device within ten seconds is closed
-  with 4401.
+  with 4401, and a joined socket that sends nothing (not even `ping`) for 45 seconds or cannot keep up with outbound frames is closed so dead peers do not linger.
 - The link's `r` is `http://<the Tailscale address>:<port>`, and the 16-word phrase encodes that same IPv4 and port. A
   device accepts `http` for an address in `100.64.0.0/10`, and for no other but this computer's own in a debug build.
 - Turning remote off, or no longer using Tailscale, closes every connection it took, with 1001.

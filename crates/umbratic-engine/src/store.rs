@@ -333,6 +333,10 @@ const MIGRATIONS: &[Migration] = &[
         // v37: the message the person would likely send next, as the lead's latest reply suggests it.
         tx.execute_batch("alter table channels add column suggestion text;")
     },
+    |tx| {
+        // v38: partial index for `files_touched` so opening files outside a project skips non-read/edit steps.
+        tx.execute_batch("create index steps_files_touched on steps (channel_id, id desc) where act in (0, 1) and detail is not null;")
+    },
 ];
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
@@ -663,7 +667,11 @@ impl Drop for PooledReader<'_> {
         if let Some(conn) = self.conn.take() {
             let mut state = self.pool.state.lock().unwrap_or_else(|p| p.into_inner());
             state.conns.push(Some(conn));
-            self.pool.available.notify_one();
+            if state.draining {
+                self.pool.available.notify_all();
+            } else {
+                self.pool.available.notify_one();
+            }
         }
     }
 }
@@ -873,6 +881,8 @@ pub struct StoredChannel {
     pub automation: bool,
     /// Whether what a usage limit paused in it goes on by itself once the limit resets.
     pub auto_continue: bool,
+    /// Sequence number of the channel's newest message (0 before its first).
+    pub last_seq: i64,
     pub created_at: i64,
 }
 
@@ -938,7 +948,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, created_at,
-           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue, suggestion
+           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue, suggestion, last_seq
          from channels"
     };
 }
@@ -1570,6 +1580,7 @@ impl Store {
         }
         tx.execute_batch(&format!("pragma user_version = {target};"))?;
         tx.commit()?;
+        let _ = db.execute_batch("pragma optimize;");
         crate::log_info!("store", "brought the schema v{version} database to v{target}");
         Ok(())
     }
@@ -1780,6 +1791,7 @@ impl Store {
             automation: row.get(24)?,
             auto_continue: row.get(26)?,
             suggestion: row.get(27)?,
+            last_seq: row.get(28)?,
         })
     }
 
@@ -1992,7 +2004,7 @@ impl Store {
                     "update channels
                      set read_seq = max(read_seq, ?2),
                          unread_count = case when max(read_seq, ?2) >= last_seq then 0
-                           else (select count(*) from messages m where m.channel_id = ?1 and m.main = 1 and m.sender not in ('user', 'automation') and m.seq > max(channels.read_seq, ?2))
+                           else (select count(*) from messages m where m.channel_id = ?1 and m.main = 1 and m.sender not in ('user', 'automation', 'answers') and m.kind not in (6, 7, 8) and m.seq > max(channels.read_seq, ?2))
                          end
                      where id = ?1
                      returning unread_count",
@@ -2093,7 +2105,8 @@ impl Store {
         Ok(inserted)
     }
 
-    /// Updates a project's fields in SQLite and patches the cached snapshot.
+    /// Updates a project's fields (and optionally its notes) in SQLite in one statement and patches the cached snapshot.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_project(
         &self,
         id: &str,
@@ -2102,22 +2115,22 @@ impl Store {
         extra_folders: &[String],
         seed: &str,
         picture: Option<&str>,
+        notes: Option<&str>,
     ) -> Result<StoredProject> {
         let raw_extra = serde_json::to_string(extra_folders).map_err(|error| error.to_string())?;
         let db = self.lock();
-        let updated = db
-            .prepare_cached("update projects set name = ?2, folder = ?3, extra_folders = ?4, seed = ?5, picture = ?6 where id = ?1")
-            .map_err(failed)?
-            .execute(params![id, name, folder, raw_extra, seed, picture])
-            .map_err(failed)?;
-        if updated == 0 {
-            return Err("That project no longer exists.".to_owned());
-        }
         let (created_at, notes): (i64, String) = db
-            .prepare_cached("select created_at, notes from projects where id = ?1")
+            .prepare_cached(
+                "update projects
+                 set name = ?2, folder = ?3, extra_folders = ?4, seed = ?5, picture = ?6, notes = coalesce(?7, notes)
+                 where id = ?1
+                 returning created_at, notes",
+            )
             .map_err(failed)?
-            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(failed)?;
+            .query_row(params![id, name, folder, raw_extra, seed, picture, notes], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(failed)?
+            .ok_or_else(|| "That project no longer exists.".to_owned())?;
         let project = StoredProject {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -2143,19 +2156,26 @@ impl Store {
         Ok(())
     }
 
-    /// Removes a project (its channels cascade in SQLite), its cached snapshot entry, and its `images/<id>` folder.
+    /// Removes a project and all its cascaded channels in one SQLite delete, updates the cached snapshot, and removes
+    /// its `images/<id>` folder along with every deleted channel's own folders (`images`, `scratch`, `automations`).
     pub fn remove_project_fast(&self, id: &str) -> Result<bool> {
-        let deleted = {
+        let (deleted, gone_channels) = {
             let db = self.lock();
-            let deleted = db.prepare_cached("delete from projects where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+            let tx = db.unchecked_transaction().map_err(failed)?;
+            let gone_channels: Vec<String> = {
+                let mut stmt = tx.prepare_cached("select id from channels where project_id = ?1").map_err(failed)?;
+                let rows = stmt.query_map([id], |row| row.get::<_, String>(0)).map_err(failed)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+            };
+            let deleted = tx.prepare_cached("delete from projects where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+            tx.commit().map_err(failed)?;
             if deleted > 0 {
                 self.mutate_snapshot(|slot| {
                     if let Some(cached) = slot.as_mut() {
                         let snap = Arc::make_mut(cached);
                         snap.projects.retain(|project| project.id != id);
-                        let gone: Vec<String> = snap.channels.iter().filter(|ch| ch.project_id == id).map(|ch| ch.id.clone()).collect();
                         snap.channels.retain(|ch| ch.project_id != id);
-                        for ch_id in &gone {
+                        for ch_id in &gone_channels {
                             if snap.lead_sessions.contains_key(ch_id) {
                                 Arc::make_mut(&mut snap.lead_sessions).remove(ch_id);
                             }
@@ -2166,9 +2186,16 @@ impl Store {
                     }
                 });
             }
-            deleted
+            (deleted, gone_channels)
         };
         if deleted > 0 {
+            let scratch = self.data_dir.join("scratch");
+            let automations = self.data_dir.join("automations");
+            for ch_id in &gone_channels {
+                remove_own_folder(&self.images_dir, &self.images_dir.join(ch_id));
+                remove_own_folder(&scratch, &scratch.join(ch_id));
+                remove_own_folder(&automations, &self.automation_files(ch_id));
+            }
             remove_own_folder(&self.images_dir, &self.images_dir.join(id));
         }
         Ok(deleted > 0)
@@ -2215,24 +2242,34 @@ impl Store {
 
     /// Keeps a new chat or direct chat in `project_id`. One with no folder gets its scratch folder.
     pub fn add_channel(&self, project_id: &str, kind: ChannelKind, name: &str, folder: Option<&str>, model: Option<&Seat>, worktree: bool) -> Result<StoredChannel> {
+        self.add_channel_kind(project_id, kind, name, folder, model, worktree, false)
+    }
+
+    /// Adds the direct chat an automation makes for itself, marked as one for good.
+    pub fn add_automation_chat(&self, project_id: &str, name: &str, folder: Option<&str>, model: &Seat) -> Result<StoredChannel> {
+        self.add_channel_kind(project_id, ChannelKind::Dm, name, folder, Some(model), false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_channel_kind(
+        &self,
+        project_id: &str,
+        kind: ChannelKind,
+        name: &str,
+        folder: Option<&str>,
+        model: Option<&Seat>,
+        worktree: bool,
+        automation: bool,
+    ) -> Result<StoredChannel> {
         let id = random_id(8);
         let raw_model = model.map(|seat| serde_json::to_string(seat).map_err(|error| error.to_string())).transpose()?;
         if folder.is_none() {
             std::fs::create_dir_all(self.scratch(&id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
         }
         let db = self.lock();
-        let inserted = Self::insert_channel(&db, id, project_id, kind, name, folder, model, raw_model.as_deref(), worktree)?;
+        let inserted = Self::insert_channel(&db, id, project_id, kind, name, folder, model, raw_model.as_deref(), worktree, automation)?;
         self.cache_new_channel(&inserted);
         Ok(inserted)
-    }
-
-    /// Adds the direct chat an automation makes for itself, marked as one for good.
-    pub fn add_automation_chat(&self, project_id: &str, name: &str, folder: Option<&str>, model: &Seat) -> Result<StoredChannel> {
-        let added = self.add_channel(project_id, ChannelKind::Dm, name, folder, Some(model), false)?;
-        let db = self.lock();
-        db.prepare_cached("update channels set automation = 1 where id = ?1").map_err(failed)?.execute([&added.id]).map_err(failed)?;
-        self.patch_channel(&added.id, |channel| channel.automation = true);
-        Ok(StoredChannel { automation: true, ..added })
     }
 
     /// Gives a fresh database its first project (`project_name`, without a folder) holding one empty chat named
@@ -2277,7 +2314,7 @@ impl Store {
         };
         let chat_id = random_id(8);
         std::fs::create_dir_all(self.scratch(&chat_id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-        let inserted = Self::insert_channel(&tx, chat_id, &project_id, ChannelKind::Channel, chat_name, None, None, None, false)?;
+        let inserted = Self::insert_channel(&tx, chat_id, &project_id, ChannelKind::Channel, chat_name, None, None, None, false, false)?;
         tx.commit().map_err(failed)?;
         self.cache_new_project(&project);
         self.cache_new_channel(&inserted);
@@ -2296,11 +2333,12 @@ impl Store {
         model: Option<&Seat>,
         raw_model: Option<&str>,
         worktree: bool,
+        automation: bool,
     ) -> Result<StoredChannel> {
         let created_at = now();
-        db.prepare_cached("insert into channels (id, project_id, kind, name, folder, model, worktree, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+        db.prepare_cached("insert into channels (id, project_id, kind, name, folder, model, worktree, automation, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
             .map_err(failed)?
-            .execute(params![id, project_id, channel_kind_code(kind), name, folder, raw_model, worktree, created_at])
+            .execute(params![id, project_id, channel_kind_code(kind), name, folder, raw_model, worktree, automation, created_at])
             .map_err(failed)?;
         Ok(StoredChannel {
             id,
@@ -2327,9 +2365,10 @@ impl Store {
             archived: false,
             extra_folders: Vec::new(),
             team: None,
-            automation: false,
+            automation,
             auto_continue: true,
             suggestion: None,
+            last_seq: 0,
             created_at,
         })
     }
@@ -2496,8 +2535,8 @@ impl Store {
     /// Background SQLite cleanup after `remove_channel_fast` or `remove_project_fast`: incrementally reclaims freed pages without locking out readers.
     pub fn reclaim_removed_channel(&self) {
         let db = self.lock();
-        Self::reclaim_freelist(&db, Some(256));
-        let _ = db.execute_batch("pragma wal_checkpoint(passive);");
+        Self::reclaim_freelist(&db, Some(1024));
+        let _ = db.execute_batch("pragma optimize; pragma wal_checkpoint(passive);");
     }
 
     /// Removes a channel with everything kept for it: its messages, steps and sessions, its images and its scratch
@@ -3234,8 +3273,6 @@ impl Store {
             tx.prepare_cached(
                 "update channels
                  set last_seq = last_seq + 1,
-                     draft = case when ?2 = 'user' then null else draft end,
-                     has_draft_images = case when ?2 = 'user' then 0 else has_draft_images end,
                      waiting = case when ?2 = 'user' then null else waiting end,
                      question = case when ?2 = 'user' then null else question end,
                      suggestion = case when ?2 = 'user' then null else suggestion end
@@ -3248,7 +3285,7 @@ impl Store {
             .map_err(failed)?
             .ok_or_else(|| "That channel no longer exists.".to_owned())?
         };
-        if draft.from == USER && self.may_have_draft_images(draft.channel_id) {
+        if draft.main && draft.from == USER && self.may_have_draft_images(draft.channel_id) {
             tx.prepare_cached("delete from channel_draft_images where channel_id = ?1")
                 .map_err(failed)?
                 .execute([draft.channel_id])
@@ -3308,23 +3345,24 @@ impl Store {
         };
 
         // Patch the cached snapshot in-place instead of invalidating the entire snapshot on every message post.
-        if reply || message.from == USER {
-            self.patch_channel(&message.channel_id, |ws| {
-                if message.from == USER {
+        self.patch_channel(&message.channel_id, |ws| {
+            ws.last_seq = seq;
+            if message.from == USER {
+                if message.main {
                     ws.draft = None;
                     ws.draft_images = false;
-                    ws.waiting = None;
-                    ws.question = None;
-                    ws.suggestion = None;
-                } else if reply {
-                    ws.unread = updated_unread;
-                    ws.replied_at = Some(at);
-                    ws.waiting = next_waiting;
-                    ws.question = next_question;
-                    ws.suggestion = None;
                 }
-            });
-        }
+                ws.waiting = None;
+                ws.question = None;
+                ws.suggestion = None;
+            } else if reply {
+                ws.unread = updated_unread;
+                ws.replied_at = Some(at);
+                ws.waiting = next_waiting;
+                ws.question = next_question;
+                ws.suggestion = None;
+            }
+        });
         Ok(message)
     }
 
@@ -3939,12 +3977,11 @@ impl Store {
         // Looked up by name alone: a reply writes `notes/a.md` where Windows has `notes\a.md`.
         let name = Path::new(reference).file_name().and_then(|name| name.to_str()).unwrap_or(reference);
         let db = self.read_lock();
+        // Literal `act in (0, 1) and detail is not null` matches the `steps_files_touched` partial index.
         let mut query = db
-            .prepare_cached("select detail from steps where channel_id = ?1 and act in (?2, ?3) and instr(detail, ?4) > 0 order by id desc")
+            .prepare_cached("select detail from steps where channel_id = ?1 and act in (0, 1) and detail is not null and instr(detail, ?2) > 0 order by id desc")
             .map_err(failed)?;
-        let rows = query
-            .query_map(params![channel_id, step_act_code(StepAct::Read), step_act_code(StepAct::Edit), name], |row| row.get::<_, String>(0))
-            .map_err(failed)?;
+        let rows = query.query_map(params![channel_id, name], |row| row.get::<_, String>(0)).map_err(failed)?;
         let details = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?;
         // `ends_with` compares whole names, and a full path only with itself.
         Ok(details.iter().flat_map(|detail| detail.lines()).map(PathBuf::from).filter(|path| path.is_absolute() && path.ends_with(reference)).collect())
@@ -6157,5 +6194,203 @@ mod tests {
 
         assert!(!store.remove_project_fast("other-id").unwrap());
         assert!(kept_file.is_file());
+    }
+
+    #[test]
+    fn files_touched_uses_partial_index() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let ch = store.add_channel(&p, ChannelKind::Channel, "idx", None, None, false).unwrap().id;
+        let db = store.read_lock();
+        let mut stmt = db
+            .prepare("explain query plan select detail from steps where channel_id = ?1 and act in (0, 1) and detail is not null and instr(detail, ?2) > 0 order by id desc")
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params![ch, "notes.md"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("steps_files_touched")),
+            "expected steps_files_touched partial index in plan: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn task_thread_user_reply_preserves_main_chat_draft_waiting_and_suggestion() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let ch = store.add_channel(&p, ChannelKind::Channel, "chat", None, None, false).unwrap().id;
+        let lead_msg = store
+            .post(Draft {
+                channel_id: &ch,
+                run_id: "r1",
+                from: LEAD,
+                to: vec![USER.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "QUESTION: Should we proceed?",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        store.set_suggestion(&ch, lead_msg.seq, "Yes, go ahead").unwrap();
+        store.set_draft(&ch, "unsent main draft").unwrap();
+        store
+            .set_draft_images(
+                &ch,
+                &[ImageAttachment { uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==".into(), media_type: Some("image/png".into()) }],
+            )
+            .unwrap();
+
+        let author = Author { name: "worker-1".into(), role: Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+        let task = store.add_task(&ch, "worker-1", "Task", false, "Check", &author, lead_msg.seq, &[]).unwrap();
+
+        // Replying in the task thread answers any waiting question on the channel, but must not clear the main chat's
+        // unsent composer draft or pasted draft images.
+        store
+            .post(Draft {
+                channel_id: &ch,
+                run_id: "task-1",
+                from: USER,
+                to: vec!["worker-1".into()],
+                kind: MessageKind::Message,
+                main: false,
+                body: "Also check edge cases.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: Some(&task.task.id),
+            })
+            .unwrap();
+
+        let after_thread = store.channel(&ch).unwrap();
+        assert_eq!(after_thread.draft.as_deref(), Some("unsent main draft"));
+        assert!(after_thread.draft_images);
+        assert_eq!(store.draft_images(&ch).unwrap().len(), 1);
+        assert_eq!(after_thread.waiting, None);
+        assert_eq!(after_thread.suggestion, None);
+
+        // Sending in the main chat clears the main draft and pasted images.
+        store
+            .post(Draft {
+                channel_id: &ch,
+                run_id: "r2",
+                from: USER,
+                to: vec![LEAD.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "Yes, go ahead",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        let after_main = store.channel(&ch).unwrap();
+        assert_eq!(after_main.draft, None);
+        assert!(!after_main.draft_images);
+        assert!(store.draft_images(&ch).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_open_channel_recount_ignores_non_reply_messages() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let ch = store.add_channel(&p, ChannelKind::Channel, "chat", None, None, false).unwrap().id;
+        store
+            .post(Draft {
+                channel_id: &ch,
+                run_id: "r1",
+                from: LEAD,
+                to: vec![USER.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "First reply",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        let (_, write) = store.read_channel_since(&ch, "current", false, true, None, Some(50)).unwrap();
+        let write = write.expect("deferred write");
+
+        // Quiet messages arriving before `finish_open_channel` must not inflate `unread_count`.
+        for (from, kind) in [(ANSWERS, MessageKind::Message), (LEAD, MessageKind::Skill), (LEAD, MessageKind::Scheduled)] {
+            store
+                .post(Draft {
+                    channel_id: &ch,
+                    run_id: "r1",
+                    from,
+                    to: vec![USER.into()],
+                    kind,
+                    main: true,
+                    body: "quiet",
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })
+                .unwrap();
+        }
+        store.finish_open_channel("current", write).unwrap();
+        assert_eq!(store.channel(&ch).unwrap().unread, 0);
+    }
+
+    #[test]
+    fn remove_project_fast_cleans_cascaded_channel_folders_and_update_project_sets_notes() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = store.add_project("Proj", None, &[], "seed", None).unwrap();
+        let updated = store.update_project(&p.id, "Proj 2", None, &[], "seed", None, Some("Keep it simple.")).unwrap();
+        assert_eq!(updated.name, "Proj 2");
+        assert_eq!(updated.notes, "Keep it simple.");
+
+        let ch = store.add_channel(&p.id, ChannelKind::Channel, "chat", None, None, false).unwrap();
+        let img_dir = data.path().join("images").join(&ch.id);
+        let auto_dir = store.automation_files(&ch.id);
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::create_dir_all(&auto_dir).unwrap();
+        assert!(store.scratch(&ch.id).is_dir());
+
+        assert!(store.remove_project_fast(&p.id).unwrap());
+        assert!(!img_dir.exists());
+        assert!(!auto_dir.exists());
+        assert!(!store.scratch(&ch.id).exists());
+        assert!(store.channel(&ch.id).is_err());
+    }
+
+    #[test]
+    fn reader_pool_lock_all_does_not_deadlock_under_concurrent_checkouts() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&data.path().join("umbratic.sqlite")).unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let store = Arc::clone(&store);
+            let done = Arc::clone(&done);
+            threads.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let reader = store.read_lock();
+                    let _: i64 = reader.query_row("select 1", [], |row| row.get(0)).unwrap();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        for _ in 0..25 {
+            let guard = store.readers.lock_all();
+            std::thread::yield_now();
+            drop(guard);
+        }
+        done.store(true, Ordering::Relaxed);
+        for handle in threads {
+            handle.join().unwrap();
+        }
     }
 }

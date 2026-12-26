@@ -86,7 +86,7 @@ function syncPulseLoop() {
 }
 
 function retainPulse(): () => void {
-  if (pulseCount++ === 0 && desktop) {
+  if (pulseCount++ === 0) {
     pulseOffBlur = onWindowBlur(() => { pulseFocused = false; syncPulseLoop(); });
     pulseOffReturn = onReturn(() => { pulseFocused = true; syncPulseLoop(); });
   }
@@ -268,14 +268,12 @@ function subscribeHalfMinute(listener: () => void): () => void {
   sharedNowListeners.add(listener);
   if (first) {
     sharedNow = Date.now();
-    if (desktop) {
-      sharedNowOffBlur = onWindowBlur(() => { sharedNowFocused = false; syncSharedNowTimer(); });
-      sharedNowOffReturn = onReturn(() => {
-        sharedNowFocused = true;
-        tickSharedNow();
-        syncSharedNowTimer();
-      });
-    }
+    sharedNowOffBlur = onWindowBlur(() => { sharedNowFocused = false; syncSharedNowTimer(); });
+    sharedNowOffReturn = onReturn(() => {
+      sharedNowFocused = true;
+      tickSharedNow();
+      syncSharedNowTimer();
+    });
   }
   syncSharedNowTimer();
   return () => {

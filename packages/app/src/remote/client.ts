@@ -110,7 +110,7 @@ export type RemoteOptions = {
   /** `'computer'` when pairing from another desktop Umbratic window (full remote control), `'phone'` otherwise. */
   kind?: 'phone' | 'computer';
   socket?: (url: string) => WebSocketLike;
-  fetch?: (url: string, init: {method: string; headers: Record<string, string>; body: string}) => Promise<{ok: boolean; status: number; text(): Promise<string>}>;
+  fetch?: (url: string, init: {method: string; headers: Record<string, string>; body: string; signal?: AbortSignal}) => Promise<{ok: boolean; status: number; text(): Promise<string>}>;
   timers?: Timers;
   /** A number in [0, 1) for the jitter of reconnecting. */
   jitter?: () => number;
@@ -128,6 +128,7 @@ const PONG_WITHIN = 8_000;
 const WAKE_PONG_WITHIN = 3_000;
 const JOIN_WITHIN = 15_000;
 const HANDSHAKE_WITHIN = 10_000;
+const CLAIM_WITHIN = 15_000;
 /** The wait after a lost connection, then after one more failure, then doubling up to the last. */
 const QUICK_DELAY = 500;
 const FIRST_DELAY = 1000;
@@ -177,8 +178,13 @@ export class RemoteEngine implements EngineLink {
   private retry: unknown = null;
   private ping: unknown = null;
   private pong: unknown = null;
+  private pongDue = 0;
   private joinTimer: unknown = null;
   private handshakeTimer: unknown = null;
+  private claimTimer: unknown = null;
+  private claimAbort: AbortController | null = null;
+  private claimGen = 0;
+  private claimingAt = 0;
   private awayTimer: unknown = null;
   /** Since when there is no session; null while there is one. */
   private lostAt: number | null;
@@ -229,7 +235,12 @@ export class RemoteEngine implements EngineLink {
       return;
     }
     this.pending.set(id, asked);
-    for (const chunk of chunksOf(message)) this.sendFrame(this.socket!, SEALED, this.session!.send!.encryptWithAd(NO_AD, chunk));
+    for (const chunk of chunksOf(message)) {
+      if (!this.sendFrame(this.socket!, SEALED, this.session!.send!.encryptWithAd(NO_AD, chunk))) {
+        this.dropLive();
+        return;
+      }
+    }
   }
 
   /** Whether the connection is on its way and not yet given up on. */
@@ -271,6 +282,7 @@ export class RemoteEngine implements EngineLink {
     this.active = active;
     if (!active) {
       this.clearRetry();
+      this.cancelClaim();
       this.leave(1000);
       this.refuseQueue();
       return;
@@ -294,7 +306,15 @@ export class RemoteEngine implements EngineLink {
     if (this.stopped || this.held || !this.active) return;
     const until = this.state.kind === 'limited' ? this.state.until : null;
     if (until && until > this.timers.now()) return;
-    if (!this.socket && !this.claiming) {
+    if (this.claiming) {
+      if (this.timers.now() - this.claimingAt < FRESH) return;
+      this.cancelClaim();
+      this.attempt = 0;
+      this.clearRetry();
+      this.connect();
+      return;
+    }
+    if (!this.socket) {
       this.attempt = 0;
       this.clearRetry();
       this.connect();
@@ -317,14 +337,32 @@ export class RemoteEngine implements EngineLink {
 
   /** Asks the room to answer within `ms`: a socket that does not is of no use, though it has not said so. */
   private probe(socket: WebSocketLike, ms: number) {
+    if (socket.readyState !== 1) {
+      this.dropLive();
+      return;
+    }
+    try {
+      socket.send('ping');
+    } catch {
+      this.dropLive();
+      return;
+    }
+    const deadline = this.timers.now() + ms;
+    // Never stretch an already-shorter wake pong deadline when a periodic ping ticks right after wake().
+    if (this.pong !== null && this.pongDue <= deadline) return;
     this.clearPong();
-    try { socket.send('ping'); } catch { /* No answer comes, as from a dead one. */ }
+    this.pongDue = deadline;
     this.pong = this.timers.set(() => {
       if (this.socket !== socket) return;
-      this.leave(1000);
-      this.lost();
-      this.schedule(this.backoff());
+      this.dropLive();
     }, ms);
+  }
+
+  /** Drops an unresponsive or broken socket and schedules a reconnect. */
+  private dropLive() {
+    this.leave(1000);
+    this.lost();
+    this.schedule(this.backoff());
   }
 
   /** The person touched to go on after a pause, or after this pairing joined from elsewhere. */
@@ -340,6 +378,7 @@ export class RemoteEngine implements EngineLink {
   close() {
     this.stopped = true;
     this.clearRetry();
+    this.cancelClaim();
     this.leave(1000);
     this.refuseQueue();
   }
@@ -354,6 +393,9 @@ export class RemoteEngine implements EngineLink {
     try {
       socket = (this.options.socket ?? ((at: string) => new WebSocket(at) as unknown as WebSocketLike))(url);
     } catch {
+      this.drops++;
+      this.lost();
+      this.tryResolveDns();
       this.schedule(this.backoff());
       return;
     }
@@ -380,14 +422,37 @@ export class RemoteEngine implements EngineLink {
     const fetcher = this.options.fetch ?? (globalThis.fetch as unknown as NonNullable<RemoteOptions['fetch']>);
     const secret = fromBase64url(this.pairing.secret ?? '');
     if (!secret) { this.fail('This pairing has no secret to claim it with.'); return; }
+    this.cancelClaim();
+    const gen = ++this.claimGen;
     this.claiming = true;
+    this.claimingAt = this.timers.now();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this.claimAbort = controller;
+    const onClaimFailed = () => {
+      if (this.claimGen !== gen) return;
+      this.cancelClaim();
+      if (this.stopped || !this.active) return;
+      this.drops++;
+      this.lost();
+      this.tryResolveDns();
+      this.schedule(this.backoff());
+    };
+    this.claimTimer = this.timers.set(onClaimFailed, CLAIM_WITHIN);
     const body = JSON.stringify({
       claim: toBase64url(claimOf(secret)),
       publicKey: toBase64url(devicePublic(fromBase64url(this.pairing.deviceKey)!)),
       name: this.options.name.slice(0, 60),
     });
-    fetcher(`${this.pairing.relay}/api/pairings/${encodeURIComponent(this.pairing.pairingId)}/claim`,
-      {method: 'POST', headers: {'content-type': 'application/json'}, body}).then(async response => {
+    const init = {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body,
+      ...(controller ? {signal: controller.signal} : null),
+    };
+    fetcher(`${this.pairing.relay}/api/pairings/${encodeURIComponent(this.pairing.pairingId)}/claim`, init).then(async response => {
+      if (this.claimGen !== gen) return;
+      this.clearClaimTimer();
+      this.claimAbort = null;
       this.claiming = false;
       if (this.stopped) return;
       if (response.ok) {
@@ -408,14 +473,21 @@ export class RemoteEngine implements EngineLink {
         if (typeof said.error?.message === 'string' && said.error.message) message = said.error.message;
       } catch { /* The plain message. */ }
       this.fail(message);
-    }, () => {
-      this.claiming = false;
-      if (this.stopped) return;
-      this.drops++;
-      this.lost();
-      this.tryResolveDns();
-      this.schedule(this.backoff());
-    });
+    }, onClaimFailed);
+  }
+
+  private clearClaimTimer() {
+    if (this.claimTimer !== null) this.timers.clear(this.claimTimer);
+    this.claimTimer = null;
+  }
+
+  private cancelClaim() {
+    this.claimGen++;
+    this.clearClaimTimer();
+    const controller = this.claimAbort;
+    this.claimAbort = null;
+    this.claiming = false;
+    try { controller?.abort(); } catch { /* Ignore abort errors on older runtimes. */ }
   }
 
   /** If a Tailscale computer's IP changed, re-resolve its stored MagicDNS name and reconnect immediately. */
@@ -465,7 +537,11 @@ export class RemoteEngine implements EngineLink {
     if (said.type === 'challenge' && typeof said.nonce === 'string' && !this.joined) {
       const proof = `umbratic-relay-v1\n${this.pairing.pairingId}\nphone\n${said.nonce}`;
       const signature = sign(fromBase64url(this.pairing.deviceKey)!, utf8(proof));
-      socket.send(JSON.stringify({type: 'hello', signature: toBase64url(signature)}));
+      try {
+        socket.send(JSON.stringify({type: 'hello', signature: toBase64url(signature)}));
+      } catch {
+        this.dropLive();
+      }
     } else if (said.type === 'joined') {
       this.clearJoinTimer();
       this.joined = true;
@@ -526,7 +602,9 @@ export class RemoteEngine implements EngineLink {
     const hello = this.options.kind === 'computer'
       ? {v: 1, name: this.options.name, batch: true, kind: 'computer'}
       : {v: 1, name: this.options.name, batch: true};
-    this.sendFrame(socket, kind, handshake.writeMessage(utf8(JSON.stringify(hello))));
+    if (!this.sendFrame(socket, kind, handshake.writeMessage(utf8(JSON.stringify(hello))))) {
+      this.dropLive();
+    }
   }
 
   private binary(kind: number, body: Uint8Array) {
@@ -538,7 +616,10 @@ export class RemoteEngine implements EngineLink {
       if (session.phrase) {
         if (!session.handshake.remoteStatic || !this.socket) throw new Error('Missing computer key.');
         learnedKey = toBase64url(session.handshake.remoteStatic);
-        this.sendFrame(this.socket, PHRASE_FINISH, session.handshake.writeMessage(new Uint8Array(0)));
+        if (!this.sendFrame(this.socket, PHRASE_FINISH, session.handshake.writeMessage(new Uint8Array(0)))) {
+          this.dropLive();
+          return;
+        }
       }
       const {send, receive} = session.handshake.split();
       session.send = send;
@@ -603,8 +684,13 @@ export class RemoteEngine implements EngineLink {
     else waiting.reject(new Error(typeof said.error === 'string' ? said.error : 'The computer could not do that.'));
   }
 
-  private sendFrame(socket: WebSocketLike, kind: number, body: Uint8Array) {
-    socket.send(concat(Uint8Array.of(kind), body).buffer as ArrayBuffer);
+  private sendFrame(socket: WebSocketLike, kind: number, body: Uint8Array): boolean {
+    try {
+      socket.send(concat(Uint8Array.of(kind), body).buffer as ArrayBuffer);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** A frame broke the rules: close with 1008 and join again; nothing after it is read. */
@@ -736,6 +822,7 @@ export class RemoteEngine implements EngineLink {
   private clearPong() {
     if (this.pong !== null) this.timers.clear(this.pong);
     this.pong = null;
+    this.pongDue = 0;
   }
 
   private stopPing() {

@@ -3,11 +3,11 @@ import {mergeTasks} from './boardColumns';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {saysUnreachable} from './unreachable';
-import {notify, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
+import {ios, notify, onOnline, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {fallbackChat} from './projects';
-import {readKeptPicturesWith} from './Thumb';
+import {readKeptPicturesWith, retryKeptPictures} from './Thumb';
 import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
@@ -444,6 +444,8 @@ export function stabilizeSnapshot(prev: Snapshot | null, next: Snapshot): Snapsh
     && drafts === prev.drafts
     && draftImages === prev.draftImages
     && prev.current === next.current
+    && prev.looked === next.looked
+    && prev.recovered === next.recovered
     && prev.dictation === next.dictation
     && prev.home === next.home
     && prev.data === next.data
@@ -483,6 +485,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
    * Background-warmed remote environments stay on Board until opened so preloading never marks remote chats read. */
   const [home, setHome] = useState(() => Boolean(remote && !active));
   const [messagesById, setMessagesById] = useState<Record<string, Message[]>>({});
+  const messagesByIdRef = useRef<Record<string, Message[]>>({});
+  messagesByIdRef.current = messagesById;
   const [hasMoreById, setHasMoreById] = useState<Record<string, boolean>>({});
   const [loadingEarlierById, setLoadingEarlierById] = useState<Record<string, boolean>>({});
   const [loadingById, setLoadingById] = useState<Record<string, boolean>>({});
@@ -656,7 +660,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     } else {
       setMessagesById(prev => (prev[id] ? prev : pruneOpenMessages({...prev, [id]: EMPTY_MESSAGES}, id)));
     }
-    setLoadingById(prev => (prev[id] === !cached ? prev : {...prev, [id]: !cached}));
+    const hasRendered = (messagesByIdRef.current[id]?.length ?? 0) > 0;
+    const showLoading = !cached && !hasRendered;
+    setLoadingById(prev => (prev[id] === showLoading ? prev : {...prev, [id]: showLoading}));
     const afterSeq = cached && cached.length > 0 ? cached[cached.length - 1].seq : undefined;
     call('channels.open', afterSeq !== undefined
       ? {id, includeLast: false, afterSeq}
@@ -895,7 +901,16 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       id => focused && activeRef.current && id === openRef.current,
     );
     const offBlur = onWindowBlur(() => { focused = false; if (!phone) void flushDrafts(); });
-    const offReturn = onReturn(() => { focused = true; });
+    const offReturn = onReturn(() => {
+      focused = true;
+      if (engine instanceof Engine) engine.wake();
+      const id = openRef.current;
+      if (id && activeRef.current) {
+        const openChannel = snapshotRef.current?.channels.find(item => item.id === id);
+        if (openChannel && openChannel.unread > 0) engine.call('channels.read', {id}).catch(() => undefined);
+      }
+    });
+    const offOnline = engine instanceof Engine ? onOnline(() => engine.wake()) : () => undefined;
     extensionsRef.current = {};
     setExtensionsByProvider({});
     setPendingTeam(null);
@@ -926,7 +941,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       messagesCacheRef.current.clear();
       hasMoreCacheRef.current.clear();
       inFlightByIdRef.current.clear();
-      if (hasLoadedOnceRef.current) setReloads(count => count + 1);
+      if (hasLoadedOnceRef.current) {
+        setReloads(count => count + 1);
+        if (activeRef.current) retryKeptPictures();
+      }
       hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       const targets = Array.from(watchedStepsRef.current.values(), entry => entry.target);
@@ -964,8 +982,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         engine.call('board', {}),
         engine.call('automations.list', {}),
         engine.call('skills.list', {}).catch(() => EMPTY_SKILLS),
-        phone ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
-        phone ? Promise.resolve(EMPTY_COMPUTERS) : engine.call('computer.list', {}).catch(() => EMPTY_COMPUTERS),
+        ios ? Promise.resolve(EMPTY_BROWSERS) : engine.call('browser.list', {}).catch(() => EMPTY_BROWSERS),
+        ios ? Promise.resolve(EMPTY_COMPUTERS) : engine.call('computer.list', {}).catch(() => EMPTY_COMPUTERS),
       ]).then(([board, autoList, skillList, liveBrowsers, liveComputers]) => {
         if (!alive) return;
         notices.seedTasks(board.tasks);
@@ -1016,7 +1034,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           rememberMessages(id, next);
           return {...prev, [id]: next};
         });
-        if (activeRef.current && message.main && message.from !== 'user') engine.call('channels.read', {id}).catch(() => undefined);
+        if (focused && activeRef.current && message.main && message.from !== 'user') engine.call('channels.read', {id}).catch(() => undefined);
       }),
       engine.on('messageremoved', ({channelId: id, messageId}) => {
         const cached = messagesCacheRef.current.get(id);
@@ -1093,6 +1111,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       clearSnapshotRetry();
       offBlur();
       offReturn();
+      offOnline();
       offQuit();
       if (!phone) {
         void flushDrafts();

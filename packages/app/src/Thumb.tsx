@@ -86,18 +86,34 @@ export function PicturePlaceholder({bounds}: {bounds: PictureBounds}) {
 let readKept: ((path: string) => Promise<string>) | null = null;
 /** Whether the open engine's pictures are on this computer's disk, so a host draws them from their files. */
 let keptHere = true;
+/** Incremented whenever the active picture reader changes so mounted pictures reload cleanly across computer switches. */
+let keptEpoch = 0;
+const keptListeners = new Set<() => void>();
+
+const webImageCache = new Map<string, string>();
+let webImageCacheChars = 0;
+const inFlightWebImages = new Map<string, Promise<string>>();
+const MAX_WEB_IMAGE_CACHE = 48;
+const MAX_WEB_IMAGE_CHARS = 16 * 1024 * 1024;
 
 /** Tells the pictures the engine keeps how to read one, or that they cannot be read now, and whether that engine is on
  * this computer. The engine's hook sets it while it is connected. */
 export function readKeptPicturesWith(read: ((path: string) => Promise<string>) | null, here = true) {
+  if (readKept === read && keptHere === here) return;
   readKept = read;
   keptHere = here;
+  webImageCache.clear();
+  webImageCacheChars = 0;
+  inFlightWebImages.clear();
+  keptEpoch++;
+  keptListeners.forEach(listener => listener());
 }
 
-const webImageCache = new Map<string, string>();
-let webImageCacheChars = 0;
-const MAX_WEB_IMAGE_CACHE = 48;
-const MAX_WEB_IMAGE_CHARS = 16 * 1024 * 1024;
+/** Retries any mounted pictures that failed transiently (e.g. while disconnected) without clearing already-cached images. */
+export function retryKeptPictures() {
+  keptEpoch++;
+  keptListeners.forEach(listener => listener());
+}
 
 function getWebImage(path: string): string | undefined {
   const hit = webImageCache.get(path);
@@ -128,6 +144,13 @@ function setWebImage(path: string, dataUrl: string) {
 
 /** A picture the engine keeps, as an address to draw: its file, or what the engine answers with for it. Null until then. */
 function useKeptPicture(path: string): {uri: string | null; failed: boolean; onFail: () => void} {
+  const [epoch, setEpoch] = useState(keptEpoch);
+  useEffect(() => {
+    const onChange = () => setEpoch(keptEpoch);
+    keptListeners.add(onChange);
+    if (keptEpoch !== epoch) setEpoch(keptEpoch);
+    return () => { keptListeners.delete(onChange); };
+  }, []);
   const fromDisk = !web && keptHere;
   const [uri, setUri] = useState<string | null>(() => (fromDisk ? fileUri(path) : (getWebImage(path) ?? null)));
   const [failed, setFailed] = useState(false);
@@ -136,15 +159,30 @@ function useKeptPicture(path: string): {uri: string | null; failed: boolean; onF
     if (fromDisk) { setUri(fileUri(path)); return; }
     const cached = getWebImage(path);
     if (cached) { setUri(cached); return; }
-    if (!readKept) return;
+    const reader = readKept;
+    if (!reader) { setUri(null); return; }
     setUri(null);
+    const activeEpoch = keptEpoch;
+    let pending = inFlightWebImages.get(path);
+    if (!pending) {
+      pending = reader(path).then(dataUrl => {
+        if (keptEpoch === activeEpoch) {
+          inFlightWebImages.delete(path);
+          setWebImage(path, dataUrl);
+        }
+        return dataUrl;
+      }, cause => {
+        if (keptEpoch === activeEpoch) inFlightWebImages.delete(path);
+        throw cause;
+      });
+      inFlightWebImages.set(path, pending);
+    }
     let cancelled = false;
-    readKept(path).then(dataUrl => {
-      setWebImage(path, dataUrl);
-      if (!cancelled) setUri(dataUrl);
-    }, () => { if (!cancelled) setFailed(true); });
+    pending.then(dataUrl => {
+      if (!cancelled && keptEpoch === activeEpoch) setUri(dataUrl);
+    }, () => { if (!cancelled && keptEpoch === activeEpoch) setFailed(true); });
     return () => { cancelled = true; };
-  }, [path, fromDisk]);
+  }, [path, fromDisk, epoch]);
   const onFail = useCallback(() => setFailed(true), []);
   return {uri, failed, onFail};
 }

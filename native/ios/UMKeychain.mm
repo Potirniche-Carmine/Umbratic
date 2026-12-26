@@ -73,12 +73,29 @@ RCT_EXPORT_METHOD(get:(NSString *)key reason:(NSString *)reason resolve:(RCTProm
 
 RCT_EXPORT_METHOD(set:(NSString *)key value:(NSString *)value resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject)
 {
-  SecItemDelete((__bridge CFDictionaryRef)UMKeychainQuery(key));
+  NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+  if (!data) {
+    reject(@"keychain", @"Could not encode the pairing.", nil);
+    return;
+  }
   NSMutableDictionary *item = UMKeychainQuery(key);
-  item[(__bridge id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
+  item[(__bridge id)kSecValueData] = data;
 #if TARGET_OS_SIMULATOR
   item[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
 #else
+  __block BOOL protectedAvailable = YES;
+  if (NSThread.isMainThread) {
+    protectedAvailable = UIApplication.sharedApplication.protectedDataAvailable;
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      protectedAvailable = UIApplication.sharedApplication.protectedDataAvailable;
+    });
+  }
+  if (!protectedAvailable) {
+    // Do not delete the existing pairings while the device is locked and Keychain writes would be refused.
+    reject(@"locked", @"Unlock this iPhone to update pairings.", nil);
+    return;
+  }
   CFErrorRef error = NULL;
   SecAccessControlRef access = SecAccessControlCreateWithFlags(
     kCFAllocatorDefault, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAccessControlUserPresence, &error);
@@ -89,6 +106,7 @@ RCT_EXPORT_METHOD(set:(NSString *)key value:(NSString *)value resolve:(RCTPromis
   }
   item[(__bridge id)kSecAttrAccessControl] = (__bridge_transfer id)access;
 #endif
+  SecItemDelete((__bridge CFDictionaryRef)UMKeychainQuery(key));
   OSStatus status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
   if (status != errSecSuccess) {
     reject(@"keychain", status == errSecNotAvailable || status == errSecAuthFailed

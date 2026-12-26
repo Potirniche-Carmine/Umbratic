@@ -83,7 +83,15 @@ export class Engine implements EngineLink {
       this.drop(socket);
       socket.close();
     }, this.options?.answerWithinMs ?? ANSWER_WITHIN_MS);
-    socket.onopen = () => { if (this.socket === socket) socket.send(seal.opening); };
+    socket.onopen = () => {
+      if (this.socket !== socket) return;
+      try {
+        socket.send(seal.opening);
+      } catch {
+        socket.close();
+        this.drop(socket);
+      }
+    };
     socket.onmessage = event => {
       if (this.socket !== socket) return;
       if (!handshook) {
@@ -94,11 +102,13 @@ export class Engine implements EngineLink {
         if (seal.hasSubtle) {
           this.recvChain = this.recvChain.then(() => seal.ready()).then(() => {
             if (this.socket !== socket) return;
+            this.stopWaiting();
             this.ready = true;
             this.delay = 100;
             this.setStatus('open');
           });
         } else {
+          this.stopWaiting();
           this.ready = true;
           this.delay = 100;
           this.setStatus('open');
@@ -212,9 +222,23 @@ export class Engine implements EngineLink {
           }
         });
       } else {
-        socket.send(seal.binary ? seal.sealBytes({id, method, params}) : seal.seal({id, method, params}));
+        try {
+          socket.send(seal.binary ? seal.sealBytes({id, method, params}) : seal.seal({id, method, params}));
+        } catch {
+          socket.close();
+          this.drop(socket);
+        }
       }
     });
+  }
+
+  /** Reconnects immediately when waiting in backoff (e.g. after sleep or network return). */
+  wake() {
+    if (this.closed || this.socket || this.retry === null) return;
+    clearTimeout(this.retry);
+    this.retry = null;
+    this.delay = 100;
+    this.connect();
   }
 
   on<E extends keyof Events>(event: E, listener: Listener<E>): () => void {

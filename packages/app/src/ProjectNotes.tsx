@@ -17,6 +17,7 @@ export type SaveNotes = (id: string, notes: string) => Promise<unknown>;
 export function useNotes(project: Project, onSave: SaveNotes) {
   const [text, setText] = useState(project.notes);
   const [editing, setEditing] = useState(false);
+  const projectIdRef = useRef(project.id);
   /** What the engine has: the last notes it sent, or the last the person saved. */
   const kept = useRef(project.notes);
   const latest = useRef(project.notes);
@@ -24,19 +25,32 @@ export function useNotes(project: Project, onSave: SaveNotes) {
   const dirty = useRef(false);
 
   const change = useCallback((next: string) => { dirty.current = true; latest.current = next; setText(next); }, []);
-  const save = useCallback(() => {
+  const saveFor = useCallback((id: string) => {
     if (!dirty.current) return;
     dirty.current = false;
     const before = kept.current;
     if (latest.current === before) return;
     kept.current = latest.current;
-    onSave(project.id, latest.current).catch(() => { kept.current = before; dirty.current = true; });
-  }, [onSave, project.id]);
+    onSave(id, latest.current).catch(() => {
+      if (projectIdRef.current === id) { kept.current = before; dirty.current = true; }
+    });
+  }, [onSave]);
+  const save = useCallback(() => saveFor(project.id), [saveFor, project.id]);
   useEffect(() => {
+    if (projectIdRef.current !== project.id) {
+      saveFor(projectIdRef.current);
+      projectIdRef.current = project.id;
+      dirty.current = false;
+      kept.current = project.notes;
+      latest.current = project.notes;
+      setText(project.notes);
+      setEditing(false);
+      return;
+    }
     kept.current = project.notes;
     // What the person is writing stays, whatever another window saved meanwhile.
     if (!dirty.current) { latest.current = project.notes; setText(project.notes); }
-  }, [project.notes]);
+  }, [project.id, project.notes, saveFor]);
   const leave = useRef(save);
   leave.current = save;
   useEffect(() => () => leave.current(), []);

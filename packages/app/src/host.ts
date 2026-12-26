@@ -339,7 +339,17 @@ export function onReturn(back: () => void): () => void {
       (event: {active?: boolean}) => { if (event?.active) back(); },
     )
     : null;
-  return () => { listening.remove(); win?.remove(); };
+  const onDomFocus = () => back();
+  if (web && typeof window !== 'undefined') {
+    window.addEventListener('focus', onDomFocus);
+  }
+  return () => {
+    listening.remove();
+    win?.remove();
+    if (web && typeof window !== 'undefined') {
+      window.removeEventListener('focus', onDomFocus);
+    }
+  };
 }
 
 /** Calls `back` when the network is there again, on the hosts that say so (the browser and the Linux app). */

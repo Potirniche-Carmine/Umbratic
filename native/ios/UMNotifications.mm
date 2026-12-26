@@ -165,9 +165,16 @@ RCT_EXPORT_METHOD(keepAwhile:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseR
   [self endAwhile];
   _awhileOver = resolve;
   __weak UMNotifications *weakSelf = self;
-  _awhile = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Umbratic notifications" expirationHandler:^{
-    [weakSelf endAwhile];
+  __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+  task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Umbratic notifications" expirationHandler:^{
+    UMNotifications *strongSelf = weakSelf;
+    if (strongSelf && strongSelf->_awhile == task) {
+      [strongSelf endAwhile];
+    } else if (task != UIBackgroundTaskInvalid) {
+      [UIApplication.sharedApplication endBackgroundTask:task];
+    }
   }];
+  _awhile = task;
   if (_awhile == UIBackgroundTaskInvalid) [self endAwhile];
 }
 
