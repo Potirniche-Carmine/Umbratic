@@ -346,6 +346,8 @@ pub struct Engine {
     streams: Mutex<HashMap<(String, String), String>>,
     /// Monotonic sequence for deferred `current` channel updates so rapid switches never overwrite the newest channel.
     open_write_seq: AtomicU64,
+    /// When each archived chat was last opened or read, so the hourly sweep waits before re-packing it.
+    archived_opened: Mutex<HashMap<String, i64>>,
 }
 
 impl Drop for Engine {
@@ -924,6 +926,7 @@ impl Engine {
             pending_steps: AtomicUsize::new(0),
             streams: Mutex::default(),
             open_write_seq: AtomicU64::new(0),
+            archived_opened: Mutex::default(),
         });
         Self::spawn_step_writer(&engine);
         engine.write_working_marker(engine.is_working());
@@ -1606,7 +1609,7 @@ impl Engine {
             auto_continue: stored.auto_continue,
             suggestion: stored.suggestion.clone(),
             archived: stored.archived,
-            archived_at: None,
+            archived_at: stored.archived_at,
             automation: stored.automation,
             created_at: stored.created_at,
         }
@@ -2095,6 +2098,9 @@ impl Engine {
                 Err(error) => serde_json::to_string(&WireErr { id, ok: false, error }).unwrap_or_default(),
             }
         }
+        if let Err(err) = self.ensure_unpacked_for_rpc(method, params).await {
+            return encode::<Value>(id, Err(err));
+        }
         match method {
             "channels.open" => {
                 if params["includeLast"].as_bool() != Some(false) {
@@ -2271,6 +2277,7 @@ impl Engine {
 
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
     pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
+        self.ensure_unpacked_for_rpc(method, params).await?;
         // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
         match method {
             "snapshot" if params["fast"].as_bool() == Some(true) => return answer(self.snapshot()?),
@@ -2728,24 +2735,7 @@ impl Engine {
             }
             "channels.remove" => {
                 let id: String = given(params, "id")?;
-                if let Ok(stored) = self.store.channel(&id) {
-                    self.let_go(&stored, paths).await;
-                }
-                held(&self.streams).retain(|(ch, _), _| ch != &id);
-                held(&self.later).remove(&id);
-                held(&self.asked_since).remove(&id);
-                let engine = self.clone();
-                let remove_id = id.clone();
-                let deleted = tokio::task::spawn_blocking(move || engine.store.remove_channel_fast(&remove_id))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
-                self.changed();
-                // Its automations went with it.
-                self.automations_changed();
-                if deleted {
-                    let engine = self.clone();
-                    tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
-                }
+                self.remove_channel(&id, paths).await?;
                 Ok(Value::Null)
             }
             "channels.setFolder" => {
@@ -3211,16 +3201,322 @@ impl Engine {
         worktrees::cleanup_channel(paths, &self.data_dir, &folder, &stored.id, stored.branch.as_deref(), stored.base_branch.as_deref()).await;
     }
 
+    /// Unpacks any packed archived chat referenced by `method`/`params` before the handler touches its rows,
+    /// and notes recent reads on archived chats so the sweep waits before re-packing them.
+    async fn ensure_unpacked_for_rpc(self: &Arc<Self>, method: &str, params: &Value) -> Answer<()> {
+        if matches!(
+            method,
+            "dms.archive"
+                | "channels.remove"
+                | "channels.setDraft"
+                | "channels.setDraftImages"
+                | "channels.draftImages"
+                | "channels.git"
+                | "channels.rename"
+                | "channels.autoContinue"
+                | "dms.setModel"
+                | "dms.setEffort"
+                | "dms.setWorkspace"
+                | "projects.update"
+                | "projects.remove"
+                | "projects.reorder"
+                | "automations.remove"
+                | "automations.set"
+                | "dictation.stop"
+        ) {
+            return Ok(());
+        }
+        let mut to_unpack: Vec<String> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for key in ["channelId", "id"] {
+            if let Some(id) = params[key].as_str() {
+                if !seen.iter().any(|s| s == id) {
+                    seen.push(id.to_owned());
+                    if self.store.is_packed(id) {
+                        to_unpack.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(arr) = params["ids"].as_array() {
+            for item in arr {
+                if let Some(id) = item.as_str() {
+                    if !seen.iter().any(|s| s == id) {
+                        seen.push(id.to_owned());
+                        if self.store.is_packed(id) {
+                            to_unpack.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if !to_unpack.is_empty() {
+            let engine = self.clone();
+            tokio::task::spawn_blocking(move || -> Answer<()> {
+                for id in to_unpack {
+                    engine.store.unpack_channel(&id)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("Umbratic could not unpack this archived chat: {e}."))??;
+        }
+        if matches!(method, "channels.open" | "channels.earlier" | "steps") {
+            let now_ms = crate::store::now();
+            for id in seen {
+                if self.store.channel(&id).is_ok_and(|ch| ch.archived) {
+                    held(&self.archived_opened).insert(id, now_ms);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a channel completely (worktrees, in-memory state, DB rows, folders, and background page reclamation).
+    async fn remove_channel(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<bool> {
+        if let Ok(stored) = self.store.channel(id) {
+            self.let_go(&stored, paths).await;
+        }
+        held(&self.streams).retain(|(ch, _), _| ch != id);
+        held(&self.later).remove(id);
+        held(&self.asked_since).remove(id);
+        held(&self.archived_opened).remove(id);
+        let engine = self.clone();
+        let remove_id = id.to_owned();
+        let deleted = tokio::task::spawn_blocking(move || engine.store.remove_channel_fast(&remove_id))
+            .await
+            .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
+        self.changed();
+        // Its automations went with it.
+        self.automations_changed();
+        if deleted {
+            let engine = self.clone();
+            tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
+        }
+        Ok(deleted)
+    }
+
     /// Archives the chats `ids` names, or brings them back, and tells each window of each one that changed.
-    fn archive(&self, params: &Value, archived: bool) -> Answer<Value> {
+    /// Newly archived chats are packed off the async runtime.
+    fn archive(self: &Arc<Self>, params: &Value, archived: bool) -> Answer<Value> {
         let ids: Vec<String> = given(params, "ids")?;
         let changed = self.store.set_archived(&ids, archived)?;
+        if archived && !changed.is_empty() {
+            for id in &changed {
+                held(&self.archived_opened).remove(id);
+            }
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let engine = self.clone();
+                let to_pack = changed.clone();
+                runtime.spawn_blocking(move || {
+                    let mut packed_any = false;
+                    for id in to_pack {
+                        if let Ok(true) = engine.store.pack_channel(&id) {
+                            packed_any = true;
+                        }
+                    }
+                    if packed_any {
+                        engine.store.reclaim_removed_channel();
+                    }
+                });
+            }
+        }
         if changed.len() > 1 {
             self.changed();
         } else if let Some(id) = changed.first() {
             self.changed_channel(id);
         }
         Ok(Value::Null)
+    }
+
+    /// Runs the archive sweep once at wall-clock time `now_ms`:
+    /// 1. Auto-archives idle chats older than `settings.auto_archive_hours` (when non-zero), respecting all exemptions.
+    /// 2. Packs newly archived chats and re-packs opened archived chats idle for `ARCHIVE_REPACK_AFTER_MS`.
+    /// 3. Deletes chats archived for at least 30 days, unless they own an automation or have unlanded/indeterminate git work.
+    pub async fn sweep_archives(self: &Arc<Self>, now_ms: i64, paths: &Paths) -> Answer<(Vec<String>, Vec<String>, usize)> {
+        const HOUR_MS: i64 = 60 * 60 * 1000;
+        const DELETE_AFTER_MS: i64 = 30 * 24 * HOUR_MS;
+        const REPACK_AFTER_MS: i64 = HOUR_MS;
+
+        let auto_hours = self.settings()?.auto_archive_hours;
+        let current = self.store.setting(CURRENT)?;
+        let channels = self.store.channels()?;
+        let automations = self.store.automation_channel_ids()?;
+
+        // 1. Auto-archive idle active chats when enabled.
+        let mut to_archive = Vec::new();
+        if auto_hours > 0 {
+            let threshold_ms = i64::from(auto_hours) * HOUR_MS;
+            let latest_msgs = self.store.latest_message_times()?;
+            let open_tasks = self.store.open_task_channel_ids()?;
+            let asks = held(&self.asks).keys().cloned().collect::<HashSet<_>>();
+            let busy_with_queued: HashSet<String> = {
+                let mut set = HashSet::new();
+                for (id, run) in held(&self.runs).iter() {
+                    set.insert(id.clone());
+                    if !run.waiting.is_empty() {
+                        set.insert(id.clone());
+                    }
+                }
+                for (ch, _) in held(&self.workers).keys() {
+                    set.insert(ch.clone());
+                }
+                for (ch, _) in held(&self.reviews).keys() {
+                    set.insert(ch.clone());
+                }
+                set
+            };
+            for ch in &channels {
+                if ch.archived {
+                    continue;
+                }
+                if busy_with_queued.contains(&ch.id)
+                    || ch.waiting.is_some()
+                    || asks.contains(&ch.id)
+                    || ch.paused_until.is_some()
+                    || open_tasks.contains(&ch.id)
+                    || ch.unread > 0
+                    || ch.draft.as_deref().is_some_and(|d| !d.trim().is_empty())
+                    || ch.draft_images
+                    || automations.contains(&ch.id)
+                    || current.as_deref() == Some(ch.id.as_str())
+                {
+                    continue;
+                }
+                let last_activity = latest_msgs
+                    .get(&ch.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(ch.replied_at.unwrap_or(0))
+                    .max(ch.created_at)
+                    .max(ch.unarchived_at.unwrap_or(0));
+                if now_ms - last_activity >= threshold_ms {
+                    to_archive.push(ch.id.clone());
+                }
+            }
+        }
+        let archived = if to_archive.is_empty() {
+            Vec::new()
+        } else {
+            let changed = self.store.set_archived_at(&to_archive, true, now_ms)?;
+            for id in &changed {
+                held(&self.archived_opened).remove(id);
+            }
+            if changed.len() > 1 {
+                self.changed();
+            } else if let Some(id) = changed.first() {
+                self.changed_channel(id);
+            }
+            changed
+        };
+
+        // 2. Pack newly archived chats and re-pack opened archived chats that have not been opened recently.
+        let mut to_pack: Vec<String> = Vec::new();
+        {
+            let opened = held(&self.archived_opened);
+            for ch in &channels {
+                if !ch.archived && !archived.iter().any(|id| id == &ch.id) {
+                    continue;
+                }
+                if self.store.is_packed(&ch.id) || self.busy(&ch.id) || current.as_deref() == Some(ch.id.as_str()) {
+                    continue;
+                }
+                if let Some(&opened_at) = opened.get(&ch.id) {
+                    if now_ms - opened_at < REPACK_AFTER_MS {
+                        continue;
+                    }
+                }
+                to_pack.push(ch.id.clone());
+            }
+            for id in &archived {
+                if !to_pack.iter().any(|existing| existing == id) && !self.store.is_packed(id) {
+                    to_pack.push(id.clone());
+                }
+            }
+        }
+        let repacked = if to_pack.is_empty() {
+            0
+        } else {
+            let engine = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut count = 0usize;
+                for id in to_pack {
+                    match engine.store.pack_channel(&id) {
+                        Ok(true) => count += 1,
+                        Ok(false) => {}
+                        Err(e) => crate::log_warn!("engine", "could not pack archived chat {id}: {e}"),
+                    }
+                }
+                if count > 0 {
+                    engine.store.reclaim_removed_channel();
+                }
+                count
+            })
+            .await
+            .unwrap_or(0)
+        };
+
+        // 3. Delete chats archived for 30+ days (even when auto-archive is off), keeping any with automations or
+        //    unlanded/indeterminate git work.
+        let mut deleted = Vec::new();
+        for ch in channels {
+            if !ch.archived {
+                continue;
+            }
+            let Some(archived_at) = ch.archived_at else {
+                continue;
+            };
+            if now_ms - archived_at < DELETE_AFTER_MS {
+                continue;
+            }
+            if automations.contains(&ch.id) {
+                continue;
+            }
+            let folder = self.folder_of(&ch);
+            if worktrees::has_unlanded_work(paths, &self.data_dir, &folder, &ch.id, ch.branch.as_deref(), ch.base_branch.as_deref()).await {
+                continue;
+            }
+            // Recheck right before deleting that it is still archived, past its time, and owns no automation.
+            let Ok(fresh) = self.store.channel(&ch.id) else {
+                continue;
+            };
+            if !fresh.archived || fresh.archived_at.is_none_or(|at| now_ms - at < DELETE_AFTER_MS) {
+                continue;
+            }
+            if self.store.automation_channel_ids()?.contains(&ch.id) {
+                continue;
+            }
+            if self.remove_channel(&ch.id, paths).await? {
+                deleted.push(ch.id);
+            }
+        }
+
+        Ok((archived, deleted, repacked))
+    }
+
+    /// Background hourly sweep that archives idle chats, packs archived ones, and deletes those archived 30+ days.
+    /// Compares wall-clock times so it catches up promptly after the computer wakes from sleep.
+    pub async fn keep_sweeping_archives(self: Arc<Self>) {
+        const CHECK_EVERY: Duration = Duration::from_secs(60);
+        const INTERVAL_MS: i64 = 60 * 60 * 1000;
+        const INITIAL_DELAY: Duration = Duration::from_secs(30);
+
+        let paths = self.ready().await;
+        tokio::time::sleep(INITIAL_DELAY).await;
+        let mut last_sweep = crate::store::now();
+        if let Err(err) = self.sweep_archives(last_sweep, paths).await {
+            crate::log_warn!("engine", "initial archive sweep failed: {err}");
+        }
+        loop {
+            tokio::time::sleep(CHECK_EVERY).await;
+            let now_ms = crate::store::now();
+            if now_ms.saturating_sub(last_sweep) >= INTERVAL_MS {
+                last_sweep = now_ms;
+                if let Err(err) = self.sweep_archives(now_ms, paths).await {
+                    crate::log_warn!("engine", "archive sweep failed: {err}");
+                }
+            }
+        }
     }
 
     /// Creates a project, copying its picture file if one is given.
@@ -11752,6 +12048,258 @@ mod tests {
         let dm3_id = dm3["id"].as_str().unwrap().to_owned();
         assert_ne!(dm3_id, dm2_id);
         assert_ne!(dm3_id, dm1_id);
+    }
+
+    #[tokio::test]
+    async fn auto_archive_exemptions_and_setting_values() {
+        use super::{Item, CURRENT};
+        const HOUR_MS: i64 = 60 * 60 * 1000;
+        let (_scratch, project, engine) = started().await;
+        let paths = engine.ready().await;
+        let pid = project_in(&engine, "Proj", Some(&project)).await;
+        let t0 = 1_700_000_000_000i64;
+
+        let make_old = |id: &str, created_at: i64| {
+            engine.store.exec_test_sql(&format!(
+                "update channels set created_at = {created_at}, replied_at = null, unread_count = 0, waiting = null, paused_until = null, draft = null, has_draft_images = 0 where id = '{id}';"
+            ));
+        };
+
+        // Empty old chat (no messages) is eligible for auto-archive.
+        let empty = channel_in(&engine, &project).await;
+        make_old(&empty, t0);
+
+        // Exempt chats:
+        let working = channel_in(&engine, &project).await;
+        make_old(&working, t0);
+        held(&engine.runs).insert(working.clone(), run());
+
+        let queued = channel_in(&engine, &project).await;
+        make_old(&queued, t0);
+        {
+            let mut r = run();
+            r.waiting.push(Item::plain("queued".into(), Vec::new(), false, None));
+            held(&engine.runs).insert(queued.clone(), r);
+        }
+
+        let waiting_q = channel_in(&engine, &project).await;
+        make_old(&waiting_q, t0);
+        engine.store.exec_test_sql(&format!("update channels set waiting = 0 where id = '{waiting_q}';"));
+
+        let live_ask = channel_in(&engine, &project).await;
+        make_old(&live_ask, t0);
+        held(&engine.asks).insert(live_ask.clone(), Vec::new());
+
+        let paused = channel_in(&engine, &project).await;
+        make_old(&paused, t0);
+        // Set far past real wall-clock time so the background `keep_time` loop does not expire it mid-test.
+        engine.store.exec_test_sql(&format!(
+            "update channels set paused_until = {} where id = '{paused}';",
+            crate::store::now() + 100 * HOUR_MS
+        ));
+
+        engine.store.exec_test_sql(
+            "insert or ignore into authors (id, name, role, provider, model, effort) values (1, 'worker', 1, 0, 'opus', '');",
+        );
+        let mut task_exempt = Vec::new();
+        for status in [0i64, 5, 6, 7] {
+            let ch = channel_in(&engine, &project).await;
+            make_old(&ch, t0);
+            engine.store.exec_test_sql(&format!(
+                "insert into tasks (channel_id, id, handle, title, status, writes, request, author_id, created_at, updated_at)
+                 values ('{ch}', 1, 'worker-1', 'Open', {status}, 0, 'req', 1, {t0}, {t0});"
+            ));
+            task_exempt.push(ch);
+        }
+
+        let unread = channel_in(&engine, &project).await;
+        make_old(&unread, t0);
+        engine.store.exec_test_sql(&format!("update channels set unread_count = 1 where id = '{unread}';"));
+
+        let draft = channel_in(&engine, &project).await;
+        make_old(&draft, t0);
+        engine.store.set_draft(&draft, "half typed").unwrap();
+
+        let draft_img = channel_in(&engine, &project).await;
+        make_old(&draft_img, t0);
+        engine.store.exec_test_sql(&format!("update channels set has_draft_images = 1 where id = '{draft_img}';"));
+
+        let auto_owner = channel_in(&engine, &project).await;
+        make_old(&auto_owner, t0);
+        engine.store.exec_test_sql(&format!(
+            "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, created_at)
+             values ('auto-1', '{auto_owner}', 'Nightly', 'go', '{{\"every\":\"day\"}}', '[]', {t0}, {t0});"
+        ));
+
+        let current_ch = channel_in(&engine, &project).await;
+        make_old(&current_ch, t0);
+        engine.store.set_setting(CURRENT, &current_ch).unwrap();
+
+        // Setting = 0 (never) archives nothing even after 100 hours.
+        engine.call("settings.set", &json!({"autoArchiveHours": 0})).await.unwrap();
+        let (archived, _, _) = engine.sweep_archives(t0 + 100 * HOUR_MS, paths).await.unwrap();
+        assert!(archived.is_empty());
+
+        // Setting = 72 does not archive at 48h, archives at 72h.
+        engine.call("settings.set", &json!({"autoArchiveHours": 72})).await.unwrap();
+        assert!(engine.sweep_archives(t0 + 48 * HOUR_MS, paths).await.unwrap().0.is_empty());
+
+        // Setting = 24 archives `empty` at 24h and leaves every exempt chat alone.
+        engine.call("settings.set", &json!({"autoArchiveHours": 24})).await.unwrap();
+        let (archived, _, _) = engine.sweep_archives(t0 + 24 * HOUR_MS, paths).await.unwrap();
+        for (label, exempt) in [
+            ("working", &working),
+            ("queued", &queued),
+            ("waiting_q", &waiting_q),
+            ("live_ask", &live_ask),
+            ("paused", &paused),
+            ("unread", &unread),
+            ("draft", &draft),
+            ("draft_img", &draft_img),
+            ("auto_owner", &auto_owner),
+            ("current_ch", &current_ch),
+        ] {
+            assert!(!engine.store.channel(exempt).unwrap().archived, "exempt chat {label} ({exempt}) must not be auto-archived");
+        }
+        for (i, exempt) in task_exempt.iter().enumerate() {
+            assert!(!engine.store.channel(exempt).unwrap().archived, "exempt task chat idx={i} ({exempt}) must not be auto-archived");
+        }
+        assert!(engine.store.channel(&empty).unwrap().archived);
+        assert_eq!(engine.store.channel(&empty).unwrap().archived_at, Some(t0 + 24 * HOUR_MS));
+        assert_eq!(archived, vec![empty.clone()]);
+
+        // Setting = 48 archives a fresh 48h chat (not at 47h), and bringing it back keeps it unarchived.
+        let dm = engine.call("dms.create", &json!({"projectId": pid, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        make_old(&dm, t0);
+        // `dms.create` may move `current` to the new DM; keep `current_ch` as the open chat for this test.
+        engine.store.set_setting(CURRENT, &current_ch).unwrap();
+        engine.call("settings.set", &json!({"autoArchiveHours": 48})).await.unwrap();
+        assert!(engine.sweep_archives(t0 + 47 * HOUR_MS, paths).await.unwrap().0.is_empty());
+        assert_eq!(engine.sweep_archives(t0 + 48 * HOUR_MS, paths).await.unwrap().0, vec![dm.clone()]);
+        engine.call("dms.unarchive", &json!({"ids": [dm]})).await.unwrap();
+        assert!(!engine.store.channel(&dm).unwrap().archived);
+        assert!(engine.store.channel(&dm).unwrap().unarchived_at.is_some());
+        // Next sweep 1h later must NOT re-archive the chat that was just brought back.
+        assert!(!engine.sweep_archives(t0 + 49 * HOUR_MS, paths).await.unwrap().0.contains(&dm));
+
+        // Setting = 72 archives at 72h.
+        let ch72 = channel_in(&engine, &project).await;
+        make_old(&ch72, t0);
+        engine.call("settings.set", &json!({"autoArchiveHours": 72})).await.unwrap();
+        assert!(engine.sweep_archives(t0 + 71 * HOUR_MS, paths).await.unwrap().0.is_empty());
+        assert!(engine.sweep_archives(t0 + 72 * HOUR_MS, paths).await.unwrap().0.contains(&ch72));
+
+        // Clean up in-memory mocks so Drop doesn't hold unused ones.
+        held(&engine.runs).clear();
+        held(&engine.asks).clear();
+    }
+
+    #[tokio::test]
+    async fn auto_delete_after_30_days_and_keeps_automation_or_unlanded_work() {
+        use super::worktrees;
+        use std::path::Path;
+        const HOUR_MS: i64 = 60 * 60 * 1000;
+        const DAY_MS: i64 = 24 * HOUR_MS;
+        let (_scratch, project, engine) = started().await;
+        let paths = engine.ready().await;
+        let t0 = 1_700_000_000_000i64;
+
+        // Setting auto-archive to 0 (never) must NOT stop 30-day deletion of already-archived chats.
+        engine.call("settings.set", &json!({"autoArchiveHours": 0})).await.unwrap();
+
+        let old_plain = channel_in(&engine, &project).await;
+        let old_auto = channel_in(&engine, &project).await;
+        let old_dirty = channel_in(&engine, &project).await;
+        let old_unmerged = channel_in(&engine, &project).await;
+
+        engine.store.exec_test_sql(&format!(
+            "insert into automations (id, channel_id, title, prompt, schedule, skills, next_run, created_at)
+             values ('auto-del', '{old_auto}', 'Keep me', 'go', '{{\"every\":\"day\"}}', '[]', {t0}, {t0});"
+        ));
+
+        // Set up real git repo for unlanded work checks.
+        let repo = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git(repo.path(), &["init", "-b", "main"]);
+        git(repo.path(), &["config", "user.email", "test@example.com"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-m", "init"]);
+
+        let repo_str = repo.path().to_str().unwrap().replace('\'', "''");
+
+        // Dirty worktree chat.
+        let dirty_wt = worktrees::channel_root(&engine.data_dir, &old_dirty).join("team");
+        std::fs::create_dir_all(dirty_wt.parent().unwrap()).unwrap();
+        git(repo.path(), &["worktree", "add", "-b", "feat/dirty", dirty_wt.to_str().unwrap(), "main"]);
+        std::fs::write(dirty_wt.join("uncommitted.txt"), "wip\n").unwrap();
+        engine.store.exec_test_sql(&format!(
+            "update channels set folder = '{repo_str}', branch = 'feat/dirty', base_branch = 'main' where id = '{old_dirty}';"
+        ));
+
+        // Unmerged branch chat.
+        git(repo.path(), &["branch", "feat/unmerged", "main"]);
+        let unmerged_wt = worktrees::channel_root(&engine.data_dir, &old_unmerged).join("team");
+        std::fs::create_dir_all(unmerged_wt.parent().unwrap()).unwrap();
+        git(repo.path(), &["worktree", "add", unmerged_wt.to_str().unwrap(), "feat/unmerged"]);
+        std::fs::write(unmerged_wt.join("ahead.txt"), "new commit\n").unwrap();
+        git(&unmerged_wt, &["add", "."]);
+        git(&unmerged_wt, &["commit", "-m", "ahead"]);
+        engine.store.exec_test_sql(&format!(
+            "update channels set folder = '{repo_str}', branch = 'feat/unmerged', base_branch = 'main' where id = '{old_unmerged}';"
+        ));
+
+        engine
+            .store
+            .set_archived_at(&[old_plain.clone(), old_auto.clone(), old_dirty.clone(), old_unmerged.clone()], true, t0)
+            .unwrap();
+
+        // At 29 days: nothing is deleted.
+        let (_, deleted, _) = engine.sweep_archives(t0 + 29 * DAY_MS, paths).await.unwrap();
+        assert!(deleted.is_empty());
+
+        // At 30 days: only `old_plain` is deleted.
+        let (_, deleted, _) = engine.sweep_archives(t0 + 30 * DAY_MS, paths).await.unwrap();
+        assert_eq!(deleted, vec![old_plain.clone()]);
+        assert!(engine.store.channel(&old_plain).is_err());
+        assert!(engine.store.channel(&old_auto).is_ok());
+        assert!(engine.store.channel(&old_dirty).is_ok());
+        assert!(engine.store.channel(&old_unmerged).is_ok());
+
+        // Opening, writing to, unarchiving, and removing a packed chat via RPC.
+        let packed_chat = channel_in(&engine, &project).await;
+        engine.store.post(super::written(&packed_chat, "r1", "hello packed", Vec::new())).unwrap();
+        engine.store.set_archived(std::slice::from_ref(&packed_chat), true).unwrap();
+        assert!(engine.store.pack_channel(&packed_chat).unwrap());
+        assert!(engine.store.is_packed(&packed_chat));
+
+        // Opening via call_wire unpacks it while keeping it archived.
+        let wire = engine.call_wire(&json!(1), "channels.open", &json!({"id": packed_chat, "setCurrent": false})).await;
+        let parsed: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["result"]["messages"].as_array().unwrap().len(), 1);
+        assert!(engine.store.channel(&packed_chat).unwrap().archived);
+        assert!(!engine.store.is_packed(&packed_chat));
+
+        // Re-pack, then send writes to it and unarchives it.
+        assert!(engine.store.pack_channel(&packed_chat).unwrap());
+        held(&engine.runs).insert(packed_chat.clone(), run());
+        engine.call("send", &json!({"channelId": packed_chat, "body": "back from pack", "queue": true})).await.unwrap();
+        held(&engine.runs).remove(&packed_chat);
+        assert!(!engine.store.channel(&packed_chat).unwrap().archived);
+        assert!(!engine.store.is_packed(&packed_chat));
+        assert_eq!(engine.store.messages(&packed_chat).unwrap().len(), 2);
+
+        // Re-archive, pack, and remove directly while packed.
+        engine.store.set_archived(std::slice::from_ref(&packed_chat), true).unwrap();
+        assert!(engine.store.pack_channel(&packed_chat).unwrap());
+        engine.call("channels.remove", &json!({"id": packed_chat})).await.unwrap();
+        assert!(engine.store.channel(&packed_chat).is_err());
+        assert!(!engine.store.is_packed(&packed_chat));
     }
 
 }

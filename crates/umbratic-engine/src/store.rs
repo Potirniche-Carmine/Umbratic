@@ -2,12 +2,14 @@
 //! each agent's CLI session. One SQLite file in the data folder.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, Project, ProviderId, Role, Seat, Settings, Step, StepAct, StepKind, Task,
@@ -353,7 +355,100 @@ const MIGRATIONS: &[Migration] = &[
         }
         Ok(())
     },
+    migrate_v40,
 ];
+
+/// v40: auto-archive timestamps (`archived_at`, `unarchived_at`) and compressed archive storage (`channel_archives`).
+/// Chats already archived count as archived at the moment of migration so none is deleted right after an update.
+fn migrate_v40(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "alter table channels add column archived_at integer;
+         alter table channels add column unarchived_at integer;
+         create table channel_archives (
+           channel_id text primary key references channels(id) on delete cascade,
+           format integer not null,
+           data blob not null,
+           packed_at integer not null
+         ) strict, without rowid;",
+    )?;
+    tx.execute(
+        "update channels set archived_at = ?1 where archived = 1 and archived_at is null",
+        [now()],
+    )?;
+    Ok(())
+}
+
+/// Format code stored in `channel_archives.format` for zlib-compressed JSON of raw `messages` and `steps` rows.
+const ARCHIVE_FORMAT_JSON_ZLIB: i64 = 1;
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ArchivedMessageRow {
+    id: String,
+    run_id: String,
+    seq: i64,
+    sender: String,
+    recipients: String,
+    kind: i64,
+    main: i64,
+    body: String,
+    verdict: Option<i64>,
+    author_id: Option<i64>,
+    author_speed: Option<f64>,
+    at: i64,
+    images: Option<String>,
+    thread: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ArchivedStepRow {
+    id: i64,
+    run_id: String,
+    handle: String,
+    after_seq: i64,
+    kind: i64,
+    body: String,
+    detail: Option<String>,
+    at: i64,
+    call_id: Option<String>,
+    within_call: Option<String>,
+    act: Option<i64>,
+    images: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct ArchivedPayload {
+    messages: Vec<ArchivedMessageRow>,
+    steps: Vec<ArchivedStepRow>,
+}
+
+fn compress_archive(payload: &ArchivedPayload) -> Result<Vec<u8>> {
+    let raw = serde_json::to_vec(payload).map_err(|e| format!("Could not serialize archived chat: {e}."))?;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw).map_err(|e| format!("Could not compress archived chat: {e}."))?;
+    let compressed = encoder.finish().map_err(|e| format!("Could not finish compressing archived chat: {e}."))?;
+    // Verify the blob reads back to the exact same bytes and parses before any rows are deleted.
+    let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+    let mut check = Vec::with_capacity(raw.len());
+    decoder.read_to_end(&mut check).map_err(|e| format!("Could not verify compressed archived chat: {e}."))?;
+    if check != raw {
+        return Err("Compressed archived chat did not verify back to the original rows.".to_owned());
+    }
+    let _: ArchivedPayload = serde_json::from_slice(&check).map_err(|e| format!("Could not verify archived chat structure: {e}."))?;
+    Ok(compressed)
+}
+
+fn decompress_archive(format: i64, data: &[u8]) -> Result<ArchivedPayload> {
+    if format != ARCHIVE_FORMAT_JSON_ZLIB {
+        return Err("This archived chat uses an unsupported format and could not be opened.".to_owned());
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(data);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("This archived chat's saved copy could not be read: {e}."))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("This archived chat's saved copy could not be decoded: {e}."))
+}
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
 fn path_basename(path: &str) -> String {
@@ -803,6 +898,8 @@ pub struct Store {
     snapshot_epoch: AtomicU64,
     /// In-memory cache of the normalized `authors` dictionary table so message & task queries avoid JSON parsing.
     authors: RwLock<AuthorRegistry>,
+    /// Channel ids whose `messages` and `steps` rows are currently packed inside `channel_archives`.
+    packed: RwLock<HashSet<String>>,
     data_dir: PathBuf,
     images_dir: PathBuf,
     /// When `open` began. The orphan sweep only takes folders last changed before then, so a channel, run or image
@@ -889,8 +986,13 @@ pub struct StoredChannel {
     pub paused_by: Vec<ProviderId>,
     /// What the paused lead reads when it goes on: each item's text, and whether the person wrote it.
     pub paused_items: Vec<(String, bool)>,
-    /// A DM chat put away: kept with everything in it, but off the lists, the dots and the Board.
+    /// A chat (team channel or direct chat) put away: kept compressed with everything in it, but off the lists,
+    /// the dots and the Board. Deleted 30 days after `archived_at`.
     pub archived: bool,
+    /// When the chat was archived, in milliseconds since 1970, while it is archived.
+    pub archived_at: Option<i64>,
+    /// When the chat was last brought back from archive, in milliseconds since 1970.
+    pub unarchived_at: Option<i64>,
     /// The folders its team may read and change besides `folder`, which stays the one it works and commits in.
     pub extra_folders: Vec<String>,
     /// Per-channel team setup (lead, workers, reviewer, review), or None to inherit the global default team.
@@ -967,7 +1069,7 @@ macro_rules! channel_select {
     () => {
         "select id, kind, name, folder, model, worktree, unread_count, waiting, replied_at,
            draft, branch, base_branch, base_commit, landing, session_boundary_seq, created_at,
-           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue, suggestion, last_seq
+           paused_until, paused_by, paused_items, question, has_draft_images, archived, extra_folders, team, automation, project_id, auto_continue, suggestion, last_seq, archived_at, unarchived_at
          from channels"
     };
 }
@@ -1522,6 +1624,18 @@ impl Store {
                 }
             }
         };
+        let packed: HashSet<String> = {
+            let has_table: bool = db
+                .query_row("select exists(select 1 from sqlite_master where type = 'table' and name = 'channel_archives')", [], |row| row.get(0))
+                .map_err(failed)?;
+            if has_table {
+                let mut stmt = db.prepare("select channel_id from channel_archives").map_err(failed)?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+            } else {
+                HashSet::new()
+            }
+        };
         let data_dir = file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let profile = sqlite_profile(low_memory());
         let first_reader = ReaderPool::open_one(file, profile)?;
@@ -1532,6 +1646,7 @@ impl Store {
             snapshot: RwLock::new(None),
             snapshot_epoch: AtomicU64::new(0),
             authors: RwLock::new(AuthorRegistry::default()),
+            packed: RwLock::new(packed),
             readers: ReaderPool::new(file.to_path_buf(), first_reader, profile),
             data_dir,
             images_dir,
@@ -1805,6 +1920,8 @@ impl Store {
             paused_by: paused_by.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
             paused_items: paused_items.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default(),
             archived: row.get(21)?,
+            archived_at: row.get(29)?,
+            unarchived_at: row.get(30)?,
             extra_folders: serde_json::from_str(extra_folders).unwrap_or_default(),
             team: team.and_then(|raw| serde_json::from_str(raw).ok()),
             automation: row.get(24)?,
@@ -1950,6 +2067,7 @@ impl Store {
         after_seq: Option<i64>,
         limit: Option<usize>,
     ) -> Result<(OpenedChannel, Option<OpenChannelWrite>)> {
+        self.ensure_unpacked(id)?;
         let cached_current: Option<Option<String>> = if set_current {
             self.snapshot_read().as_ref().map(|snap| snap.current.clone())
         } else {
@@ -2361,6 +2479,7 @@ impl Store {
                  delete from tasks;
                  delete from messages;
                  delete from channel_draft_images;
+                 delete from channel_archives;
                  delete from channels;
                  delete from projects;
                  delete from authors;
@@ -2370,6 +2489,7 @@ impl Store {
             tx.commit().map_err(failed)?;
         }
         let _ = db.execute_batch("vacuum; pragma wal_checkpoint(truncate); pragma optimize;");
+        self.packed.write().unwrap_or_else(|p| p.into_inner()).clear();
         for sub in ["backups", "images", "pictures", "scratch", "worktrees", "automations", "skills", "tmp"] {
             let folder = self.data_dir.join(sub);
             if folder.exists() {
@@ -2460,6 +2580,8 @@ impl Store {
             paused_by: Vec::new(),
             paused_items: Vec::new(),
             archived: false,
+            archived_at: None,
+            unarchived_at: None,
             extra_folders: Vec::new(),
             team: None,
             automation,
@@ -2568,18 +2690,32 @@ impl Store {
         Ok(())
     }
 
-    /// Archives the given chats of either kind, or with `archived` false brings them back.
-    /// Returns the ids that changed.
+    /// Archives the given chats of either kind, or with `archived` false brings them back (unpacking any packed
+    /// rows first). Returns the ids that changed.
     pub fn set_archived(&self, ids: &[String], archived: bool) -> Result<Vec<String>> {
+        self.set_archived_at(ids, archived, now())
+    }
+
+    /// `set_archived` with an explicit wall-clock timestamp (ms since 1970).
+    pub fn set_archived_at(&self, ids: &[String], archived: bool, at: i64) -> Result<Vec<String>> {
+        if !archived {
+            for id in ids {
+                self.ensure_unpacked(id)?;
+            }
+        }
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
         let mut changed = Vec::new();
         {
-            let mut update = tx
-                .prepare_cached("update channels set archived = ?2 where id = ?1 and archived != ?2")
-                .map_err(failed)?;
+            let mut update = if archived {
+                tx.prepare_cached("update channels set archived = 1, archived_at = ?2 where id = ?1 and archived = 0")
+                    .map_err(failed)?
+            } else {
+                tx.prepare_cached("update channels set archived = 0, archived_at = null, unarchived_at = ?2 where id = ?1 and archived = 1")
+                    .map_err(failed)?
+            };
             for id in ids {
-                if update.execute(params![id, archived]).map_err(failed)? > 0 {
+                if update.execute(params![id, at]).map_err(failed)? > 0 {
                     changed.push(id.clone());
                 }
             }
@@ -2591,13 +2727,380 @@ impl Store {
                     let channels = &mut Arc::make_mut(cached).channels;
                     for id in &changed {
                         if let Some(channel) = channels.iter_mut().find(|channel| channel.id == *id) {
-                            Arc::make_mut(channel).archived = archived;
+                            let c = Arc::make_mut(channel);
+                            c.archived = archived;
+                            if archived {
+                                c.archived_at = Some(at);
+                            } else {
+                                c.archived_at = None;
+                                c.unarchived_at = Some(at);
+                            }
                         }
                     }
                 }
             });
         }
         Ok(changed)
+    }
+
+    /// Whether `channel_id`'s `messages` and `steps` are currently packed in `channel_archives`.
+    pub fn is_packed(&self, channel_id: &str) -> bool {
+        self.packed.read().unwrap_or_else(|p| p.into_inner()).contains(channel_id)
+    }
+
+    /// Unpacks `channel_id` if it is currently packed. Fast O(1) read-lock check when already unpacked.
+    pub fn ensure_unpacked(&self, channel_id: &str) -> Result<()> {
+        if self.is_packed(channel_id) {
+            self.unpack_channel(channel_id)?;
+        }
+        Ok(())
+    }
+
+    /// Packs an archived chat's `messages` and `steps` into one zlib-compressed blob in `channel_archives` and
+    /// deletes the raw rows in one transaction, after verifying the compressed blob reads back identically.
+    /// Reads and compresses without holding the writer lock, then re-checks row counts and max keys before deleting.
+    pub fn pack_channel(&self, channel_id: &str) -> Result<bool> {
+        if self.is_packed(channel_id) {
+            return Ok(false);
+        }
+        let (messages, steps, msg_count, max_seq, step_count, max_step_id) = {
+            let db = self.read_lock();
+            let archived: Option<bool> = db
+                .prepare_cached("select archived from channels where id = ?1")
+                .map_err(failed)?
+                .query_row([channel_id], |row| row.get(0))
+                .optional()
+                .map_err(failed)?;
+            if archived != Some(true) {
+                return Ok(false);
+            }
+            let already: bool = db
+                .prepare_cached("select exists(select 1 from channel_archives where channel_id = ?1)")
+                .map_err(failed)?
+                .query_row([channel_id], |row| row.get(0))
+                .map_err(failed)?;
+            if already {
+                drop(db);
+                self.packed.write().unwrap_or_else(|p| p.into_inner()).insert(channel_id.to_owned());
+                return Ok(false);
+            }
+            let messages: Vec<ArchivedMessageRow> = {
+                let mut stmt = db
+                    .prepare_cached(
+                        "select id, run_id, seq, sender, recipients, kind, main, body, verdict, author_id, author_speed, at, images, thread
+                         from messages where channel_id = ?1 order by seq",
+                    )
+                    .map_err(failed)?;
+                let rows = stmt
+                    .query_map([channel_id], |row| {
+                        Ok(ArchivedMessageRow {
+                            id: row.get(0)?,
+                            run_id: row.get(1)?,
+                            seq: row.get(2)?,
+                            sender: row.get(3)?,
+                            recipients: row.get(4)?,
+                            kind: row.get(5)?,
+                            main: row.get(6)?,
+                            body: row.get(7)?,
+                            verdict: row.get(8)?,
+                            author_id: row.get(9)?,
+                            author_speed: row.get(10)?,
+                            at: row.get(11)?,
+                            images: row.get(12)?,
+                            thread: row.get(13)?,
+                        })
+                    })
+                    .map_err(failed)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+            };
+            let steps: Vec<ArchivedStepRow> = {
+                let mut stmt = db
+                    .prepare_cached(
+                        "select id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images
+                         from steps where channel_id = ?1 order by id",
+                    )
+                    .map_err(failed)?;
+                let rows = stmt
+                    .query_map([channel_id], |row| {
+                        Ok(ArchivedStepRow {
+                            id: row.get(0)?,
+                            run_id: row.get(1)?,
+                            handle: row.get(2)?,
+                            after_seq: row.get(3)?,
+                            kind: row.get(4)?,
+                            body: row.get(5)?,
+                            detail: row.get(6)?,
+                            at: row.get(7)?,
+                            call_id: row.get(8)?,
+                            within_call: row.get(9)?,
+                            act: row.get(10)?,
+                            images: row.get(11)?,
+                        })
+                    })
+                    .map_err(failed)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(failed)?
+            };
+            let msg_count = messages.len() as i64;
+            let max_seq = messages.last().map(|m| m.seq);
+            let step_count = steps.len() as i64;
+            let max_step_id = steps.last().map(|s| s.id);
+            (messages, steps, msg_count, max_seq, step_count, max_step_id)
+        };
+
+        if messages.is_empty() && steps.is_empty() {
+            return Ok(false);
+        }
+
+        let payload = ArchivedPayload { messages, steps };
+        let compressed = compress_archive(&payload)?;
+        let packed_at = now();
+
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        let archived: Option<bool> = tx
+            .prepare_cached("select archived from channels where id = ?1")
+            .map_err(failed)?
+            .query_row([channel_id], |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        if archived != Some(true) {
+            return Ok(false);
+        }
+        let already: bool = tx
+            .prepare_cached("select exists(select 1 from channel_archives where channel_id = ?1)")
+            .map_err(failed)?
+            .query_row([channel_id], |row| row.get(0))
+            .map_err(failed)?;
+        if already {
+            drop(tx);
+            drop(db);
+            self.packed.write().unwrap_or_else(|p| p.into_inner()).insert(channel_id.to_owned());
+            return Ok(false);
+        }
+        let (cur_msg_count, cur_max_seq): (i64, Option<i64>) = tx
+            .prepare_cached("select count(*), max(seq) from messages where channel_id = ?1")
+            .map_err(failed)?
+            .query_row([channel_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(failed)?;
+        let (cur_step_count, cur_max_step_id): (i64, Option<i64>) = tx
+            .prepare_cached("select count(*), max(id) from steps where channel_id = ?1")
+            .map_err(failed)?
+            .query_row([channel_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(failed)?;
+        if cur_msg_count != msg_count || cur_max_seq != max_seq || cur_step_count != step_count || cur_max_step_id != max_step_id {
+            // Something changed while compressing off-lock; leave rows intact for a later sweep.
+            return Ok(false);
+        }
+        tx.prepare_cached("insert into channel_archives (channel_id, format, data, packed_at) values (?1, ?2, ?3, ?4)")
+            .map_err(failed)?
+            .execute(params![channel_id, ARCHIVE_FORMAT_JSON_ZLIB, compressed, packed_at])
+            .map_err(failed)?;
+        tx.prepare_cached("delete from messages where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
+        tx.prepare_cached("delete from steps where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        drop(db);
+        self.packed.write().unwrap_or_else(|p| p.into_inner()).insert(channel_id.to_owned());
+        Ok(true)
+    }
+
+    /// Restores a packed chat's `messages` and `steps` from `channel_archives`, remapping `steps.id` (and
+    /// `agent_last_steps.step_id`) when another chat has reused any of its old step ids. Never deletes the blob
+    /// if reading or decoding fails.
+    pub fn unpack_channel(&self, channel_id: &str) -> Result<bool> {
+        let blob: Option<(i64, Vec<u8>)> = {
+            let db = self.read_lock();
+            let found = db
+                .prepare_cached("select format, data from channel_archives where channel_id = ?1")
+                .map_err(failed)?
+                .query_row([channel_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(failed)?;
+            found
+        };
+        let Some((format, data)) = blob else {
+            self.packed.write().unwrap_or_else(|p| p.into_inner()).remove(channel_id);
+            return Ok(false);
+        };
+        let payload = decompress_archive(format, &data)?;
+
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        let still_there: bool = tx
+            .prepare_cached("select exists(select 1 from channel_archives where channel_id = ?1)")
+            .map_err(failed)?
+            .query_row([channel_id], |row| row.get(0))
+            .map_err(failed)?;
+        if !still_there {
+            drop(tx);
+            drop(db);
+            self.packed.write().unwrap_or_else(|p| p.into_inner()).remove(channel_id);
+            return Ok(false);
+        }
+        {
+            let mut ins_msg = tx
+                .prepare_cached(
+                    "insert or ignore into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author_id, author_speed, at, images, thread)
+                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                )
+                .map_err(failed)?;
+            for m in &payload.messages {
+                ins_msg
+                    .execute(params![
+                        m.id,
+                        channel_id,
+                        m.run_id,
+                        m.seq,
+                        m.sender,
+                        m.recipients,
+                        m.kind,
+                        m.main,
+                        m.body,
+                        m.verdict,
+                        m.author_id,
+                        m.author_speed,
+                        m.at,
+                        m.images,
+                        m.thread,
+                    ])
+                    .map_err(failed)?;
+            }
+        }
+        if !payload.steps.is_empty() {
+            let max_existing: Option<i64> = tx
+                .prepare_cached("select max(id) from steps")
+                .map_err(failed)?
+                .query_row([], |row| row.get(0))
+                .map_err(failed)?;
+            let mut has_collision = false;
+            if let Some(max_id) = max_existing {
+                if payload.steps.first().is_some_and(|s| s.id <= max_id) {
+                    let mut check = tx.prepare_cached("select exists(select 1 from steps where id = ?1)").map_err(failed)?;
+                    for s in &payload.steps {
+                        if check.query_row([s.id], |row| row.get::<_, bool>(0)).map_err(failed)? {
+                            has_collision = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut ins_step = tx
+                .prepare_cached(
+                    "insert into steps (id, channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images)
+                     values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                )
+                .map_err(failed)?;
+            if has_collision {
+                let mut next_id = max_existing.unwrap_or(0) + 1;
+                let mut id_map: Vec<(i64, i64)> = Vec::with_capacity(payload.steps.len());
+                for s in &payload.steps {
+                    let new_id = next_id;
+                    next_id += 1;
+                    ins_step
+                        .execute(params![
+                            new_id,
+                            channel_id,
+                            s.run_id,
+                            s.handle,
+                            s.after_seq,
+                            s.kind,
+                            s.body,
+                            s.detail,
+                            s.at,
+                            s.call_id,
+                            s.within_call,
+                            s.act,
+                            s.images,
+                        ])
+                        .map_err(failed)?;
+                    id_map.push((s.id, new_id));
+                }
+                let mut remap = tx
+                    .prepare_cached("update agent_last_steps set step_id = ?3 where channel_id = ?1 and step_id = ?2")
+                    .map_err(failed)?;
+                for (old_id, new_id) in id_map {
+                    remap.execute(params![channel_id, old_id, new_id]).map_err(failed)?;
+                }
+            } else {
+                for s in &payload.steps {
+                    ins_step
+                        .execute(params![
+                            s.id,
+                            channel_id,
+                            s.run_id,
+                            s.handle,
+                            s.after_seq,
+                            s.kind,
+                            s.body,
+                            s.detail,
+                            s.at,
+                            s.call_id,
+                            s.within_call,
+                            s.act,
+                            s.images,
+                        ])
+                        .map_err(failed)?;
+                }
+            }
+        }
+        tx.prepare_cached("delete from channel_archives where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        drop(db);
+        self.packed.write().unwrap_or_else(|p| p.into_inner()).remove(channel_id);
+        Ok(true)
+    }
+
+    /// Returns `channel_id -> max(messages.at)` for all non-archived channels that have at least one message.
+    pub fn latest_message_times(&self) -> Result<HashMap<String, i64>> {
+        let db = self.read_lock();
+        let mut stmt = db
+            .prepare_cached(
+                "select m.channel_id, max(m.at)
+                 from messages m
+                 join channels c on c.id = m.channel_id
+                 where c.archived = 0
+                 group by m.channel_id",
+            )
+            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// Channel ids that have any task currently working (0), paused (5), queued (6), or reviewing (7).
+    pub fn open_task_channel_ids(&self) -> Result<HashSet<String>> {
+        let db = self.read_lock();
+        let mut stmt = db
+            .prepare_cached("select distinct channel_id from tasks where status in (0, 5, 6, 7)")
+            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// Channel ids that own at least one automation (which would cascade-delete with the channel).
+    pub fn automation_channel_ids(&self) -> Result<HashSet<String>> {
+        let db = self.read_lock();
+        let mut stmt = db
+            .prepare_cached("select distinct channel_id from automations")
+            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    /// Size in bytes of the compressed blob stored for `channel_id`, if packed.
+    #[cfg(test)]
+    pub fn archive_blob_len(&self, channel_id: &str) -> Result<Option<usize>> {
+        let db = self.read_lock();
+        let len: Option<i64> = db
+            .prepare_cached("select length(data) from channel_archives where channel_id = ?1")
+            .map_err(failed)?
+            .query_row([channel_id], |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        Ok(len.map(|n| n.max(0) as usize))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_test_sql(&self, sql: &str) {
+        self.lock().execute_batch(sql).unwrap();
     }
 
     /// Removes a channel's database rows and own folders immediately and updates the cached snapshot without stalling
@@ -2626,6 +3129,9 @@ impl Store {
         let scratch = self.data_dir.join("scratch");
         remove_own_folder(&scratch, &scratch.join(id));
         remove_own_folder(&self.data_dir.join("automations"), &self.automation_files(id));
+        if deleted > 0 {
+            self.packed.write().unwrap_or_else(|p| p.into_inner()).remove(id);
+        }
         Ok(deleted > 0)
     }
 
@@ -3325,6 +3831,7 @@ impl Store {
         let thread_id = draft.thread.and_then(parse_task_id);
         let id = random_id(8);
 
+        self.ensure_unpacked(draft.channel_id)?;
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
         let (author_id, new_author) = match &draft.author {
@@ -3466,6 +3973,7 @@ impl Store {
     /// Removes one message from a channel (used when cancelling or editing a queued user message before a run reads it)
     /// and returns its original body if it existed.
     pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<Option<String>> {
+        self.ensure_unpacked(channel_id)?;
         self.lock()
             .prepare_cached("delete from messages where channel_id = ?1 and id = ?2 returning body")
             .map_err(failed)?
@@ -3488,6 +3996,7 @@ impl Store {
 
     /// The words of the first message `sender` wrote in a channel, None before one.
     pub fn first_body(&self, channel_id: &str, sender: &str) -> Result<Option<String>> {
+        self.ensure_unpacked(channel_id)?;
         self.read_lock()
             .prepare_cached("select body from messages where channel_id = ?1 and main = 1 and sender = ?2 order by seq limit 1")
             .map_err(failed)?
@@ -4034,6 +4543,7 @@ impl Store {
     /// Paginated step history for one agent in a run, always returned oldest-first. When `limit` is set, fetches the
     /// newest `limit` steps (or those strictly before `before_id`) via a reverse index seek on `steps_by_agent`.
     pub fn steps_page(&self, channel_id: &str, run_id: &str, handle: &str, limit: Option<usize>, before_id: Option<i64>) -> Result<Vec<Step>> {
+        self.ensure_unpacked(channel_id)?;
         let db = self.read_lock();
         let Some(limit) = limit else {
             let mut query = db
@@ -4071,6 +4581,7 @@ impl Store {
     /// The files outside its folder that a chat's agents read or changed and whose path ends in `reference`, by the full
     /// paths their CLIs gave, the newest first.
     pub fn files_touched(&self, channel_id: &str, reference: &str) -> Result<Vec<PathBuf>> {
+        self.ensure_unpacked(channel_id)?;
         // Looked up by name alone: a reply writes `notes/a.md` where Windows has `notes\a.md`.
         let name = Path::new(reference).file_name().and_then(|name| name.to_str()).unwrap_or(reference);
         let db = self.read_lock();
@@ -4190,6 +4701,7 @@ impl Store {
 
     /// Loads up to `limit` messages strictly before `before_seq` (oldest first), returning `(messages, has_more)`.
     pub fn messages_before(&self, channel_id: &str, before_seq: i64, limit: usize) -> Result<(Vec<Message>, bool)> {
+        self.ensure_unpacked(channel_id)?;
         let limit = limit.clamp(1, 2000);
         let fetch = (limit.saturating_add(1)) as i64;
         let db = self.read_lock();
@@ -4216,6 +4728,7 @@ impl Store {
 
     /// Every message in a specific task thread, oldest first, using the partial `messages_by_thread` index.
     pub fn thread_messages(&self, channel_id: &str, thread: &str) -> Result<Vec<Message>> {
+        self.ensure_unpacked(channel_id)?;
         let Some(thread_id) = parse_task_id(thread) else {
             return Ok(Vec::new());
         };
@@ -4317,10 +4830,12 @@ impl Store {
     }
 
     pub fn messages(&self, channel_id: &str) -> Result<Vec<Message>> {
+        self.ensure_unpacked(channel_id)?;
         self.messages_in(&self.read_lock(), channel_id)
     }
 
     pub fn latest_main_seq_before(&self, channel_id: &str, sender: &str, before_seq: i64) -> Result<i64> {
+        self.ensure_unpacked(channel_id)?;
         self.read_lock()
             .prepare_cached("select coalesce(max(seq), 0) from messages where channel_id = ?1 and main = 1 and sender = ?2 and seq < ?3")
             .map_err(failed)?
@@ -4333,6 +4848,7 @@ impl Store {
         if limit == 0 || up_to_seq <= after_seq {
             return Ok(Vec::new());
         }
+        self.ensure_unpacked(channel_id)?;
         let db = self.read_lock();
         self.ensure_authors_loaded_in(&db)?;
         let authors = self.authors.read().unwrap_or_else(|p| p.into_inner());
@@ -5512,7 +6028,7 @@ mod tests {
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
         let allowed = [
-            "agent_last_steps", "authors", "automations", "channel_draft_images", "channels", "messages", "projects", "sessions", "settings", "sqlite_sequence",
+            "agent_last_steps", "authors", "automations", "channel_archives", "channel_draft_images", "channels", "messages", "projects", "sessions", "settings", "sqlite_sequence",
             "sqlite_stat1", "sqlite_stat4", "steps", "tasks", "worktree_seats",
         ];
         for table in &tables {
@@ -6505,7 +7021,7 @@ mod tests {
         let db_path = data.path().join("umbratic.sqlite");
         {
             // Build a v38 database with an existing project and chat.
-            let pre = Store::open_with(&db_path, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+            let pre = Store::open_with(&db_path, &MIGRATIONS[..9]).unwrap();
             let _ = pre.add_first_channel("General", "New chat").unwrap();
         }
         let upgraded = Store::open(&db_path).unwrap();
@@ -6515,5 +7031,215 @@ mod tests {
         let fresh_dir = tempfile::tempdir().unwrap();
         let fresh = Store::open(&fresh_dir.path().join("umbratic.sqlite")).unwrap();
         assert!(!fresh.snapshot_data("settings", "current").unwrap().fresh_start);
+    }
+
+    #[test]
+    fn migration_v40_backfills_archived_at_for_existing_archived_chats() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        {
+            // Build a v39 database (v30..=v39 = MIGRATIONS[..10]).
+            let pre = Store::open_with(&db_path, &MIGRATIONS[..10]).unwrap();
+            let p = test_project(&pre);
+            pre.lock()
+                .execute_batch(&format!(
+                    "insert into channels (id, project_id, kind, name, archived, created_at) values ('old_arch', '{p}', 1, 'Archived before v40', 1, 100);
+                     insert into channels (id, project_id, kind, name, archived, created_at) values ('active', '{p}', 0, 'Still open', 0, 200);"
+                ))
+                .unwrap();
+        }
+        let before = now();
+        let upgraded = Store::open(&db_path).unwrap();
+        let after = now();
+        let arch = upgraded.channel("old_arch").unwrap();
+        assert!(arch.archived);
+        let at = arch.archived_at.expect("already-archived chat must get archived_at during v40 migration");
+        assert!(at >= before && at <= after, "archived_at={at} should be within migration window [{before}, {after}]");
+        let active = upgraded.channel("active").unwrap();
+        assert!(!active.archived);
+        assert_eq!(active.archived_at, None);
+        assert_eq!(active.unarchived_at, None);
+    }
+
+    #[test]
+    fn pack_and_unpack_round_trip_and_step_id_collision() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let c1 = store.add_channel(&p, ChannelKind::Channel, "c1", Some("/tmp/c1"), None, false).unwrap().id;
+        let c2 = store.add_channel(&p, ChannelKind::Channel, "c2", Some("/tmp/c2"), None, false).unwrap().id;
+
+        for i in 1..=5 {
+            store
+                .post(Draft {
+                    channel_id: &c1,
+                    run_id: "r1",
+                    from: if i % 2 == 1 { USER } else { LEAD },
+                    to: vec![if i % 2 == 1 { LEAD } else { USER }.into()],
+                    kind: MessageKind::Message,
+                    main: true,
+                    body: &format!("message-{i}"),
+                    images: Vec::new(),
+                    verdict: None,
+                    author: None,
+                    thread: None,
+                })
+                .unwrap();
+        }
+        let batch1: Vec<Did> = (0..5)
+            .map(|i| Did {
+                kind: StepKind::Tool,
+                body: format!("step-{i}"),
+                detail: Some(format!("/tmp/c1/file-{i}.rs")),
+                call: Some(format!("call-{i}")),
+                within: None,
+                act: Some(StepAct::Read),
+                seen: Vec::new(),
+            })
+            .collect();
+        let orig_steps = store.add_steps_batch(&c1, "r1", LEAD, 1, batch1).unwrap();
+        let orig_msgs = store.messages(&c1).unwrap();
+        let orig_last_step_id = store.last_steps(&c1).unwrap()[0].id;
+        assert_eq!(orig_last_step_id, orig_steps.last().unwrap().id);
+
+        // Archive and pack c1.
+        store.set_archived(std::slice::from_ref(&c1), true).unwrap();
+        assert!(store.pack_channel(&c1).unwrap());
+        assert!(store.is_packed(&c1));
+        assert!(!store.pack_channel(&c1).unwrap());
+
+        // Raw tables must hold zero rows for c1 while packed.
+        let (msg_rows, step_rows): (i64, i64) = {
+            let db = store.read_lock();
+            let m: i64 = db.query_row("select count(*) from messages where channel_id = ?1", [&c1], |r| r.get(0)).unwrap();
+            let s: i64 = db.query_row("select count(*) from steps where channel_id = ?1", [&c1], |r| r.get(0)).unwrap();
+            (m, s)
+        };
+        assert_eq!((msg_rows, step_rows), (0, 0));
+
+        // Insert steps in c2 reusing the freed step ids.
+        let batch2: Vec<Did> = (0..8)
+            .map(|i| Did {
+                kind: StepKind::Output,
+                body: format!("other-{i}"),
+                detail: None,
+                call: None,
+                within: None,
+                act: None,
+                seen: Vec::new(),
+            })
+            .collect();
+        let c2_steps = store.add_steps_batch(&c2, "r2", LEAD, 1, batch2).unwrap();
+        let c2_ids: HashSet<i64> = c2_steps.iter().map(|s| s.id).collect();
+        assert!(orig_steps.iter().any(|s| c2_ids.contains(&s.id)), "expected c2 to reuse freed step ids");
+
+        // Unpack c1 and verify identical messages, steps, order, zero id collision, and updated agent_last_steps.
+        assert!(store.unpack_channel(&c1).unwrap());
+        assert!(!store.is_packed(&c1));
+
+        let restored_msgs = store.messages(&c1).unwrap();
+        assert_eq!(serde_json::to_value(&restored_msgs).unwrap(), serde_json::to_value(&orig_msgs).unwrap());
+
+        let restored_steps = store.steps(&c1, "r1", LEAD).unwrap();
+        assert_eq!(restored_steps.len(), orig_steps.len());
+        for (orig, rest) in orig_steps.iter().zip(restored_steps.iter()) {
+            assert!(!c2_ids.contains(&rest.id), "restored step id {} collided with c2", rest.id);
+            assert_eq!(rest.body, orig.body);
+            assert_eq!(rest.detail, orig.detail);
+            assert_eq!(rest.call, orig.call);
+            assert_eq!(rest.act, orig.act);
+            assert_eq!(rest.after, orig.after);
+        }
+        for pair in restored_steps.windows(2) {
+            assert!(pair[0].id < pair[1].id, "restored step ordering must be preserved");
+        }
+        let restored_last = store.last_steps(&c1).unwrap();
+        assert_eq!(restored_last.len(), 1);
+        assert_eq!(restored_last[0].id, restored_steps.last().unwrap().id);
+        assert_eq!(store.steps(&c2, "r2", LEAD).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn pack_reclaims_disk_space_and_survives_restart() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let p = test_project(&store);
+        let w1 = store.add_channel(&p, ChannelKind::Channel, "W1", Some("/tmp/f1"), None, false).unwrap().id;
+        let w2 = store.add_channel(&p, ChannelKind::Channel, "W2", Some("/tmp/f2"), None, false).unwrap().id;
+        let big = "the quick brown fox jumps over the lazy dog ".repeat(90);
+        for ws in [&w1, &w2] {
+            let batch: Vec<Did> = (0..300)
+                .map(|i| Did {
+                    kind: StepKind::Output,
+                    body: format!("{i}: {big}"),
+                    detail: None,
+                    call: None,
+                    within: None,
+                    act: None,
+                    seen: Vec::new(),
+                })
+                .collect();
+            store.add_steps_batch(ws, "r1", LEAD, 1, batch).unwrap();
+        }
+        store.close_cleanly();
+        let before = std::fs::metadata(&db_path).unwrap().len();
+
+        store.set_archived(std::slice::from_ref(&w1), true).unwrap();
+        assert!(store.pack_channel(&w1).unwrap());
+        let blob_len = store.archive_blob_len(&w1).unwrap().unwrap();
+        store.reclaim_removed_channel();
+        store.close_cleanly();
+        let after = std::fs::metadata(&db_path).unwrap().len();
+        eprintln!("archive pack sample: before={before} after={after} blob={blob_len}");
+        assert!(after < before * 7 / 10, "expected disk space reclamation after packing: before={before} after={after} blob={blob_len}");
+        drop(store);
+
+        // Survives restart: packed set is reloaded from channel_archives.
+        let reopened = Store::open(&db_path).unwrap();
+        assert!(reopened.is_packed(&w1));
+        assert!(reopened.channel(&w1).unwrap().archived);
+        assert!(reopened.channel(&w1).unwrap().archived_at.is_some());
+        assert_eq!(reopened.steps(&w1, "r1", LEAD).unwrap().len(), 300);
+        assert!(!reopened.is_packed(&w1));
+    }
+
+    #[test]
+    fn corrupt_archive_blob_errors_and_keeps_blob() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let ch = store.add_channel(&p, ChannelKind::Dm, "corrupt", None, None, false).unwrap().id;
+        store
+            .post(Draft {
+                channel_id: &ch,
+                run_id: "r1",
+                from: USER,
+                to: vec![LEAD.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "keep me safe",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
+        store.set_archived(std::slice::from_ref(&ch), true).unwrap();
+        assert!(store.pack_channel(&ch).unwrap());
+
+        // Corrupt the compressed blob.
+        store
+            .lock()
+            .execute("update channel_archives set data = x'deadbeef' where channel_id = ?1", [&ch])
+            .unwrap();
+
+        assert!(store.unpack_channel(&ch).is_err());
+        assert!(store.messages(&ch).is_err());
+        assert!(store.set_archived(std::slice::from_ref(&ch), false).is_err());
+        // Blob stays and chat stays archived.
+        assert!(store.is_packed(&ch));
+        assert!(store.archive_blob_len(&ch).unwrap().is_some());
+        assert!(store.channel(&ch).unwrap().archived);
     }
 }

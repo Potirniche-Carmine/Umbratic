@@ -781,8 +781,8 @@ pub struct Channel {
     /// The message the person would likely send next, as the lead's latest reply suggests it, until either writes again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
-    /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
-    /// the Board. Writing in it brings it back. Always false on a channel.
+    /// A chat (team channel or direct chat) put away: kept compressed with everything in it, but left off the lists,
+    /// the sidebar's dot and the Board. Writing in it brings it back. Deleted 30 days after `archived_at`.
     pub archived: bool,
     /// When it was archived, while it is: it is deleted 30 days after.
     #[serde(default, skip_serializing_if = "Option::is_none")]

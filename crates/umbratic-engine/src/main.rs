@@ -131,6 +131,7 @@ async fn run(key: Result<Key, String>, data: PathBuf) -> Result<(), String> {
     // The app that started the engine has its address at once; finding the CLIs takes a moment longer, and asking
     // for their newest versions longer still.
     let background = tokio::spawn(engine.clone().keep_looking_for_updates());
+    let archive_sweeper = tokio::spawn(engine.clone().keep_sweeping_archives());
 
     let closed = async {
         if owned {
@@ -146,7 +147,9 @@ async fn run(key: Result<Key, String>, data: PathBuf) -> Result<(), String> {
         _ = terminated() => Ok(()),
     };
     background.abort();
+    archive_sweeper.abort();
     let _ = background.await;
+    let _ = archive_sweeper.await;
     // Flush WAL and run PRAGMA optimize cleanly before exit so updates and restarts always start from a clean DB.
     engine.shutdown();
     result

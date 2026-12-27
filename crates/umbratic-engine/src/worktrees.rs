@@ -1252,6 +1252,89 @@ pub async fn cleanup_channel(
     }
 }
 
+/// Returns `true` when deleting `ws_id` could drop work that exists nowhere else (uncommitted changes in any of
+/// its worktrees, commits on its branch or worktrees not in `base_branch`), or when that cannot be determined.
+pub async fn has_unlanded_work(
+    paths: &Paths,
+    data_dir: &Path,
+    folder_path: &Path,
+    ws_id: &str,
+    branch: Option<&str>,
+    base_branch: Option<&str>,
+) -> bool {
+    let ws_root = channel_root(data_dir, ws_id);
+    let has_ws_root = crate::store::is_inside(&data_dir.join("worktrees"), &ws_root) && ws_root.is_dir();
+    let entries: Vec<PathBuf> = if has_ws_root {
+        match std::fs::read_dir(&ws_root) {
+            Ok(read) => read.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect(),
+            Err(_) => return true,
+        }
+    } else {
+        Vec::new()
+    };
+
+    // No worktrees and no recorded branch means no git work tied to this chat exists.
+    if entries.is_empty() && branch.is_none() {
+        return false;
+    }
+
+    if !folder_path.is_dir() {
+        return true;
+    }
+
+    let Ok(top) = paths.git(folder_path, &["rev-parse", "--show-toplevel"]).await else {
+        return true;
+    };
+    if !top.success {
+        return true;
+    }
+    let root = PathBuf::from(top.stdout.trim());
+    if !root.is_dir() {
+        return true;
+    }
+
+    // Check every worktree directory belonging to this chat.
+    for entry in &entries {
+        let Ok(status) = paths.git(entry, &["status", "--porcelain"]).await else {
+            return true;
+        };
+        if !status.success || !status.stdout.trim().is_empty() {
+            return true;
+        }
+        let Some(base) = base_branch else {
+            return true;
+        };
+        let Ok(merged) = paths.git(entry, &["merge-base", "--is-ancestor", "HEAD", base]).await else {
+            return true;
+        };
+        if !merged.success {
+            return true;
+        }
+    }
+
+    // Check the chat's branch if recorded.
+    if let Some(branch) = branch {
+        let branch_ref = format!("refs/heads/{branch}");
+        match ref_exists(paths, &root, &branch_ref).await {
+            Ok(true) => {
+                let Some(base) = base_branch else {
+                    return true;
+                };
+                let Ok(merged) = paths.git(&root, &["merge-base", "--is-ancestor", &branch_ref, base]).await else {
+                    return true;
+                };
+                if !merged.success {
+                    return true;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return true,
+        }
+    }
+
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictPrep {
     Clean,
