@@ -91,3 +91,9 @@ export function nextUnanswered(questions: AskQuestion[], chosen: Record<number, 
   }
   return null;
 }
+
+/** What the button under several questions does from the one at `at`: goes to the next still without an answer, or sends
+ * them all once there is none. `on` once the question shown has its answer. */
+export function stepOf(answered: boolean[], at: number): {label: 'Next' | 'Send'; on: boolean} {
+  return {label: answered.some((done, index) => !done && index !== at) ? 'Next' : 'Send', on: !!answered[at]};
+}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, askLines, moreBelow, nextUnanswered, ready} from '../../packages/app/src/asking.ts';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, askLines, moreBelow, nextUnanswered, ready, stepOf} from '../../packages/app/src/asking.ts';
 
 const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
 const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
@@ -94,4 +94,13 @@ test('the next question without an answer comes after the one answered, going ro
   assert.equal(nextUnanswered([one, many, one], {2: ['SQLite']}, {}, 2), 0);
   assert.equal(nextUnanswered([one, many], {0: ['Postgres']}, {1: 'Fuzzing'}, 0), null);
   assert.equal(nextUnanswered([one], {}, {0: 'DuckDB'}, 0), null);
+});
+
+test('the button goes on while another question is open, and sends once none is', () => {
+  // The second of three was answered in the person's own words: the third is still open.
+  assert.deepEqual(stepOf([true, true, false], 1), {label: 'Next', on: true});
+  assert.deepEqual(stepOf([true, true, false], 2), {label: 'Send', on: false});
+  assert.deepEqual(stepOf([true, true, true], 2), {label: 'Send', on: true});
+  assert.deepEqual(stepOf([false, false], 0), {label: 'Next', on: false});
+  assert.deepEqual(stepOf([true], 0), {label: 'Send', on: true});
 });

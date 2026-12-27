@@ -1,6 +1,6 @@
 import React, {memo, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
-import {answersAtOnce, answersOf, nextUnanswered, ready} from './asking';
+import {answersAtOnce, answersOf, nextUnanswered, ready, stepOf} from './asking';
 import {DictateGlyph, type Speech} from './Composer';
 import {Button, Hoverable, IconButton, Tip} from './controls';
 import {pressEscape} from './escape';
@@ -17,8 +17,8 @@ type Others = Record<number, string>;
 /**
  * What an agent asks the person in its own words, over the message box: one question at a time, with a tab for each
  * when there are several, its options in a numbered list, and a last row to write or dictate an answer of their own.
- * One question with one choice is answered by the click; otherwise Send sends them all. The X dismisses it. The
- * agent's turn waits for either.
+ * One question with one choice is answered by the click; otherwise Next goes on and Send sends them all. The X
+ * dismisses it. The agent's turn waits for either.
  */
 export const QuestionCard = memo(function QuestionCard({asking, questions, speech, onAnswer, onDismiss}: {
   asking: Asking; questions: AskQuestion[]; speech?: Speech;
@@ -75,6 +75,8 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
     else send(chosen, other);
   };
 
+  const step = stepOf(questions.map(item => item.question in answers), current);
+
   return <View accessibilityRole="alert" style={styles.card}>
     {several ? <View style={[styles.navBar, styles.clearsX]}>
       <View style={styles.tabs}>
@@ -105,8 +107,8 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
         onChange={text => { dictation.typed(text); write(current, text); }} onSubmit={submit} />
     </View>
     {!atOnce ? <View style={styles.foot}>
-      <Button label="Send" primary disabled={busy || !ready(questions, chosen, other)} onPress={() => send(chosen, other)}
-        accessibilityLabel={`Send answers: ${questions[0].question}`} />
+      <Button label={step.label} primary disabled={busy || !step.on} onPress={submit}
+        accessibilityLabel={step.label === 'Next' ? 'Next unanswered question' : `Send answers: ${questions[0].question}`} />
     </View> : null}
     <Tip text="Dismiss" style={styles.x}>
       <IconButton icon="close" label={`Dismiss: ${questions[0].question}`} size={14} disabled={busy} onPress={dismiss} />
@@ -213,7 +215,7 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
     const value = (other[i]?.trim() || picked[i]?.trim() || '');
     if (value) merged[i] = value;
   });
-  const allReady = questions.every((_, i) => !!merged[i]);
+  const step = stepOf(questions.map((_, i) => !!merged[i]), current);
 
   const nextUnansweredIndex = (nextMerged: Record<number, string>, from: number): number | null => {
     for (let step = 1; step < questions.length; step++) {
@@ -221,6 +223,12 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
       if (!nextMerged[idx]) return idx;
     }
     return null;
+  };
+
+  const goOn = () => {
+    const next = nextUnansweredIndex(merged, current);
+    if (next !== null) setCurrent(next);
+    else submitAll(merged);
   };
 
   const submitAll = (nextMerged: Record<number, string>) => {
@@ -302,8 +310,8 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
       </Pressable>
     </View>
     {several ? <View style={styles.foot}>
-      <Button label="Send" primary disabled={!allReady} onPress={() => submitAll(merged)}
-        accessibilityLabel="Send answers" />
+      <Button label={step.label} primary disabled={!step.on} onPress={goOn}
+        accessibilityLabel={step.label === 'Next' ? 'Next unanswered question' : 'Send answers'} />
     </View> : null}
   </View>;
 });

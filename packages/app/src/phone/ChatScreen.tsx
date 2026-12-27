@@ -1,7 +1,7 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ActionSheetIOS, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLines, nextUnanswered, ready} from '../asking';
+import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLines, nextUnanswered, ready, stepOf} from '../asking';
 import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
@@ -265,7 +265,7 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
     else if (answered(at)) moveOn(chosen, other);
   };
   const several = questions.length > 1;
-  const allReady = ready(questions, chosen, other);
+  const step = stepOf(questions.map((_, index) => answered(index)), at);
   const pill = (label: string, current: boolean, done: boolean) =>
     <View style={[styles.pill, {backgroundColor: current ? colors.ink : colors.fill}]}>
       {done ? <Icon name="check" size={13} color={current ? colors.onInk : colors.secondary} /> : null}
@@ -319,17 +319,17 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
           <TextInput editable={!busy} value={spokenIn(dictation, written)} onSubmitEditing={submit}
             onChangeText={next => typedIn(dictation, written, next, text => write(at, () => text))}
             placeholder={dictationHint(dictation, 'Type something…')} placeholderTextColor={colors.placeholder}
-            returnKeyType={several && !allReady ? 'next' : 'send'} accessibilityLabel={`Your own answer: ${question.question}`}
+            returnKeyType={step.label === 'Next' ? 'next' : 'send'} accessibilityLabel={`Your own answer: ${question.question}`}
             style={[styles.ownField, !!dictation.heard && {color: colors.placeholder}]} />
           {dictation.available ? <MicButton dictation={dictation} /> : null}
         </View>
       </View>
       {dictation.error ? <Text accessibilityRole="alert" style={styles.micError} onPress={dictation.clearError}>{dictation.error}</Text> : null}
     </ScrollView>
-    {!answersAtOnce(questions) || written.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={`Send answers: ${questions[0].question}`}
-      accessibilityState={{disabled: busy || !allReady}} disabled={busy || !allReady} onPress={() => send(chosen, other)}
-      style={({pressed}) => [styles.sendAll, {backgroundColor: colors.ink}, (busy || !allReady) && styles.off, pressed && styles.pressed]}>
-      <Text style={[styles.askLabel, {color: colors.onInk}]}>Send</Text>
+    {!answersAtOnce(questions) || written.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={step.label === 'Next' ? 'Next unanswered question' : `Send answers: ${questions[0].question}`}
+      accessibilityState={{disabled: busy || !step.on}} disabled={busy || !step.on} onPress={submit}
+      style={({pressed}) => [styles.sendAll, {backgroundColor: colors.ink}, (busy || !step.on) && styles.off, pressed && styles.pressed]}>
+      <Text style={[styles.askLabel, {color: colors.onInk}]}>{step.label}</Text>
     </Pressable> : null}
   </View>;
 });
