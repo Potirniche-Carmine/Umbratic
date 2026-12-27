@@ -326,7 +326,9 @@ export type Start = {id: string; projectId: string; name: string; folder: string
   /** A lead paused at these CLIs' usage limits, going on this many minutes from now. */
   paused?: {by: ProviderId[]; minutes: number};
   /** A run that is under way as the page opens, started this many milliseconds before. */
-  live?: {body: string; script: Script; started: number}};
+  live?: {body: string; script: Script; started: number};
+  /** Epoch ms when this sample chat was archived; sets `archived: true` when present. */
+  archivedAt?: number};
 
 /** The checkout page with its new discount field, as a browser's screenshot of it. */
 const CHECKOUT_SHOT = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300">
@@ -830,6 +832,21 @@ export const CHANNELS: Start[] = [
     past: [{body: 'A regex for our SKUs: three capitals, a dash, four digits, and maybe a dash and two more.', script: skuAnswer, at: ago(60 * 24 * 5)}]},
   {id: 'dm-rounding', projectId: 'proj-invoice', name: 'Discount rounding', folder: 'storefront', model: opus, worktree: true,
     past: [{body: 'How are discounts rounded?', script: roundingAnswer, at: ago(60 * 24 * 2)}]},
+  {id: 'arch-sidebar-spacing', projectId: 'proj-umbratic', name: 'Sidebar spacing audit', folder: 'umbratic',
+    archivedAt: ago(60 * 24 * 2),
+    past: [{body: 'Where are sidebar row heights defined?', script: shortcutsAnswer, at: ago(60 * 24 * 4)}]},
+  {id: 'arch-dm-release', projectId: 'proj-umbratic', name: 'Release checklist draft', folder: 'umbratic', model: opus,
+    archivedAt: ago(60 * 24 * 18),
+    past: [{body: 'Draft a short release checklist.', script: releaseNotesSaved, at: ago(60 * 24 * 20)}]},
+  {id: 'arch-storefront-tax', projectId: 'proj-storefront', name: 'Tax calculation notes', folder: 'storefront',
+    archivedAt: ago(60 * 24 * 12),
+    past: [{body: 'How do we round checkout totals?', script: moneyAnswer, at: ago(60 * 24 * 15)}]},
+  {id: 'arch-storefront-dm', projectId: 'proj-storefront', name: 'Email subject lines', folder: 'storefront', model: sol,
+    archivedAt: ago(60 * 24 * 30),
+    past: [{body: 'Tighten the order receipt subject lines.', script: receiptsAnswer, at: ago(60 * 24 * 32)}]},
+  {id: 'arch-trail-icons', projectId: 'proj-trail', name: 'Map pin icons', folder: 'trail-app',
+    archivedAt: ago(60 * 24 * 29),
+    past: [{body: 'List the map pin states we need.', script: retryAnswer, at: ago(60 * 24 * 31)}]},
 ];
 
 /** What a DM answers when the demo has no script for it. */

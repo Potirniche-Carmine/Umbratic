@@ -161,7 +161,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 export const Sidebar = memo(function Sidebar({
   project, channels, dms, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
   onResizeEnd, onOpen, onOpenDm, onDmSettings, onReorderDms, onNewChat, onRename, onMarkRead, onArchive, onDelete,
-  notesOpen, onNotes, onEditProject, onMarkProjectRead, onRemoveProject,
+  notesOpen, onNotes, archivedOpen, onArchived, onEditProject, onMarkProjectRead, onRemoveProject,
   onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
 }: {
   project: Project | null;
@@ -188,6 +188,8 @@ export const Sidebar = memo(function Sidebar({
   onDelete?: (channel: Channel) => void;
   /** The project's Notes are on screen, and what opens them. */
   notesOpen?: boolean; onNotes?: (project: Project) => void;
+  /** The Archived page (or an archived chat) is on screen, and what opens it. */
+  archivedOpen?: boolean; onArchived?: () => void;
   onEditProject?: (project: Project) => void;
   onMarkProjectRead?: (project: Project) => void;
   onRemoveProject?: (project: Project) => void;
@@ -213,12 +215,10 @@ export const Sidebar = memo(function Sidebar({
   const [environmentMenu, setEnvironmentMenu] = useState<{id: string; anchor: Rect} | null>(null);
   const openEnvironmentMenu = useCallback((id: string, anchor: Rect) => setEnvironmentMenu({id, anchor}), []);
   const [showAllChats, setShowAllChats] = useState(false);
-  const [archivedOpen, setArchivedOpen] = useState(false);
 
   const projectId = project?.id ?? null;
   useEffect(() => {
     setShowAllChats(false);
-    setArchivedOpen(false);
     setProjectMenu(null);
   }, [projectId]);
 
@@ -311,7 +311,6 @@ export const Sidebar = memo(function Sidebar({
   );
   const shownChats = useMemo(() => visibleChats(grouped.chats, currentId, showAllChats), [grouped.chats, currentId, showAllChats]);
   const dmKeys = useMemo(() => dms.map(seat => `${seat.provider}/${seat.model}`), [dms]);
-  const dmKeySet = useMemo(() => new Set(dmKeys), [dmKeys]);
   const dmLabels = useMemo(
     () => dms.map(seat => agentModelName({...seat, name: providers.find(item => item.id === seat.provider)?.agent ?? seat.provider}, providers)),
     [dms, providers],
@@ -319,11 +318,6 @@ export const Sidebar = memo(function Sidebar({
   const dmDotMap = useMemo(
     () => (project ? modelDots(channels, project.id) : new Map<string, Dot>()),
     [channels, project],
-  );
-  // Archived team chats, plus any archived direct chat whose model is no longer listed in Direct Messages.
-  const sidebarArchived = useMemo(
-    () => grouped.archived.filter(item => item.kind !== 'dm' || !item.model || !dmKeySet.has(`${item.model.provider}/${item.model.model}`)),
-    [grouped.archived, dmKeySet],
   );
   const projectReadable = useMemo(
     () => !!project && channels.some(c => c.projectId === project.id && !c.archived && readable(c)),
@@ -390,7 +384,8 @@ export const Sidebar = memo(function Sidebar({
         <View style={[styles.skeletonBar, {width: '48%'}]} />
       </View> : project ? <>
       {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={() => onNotes(project)} /> : null}
-      <SectionHeader title="Chats" first={!onNotes}>
+      {onArchived ? <Row label="Archived" icon="archive" state={null} bold={false} selected={!!archivedOpen} onPress={onArchived} /> : null}
+      <SectionHeader title="Chats" first={!onNotes && !onArchived}>
         {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}
       </SectionHeader>
       {shownChats.items.map(renderChat)}
@@ -407,18 +402,6 @@ export const Sidebar = memo(function Sidebar({
         return <Row seat={seat} label={dmLabels[index]} provider={seat.provider} state={state} bold={state === 'waiting' || state === 'unread'}
           selected={!!current && chatsWith(current, seat, project.id)} paused={settingsOpen} onOpenDm={onOpenDm} />;
       }}</DragList>
-      {sidebarArchived.length > 0 ? <View style={styles.archivedWrap}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={`Archived, ${sidebarArchived.length}`} accessibilityState={{expanded: archivedOpen}}
-          onPress={() => setArchivedOpen(open => !open)}
-          style={({hovered, pressed}) => [styles.archivedToggle, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-          {({hovered}) => <>
-            <Icon name={archivedOpen ? 'chevronDown' : 'chevronRight'} size={13} color={hovered ? colors.text : colors.muted} />
-            <Text selectable={false} style={[styles.archivedTitle, hovered && {color: colors.text}]}>Archived</Text>
-            <Text selectable={false} style={styles.archivedCount}>{sidebarArchived.length}</Text>
-          </>}
-        </Hoverable>
-        {archivedOpen ? sidebarArchived.map(renderChat) : null}
-      </View> : null}
       </> : null}
       </Animated.View>
       {environments ? <View style={styles.places}>
@@ -512,10 +495,6 @@ const useStyles = themed(colors => StyleSheet.create({
   moreButton: {width: 24, height: 22, borderRadius: 5, alignItems: 'center', justifyContent: 'center'},
   showAll: {height: 28, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 7, marginTop: 2},
   showAllText: {fontSize: 12.5, color: colors.muted},
-  archivedWrap: {marginTop: 12, gap: 1},
-  archivedToggle: {height: 28, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, borderRadius: 7},
-  archivedTitle: {fontSize: 12.5, fontWeight: '500', color: colors.muted},
-  archivedCount: {fontSize: 11.5, color: colors.faint},
   foot: {gap: 4, paddingHorizontal: 8, paddingTop: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   update: {alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, height: 24, paddingHorizontal: 9, borderRadius: 12,
     backgroundColor: colors.fill},

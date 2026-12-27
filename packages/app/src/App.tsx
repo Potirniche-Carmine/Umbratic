@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
+import {ArchivedPage} from './ArchivedPage';
 import {nextWaiting, readable, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
 import {Chat, type ChatLimit} from './Chat';
@@ -601,7 +602,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   return null;
 }
 
-type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes'; id: string};
+type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes'; id: string} | {kind: 'archived'};
 
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
@@ -618,7 +619,7 @@ const MAX_NAV_HISTORY = 50;
 
 function sameNav(a: NavEntry | undefined, b: NavEntry): boolean {
   if (!a || a.kind !== b.kind) return false;
-  return a.kind === 'home' || (b.kind !== 'home' && a.id === b.id);
+  return a.kind === 'home' || a.kind === 'archived' || (b.kind !== 'home' && b.kind !== 'archived' && a.id === b.id);
 }
 
 /** A direct chat's one agent, as the chat and the panel show it. */
@@ -664,6 +665,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [lastProjectId, setLastProjectId] = useState<string | null>(null);
   /** The project whose Notes are on screen: no chat is open meanwhile, as on the Board, so nothing is read behind them. */
   const [notesAt, setNotesAt] = useState<string | null>(null);
+  const [archivedAt, setArchivedAt] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The automation opened from the line in a channel saying the lead made it.
   const [editingAutomation, setEditingAutomation] = useState<Automation | null>(null);
@@ -1020,9 +1022,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
 
   const noChat = !!snapshot && !connect && !noProjects && (homeChosen || !channel);
   const notesProject = noChat && notesAt ? projects.find(item => item.id === notesAt) ?? null : null;
-  const atHome = noChat && !notesProject;
+  const showArchived = noChat && !notesProject && archivedAt;
+  const atHome = noChat && !notesProject && !showArchived;
   const inMain = !!snapshot && !connect && !noProjects && !noChat && !!channel;
-  useEffect(() => { if (!noChat) setNotesAt(null); }, [noChat]);
+  useEffect(() => { if (!noChat) { setNotesAt(null); setArchivedAt(false); } }, [noChat]);
   const openProject = useMemo(() => {
     if (!projects.length) return null;
     if (notesProject) return notesProject;
@@ -1056,7 +1059,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const notesId = notesProject?.id ?? null;
   useEffect(() => {
     if (!hasSnapshot || connect) return;
-    const entry: NavEntry | null = notesId ? {kind: 'notes', id: notesId} : atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
+    const entry: NavEntry | null = notesId ? {kind: 'notes', id: notesId} : showArchived ? {kind: 'archived'} : atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
     if (!entry) return;
     if (navSkipRef.current) {
       navSkipRef.current = false;
@@ -1069,7 +1072,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       const trimmed = head.length > MAX_NAV_HISTORY ? head.slice(head.length - MAX_NAV_HISTORY) : head;
       return {entries: trimmed, index: trimmed.length - 1};
     });
-  }, [hasSnapshot, connect, notesId, atHome, channelId]);
+  }, [hasSnapshot, connect, notesId, showArchived, atHome, channelId]);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -1085,6 +1088,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     onCloseSettings();
     if (target.kind === 'channel') { actions.open(target.id); return; }
     setNotesAt(target.kind === 'notes' ? target.id : null);
+    setArchivedAt(target.kind === 'archived');
     actions.goHome();
   }, [onCloseSettings, actions]);
   const onBack = useCallback(() => navigateHistory(-1), [navigateHistory]);
@@ -1097,7 +1101,15 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const onNotes = useCallback((project: Project) => {
     onCloseSettings();
     setLastProjectId(project.id);
+    setArchivedAt(false);
     setNotesAt(project.id);
+    actions.goHome();
+  }, [onCloseSettings, actions]);
+
+  const onArchived = useCallback(() => {
+    onCloseSettings();
+    setNotesAt(null);
+    setArchivedAt(true);
     actions.goHome();
   }, [onCloseSettings, actions]);
 
@@ -1439,6 +1451,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     }
     void actions.archiveChats([item.id], archived);
   }, [channel, channels, actions, can]);
+  const onUnarchiveChat = useCallback((item: Channel) => { void actions.archiveChats([item.id], false); }, [actions]);
   const onDeleteChatConfirm = useCallback((item: Channel) => {
     const remove = () => actions.removeChats([item.id]);
     if (!channel || item.id !== channel.id) { void remove(); return; }
@@ -1627,6 +1640,16 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     </View>;
   } else if (notesProject) {
     body = <ProjectNotes key={notesProject.id} project={notesProject} onSave={actions.saveNotes} error={error} onDismissError={actions.dismissError} />;
+  } else if (showArchived) {
+    body = <ArchivedPage
+      channels={channels ?? snapshot.channels}
+      projects={snapshot.projects}
+      openProjectId={openProject?.id ?? null}
+      paused={settingsPaused}
+      onOpen={onOpenChannel}
+      onUnarchive={can('dms.archive') ? onUnarchiveChat : undefined}
+      onDelete={can('channels.remove') ? onDeleteChatPrompt : undefined}
+    />;
   } else if (atHome || !channel) {
     body = <View style={styles.main}>
       <Board channels={snapshot.channels} projects={snapshot.projects} tasksById={tasksById} automations={automations} skills={skills} agents={snapshot.team.agents} providers={snapshot.providers}
@@ -1739,6 +1762,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           currentId={noChat ? null : channelId}
           notesOpen={!!notesProject}
           onNotes={can('projects.update') ? onNotes : undefined}
+          archivedOpen={showArchived || !!(channel?.archived && !noChat)}
+          onArchived={onArchived}
           width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
           providers={snapshot?.providers ?? EMPTY_PROVIDERS}
           userName={settings.userName}

@@ -1,5 +1,6 @@
 import React, {memo, useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption} from './archive';
 import {Avatar} from './Avatar';
 import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
@@ -32,6 +33,7 @@ const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
+const AUTO_ARCHIVE = AUTO_ARCHIVE_CHOICES.map(item => ({id: item.hours, label: item.label}));
 const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
   off: 'The computer sleeps as it is set to.',
   working: 'Keeps the computer and its screen on while its agents work.',
@@ -254,6 +256,10 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
           <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
         </Row>
+        {settings.autoArchiveHours !== undefined ? <Row label="Archive chats after" caption={autoArchiveCaption(settings.autoArchiveHours)}>
+          <Segmented label="Archive chats after" value={settings.autoArchiveHours} options={AUTO_ARCHIVE}
+            onChange={autoArchiveHours => onSet({autoArchiveHours})} style={styles.autoArchive} />
+        </Row> : null}
         <Row label="Local files to copy" caption="Relative paths copied into fresh worktrees, separated by commas." last
             below={<View style={styles.data}>
               <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
@@ -577,6 +583,7 @@ const useStyles = themed(colors => StyleSheet.create({
   browsers: {maxWidth: '100%', flexShrink: 1},
   theme: {width: 230},
   keepAwake: {width: 330},
+  autoArchive: {width: 320},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},

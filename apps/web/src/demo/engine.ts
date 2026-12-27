@@ -190,7 +190,7 @@ export class Engine {
       team: item.kind === 'channel' ? (item.team ?? this.team) : undefined, worktree: item.worktree,
       working: item.working, queued: item.queue.flatMap(waiting => (waiting.id ? [waiting.id] : [])), sent: [], read: [],
       sendNow: item.queue.some(waiting => waiting.id), unread: item.unread, waiting: item.waiting, question: item.question, asking: null, repliedAt: item.repliedAt, context, landing: item.landing ?? null,
-      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, autoContinue: item.autoContinue, suggestion: item.suggestion, archived: item.archived, createdAt: item.createdAt};
+      pausedUntil: item.pausedUntil, pausedBy: item.pausedBy, autoContinue: item.autoContinue, suggestion: item.suggestion, archived: item.archived, archivedAt: item.archivedAt, createdAt: item.createdAt};
   }
 
   private snapshot(): Snapshot {
@@ -239,7 +239,7 @@ export class Engine {
   }
 
   private add(fields: Pick<Channel, 'id' | 'projectId' | 'kind' | 'name' | 'folder' | 'model' | 'worktree'>, createdAt = Date.now()): Kept {
-    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], autoContinue: true, suggestion: null, archived: false, createdAt,
+    const kept: Kept = {...fields, extraFolders: [], working: false, queued: [], sent: [], read: [], sendNow: false, unread: 0, waiting: null, question: null, asking: null, repliedAt: null, landing: null, pausedUntil: null, pausedBy: [], autoContinue: true, suggestion: null, archived: false, archivedAt: null, createdAt,
       messages: [], steps: [], activity: new Map(), seq: 0, tasks: [], taskTimers: new Map(), started: [], timers: [], run: null, queue: [], next: null};
     this.channels.push(kept);
     return kept;
@@ -269,6 +269,7 @@ export class Engine {
     }
     kept.unread = start.unread ?? 0;
     kept.suggestion = start.suggests ?? null;
+    if (start.archivedAt != null) { kept.archived = true; kept.archivedAt = start.archivedAt; }
     if (start.paused) {
       kept.pausedUntil = Date.now() + start.paused.minutes * 60_000;
       kept.pausedBy = start.paused.by;
@@ -1148,6 +1149,7 @@ export class Engine {
           const kept = this.channels.find(item => item.id === id);
           if (!kept || kept.archived === archived) continue;
           kept.archived = archived;
+          kept.archivedAt = archived ? Date.now() : null;
           this.emit('channel', this.view(kept));
         }
         return null;
@@ -1188,7 +1190,7 @@ export class Engine {
         const runId = this.id('run');
         if (kept.waiting) { kept.waiting = null; kept.question = null; }
         // Writing in an archived chat brings it back.
-        if (kept.archived) { kept.archived = false; this.emit('channel', this.view(kept)); }
+        if (kept.archived) { kept.archived = false; kept.archivedAt = null; this.emit('channel', this.view(kept)); }
         if (kept.pausedUntil) this.unpause(kept, 'working');
         // A new chat is named by its first message.
         if (!kept.messages.length && kept.name === 'New chat') kept.name = body.trim().split(/\s+/).slice(0, 5).join(' ') || kept.name;

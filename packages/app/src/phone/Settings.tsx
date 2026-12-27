@@ -4,6 +4,7 @@
  */
 import React, {useEffect, useMemo, useState, type ReactNode} from 'react';
 import {ActionSheetIOS, Alert, AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption, autoArchiveLabel} from '../archive';
 import {Avatar} from '../Avatar';
 import {dmModels} from '../dms';
 import {Icon} from '../Icon';
@@ -85,7 +86,10 @@ export function PhoneSettings({computer, pairing, state, settings, providers = [
         <Toggle label="Show workers' tasks on the Board" value={settings.boardWorkers} disabled={!editable} onChange={boardWorkers => onSet({boardWorkers})} />
         <Line label="Board's Done shows" value={BOARD_HOURS.find(item => item.hours === settings.boardHours)?.label ?? `${settings.boardHours} hours`} disabled={!editable}
           onPress={() => choose("Board's Done shows", BOARD_HOURS.map(item => ({label: item.label, value: item.hours})), settings.boardHours, boardHours => onSet({boardHours}))} />
+        {settings.autoArchiveHours !== undefined ? <Line label="Archive chats after" value={autoArchiveLabel(settings.autoArchiveHours)} disabled={!editable}
+          onPress={() => choose('Archive chats after', AUTO_ARCHIVE_CHOICES.map(item => ({label: item.label, value: item.hours})), settings.autoArchiveHours!, autoArchiveHours => onSet({autoArchiveHours}))} /> : null}
       </Group> : null}
+      {settings && settings.autoArchiveHours !== undefined ? <Text style={styles.caption}>{autoArchiveCaption(settings.autoArchiveHours)}</Text> : null}
 
       {settings ? <>
         <Heading text="Direct Messages" />
@@ -180,6 +184,7 @@ const useStyles = themed(colors => StyleSheet.create({
   grow: {flex: 1},
   dim: {opacity: 0.45},
   value: {flexShrink: 1, fontSize: 17, color: colors.muted, textAlign: 'right'},
+  caption: {fontSize: 13, lineHeight: 18, color: colors.muted, paddingHorizontal: 24, marginTop: -2, marginBottom: 8},
   pressed: {backgroundColor: colors.fill},
   unpair: {marginTop: 24, marginHorizontal: 16},
 }));

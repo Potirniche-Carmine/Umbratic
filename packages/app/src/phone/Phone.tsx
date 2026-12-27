@@ -29,6 +29,7 @@ import {LimitsScreen} from './LimitsScreen';
 import {BoardList, DmChats, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
+import {ArchivedScreen} from './ArchivedScreen';
 import {NotesScreen} from './NotesScreen';
 import {Pair} from './Pair';
 import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
@@ -192,6 +193,7 @@ type Screen =
   | {kind: 'project'; projectId: string}
   | {kind: 'dmChats'; projectId: string; seat: Seat}
   | {kind: 'notes'; projectId: string}
+  | {kind: 'archived'; projectId: string}
   | {kind: 'chat'}
   | {kind: 'team'; channelId: string}
   | {kind: 'newProject'}
@@ -493,6 +495,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       if (!target) return <MissingFallback />;
       return <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
         onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
+        onArchived={() => push({kind: 'archived', projectId: target.id})}
         onNewChat={() => startTeamChat(target.id)}
         onOpenDmModel={seat => push({kind: 'dmChats', projectId: target.id, seat})}
         onManageDms={() => push({kind: 'settings'})}
@@ -507,6 +510,16 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
     if (screen.kind === 'notes') {
       const target = projects?.find(item => item.id === screen.projectId);
       return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
+    }
+    if (screen.kind === 'archived') {
+      return <ArchivedScreen
+        channels={channels ?? []}
+        projects={projects ?? []}
+        openProjectId={screen.projectId}
+        onOpen={openChannel}
+        onUnarchive={target => actions.archiveChats([target.id], false)}
+        onDelete={target => actions.removeChats([target.id])}
+      />;
     }
     if (screen.kind === 'newProject') return <NewProjectScreen projects={projects ?? []} channels={channels ?? []} onCreate={createProject} />;
     if (screen.kind === 'limits') return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;

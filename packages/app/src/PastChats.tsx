@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from './attention';
 import {useNow} from './Chat';
-import {Button, Hoverable} from './controls';
+import {Button} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pastModelChats} from './dms';
 import {FadingScroll} from './FadingScroll';
@@ -42,7 +42,7 @@ export const PastChats = memo(function PastChats({
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow(!paused);
-  const {active, archived} = useMemo(
+  const {active} = useMemo(
     () => pastModelChats(channels, chat.model, chat.projectId),
     [channels, chat.model.provider, chat.model.model, chat.projectId],
   );
@@ -50,15 +50,9 @@ export const PastChats = memo(function PastChats({
     if (chat.archived || active.some(item => item.id === chat.id)) return active;
     return [chat, ...active];
   }, [active, chat]);
-  const archivedList = useMemo(() => {
-    if (!chat.archived || archived.some(item => item.id === chat.id)) return archived;
-    return [chat, ...archived];
-  }, [archived, chat]);
 
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
-  const [folded, setFolded] = useState(true);
-  useEffect(() => { if (chat.archived) setFolded(false); }, [chat.id, chat.archived]);
   useEffect(() => { onMenu(!!menu || !!asking); }, [menu, asking, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
 
@@ -87,17 +81,6 @@ export const PastChats = memo(function PastChats({
     <View style={styles.newChat}><Button label="New chat" icon="plus" onPress={onNewChat} style={styles.newButton} /></View>
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.content}>
       {activeList.map(row)}
-      {archivedList.length ? <View>
-        <Hoverable accessibilityRole="button" accessibilityLabel={`Archived, ${archivedList.length}`} accessibilityState={{expanded: !folded}}
-          onPress={() => setFolded(value => !value)} style={() => styles.fold}>
-          {({hovered}) => <>
-            <Icon name={folded ? 'chevronRight' : 'chevronDown'} color={hovered ? colors.text : colors.secondary} size={14} />
-            <Text selectable={false} numberOfLines={1} style={[styles.groupTitle, hovered && {color: colors.text}]}>Archived</Text>
-            <Text selectable={false} style={styles.count}>{archivedList.length}</Text>
-          </>}
-        </Hoverable>
-        {folded ? null : archivedList.map(row)}
-      </View> : null}
     </FadingScroll>
     {menu ? <Popover anchor={rowMenu(menu.anchor, MENU_WIDTH)} width={MENU_WIDTH} offset={0}
       label={`Options for ${menu.chat.name}`} onClose={() => setMenu(null)} style={styles.menu}>
@@ -171,9 +154,6 @@ const useStyles = themed(colors => StyleSheet.create({
   newChat: {paddingHorizontal: 14, paddingTop: 12},
   newButton: {alignSelf: 'stretch', justifyContent: 'center'},
   content: {paddingLeft: 10, paddingRight: 14, paddingTop: 10, paddingBottom: 24, gap: 1},
-  groupTitle: {fontSize: 12.5, fontWeight: '600', color: colors.muted, flexShrink: 1},
-  fold: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, paddingTop: 16, paddingBottom: 4, alignSelf: 'flex-start'},
-  count: {fontSize: 12, color: colors.faint, fontVariant: ['tabular-nums']},
   row: {height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8, borderRadius: 7},
   name: {flex: 1, minWidth: 0, fontSize: 13, color: colors.secondary},
   nameCurrent: {color: colors.text},
