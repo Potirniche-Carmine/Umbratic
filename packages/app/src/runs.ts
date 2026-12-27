@@ -539,7 +539,7 @@ export function agentLog(run: Run, handle: string, steps: Step[]): LogItem[] {
 }
 
 /**
- * A message of a DM's turn that the agent's steps are split around: its `seq`, and for what the person wrote, when
+ * A message of a turn that the agent's steps are split around: its `seq`, and for what the person wrote, when
  * they wrote it. A step comes after it when its turn began after it, or, for the person's, when it was taken after
  * they wrote it: what they write while the agent works lands between the steps it was written between.
  */
@@ -575,14 +575,14 @@ export function stepsBetween(steps: Step[], from: Mark | null, to: Mark | null):
   return out;
 }
 
-/** A part of a DM's run as its chat draws it: a message in the main chat, or what the agent did between two of them,
+/** A part of a run as its chat draws it: a message in the main chat, or what the agent did between two of them,
  * how long that took and the subagents it first handed work to there. `key` stays the same while the part goes on. */
 export type TurnPart =
   | {type: 'message'; message: Message}
   | {type: 'work'; key: string; from: Mark | null; to: Mark | null; ms: number; agents: string[]};
 
 /**
- * A DM's run in order: its main messages with the agent's work between each two of them, so what the person writes
+ * A DM's run in order, or a channel's of its main messages alone: the main messages with the agent's work between each two of them, so what the person writes
  * while the agent works stands where they wrote it. A skill or automation line the agent made is a line of its own,
  * not a place the work splits. A subagent goes with the work it was started in and no later one, whenever it reports;
  * work after the last message shows only when subagents said something there, and the chat adds it while the agent
@@ -629,7 +629,7 @@ export function dmTurn(run: Run): TurnPart[] {
   return out;
 }
 
-/** The work a DM's run goes on with while its agent is at work: after its newest message, with the key that work
+/** The work a run goes on with while its agent is at work: after its newest message, with the key that work
  * keeps once the next message ends it. */
 export function dmLive(run: Run): {key: string; from: Mark | null} {
   const messages = run.messages;

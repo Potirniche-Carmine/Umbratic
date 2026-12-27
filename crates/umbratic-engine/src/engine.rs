@@ -4342,7 +4342,8 @@ impl Engine {
         }
         let Ok(settings) = self.settings() else { return };
         let folder = self.folder_of(&stored);
-        self.start_run(&mut runs, stored, folder, &settings, random_id(8), items);
+        let run_id = self.run_to_go_on(&channel_id);
+        self.start_run(&mut runs, stored, folder, &settings, run_id, items);
         drop(runs);
         self.changed_channel(&channel_id);
     }
@@ -4571,6 +4572,12 @@ impl Engine {
         runs.insert(channel_id, run);
     }
 
+    /// The run a lead goes on with when no new request starts it: the one of the chat's newest message, so what it does
+    /// with its workers' reports stays with the request they are for.
+    fn run_to_go_on(&self, channel_id: &str) -> String {
+        self.store.newest_main_run(channel_id).ok().flatten().unwrap_or_else(|| random_id(8))
+    }
+
     /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
     fn tell_lead(self: &Arc<Self>, channel_id: &str, item: Item) {
         let mut runs = held(&self.runs);
@@ -4580,7 +4587,8 @@ impl Engine {
         }
         let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) else { return };
         let folder = self.folder_of(&stored);
-        self.start_run(&mut runs, stored, folder, &settings, random_id(8), vec![item]);
+        let run_id = self.run_to_go_on(channel_id);
+        self.start_run(&mut runs, stored, folder, &settings, run_id, vec![item]);
         drop(runs);
         self.changed_channel(channel_id);
     }
@@ -4592,6 +4600,12 @@ impl Engine {
             return;
         }
         held(&self.later).entry(channel_id.to_owned()).or_default().push(text);
+    }
+
+    /// What the lead told the person after the message `seq`.
+    fn told_since(&self, channel_id: &str, seq: i64) -> String {
+        let told = self.store.main_messages_between(channel_id, seq, i64::MAX, 50).unwrap_or_default();
+        told.into_iter().filter(|message| message.from == LEAD && message.kind == MessageKind::Message).map(|message| message.body).collect::<Vec<_>>().join("\n\n")
     }
 
     /// What a run knows from its start: the team as it is now, and the settings it works by.
@@ -5096,13 +5110,14 @@ impl Engine {
         struct RunGuard {
             engine: Arc<Engine>,
             channel_id: String,
-            run_id: String,
+            /// Which run it is: one that goes on with a request has the id of the one before it.
+            cancel: Arc<Notify>,
         }
         impl Drop for RunGuard {
             fn drop(&mut self) {
                 let removed = {
                     let mut runs = held(&self.engine.runs);
-                    if runs.get(&self.channel_id).is_some_and(|run| run.id == self.run_id) {
+                    if runs.get(&self.channel_id).is_some_and(|run| Arc::ptr_eq(&run.cancel, &self.cancel)) {
                         runs.remove(&self.channel_id)
                     } else {
                         None
@@ -5113,7 +5128,7 @@ impl Engine {
                 }
             }
         }
-        let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), run_id: context.run_id.clone() };
+        let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), cancel: cancel.clone() };
 
         // A channel lead works directly in the channel's folder (without forcing a separate team worktree), while DMs keep their isolated worktree when enabled.
         let context = if context.direct && context.want_worktrees {
@@ -5264,8 +5279,12 @@ impl Engine {
             *held(&grant_peer_chain) = Vec::new();
             match turned {
                 Ok(Turned { reply, speed, suggestion }) => {
-                    for tx in peer_waiters.drain(..) {
-                        let _ = tx.send(Ok(reply.clone()));
+                    // With its answers told as they came, the reply may be empty: they are what the peer hears.
+                    if !peer_waiters.is_empty() {
+                        let answer = if reply.trim().is_empty() { self.told_since(&context.channel_id, newest_before) } else { reply.clone() };
+                        for tx in peer_waiters.drain(..) {
+                            let _ = tx.send(Ok(answer.clone()));
+                        }
                     }
                     if context.direct {
                         let _ = self.snapshot_team(&context).await;
@@ -7170,8 +7189,8 @@ impl Engine {
                 live: steering,
                 teammates: !context.direct,
                 system,
-                // A DM reads as its CLI does in its own app: each answer where it was given.
-                apart: context.direct,
+                // The chat reads as the CLI does in its own app: each answer where it was given.
+                apart: true,
                 asks: true,
                 sandbox: Some(self.bounds(context)),
             };
@@ -7180,6 +7199,9 @@ impl Engine {
                 Heard::Did(mut batch) => {
                     batch.retain_mut(|did| did.kind != crate::model::StepKind::Text || {
                         did.body = team::suggestion(&did.body).0;
+                        if !context.direct {
+                            did.body = team::spoken(&did.body);
+                        }
                         !did.body.is_empty()
                     });
                     // Persisted off the Tokio runtime on the coalescing step-writer thread.
@@ -7195,12 +7217,16 @@ impl Engine {
                 Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
                 // An answer told while the turn goes on, or what the agent told the person as it handed out work.
                 Heard::Said(answer) => {
-                    let answer = team::spoken(&team::suggestion(&answer).0);
+                    let (answer, suggestion) = team::suggestion(&answer);
+                    let answer = team::spoken(&answer);
                     if answer.is_empty() {
                         return;
                     }
                     if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
                         after.store(message.seq, Ordering::Relaxed);
+                        if let Some(suggestion) = suggestion {
+                            let _ = self.store.set_suggestion(&context.channel_id, message.seq, &suggestion);
+                        }
                     }
                 }
                 Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
@@ -11260,6 +11286,26 @@ mod tests {
         assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
         super::held(&engine.asked_since).insert(id.clone(), after);
         assert_eq!(engine.requested(&id), ["And the docs"]);
+    }
+
+    /// A lead woken by its workers goes on in the run of the request, whose steps its chat shows under it; and what it
+    /// told as it went is what a peer that asked it hears.
+    #[tokio::test]
+    async fn a_woken_lead_goes_on_in_the_run_of_the_request() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        assert_ne!(engine.run_to_go_on(&id), engine.run_to_go_on(&id));
+        let draft = |run_id: &'static str, from: &'static str, main: bool, body: &'static str| crate::store::Draft {
+            channel_id: &id, run_id, from, to: vec!["user".into()], kind: MessageKind::Message, main,
+            body, images: Vec::new(), verdict: None, author: None, thread: None,
+        };
+        engine.store.post(super::written(&id, "r1", "Old", Vec::new())).unwrap();
+        let asked = engine.store.post(super::written(&id, "r2", "Map the code", Vec::new())).unwrap().seq;
+        engine.store.post(draft("r2", LEAD, true, "Started.")).unwrap();
+        engine.store.post(draft("task-1", "worker-1", false, "Mapped.")).unwrap();
+        assert_eq!(engine.run_to_go_on(&id), "r2");
+        engine.store.post(draft("r2", LEAD, true, "Mapped it.")).unwrap();
+        assert_eq!(engine.told_since(&id, asked), "Started.\n\nMapped it.");
     }
 
     /// The Board is every channel's open tasks and those over in the last week; a lead's question shows on its channel.

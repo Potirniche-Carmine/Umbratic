@@ -125,7 +125,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
       <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}
         loading={props.loading} hasMoreEarlier={props.hasMoreEarlier} loadingEarlier={props.loadingEarlier} onLoadEarlier={props.onLoadEarlier}
-        steps={direct ? props.steps : undefined} onSend={sendText} onOpenThreads={noop} onOpenAgent={openAgent}
+        steps={props.steps} onSend={sendText} onOpenThreads={noop} onOpenAgent={openAgent}
         onOpenTask={props.onOpenTask} automations={props.automations}
         queued={channel.queued} sent={channel.sent} read={channel.read} />
     </View>

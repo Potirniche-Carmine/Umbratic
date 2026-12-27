@@ -474,6 +474,24 @@ test('a DM\'s work keeps the same ends when the chat is built again, so work a n
   assert.equal(dmLive(groupRuns([request, answer])[0]).from, after.to);
 });
 
+test('a channel\'s lead has its work between its main messages, workers\' reports and their threads left out', () => {
+  const request = message('c', 'user', ['lead'], 'message', true, {at: 1000});
+  const started = message('c', 'lead', ['user'], 'message', true, {at: 3000});
+  const report = message('c', 'worker-1', ['lead'], 'report', false, {at: 6000});
+  const answer = message('c', 'lead', ['user'], 'message', true, {at: 9000});
+  const [run] = groupRuns([request, started, report, answer].filter(item => item.main));
+  const parts = dmTurn(run);
+  assert.deepEqual(parts.map(part => (part.type === 'message' ? part.message.id : part.key)), [
+    request.id, `work-c-${request.id}`, started.id, `work-c-${started.id}`, answer.id,
+  ]);
+  // The turn a report woke the lead for began after the report: its steps still go under what the lead said before it.
+  const [first, second] = parts.filter(part => part.type === 'work');
+  assert.deepEqual([first.agents, second.agents, second.ms], [[], [], 6000]);
+  const step = {id: 1, channelId: 'w1', runId: 'c', handle: 'lead', after: report.seq, kind: 'tool', body: 'step', detail: null, at: 7000, call: null, within: null};
+  assert.deepEqual(stepsBetween([step], first.from, first.to), []);
+  assert.deepEqual(stepsBetween([step], second.from, second.to), [step]);
+});
+
 test('a message from another chat\'s agent names that chat, links to it when it has its id, and keeps its words apart', () => {
   const sent = message('p', 'peer', ['lead', 'c0ffee'], 'message', true, {body: '[From #backend]: Please expose /health.\nThanks.'});
   assert.deepEqual(peerOf(sent), {name: '#backend', chatId: 'c0ffee', body: 'Please expose /health.\nThanks.'});

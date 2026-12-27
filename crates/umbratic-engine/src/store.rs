@@ -4854,6 +4854,17 @@ impl Store {
             .map_err(failed)
     }
 
+    /// The run of the channel's newest main message, if it has one.
+    pub fn newest_main_run(&self, channel_id: &str) -> Result<Option<String>> {
+        self.ensure_unpacked(channel_id)?;
+        self.read_lock()
+            .prepare_cached("select run_id from messages where channel_id = ?1 and main = 1 order by seq desc limit 1")
+            .map_err(failed)?
+            .query_row(params![channel_id], |row| row.get(0))
+            .optional()
+            .map_err(failed)
+    }
+
     /// Returns up to `limit` newest main-thread messages in `(after_seq, up_to_seq]`, ordered oldest first.
     pub fn main_messages_between(&self, channel_id: &str, after_seq: i64, up_to_seq: i64, limit: usize) -> Result<Vec<Message>> {
         if limit == 0 || up_to_seq <= after_seq {

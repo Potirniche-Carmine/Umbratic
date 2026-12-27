@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.3](docs/releases/0.5.3.md)
+
+- **See what the lead is doing in the chat.** A chat now shows the lead's work live under your message, as direct chats do: what it writes on the way, the files it reads, the commands it runs, and its answer as it writes it. When it answers, the work folds into one line, such as **Worked for 2m 14s**. Click it to see the steps again. The iPhone app does the same.
+- **The lead answers while it works.** Write to the lead during a long job and its answer shows as soon as it gives it. Before, it could wait until the whole job was done.
+
 ## [0.5.2](docs/releases/0.5.2.md)
 
 - **The Members panel and its model menu line up.** The menu that opens from a face in **Members** now opens to the right from the faces' left edge and stays inside the panel, where it used to stick out over the edge. Its names, icons and lines share the same columns, and so do the panel's title, faces, names and buttons.

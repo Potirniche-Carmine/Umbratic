@@ -467,24 +467,29 @@ const DmLive = memo(function DmLive({channelId, name, paused, onOpenFile}: {
   </>;
 });
 
-/** At the foot of a channel while its team works: the lead and what it is doing, which it opens, or that its team is
- * at work. Who of the team is shows on the tasks, where they were handed out, and in the side panel. */
-const ChannelLive = memo(function ChannelLive({channelId, runId, activity, paused, onOpenAgent}: {
+/** At the foot of a channel while its team works: the lead and what it is doing, which it opens, with what it writes as
+ * it writes it, or that its team is at work. Who of the team is shows on the tasks, where they were handed out, and in the side panel. */
+const ChannelLive = memo(function ChannelLive({channelId, runId, activity, paused, onOpenAgent, onOpenFile}: {
   channelId: string | null; runId: string; activity: Record<string, Activity>; paused?: boolean;
-  onOpenAgent: (handle: string, runId?: string) => void;
+  onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void;
 }) {
+  const styles = useStyles();
   const who = useMemo(() => {
     const busy = Object.values(activity).filter(item => item.working).map(item => item.handle)
       .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
     return workingWho(busy);
   }, [activity]);
   const note = useNote(channelId, who.handle ?? '');
+  const streamed = useStream(channelId, who.handle ?? '');
   const handle = who.handle;
   const onPress = useCallback(() => { if (handle) onOpenAgent(handle, runId); }, [handle, runId, onOpenAgent]);
-  return <Line live paused={paused} text={`${who.text} · ${note || 'Working'}`} onPress={handle ? onPress : undefined} />;
+  return <>
+    <Line live paused={paused} text={`${who.text} · ${note || 'Working'}`} onPress={handle ? onPress : undefined} />
+    {streamed ? <View style={styles.liveStream}><Markdown body={streamed} streaming onFilePress={onOpenFile} /></View> : null}
+  </>;
 });
 
-/** The line over a DM's finished work, which shows its steps under it or folds them away. */
+/** The line over finished work, which shows its steps under it or folds them away. */
 const FoldLine = memo(function FoldLine({text, open, onPress}: {text: string; open: boolean; onPress: () => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${text}. ${open ? 'Hide' : 'Show'} the steps`} accessibilityState={{expanded: open}}
@@ -553,9 +558,9 @@ const SubagentChip = memo(function SubagentChip({handle, runId, author, provider
   </Hoverable>;
 });
 
-/** The steps of one part of a DM's work, read when it is shown and live while it is on screen. The page of the run's
+/** The steps of one part of the lead's work, or of a DM's agent's, read when it is shown and live while it is on screen. The page of the run's
  * steps the log keeps can start inside the part: then what came before is read until the part is whole. */
-const DmSteps = memo(function DmSteps({source, runId, from, to, onOpenFile}: {
+const LeadSteps = memo(function LeadSteps({source, runId, from, to, onOpenFile}: {
   source: StepsSource; runId: string; from: Mark | null; to: Mark | null; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -571,7 +576,7 @@ const DmSteps = memo(function DmSteps({source, runId, from, to, onOpenFile}: {
     loadEarlier();
   }, [cut, part.length, loading, loadingEarlier, oldest, loadEarlier]);
   if (!part.length) return null;
-  return <View style={styles.dmSteps}>
+  return <View style={styles.leadSteps}>
     {cut ? <Hoverable accessibilityRole="button" accessibilityLabel="Show earlier steps" disabled={loadingEarlier} onPress={loadEarlier}
       style={({hovered, pressed}) => [styles.earlierSteps, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
       <Text selectable={false} style={styles.earlierStepsText}>{loadingEarlier ? 'Loading earlier steps…' : 'Show earlier steps'}</Text>
@@ -581,18 +586,18 @@ const DmSteps = memo(function DmSteps({source, runId, from, to, onOpenFile}: {
 });
 
 /**
- * In a DM, what the agent did between two messages, in the chat as its CLI tells it: what it wrote on the way, a line
- * for each tool it used, and while it works, what it is doing now. Finished work folds to how long it took, and
- * unfolds in place; the newest run's is unfolded until the person folds it. The subagents it started are under it.
+ * What a DM's agent or a channel's lead did between two messages, in the chat as its CLI tells it: what it wrote on the
+ * way, a line for each tool it used, and while it works, what it is doing now. Finished work folds to how long it took,
+ * and unfolds in place; it starts unfolded while `unfolded`. The subagents a DM's agent started are under it.
  */
-const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newest, agents, activity, source, name, providers, paused, onOpenAgent, onOpenFile, onUnfold}: {
-  channelId: string | null; runId: string; from: Mark | null; to: Mark | null; ms: number; live: boolean; newest: boolean;
-  agents: Subagent[]; activity: Record<string, Activity>; source?: StepsSource; name: string; providers: Provider[]; paused?: boolean;
+const LeadWork = memo(function LeadWork({channelId, runId, from, to, ms, live, unfolded, agents, activity, source, name, direct, providers, paused, onOpenAgent, onOpenFile, onUnfold}: {
+  channelId: string | null; runId: string; from: Mark | null; to: Mark | null; ms: number; live: boolean; unfolded: boolean;
+  agents: Subagent[]; activity: Record<string, Activity>; source?: StepsSource; name: string; direct?: boolean; providers: Provider[]; paused?: boolean;
   onOpenAgent: (handle: string, runId?: string) => void; onOpenFile?: (path: string) => void; onUnfold: () => void;
 }) {
   const styles = useStyles();
   const [picked, setPicked] = useState<boolean | null>(null);
-  const open = live || (picked ?? newest);
+  const open = live || (picked ?? unfolded);
   const toggle = useCallback(() => {
     if (!open) onUnfold();
     setPicked(!open);
@@ -609,12 +614,13 @@ const DmWork = memo(function DmWork({channelId, runId, from, to, ms, live, newes
   if (agents.length) words.push(agents.length === 1 ? '1 subagent' : `${agents.length} subagents`);
   return <View style={styles.steps}>
     {live ? null : source ? <FoldLine text={words.join(' · ')} open={open} onPress={toggle} /> : <Line text={words.join(' · ')} />}
-    {open && source ? <DmSteps source={source} runId={runId} from={from} to={to} onOpenFile={onOpenFile} /> : null}
+    {open && source ? <LeadSteps source={source} runId={runId} from={from} to={to} onOpenFile={onOpenFile} /> : null}
     {(open || !source) && agents.length ? <View style={styles.chips}>
       {agents.map(agent => <SubagentChip key={agent.handle} handle={agent.handle} runId={runId} author={agent.author ?? activity[agent.handle]?.author ?? null}
         providers={providers} working={!!activity[agent.handle]?.working} paused={paused} onOpen={onOpenAgent} />)}
     </View> : null}
-    {live ? <DmLive channelId={channelId} name={name} paused={paused} onOpenFile={onOpenFile} /> : null}
+    {!live ? null : direct ? <DmLive channelId={channelId} name={name} paused={paused} onOpenFile={onOpenFile} />
+      : <ChannelLive channelId={channelId} runId={runId} activity={activity} paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} />}
   </View>;
 });
 
@@ -629,13 +635,13 @@ const EmptyChat = memo(function EmptyChat({direct}: {direct?: boolean}) {
 });
 
 /**
- * What the chat draws, top to bottom: a message, or the work between two of them. In a DM that work is the agent's,
- * between the messages `from` and `to`, with `ms` how long it took and the subagents it started; in a channel it is
- * only ever the line at the foot while the team works.
+ * What the chat draws, top to bottom: a message, or the work between two of them: the DM's agent's or the lead's,
+ * between the messages `from` and `to`, with `ms` how long it took and the subagents a DM's agent started. It is
+ * `answered` once the agent wrote to the person after it.
  */
 type Block =
   | {type: 'message'; key: string; message: Message; head: boolean; runId: string; asked: AskedQuestion; answer: string | null}
-  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]}
+  | {type: 'steps'; key: string; runId: string; live: boolean; ms: number; from: Mark | null; to: Mark | null; agents: Subagent[]; answered: boolean}
   | {type: 'skill'; key: string; runId: string; name: string}
   | {type: 'peer'; key: string; runId: string; message: Message}
   | {type: 'answered'; key: string; runId: string; answered: {question: string; answer: string}[]}
@@ -720,7 +726,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   /** True while fetching an earlier page of messages from SQLite. */
   loadingEarlier?: boolean;
   onLoadEarlier?: () => void;
-  /** Where a DM's agent's steps come from, for its work in the chat. */
+  /** Where the steps of the DM's agent or the channel's lead come from, for its work in the chat. */
   steps?: StepsSource;
   onSend: (body: string) => void; onLand?: (action: LandingAction) => Promise<unknown> | void; onOpenThreads: (runId: string) => void; onOpenAgent: (handle: string, runId?: string) => void;
   onOpenTask?: (taskId: string) => void; onOpenFile?: (path: string) => void;
@@ -857,22 +863,29 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
         blocks.push(before);
         asked = !!parsedQuestion;
       };
-      if (!direct) {
-        for (const message of run.messages) if (message.main) place(message);
-        continue;
-      }
-      // In a DM the agent's work is between the messages it was done between: what the person writes while the
+      // The agent's work is between the messages it was done between: what the person writes while the
       // agent works stands where they wrote it, with the work before it over it and what came of it under it.
+      let open: Extract<Block, {type: 'steps'}>[] = [];
       for (const part of dmTurn(run)) {
-        if (part.type === 'message') { place(part.message); continue; }
+        if (part.type === 'message') {
+          if (part.message.from === 'lead' && part.message.kind !== 'skill' && part.message.kind !== 'scheduled') {
+            for (const block of open) block.answered = true;
+            open = [];
+          }
+          place(part.message);
+          continue;
+        }
         const subagents = part.agents.length ? part.agents.map(handle => ({
           handle, author: run.messages.find(message => message.from === handle && message.author)?.author ?? null,
         })) : NO_SUBAGENTS;
-        blocks.push({type: 'steps', key: part.key, runId: run.id, live: false, ms: part.ms, from: part.from, to: part.to, agents: subagents});
+        const block: Extract<Block, {type: 'steps'}> = {type: 'steps', key: part.key, runId: run.id, live: false, ms: part.ms, from: part.from, to: part.to,
+          agents: subagents, answered: false};
+        blocks.push(block);
+        open.push(block);
       }
     }
     const lastRun = runs.length ? runs[runs.length - 1] : null;
-    return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: lastRun?.id ?? null, liveWork: direct && lastRun ? dmLive(lastRun) : null};
+    return {baseThreads: out, nextModel: starts?.next ?? null, lastRunId: lastRun?.id ?? null, liveWork: lastRun ? dmLive(lastRun) : null};
   }, [main, dmRuns, dmMessages, direct, lead?.provider, lead?.model, dmProviders]);
 
   const threads = useMemo(() => {
@@ -882,7 +895,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     const nextBlocks = lastBlock?.type === 'steps' && lastBlock.runId === lastRunId
       ? [...tail.blocks.slice(0, -1), {...lastBlock, live: true}]
       : [...tail.blocks, {type: 'steps' as const, key: liveWork?.key ?? `live-${lastRunId}`, runId: lastRunId, live: true, ms: 0,
-        from: liveWork?.from ?? null, to: null, agents: NO_SUBAGENTS}];
+        from: liveWork?.from ?? null, to: null, agents: NO_SUBAGENTS, answered: false}];
     return [...baseThreads.slice(0, -1), {...tail, blocks: nextBlocks}];
   }, [baseThreads, working, lastRunId, liveWork]);
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
@@ -1093,15 +1106,12 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
                 <Line text={block.text} />
               </View>;
             }
-            if (direct) {
-              const newestWork = block.runId === lastRunId;
-              return <DmWork key={block.key} channelId={channelId} runId={block.runId} from={block.from} to={block.to} ms={block.ms} live={block.live}
-                newest={newestWork} agents={block.agents} activity={newestWork ? activity : NOBODY} source={steps} name={leadName} providers={providers}
-                paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onUnfold={letGo} />;
-            }
-            return block.live ? <View key={block.key} style={styles.steps}>
-              <ChannelLive channelId={channelId} runId={block.runId} activity={activity} paused={paused} onOpenAgent={onOpenAgent} />
-            </View> : null;
+            const newestWork = block.runId === lastRunId;
+            // A DM's newest work stays unfolded; a channel's folds once the lead has answered.
+            return <LeadWork key={block.key} channelId={channelId} runId={block.runId} from={block.from} to={block.to} ms={block.ms} live={block.live}
+              unfolded={newestWork && (!!direct || (working && !block.answered))} agents={block.agents} activity={newestWork ? activity : NOBODY}
+              source={steps} name={leadName} direct={direct} providers={providers}
+              paused={paused} onOpenAgent={onOpenAgent} onOpenFile={onOpenFile} onUnfold={letGo} />;
           })}
           {landing && at === anchoredIndex ? (() => {
             const cardKey = `landing-${landing.runId}`;
@@ -1175,8 +1185,8 @@ const useStyles = themed(colors => StyleSheet.create({
   otherField: {fontWeight: '500'},
   // A line down from the face of the message that set the team to work, with a node on it for each step.
   steps: {marginLeft: FACE / 2 - 0.5, paddingTop: 8, paddingLeft: GUTTER - FACE / 2 - 0.5, borderLeftWidth: 1, borderColor: colors.hairline},
-  // A DM's work in the chat: its steps under the line over them, and the subagents it started.
-  dmSteps: {gap: 8, paddingTop: 4, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
+  // Work in the chat: its steps under the line over them, and the subagents it started.
+  leadSteps: {gap: 8, paddingTop: 4, paddingBottom: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   liveStream: {paddingTop: 6, maxWidth: TEXT_WIDTH - GUTTER, minWidth: 0},
   earlierSteps: {alignSelf: 'flex-start', paddingHorizontal: 8, paddingVertical: 3, marginLeft: -8, borderRadius: 6},
   earlierStepsText: {fontSize: 12.5, lineHeight: 18, fontWeight: '500', color: colors.secondary},

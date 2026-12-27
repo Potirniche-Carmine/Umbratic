@@ -218,7 +218,7 @@ function sameRows(a: StepRow[] | undefined, b: StepRow[] | undefined): boolean {
 }
 
 /** An agent's steps, in the order it took them: what it wrote on the way, and between, one line for each stretch of
- * tools it used. `inline` draws them in the chat of a DM, on the line down from the request's face, rather than in the
+ * tools it used. `inline` draws them in the chat, on the line down from the request's face, rather than in the
  * side panel's log. */
 export const Steps = memo(function Steps({steps, inline, onOpenFile}: {steps: Step[]; inline?: boolean; onOpenFile?: (path: string) => void}) {
   const parts = useMemo(() => stretches(stepRows(steps)), [steps]);
@@ -425,7 +425,7 @@ const useStyles = themed(colors => StyleSheet.create({
   // What a sub-agent of the CLI's own did: on a line of its own under the step that started it, as the log is.
   inner: {marginTop: 6, marginBottom: 2, paddingLeft: 16, gap: 10, borderLeftWidth: 1, borderColor: colors.hairline, minWidth: 0, maxWidth: '100%'},
   said: {fontSize: 13, lineHeight: 19, color: colors.secondary},
-  // In a DM's chat: the steps hang on the chat's line down from the request's face (its centre 24px left of the
+  // In the chat: the steps hang on the chat's line down from the request's face (its centre 24px left of the
   // words), and what the agent writes on the way reads a size under its answer.
   nodeInline: {position: 'absolute', left: -28, top: 6, width: 8, height: 8, alignItems: 'center', justifyContent: 'center'},
   nodeDotInline: {width: 7, height: 7, borderRadius: 3.5, borderWidth: 1.5, borderColor: colors.muted, backgroundColor: colors.bg},
