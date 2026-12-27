@@ -2698,12 +2698,18 @@ impl Store {
 
     /// `set_archived` with an explicit wall-clock timestamp (ms since 1970).
     pub fn set_archived_at(&self, ids: &[String], archived: bool, at: i64) -> Result<Vec<String>> {
-        if !archived {
-            for id in ids {
-                self.ensure_unpacked(id)?;
+        let db = loop {
+            if !archived {
+                for id in ids {
+                    self.ensure_unpacked(id)?;
+                }
             }
-        }
-        let db = self.lock();
+            let db = self.lock();
+            // One packed in between is unpacked first: a chat in use is never packed.
+            if archived || !ids.iter().any(|id| self.is_packed(id)) {
+                break db;
+            }
+        };
         let tx = db.unchecked_transaction().map_err(failed)?;
         let mut changed = Vec::new();
         {
@@ -2857,8 +2863,13 @@ impl Store {
 
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
+        // A chat put away with work still open goes on writing: it is packed once that is over.
         let archived: Option<bool> = tx
-            .prepare_cached("select archived from channels where id = ?1")
+            .prepare_cached(
+                "select archived = 1 and paused_until is null
+                   and not exists (select 1 from tasks where channel_id = channels.id and status in (0, 5, 6, 7))
+                 from channels where id = ?1",
+            )
             .map_err(failed)?
             .query_row([channel_id], |row| row.get(0))
             .optional()
@@ -2898,7 +2909,7 @@ impl Store {
         tx.prepare_cached("delete from messages where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
         tx.prepare_cached("delete from steps where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
         tx.commit().map_err(failed)?;
-        drop(db);
+        // Said before the writer lock goes: whoever writes next knows the rows are packed.
         self.packed.write().unwrap_or_else(|p| p.into_inner()).insert(channel_id.to_owned());
         Ok(true)
     }
@@ -2939,7 +2950,7 @@ impl Store {
         {
             let mut ins_msg = tx
                 .prepare_cached(
-                    "insert or ignore into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author_id, author_speed, at, images, thread)
+                    "insert into messages (id, channel_id, run_id, seq, sender, recipients, kind, main, body, verdict, author_id, author_speed, at, images, thread)
                      values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 )
                 .map_err(failed)?;
@@ -3044,7 +3055,6 @@ impl Store {
         }
         tx.prepare_cached("delete from channel_archives where channel_id = ?1").map_err(failed)?.execute([channel_id]).map_err(failed)?;
         tx.commit().map_err(failed)?;
-        drop(db);
         self.packed.write().unwrap_or_else(|p| p.into_inner()).remove(channel_id);
         Ok(true)
     }
@@ -4387,6 +4397,7 @@ impl Store {
 
     /// Keeps a batch of steps from one agent turn in a single SQLite transaction and lock acquisition.
     pub fn add_steps_batch(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, items: Vec<Did>) -> Result<Vec<Step>> {
+        self.ensure_unpacked(channel_id)?;
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -7157,6 +7168,33 @@ mod tests {
         assert_eq!(restored_last.len(), 1);
         assert_eq!(restored_last[0].id, restored_steps.last().unwrap().id);
         assert_eq!(store.steps(&c2, "r2", LEAD).unwrap().len(), 8);
+    }
+
+    /// A chat put away while a task of it is open, or paused at a limit, still writes: it is not packed yet.
+    #[test]
+    fn a_chat_with_open_work_is_not_packed() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let id = store.add_channel(&p, ChannelKind::Channel, "c", None, None, false).unwrap().id;
+        let step = || Did { kind: StepKind::Output, body: "a".into(), detail: None, call: None, within: None, act: None, seen: Vec::new() };
+        store.add_steps_batch(&id, "r1", LEAD, 1, vec![step(), step()]).unwrap();
+        store.set_archived(std::slice::from_ref(&id), true).unwrap();
+        store.exec_test_sql(&format!(
+            "insert or ignore into authors (id, name, role, provider, model, effort) values (1, 'worker', 1, 0, 'opus', '');
+             insert into tasks (channel_id, id, handle, title, status, writes, request, author_id, created_at, updated_at)
+               values ('{id}', 1, 'worker-1', 'Open', 5, 0, 'req', 1, 1, 1);"
+        ));
+        assert!(!store.pack_channel(&id).unwrap());
+        store.exec_test_sql("update tasks set status = 2;");
+        store.exec_test_sql("update channels set paused_until = 5;");
+        assert!(!store.pack_channel(&id).unwrap());
+        store.exec_test_sql("update channels set paused_until = null;");
+        assert!(store.pack_channel(&id).unwrap());
+        // A late step lands after those packed before it.
+        store.add_steps_batch(&id, "r1", LEAD, 1, vec![step(), step()]).unwrap();
+        assert!(!store.is_packed(&id));
+        assert_eq!(store.steps(&id, "r1", LEAD).unwrap().len(), 4);
     }
 
     #[test]

@@ -75,7 +75,11 @@ impl Entry {
             rel.to_ascii_lowercase()
         } else {
             let l = rel.to_lowercase();
-            if l.chars().count() == rel.chars().count() { l } else { String::new() }
+            if l.chars().count() == rel.chars().count() {
+                l
+            } else {
+                String::new()
+            }
         };
         let name_start = rel.rfind('/').map_or(0, |at| at + 1);
         let depth = rel.bytes().filter(|&b| b == b'/').count().min(u16::MAX as usize) as u16;
@@ -87,11 +91,8 @@ impl Entry {
         match prefix {
             None => Found { path: self.rel.clone(), folder: self.folder, root: None },
             Some((abs_root, label)) => {
-                let path = if abs_root.ends_with('/') || abs_root.ends_with('\\') {
-                    format!("{abs_root}{}", self.rel)
-                } else {
-                    format!("{abs_root}/{}", self.rel)
-                };
+                let path =
+                    if abs_root.ends_with('/') || abs_root.ends_with('\\') { format!("{abs_root}{}", self.rel) } else { format!("{abs_root}/{}", self.rel) };
                 Found { path, folder: self.folder, root: Some(label.to_owned()) }
             }
         }
@@ -127,14 +128,7 @@ fn lock_cache() -> MutexGuard<'static, Cache> {
 /// The files and folders in `folder` and `extra_folders` that `query` names best, at most `most`, best first.
 /// When `query` is empty and `kind` is `None`, warms the listings in the background and returns nothing.
 /// When `query` is empty and `kind` is `Some(_)`, returns the most recent files or the shallowest folders.
-pub async fn find(
-    paths: &Paths,
-    folder: Option<&Path>,
-    extra_folders: &[PathBuf],
-    query: &str,
-    kind: Option<FindKind>,
-    most: usize,
-) -> Vec<Found> {
+pub async fn find(paths: &Paths, folder: Option<&Path>, extra_folders: &[PathBuf], query: &str, kind: Option<FindKind>, most: usize) -> Vec<Found> {
     let query = query.trim();
     let mut roots: Vec<(PathBuf, Option<(String, String)>)> = Vec::with_capacity(1 + extra_folders.len());
     if let Some(primary) = folder {
@@ -145,11 +139,7 @@ pub async fn find(
             continue;
         }
         let abs = extra.to_string_lossy().into_owned();
-        let label = extra
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| abs.clone());
+        let label = extra.file_name().map(|name| name.to_string_lossy().into_owned()).filter(|name| !name.is_empty()).unwrap_or_else(|| abs.clone());
         roots.push((extra.clone(), Some((abs, label))));
     }
     if roots.is_empty() || most == 0 {
@@ -228,10 +218,7 @@ async fn get_listing(paths: &Paths, folder: &Path) -> Arc<Listing> {
 /// The git command that lists `folder`, or None when git is not installed.
 fn git_lister(paths: &Paths, folder: &Path) -> Option<Command> {
     let mut command = paths.command(&paths.find("git")?);
-    command
-        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    command.args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).current_dir(folder).env("GIT_TERMINAL_PROMPT", "0");
     Some(command)
 }
 
@@ -258,9 +245,7 @@ async fn build_listing(git: Option<Command>, folder: &Path) -> Arc<Listing> {
         }
     };
     let root = folder.to_owned();
-    tokio::task::spawn_blocking(move || Arc::new(index_files(&root, files)))
-        .await
-        .unwrap_or_else(|_| Arc::new(empty_listing()))
+    tokio::task::spawn_blocking(move || Arc::new(index_files(&root, files))).await.unwrap_or_else(|_| Arc::new(empty_listing()))
 }
 
 /// The files under `root`, nearest first, leaving out hidden and heavy folders.
@@ -381,12 +366,7 @@ fn default_entries(listings: &[(Arc<Listing>, Option<(String, String)>)], kind: 
 }
 
 /// Ranks entries across one or more root listings with zero allocations per ASCII path.
-fn rank_listings(
-    listings: &[(Arc<Listing>, Option<(String, String)>)],
-    query: &str,
-    kind: Option<FindKind>,
-    most: usize,
-) -> Vec<Found> {
+fn rank_listings(listings: &[(Arc<Listing>, Option<(String, String)>)], query: &str, kind: Option<FindKind>, most: usize) -> Vec<Found> {
     let query_lower = query.to_lowercase();
     let query_ascii = query_lower.is_ascii();
     let query_bytes = query_lower.as_bytes();
@@ -405,8 +385,7 @@ fn rank_listings(
                 let named = if whole {
                     None
                 } else {
-                    score_ascii(query_bytes, &entry.rel.as_bytes()[entry.name_start..], &entry.lower.as_bytes()[entry.name_start..])
-                        .map(|s| s + NAME)
+                    score_ascii(query_bytes, &entry.rel.as_bytes()[entry.name_start..], &entry.lower.as_bytes()[entry.name_start..]).map(|s| s + NAME)
                 };
                 let by_path = score_ascii(query_bytes, entry.rel.as_bytes(), entry.lower.as_bytes());
                 named.into_iter().chain(by_path).max()
@@ -491,8 +470,7 @@ fn score_ascii(query: &[u8], original: &[u8], lower: &[u8]) -> Option<i32> {
 
 #[inline]
 fn starts_word_ascii(before: u8, curr: u8) -> bool {
-    matches!(before, b' ' | b'/' | b'\\' | b'_' | b'-' | b'.' | b':' | b'@' | b'#')
-        || (before.is_ascii_lowercase() && curr.is_ascii_uppercase())
+    matches!(before, b' ' | b'/' | b'\\' | b'_' | b'-' | b'.' | b':' | b'@' | b'#') || (before.is_ascii_lowercase() && curr.is_ascii_uppercase())
 }
 
 /// The entries `query` matches, best first: a match in the name beats one in the path, and of two as good the shorter
@@ -673,12 +651,7 @@ mod tests {
     fn extra_folders_use_absolute_paths_and_label_root() {
         let primary = Arc::new(index_files(Path::new("/main"), vec!["src/app.rs".into()]));
         let extra = Arc::new(index_files(Path::new("/other/docs-repo"), vec!["guides/app.md".into()]));
-        let found = rank_listings(
-            &[(primary, None), (extra, Some(("/other/docs-repo".to_owned(), "docs-repo".to_owned())))],
-            "app",
-            Some(FindKind::File),
-            8,
-        );
+        let found = rank_listings(&[(primary, None), (extra, Some(("/other/docs-repo".to_owned(), "docs-repo".to_owned())))], "app", Some(FindKind::File), 8);
         assert_eq!(found.len(), 2);
         let first = found.iter().find(|f| f.root.is_none()).unwrap();
         assert_eq!(first.path, "src/app.rs");
@@ -689,11 +662,7 @@ mod tests {
     #[test]
     fn chat_with_only_extra_folders_works() {
         let extra = Arc::new(index_files(Path::new("/other/shared"), vec!["api/schema.json".into()]));
-        let found = default_entries(
-            &[(extra, Some(("/other/shared".to_owned(), "shared".to_owned())))],
-            FindKind::Folder,
-            5,
-        );
+        let found = default_entries(&[(extra, Some(("/other/shared".to_owned(), "shared".to_owned())))], FindKind::Folder, 5);
         assert_eq!(found, vec![Found { path: "/other/shared/api".to_owned(), folder: true, root: Some("shared".to_owned()) }]);
     }
 

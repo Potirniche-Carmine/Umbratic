@@ -3307,7 +3307,8 @@ impl Engine {
             }
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 let engine = self.clone();
-                let to_pack = changed.clone();
+                // One whose agents still work is packed by a later sweep.
+                let to_pack: Vec<String> = changed.iter().filter(|id| !self.busy(id)).cloned().collect();
                 runtime.spawn_blocking(move || {
                     let mut packed_any = false;
                     for id in to_pack {
@@ -3469,7 +3470,8 @@ impl Engine {
             if now_ms - archived_at < DELETE_AFTER_MS {
                 continue;
             }
-            if automations.contains(&ch.id) {
+            // The chat on screen is not taken away while it is read.
+            if automations.contains(&ch.id) || self.busy(&ch.id) || current.as_deref() == Some(ch.id.as_str()) {
                 continue;
             }
             let folder = self.folder_of(&ch);
@@ -3480,7 +3482,7 @@ impl Engine {
             let Ok(fresh) = self.store.channel(&ch.id) else {
                 continue;
             };
-            if !fresh.archived || fresh.archived_at.is_none_or(|at| now_ms - at < DELETE_AFTER_MS) {
+            if self.busy(&ch.id) || !fresh.archived || fresh.archived_at.is_none_or(|at| now_ms - at < DELETE_AFTER_MS) {
                 continue;
             }
             if self.store.automation_channel_ids()?.contains(&ch.id) {
@@ -12232,6 +12234,22 @@ mod tests {
 
         let repo_str = repo.path().to_str().unwrap().replace('\'', "''");
 
+        // Landed as one commit of its own, as a team's work is: nothing is lost with the chat.
+        let old_landed = channel_in(&engine, &project).await;
+        let landed_wt = worktrees::channel_root(&engine.data_dir, &old_landed).join("team");
+        std::fs::create_dir_all(landed_wt.parent().unwrap()).unwrap();
+        git(repo.path(), &["worktree", "add", "-b", "feat/landed", landed_wt.to_str().unwrap(), "main"]);
+        for part in ["one", "two"] {
+            std::fs::write(landed_wt.join(part), part).unwrap();
+            git(&landed_wt, &["add", "."]);
+            git(&landed_wt, &["commit", "-m", part]);
+        }
+        git(repo.path(), &["merge", "--squash", "feat/landed"]);
+        git(repo.path(), &["commit", "-m", "landed"]);
+        engine.store.exec_test_sql(&format!(
+            "update channels set folder = '{repo_str}', branch = 'feat/landed', base_branch = 'main' where id = '{old_landed}';"
+        ));
+
         // Dirty worktree chat.
         let dirty_wt = worktrees::channel_root(&engine.data_dir, &old_dirty).join("team");
         std::fs::create_dir_all(dirty_wt.parent().unwrap()).unwrap();
@@ -12255,14 +12273,18 @@ mod tests {
 
         engine
             .store
-            .set_archived_at(&[old_plain.clone(), old_auto.clone(), old_dirty.clone(), old_unmerged.clone()], true, t0)
+            .set_archived_at(&[old_plain.clone(), old_auto.clone(), old_dirty.clone(), old_unmerged.clone(), old_landed.clone()], true, t0)
             .unwrap();
 
         // At 29 days: nothing is deleted.
         let (_, deleted, _) = engine.sweep_archives(t0 + 29 * DAY_MS, paths).await.unwrap();
         assert!(deleted.is_empty());
 
-        // At 30 days: only `old_plain` is deleted.
+        // At 30 days the plain one and the landed one are deleted, but never the one on screen.
+        engine.store.set_setting(super::CURRENT, &old_plain).unwrap();
+        let (_, deleted, _) = engine.sweep_archives(t0 + 30 * DAY_MS, paths).await.unwrap();
+        assert_eq!(deleted, vec![old_landed.clone()]);
+        engine.store.set_setting(super::CURRENT, &old_auto).unwrap();
         let (_, deleted, _) = engine.sweep_archives(t0 + 30 * DAY_MS, paths).await.unwrap();
         assert_eq!(deleted, vec![old_plain.clone()]);
         assert!(engine.store.channel(&old_plain).is_err());

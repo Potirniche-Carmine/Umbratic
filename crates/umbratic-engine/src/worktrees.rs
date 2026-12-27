@@ -1293,45 +1293,49 @@ pub async fn has_unlanded_work(
         return true;
     }
 
-    // Check every worktree directory belonging to this chat.
+    // Where landed work can be: the branch the chat lands on, and what the person's folder is on now.
+    let mut kept_in: Vec<String> = base_branch.map(|base| format!("refs/heads/{base}")).into_iter().collect();
+    match paths.git(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await {
+        Ok(out) if out.success => kept_in.push(out.stdout.trim().to_owned()),
+        _ => return true,
+    }
+
+    // Every worktree of this chat: its files, then its commits.
     for entry in &entries {
-        let Ok(status) = paths.git(entry, &["status", "--porcelain"]).await else {
-            return true;
-        };
-        if !status.success || !status.stdout.trim().is_empty() {
-            return true;
+        match paths.git(entry, &["status", "--porcelain"]).await {
+            Ok(status) if status.success && status.stdout.trim().is_empty() => {}
+            _ => return true,
         }
-        let Some(base) = base_branch else {
-            return true;
-        };
-        let Ok(merged) = paths.git(entry, &["merge-base", "--is-ancestor", "HEAD", base]).await else {
-            return true;
-        };
-        if !merged.success {
+        if !is_in_any(paths, entry, "HEAD", &kept_in).await {
             return true;
         }
     }
 
-    // Check the chat's branch if recorded.
     if let Some(branch) = branch {
         let branch_ref = format!("refs/heads/{branch}");
         match ref_exists(paths, &root, &branch_ref).await {
-            Ok(true) => {
-                let Some(base) = base_branch else {
-                    return true;
-                };
-                let Ok(merged) = paths.git(&root, &["merge-base", "--is-ancestor", &branch_ref, base]).await else {
-                    return true;
-                };
-                if !merged.success {
-                    return true;
-                }
-            }
+            Ok(true) => return !is_in_any(paths, &root, &branch_ref, &kept_in).await,
             Ok(false) => {}
             Err(_) => return true,
         }
     }
 
+    false
+}
+
+/// Whether what `commit` changed is in one of `kept_in`: as its history, or, as work lands in one commit of its own, when
+/// merging it there would change nothing. False when git cannot tell.
+async fn is_in_any(paths: &Paths, dir: &Path, commit: &str, kept_in: &[String]) -> bool {
+    for kept in kept_in {
+        if paths.git(dir, &["merge-base", "--is-ancestor", commit, kept]).await.is_ok_and(|out| out.success) {
+            return true;
+        }
+        let Ok(tree) = paths.git(dir, &["rev-parse", "--verify", "--quiet", &format!("{kept}^{{tree}}")]).await else { continue };
+        let Ok(merged) = paths.git(dir, &["merge-tree", "--write-tree", kept, commit]).await else { continue };
+        if tree.success && merged.success && !tree.stdout.trim().is_empty() && merged.stdout.trim() == tree.stdout.trim() {
+            return true;
+        }
+    }
     false
 }
 
