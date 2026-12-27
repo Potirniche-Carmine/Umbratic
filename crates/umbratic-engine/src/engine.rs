@@ -1606,6 +1606,7 @@ impl Engine {
             auto_continue: stored.auto_continue,
             suggestion: stored.suggestion.clone(),
             archived: stored.archived,
+            archived_at: None,
             automation: stored.automation,
             created_at: stored.created_at,
         }

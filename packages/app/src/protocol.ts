@@ -528,6 +528,8 @@ export type Channel = {
   /** Put away: kept with everything in it, but left off its project's list of chats, its dot and the Board. Writing in
    * it brings it back. */
   archived: boolean;
+  /** When it was archived, while it is: it is deleted 30 days after. Absent from an engine older than 0.5.2. */
+  archivedAt?: number | null;
   /** A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone. */
   automation?: boolean;
   /** Milliseconds since 1970. */
@@ -666,6 +668,8 @@ export type Settings = {
   boardWorkers: boolean;
   /** How far back the Board's Done goes, in hours: 12, 24 or 168. */
   boardHours: number;
+  /** After how many hours without anything new a chat is archived by itself: 24, 48 or 72, or 0 for never. */
+  autoArchiveHours: number;
   /** Browser access through Playwright MCP, globally and per CLI. */
   browser: BrowserSettings;
   /** Computer use in isolated background windows, per CLI. */

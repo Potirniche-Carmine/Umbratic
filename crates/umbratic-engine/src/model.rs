@@ -784,6 +784,9 @@ pub struct Channel {
     /// A DM chat put away: kept with everything in it, but left off its model's list of chats, the sidebar's dot and
     /// the Board. Writing in it brings it back. Always false on a channel.
     pub archived: bool,
+    /// When it was archived, while it is: it is deleted 30 days after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
     /// A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation: bool,
@@ -942,6 +945,8 @@ pub struct Settings {
     pub board_workers: bool,
     /// How far back the Board's Done goes, in hours: 12, 24 or 168.
     pub board_hours: u16,
+    /// After how many hours without anything new a chat is archived by itself: 24, 48 or 72, or 0 for never.
+    pub auto_archive_hours: u16,
     /// Browser access through Playwright MCP, globally and per CLI.
     pub browser: BrowserSettings,
     /// Computer use in isolated background windows, per CLI.
@@ -1020,6 +1025,9 @@ impl Settings {
         if !matches!(self.board_hours, 12 | 24 | 168) {
             return Err("The Board can show the last 12 hours, 24 hours or 7 days.".to_owned());
         }
+        if !matches!(self.auto_archive_hours, 0 | 24 | 48 | 72) {
+            return Err("Chats can be archived after 24, 48 or 72 hours, or never.".to_owned());
+        }
         let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
         if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
             return Err("Those shortcuts cannot be kept.".to_owned());
@@ -1078,6 +1086,7 @@ impl Default for Settings {
             suggest_replies: true,
             board_workers: true,
             board_hours: 24,
+            auto_archive_hours: 48,
             browser: BrowserSettings::default(),
             computer: ComputerSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],

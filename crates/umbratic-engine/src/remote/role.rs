@@ -52,7 +52,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("dictation.feed", &["id", "audio", "end"]),
     // Only what the phone's Settings shows of the computer and the effort last chosen for a model:
     // nothing that reaches files, CLIs or the network.
-    ("settings.set", &["userName", "queueMessages", "suggestReplies", "keepAwake", "boardWorkers", "boardHours", "efforts", "dmModels"]),
+    ("settings.set", &["userName", "queueMessages", "suggestReplies", "keepAwake", "boardWorkers", "boardHours", "autoArchiveHours", "efforts", "dmModels"]),
 ];
 
 /// The events a phone hears.
