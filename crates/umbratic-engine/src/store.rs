@@ -900,6 +900,10 @@ pub struct Store {
     authors: RwLock<AuthorRegistry>,
     /// Channel ids whose `messages` and `steps` rows are currently packed inside `channel_archives`.
     packed: RwLock<HashSet<String>>,
+    /// Cached canonical path of `images_dir` so image reads skip redundant `canonicalize` syscalls.
+    canonical_images_dir: Mutex<Option<PathBuf>>,
+    /// Bounded LRU cache of generated thumbnails keyed by `(canonical_path, max_px_bucket)`.
+    image_cache: Mutex<ImageCache>,
     data_dir: PathBuf,
     images_dir: PathBuf,
     /// When `open` began. The orphan sweep only takes folders last changed before then, so a channel, run or image
@@ -914,6 +918,56 @@ const SWEEP_MARGIN: Duration = Duration::from_secs(2);
 
 /// At most this many bytes for a project's chosen picture.
 pub const MAX_PROJECT_PICTURE_BYTES: usize = 5 << 20;
+
+const IMAGE_CACHE_MAX_ENTRIES: usize = 64;
+const IMAGE_CACHE_MAX_BYTES: usize = 24 << 20;
+const IMAGE_CACHE_ENTRY_CAP: usize = 4 << 20;
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<(PathBuf, u32), (Arc<Vec<u8>>, &'static str)>,
+    order: VecDeque<(PathBuf, u32)>,
+    total_bytes: usize,
+}
+
+impl ImageCache {
+    fn get(&mut self, key: &(PathBuf, u32)) -> Option<(Arc<Vec<u8>>, &'static str)> {
+        let hit = self.entries.get(key).map(|(bytes, media)| (Arc::clone(bytes), *media))?;
+        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: (PathBuf, u32), bytes: Arc<Vec<u8>>, media_type: &'static str) {
+        let len = bytes.len();
+        if len > IMAGE_CACHE_ENTRY_CAP {
+            return;
+        }
+        if let Some((prev, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|existing| existing == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= IMAGE_CACHE_MAX_ENTRIES || self.total_bytes + len > IMAGE_CACHE_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some((evicted, _)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes += len;
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (bytes, media_type));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
 
 /// A project as stored.
 #[derive(Clone, Debug, PartialEq)]
@@ -1647,6 +1701,8 @@ impl Store {
             snapshot_epoch: AtomicU64::new(0),
             authors: RwLock::new(AuthorRegistry::default()),
             packed: RwLock::new(packed),
+            canonical_images_dir: Mutex::new(None),
+            image_cache: Mutex::new(ImageCache::default()),
             readers: ReaderPool::new(file.to_path_buf(), first_reader, profile),
             data_dir,
             images_dir,
@@ -2490,6 +2546,8 @@ impl Store {
         }
         let _ = db.execute_batch("vacuum; pragma wal_checkpoint(truncate); pragma optimize;");
         self.packed.write().unwrap_or_else(|p| p.into_inner()).clear();
+        *self.canonical_images_dir.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.image_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
         for sub in ["backups", "images", "pictures", "scratch", "worktrees", "automations", "skills", "tmp"] {
             let folder = self.data_dir.join(sub);
             if folder.exists() {
@@ -5087,13 +5145,17 @@ impl Store {
                     media_type = "image/png".to_owned();
                 }
             }
+            let (width, height) = match crate::images::dimensions(&bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (None, None),
+            };
             let ext = extension_for_media_type(&media_type);
             let target = dir.join(format!("{}.{ext}", random_id(8)));
             if let Err(error) = std::fs::write(&target, &bytes) {
                 cleanup(&saved);
                 return Err(format!("Could not write image: {error}."));
             }
-            saved.push(MessageImage { path: target.display().to_string(), media_type, source: None });
+            saved.push(MessageImage { path: target.display().to_string(), media_type, source: None, width, height });
         }
         Ok(saved)
     }
@@ -5113,38 +5175,112 @@ impl Store {
     }
 
     fn keep_picture(&self, channel_id: &str, picture: Seen, most: usize) -> Option<MessageImage> {
-        let bytes = match picture {
-            Seen::Bytes { data, .. } => data,
-            Seen::File(path) => match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() && meta.len() <= most as u64 => std::fs::read(&path).unwrap_or_default(),
-                _ => return None,
-            },
-        };
-        let media_type = media_type_from_bytes(&bytes).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp"))?;
-        if bytes.len() > most {
-            return None;
-        }
         let dir = self.images_dir.join(channel_id);
-        let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &bytes)) {
-            Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None }),
-            Err(error) => {
-                crate::log_debug!("store", "could not keep a picture: {error}");
-                None
+        match picture {
+            Seen::Bytes { data, .. } => {
+                if data.len() > most {
+                    return None;
+                }
+                let media_type = media_type_from_bytes(&data).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp"))?;
+                let (width, height) = match crate::images::dimensions(&data) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                };
+                let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
+                match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &data)) {
+                    Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height }),
+                    Err(error) => {
+                        crate::log_debug!("store", "could not keep a picture: {error}");
+                        None
+                    }
+                }
+            }
+            Seen::File(path) => {
+                let meta = std::fs::metadata(&path).ok()?;
+                if !meta.is_file() || meta.len() == 0 || meta.len() > most as u64 {
+                    return None;
+                }
+                // Inspect only the file header (up to 64 KiB) for media type & dimensions, then copy via the OS
+                // (uses kernel copy_file_range / APFS CoW instead of buffering multi-megabyte screenshots in RAM).
+                let mut head = Vec::with_capacity((meta.len() as usize).min(65_536));
+                std::fs::File::open(&path).ok()?.take(65_536).read_to_end(&mut head).ok()?;
+                let media_type = media_type_from_bytes(&head).filter(|kind| matches!(*kind, "image/png" | "image/jpeg" | "image/gif" | "image/webp"))?;
+                let (width, height) = match crate::images::dimensions(&head) {
+                    Some((w, h)) => (Some(w), Some(h)),
+                    None => (None, None),
+                };
+                let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    crate::log_debug!("store", "could not keep a picture: {error}");
+                    return None;
+                }
+                match std::fs::copy(&path, &target) {
+                    Ok(copied) if copied > 0 && copied <= most as u64 => {
+                        Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height })
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&target);
+                        None
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&target);
+                        crate::log_debug!("store", "could not keep a picture: {error}");
+                        None
+                    }
+                }
             }
         }
     }
 
-    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL.
-    pub fn read_image(&self, path: &str) -> Result<String> {
+    fn canonical_images_root(&self) -> Result<PathBuf> {
+        let mut cached = self.canonical_images_dir.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(root) = cached.as_ref() {
+            return Ok(root.clone());
+        }
         let root = std::fs::canonicalize(&self.images_dir).map_err(|error| format!("Could not open image: {error}."))?;
+        *cached = Some(root.clone());
+        Ok(root)
+    }
+
+    /// Reads raw bytes and MIME type of a stored image inside Umbratic's `images/` folder.
+    /// When `max_px` is given, downscales oversized PNG/JPEG screenshots into a cached thumbnail so inline views and
+    /// remote links do not transfer multi-megabyte originals.
+    pub fn read_image_bytes(&self, path: &str, max_px: Option<u32>) -> Result<(Arc<Vec<u8>>, &'static str)> {
+        let root = self.canonical_images_root()?;
         let target = std::fs::canonicalize(path).map_err(|error| format!("Could not open image: {error}."))?;
         if !target.starts_with(&root) {
             return Err("That image is outside Umbratic's data folder.".to_owned());
         }
+        if let Some(max_px) = max_px.filter(|&px| px > 0) {
+            let bucket = crate::images::bucket_max_px(max_px);
+            let key = (target.clone(), bucket);
+            if let Some(hit) = self.image_cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+                return Ok(hit);
+            }
+            let bytes = std::fs::read(&target).map_err(|error| format!("Could not read image: {error}."))?;
+            let media_type = media_type_from_path(&target).unwrap_or("image/png");
+            let (out_bytes, out_media) = match crate::images::thumbnail(&bytes, media_type, bucket) {
+                Some((thumb, thumb_media)) => (Arc::new(thumb), thumb_media),
+                None => (Arc::new(bytes), media_type),
+            };
+            self.image_cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, Arc::clone(&out_bytes), out_media);
+            return Ok((out_bytes, out_media));
+        }
         let bytes = std::fs::read(&target).map_err(|error| format!("Could not read image: {error}."))?;
         let media_type = media_type_from_path(&target).unwrap_or("image/png");
+        Ok((Arc::new(bytes), media_type))
+    }
+
+    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL, optionally downscaled to fit
+    /// `max_px` on its longer side.
+    pub fn read_image_resized(&self, path: &str, max_px: Option<u32>) -> Result<String> {
+        let (bytes, media_type) = self.read_image_bytes(path, max_px)?;
         Ok(format!("data:{media_type};base64,{}", encode_base64(&bytes)))
+    }
+
+    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL.
+    pub fn read_image(&self, path: &str) -> Result<String> {
+        self.read_image_resized(path, None)
     }
 }
 
@@ -7290,5 +7426,60 @@ mod tests {
         assert!(store.is_packed(&ch));
         assert!(store.archive_blob_len(&ch).unwrap().is_some());
         assert!(store.channel(&ch).unwrap().archived);
+    }
+
+    #[test]
+    fn kept_pictures_record_dimensions_and_serve_cached_thumbnails() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
+        let p = test_project(&store);
+        let ch = store.add_channel(&p, ChannelKind::Dm, "pics", None, None, false).unwrap().id;
+
+        // Build a textured 1600x900 PNG large enough to trigger thumbnail downscaling.
+        let (w, h) = (1600u32, 900u32);
+        let mut pixels = vec![0u8; (w * h) as usize * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) as usize) * 3;
+                let v = ((x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ (x.wrapping_add(y) >> 2)) & 0xff) as u8;
+                pixels[i] = v;
+                pixels[i + 1] = v.wrapping_add(50);
+                pixels[i + 2] = v.wrapping_add(100);
+            }
+        }
+        let mut raw_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw_png, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+        let src_file = data.path().join("shot.png");
+        std::fs::write(&src_file, &raw_png).unwrap();
+
+        let kept = store.keep_shown(&ch, src_file, "shot.png").expect("keep shown picture");
+        assert_eq!(kept.width, Some(1600));
+        assert_eq!(kept.height, Some(900));
+        assert_eq!(kept.source.as_deref(), Some("shot.png"));
+
+        let (full_bytes, full_media) = store.read_image_bytes(&kept.path, None).unwrap();
+        assert_eq!(full_media, "image/png");
+        assert_eq!(full_bytes.len(), raw_png.len());
+
+        let (thumb_bytes, thumb_media) = store.read_image_bytes(&kept.path, Some(512)).unwrap();
+        assert_eq!(thumb_media, "image/png");
+        assert_eq!(crate::images::dimensions(&thumb_bytes), Some((512, 288)));
+        assert!(thumb_bytes.len() < full_bytes.len() / 3);
+
+        // Second request hits the in-memory thumbnail LRU and returns the identical Arc allocation.
+        let (thumb_hit, _) = store.read_image_bytes(&kept.path, Some(480)).unwrap();
+        assert!(Arc::ptr_eq(&thumb_bytes, &thumb_hit));
+
+        // Base64 resized RPC returns the compact thumbnail data URL.
+        let thumb_url = store.read_image_resized(&kept.path, Some(512)).unwrap();
+        assert!(thumb_url.starts_with("data:image/png;base64,"));
+        assert!(thumb_url.len() < store.read_image(&kept.path).unwrap().len() / 3);
     }
 }

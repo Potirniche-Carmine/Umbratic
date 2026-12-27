@@ -46,7 +46,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("send.cancel", &["channelId", "messageId"]),
     ("stop", &["channelId", "taskId"]),
     ("channels.allow", &["channelId", "id", "allow", "answers"]),
-    ("images.read", &["path"]),
+    ("images.read", &["path", "maxPx"]),
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
     ("dictation.feed", &["id", "audio", "end"]),
@@ -490,5 +490,6 @@ mod tests {
         let asked = json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}, "browser": {"claude": true}, "localInternet": true, "copyIgnored": ["id_rsa"]});
         assert_eq!(narrow(&engine, "settings.set", &asked).await, Ok(json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}})));
         assert_eq!(narrow(&engine, "settings.set", &json!({"localInternet": true})).await, Err(REFUSED.to_owned()));
+        assert_eq!(narrow(&engine, "images.read", &json!({"path": "/tmp/a.png", "maxPx": 1280, "extra": 1})).await, Ok(json!({"path": "/tmp/a.png", "maxPx": 1280})));
     }
 }

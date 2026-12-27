@@ -839,6 +839,10 @@ export type MessageImage = {
   mediaType: string;
   /** The address a reply's Markdown shows it by. Absent on a picture the person attached. */
   source?: string;
+  /** Intrinsic pixel width read from the image header when stored, so the box is sized before pixels load. */
+  width?: number;
+  /** Intrinsic pixel height read from the image header when stored. */
+  height?: number;
 };
 
 export type Message = {
@@ -1226,8 +1230,9 @@ export type Methods = {
     };
     result: null;
   };
-  /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). */
-  'images.read': {params: {path: string}; result: string};
+  /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). When `maxPx` is given,
+   * the engine may return a downscaled thumbnail fitting within `maxPx` on its longer side. */
+  'images.read': {params: {path: string; maxPx?: number}; result: string};
   'tasks.apply': {params: {channelId: string; taskId: string}; result: Task};
   'tasks.undo': {params: {channelId: string; taskId: string}; result: Task};
   'tasks.push': {params: {channelId: string; taskId: string}; result: Task};

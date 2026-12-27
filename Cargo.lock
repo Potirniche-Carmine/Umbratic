@@ -4683,6 +4683,7 @@ dependencies = [
  "hkdf 0.12.4",
  "keyring",
  "libc",
+ "png",
  "qrcodegen",
  "roxmltree",
  "rusqlite",
@@ -4700,6 +4701,7 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]

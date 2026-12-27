@@ -17,6 +17,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.3"
 hayro = "0.10"
 hkdf = "0.12"
+png = "0.18"
 qrcodegen = "1"
 roxmltree = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -32,6 +33,7 @@ webpki-roots = "1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zeroize = "1"
+zune-jpeg = "0.5"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

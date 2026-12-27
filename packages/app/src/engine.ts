@@ -15,6 +15,8 @@ export interface EngineLink {
   on<E extends keyof Events>(event: E, listener: Listener<E>): () => void;
   onBehind(listener: () => void): () => void;
   onStatus(listener: (status: EngineStatus) => void): () => void;
+  /** Direct authenticated HTTP URL for a kept image on loopback / SSH-tunneled engines, or null if unsupported. */
+  mediaUrl?(path: string, maxPx?: number): string | null;
   close(): void;
 }
 
@@ -53,10 +55,18 @@ export class Engine implements EngineLink {
   private waiting: ReturnType<typeof setTimeout> | null = null;
   private delay = 100;
   private closed = false;
+  private readonly mediaBase: string | null;
   status: EngineStatus = 'connecting';
 
   constructor(private url: string, private key: string, private options?: EngineOptions) {
+    this.mediaBase = mediaBaseOf(url);
     this.connect();
+  }
+
+  mediaUrl(path: string, maxPx?: number): string | null {
+    if (!this.ready || !this.seal?.hasMedia || !this.mediaBase) return null;
+    const size = maxPx && maxPx > 0 ? `&w=${Math.round(maxPx)}` : '';
+    return `${this.mediaBase}?p=${encodeURIComponent(path)}&t=${this.seal.mediaToken}${size}`;
   }
 
   private setStatus(status: EngineStatus) {
@@ -154,7 +164,8 @@ export class Engine implements EngineLink {
       this.flushTimer = null;
     }
     if (!this.queuedEvents.length) return;
-    const batch = this.queuedEvents.splice(0, this.queuedEvents.length);
+    const raw = this.queuedEvents.splice(0, this.queuedEvents.length);
+    const batch = raw.length > 1 ? coalesceEvents(raw) : raw;
     for (let i = 0; i < batch.length; i++) {
       const {event, data} = batch[i];
       this.listeners.get(event)?.forEach(listener => (listener as (value: unknown) => void)(data));
@@ -189,9 +200,12 @@ export class Engine implements EngineLink {
       }
       const set = this.listeners.get(frame.event);
       if (!set || set.size === 0) return;
-      // Coalesce bursty events delivered as separate WebSocket bridge messages into one tick so React 19 batches them.
+      // Deliver new/removed messages immediately (0ms delay) so replies and their image prefetches start at once;
+      // coalesce high-frequency events (steps, streams, context ticks) within one frame so React batches them.
       this.queuedEvents.push({event: frame.event, data: frame.data});
-      if (this.flushTimer === null) {
+      if (frame.event === 'message' || frame.event === 'messageremoved') {
+        this.flushEvents();
+      } else if (this.flushTimer === null) {
         this.flushTimer = setTimeout(() => this.flushEvents(), EVENT_BATCH_MS);
       }
       return;
@@ -270,4 +284,42 @@ export class Engine implements EngineLink {
     this.socket = null;
     socket?.close();
   }
+}
+
+function mediaBaseOf(wsUrl: string): string | null {
+  if (/^wss?:\/\//i.test(wsUrl)) {
+    const http = wsUrl.replace(/^ws/i, 'http');
+    const clean = http.split(/[?#]/)[0];
+    if (clean.endsWith('/ws')) return `${clean.slice(0, -3)}/media`;
+  }
+  return null;
+}
+
+/** Keeps only the newest event for purely latest-state event kinds (`snapshot`, `stream`, `context`) within one batch,
+ * preserving relative order of all other events. */
+function coalesceEvents(events: {event: keyof Events; data: unknown}[]): {event: keyof Events; data: unknown}[] {
+  const latest = new Map<string, number>();
+  const keys: (string | null)[] = new Array(events.length);
+  for (let i = 0; i < events.length; i++) {
+    const {event, data} = events[i];
+    let key: string | null = null;
+    if (event === 'snapshot') {
+      key = 'snapshot';
+    } else if (event === 'stream' && data && typeof data === 'object') {
+      const item = data as {channelId?: unknown; handle?: unknown};
+      if (typeof item.channelId === 'string' && typeof item.handle === 'string') key = `stream\0${item.channelId}\0${item.handle}`;
+    } else if (event === 'context' && data && typeof data === 'object') {
+      const item = data as {channelId?: unknown};
+      if (typeof item.channelId === 'string') key = `context\0${item.channelId}`;
+    }
+    keys[i] = key;
+    if (key !== null) latest.set(key, i);
+  }
+  if (latest.size === 0) return events;
+  const out: {event: keyof Events; data: unknown}[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const key = keys[i];
+    if (key === null || latest.get(key) === i) out.push(events[i]);
+  }
+  return out;
 }

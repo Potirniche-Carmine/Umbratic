@@ -138,6 +138,10 @@ export type Link = {
   opening: string;
   /** Whether the engine accepted raw binary WebSocket framing for this connection. */
   readonly binary: boolean;
+  /** Whether the engine serves kept images directly over authenticated loopback HTTP `/media`. */
+  readonly hasMedia: boolean;
+  /** Separate HKDF-derived token for `/media` image requests (never the launch key). */
+  readonly mediaToken: string;
   /** Whether hardware-accelerated WebCrypto AES-GCM is available on this runtime. */
   readonly hasSubtle: boolean;
   /** Takes the engine's first frame. False when it is not the answer to `opening`: the socket is then of no use. */
@@ -162,9 +166,11 @@ export type Link = {
 export function link(key: string, options?: LinkOptions): Link {
   const secret = unhex(key);
   if (!secret || secret.length !== 32) throw new Error('The engine gave no key.');
+  const mediaToken = hex(hkdf(sha256, secret, undefined, bytesOf('umbratic media'), 32));
   const salt = fresh(secret);
   const wantBinary = options?.binary === true;
   let useBinary = false;
+  let useMedia = false;
   let toEngine: Uint8Array | null = null;
   let toInterface: Uint8Array | null = null;
   let toEngineKey: CryptoKey | null = null;
@@ -186,19 +192,24 @@ export function link(key: string, options?: LinkOptions): Link {
   return {
     opening: openingPayload,
     get binary() { return useBinary; },
+    get hasMedia() { return useMedia; },
+    get mediaToken() { return mediaToken; },
     get hasSubtle() { return subtleCrypto !== null; },
     begin(reply) {
       let theirs: Uint8Array | null = null;
       let peerBinary = false;
+      let peerMedia = false;
       try {
-        const answer = JSON.parse(reply) as {umbratic?: unknown; salt?: unknown; binary?: unknown};
+        const answer = JSON.parse(reply) as {umbratic?: unknown; salt?: unknown; binary?: unknown; media?: unknown};
         if (answer.umbratic === VERSION && typeof answer.salt === 'string') {
           theirs = unhex(answer.salt);
           peerBinary = wantBinary && answer.binary === true;
+          peerMedia = answer.media === true;
         }
       } catch { /* Not the engine's answer. */ }
       if (!theirs || theirs.length !== 32) return false;
       useBinary = peerBinary;
+      useMedia = peerMedia;
       const both = new Uint8Array(64);
       both.set(salt);
       both.set(theirs, 32);

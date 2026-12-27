@@ -18,6 +18,21 @@ export function suggestedImageName(uriOrPath: string): string {
     if (head.includes('image/gif')) return 'image.gif';
     return 'image.png';
   }
+  if (uriOrPath.startsWith('http://') || uriOrPath.startsWith('https://')) {
+    const query = uriOrPath.split('?')[1];
+    if (query) {
+      for (const pair of query.split('&')) {
+        if (pair.startsWith('p=')) {
+          try {
+            const inner = decodeURIComponent(pair.slice(2));
+            if (inner) return suggestedImageName(inner);
+          } catch {
+            // Fall through to path parsing below.
+          }
+        }
+      }
+    }
+  }
   const clean = uriOrPath.replace(/^file:\/\//, '').split(/[?#]/)[0];
   const last = clean.slice(clean.lastIndexOf('/') + 1);
   if (!last) return 'image.png';
@@ -35,6 +50,7 @@ export function suggestedImageName(uriOrPath: string): string {
 export function openImageContextMenu({
   uri,
   suggestedName,
+  loadFull,
   onOpen,
   onCopy,
   onSave,
@@ -43,6 +59,7 @@ export function openImageContextMenu({
 }: {
   uri: string;
   suggestedName?: string;
+  loadFull?: () => Promise<string>;
   onOpen?: () => void;
   onCopy?: () => void;
   onSave?: () => void;
@@ -63,29 +80,31 @@ export function openImageContextMenu({
     items.push({id: 'remove', label: 'Remove', destructive: true});
   }
   if (!items.length) return;
+  const resolveTarget = () => (loadFull ? loadFull().catch(() => uri) : Promise.resolve(uri));
   showNativeContextMenu(items).then(choice => {
     if (choice === 'open') onOpen?.();
     else if (choice === 'copy') {
       if (onCopy) onCopy();
-      else copyImage(uri).catch(() => undefined);
+      else resolveTarget().then(target => copyImage(target)).catch(() => undefined);
     } else if (choice === 'save') {
       if (onSave) onSave();
-      else saveImage(uri, name).catch(() => undefined);
+      else resolveTarget().then(target => saveImage(target, name)).catch(() => undefined);
     } else if (choice === 'remove') onRemove?.();
   });
 }
 
 /** Fallback right-click / Control-click context menu for hosts without OS-native menus (web preview). */
-export function ImageContextMenu({anchor, above, uri, suggestedName, onOpen, onRemove, onClose}: {
-  anchor: Rect; above?: boolean; uri: string; suggestedName?: string; onOpen?: () => void; onRemove?: () => void; onClose: () => void;
+export function ImageContextMenu({anchor, above, uri, suggestedName, loadFull, onOpen, onRemove, onClose}: {
+  anchor: Rect; above?: boolean; uri: string; suggestedName?: string; loadFull?: () => Promise<string>; onOpen?: () => void; onRemove?: () => void; onClose: () => void;
 }) {
   const name = suggestedName || suggestedImageName(uri);
   const showCopy = canCopyImage();
   const showSave = canSaveImage();
+  const resolveTarget = () => (loadFull ? loadFull().catch(() => uri) : Promise.resolve(uri));
   return <Popover anchor={anchor} above={above} width={174} offset={6} instant label="Image actions" onClose={onClose}>
     {onOpen ? <MenuRow label="Open" icon="external" onPress={() => { onClose(); onOpen(); }} /> : null}
-    {showCopy ? <MenuRow label="Copy image" icon="copy" onPress={() => { onClose(); copyImage(uri).catch(() => undefined); }} /> : null}
-    {showSave ? <MenuRow label="Save image…" icon="download" onPress={() => { onClose(); saveImage(uri, name).catch(() => undefined); }} /> : null}
+    {showCopy ? <MenuRow label="Copy image" icon="copy" onPress={() => { onClose(); resolveTarget().then(target => copyImage(target)).catch(() => undefined); }} /> : null}
+    {showSave ? <MenuRow label="Save image…" icon="download" onPress={() => { onClose(); resolveTarget().then(target => saveImage(target, name)).catch(() => undefined); }} /> : null}
     {onRemove ? <>
       <MenuRule />
       <MenuRow label="Remove" icon="trash" danger onPress={() => { onClose(); onRemove(); }} />
@@ -95,10 +114,25 @@ export function ImageContextMenu({anchor, above, uri, suggestedName, onOpen, onR
 
 type NaturalSize = {width: number; height: number} | 'failed' | null;
 
-function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggestedName?: string; onClose: () => void}) {
+type LightboxProps = {
+  uri: string;
+  suggestedName?: string;
+  /** Already-loaded thumbnail URI so the preview appears immediately while full resolution decodes or loads. */
+  thumbUri?: string;
+  /** Known intrinsic pixel dimensions so the preview opens at its exact size without waiting on `Image.getSize`. */
+  initialSize?: {width: number; height: number};
+  /** Optional lazy full-resolution loader for remote thumbnails. */
+  loadFull?: () => Promise<string>;
+  onClose: () => void;
+};
+
+function ImageLightboxBody({uri, suggestedName, thumbUri, initialSize, loadFull, onClose}: LightboxProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
-  const [natural, setNatural] = useState<NaturalSize>(null);
+  const knownInitial = initialSize && initialSize.width > 0 && initialSize.height > 0 ? initialSize : null;
+  const [natural, setNatural] = useState<NaturalSize>(() => knownInitial);
+  const [fullUri, setFullUri] = useState<string | null>(() => (loadFull ? null : uri));
+  const [fullLoaded, setFullLoaded] = useState<boolean>(() => !thumbUri || (!loadFull && thumbUri === uri));
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<Rect | null>(null);
@@ -110,7 +144,30 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
     if (copyTimer.current !== undefined) clearTimeout(copyTimer.current);
     if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
   }, []);
+
   useEffect(() => {
+    if (!loadFull) {
+      setFullUri(uri);
+      setFullLoaded(!thumbUri || thumbUri === uri);
+      return;
+    }
+    let cancelled = false;
+    setFullUri(null);
+    setFullLoaded(false);
+    loadFull().then(resolved => {
+      if (!cancelled) setFullUri(resolved);
+    }, () => {
+      if (!cancelled) setFullUri(uri);
+    });
+    return () => { cancelled = true; };
+  }, [uri, thumbUri, loadFull]);
+
+  const measureUri = thumbUri || fullUri || uri;
+  useEffect(() => {
+    if (knownInitial) {
+      setNatural(knownInitial);
+      return;
+    }
     let cancelled = false;
     setNatural(null);
     // `Image.getSize` can stall on macOS for data: URIs; `onLoad` on the mounted Image usually resolves first, and
@@ -119,7 +176,7 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
       if (!cancelled) setNatural(prev => prev ?? 'failed');
     }, 600);
     Image.getSize(
-      uri,
+      measureUri,
       (width, height) => {
         if (!cancelled) setNatural(width > 0 && height > 0 ? {width, height} : 'failed');
       },
@@ -131,7 +188,7 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
       cancelled = true;
       clearTimeout(fallback);
     };
-  }, [uri]);
+  }, [measureUri, knownInitial?.width, knownInitial?.height]);
 
   const fileName = suggestedName || suggestedImageName(uri);
   const showCopy = canCopyImage();
@@ -152,35 +209,59 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
     imgH = Math.max(1, Math.round(baseH * fit));
   }
 
+  const resolveFull = useCallback((): Promise<string> => {
+    if (fullUri) return Promise.resolve(fullUri);
+    if (loadFull) return loadFull().catch(() => uri);
+    return Promise.resolve(uri);
+  }, [fullUri, loadFull, uri]);
+
   const onCopy = useCallback(() => {
-    copyImage(uri).then(ok => {
+    resolveFull().then(target => copyImage(target)).then(ok => {
       if (!ok) return;
       setCopied(true);
       if (copyTimer.current !== undefined) clearTimeout(copyTimer.current);
       copyTimer.current = setTimeout(() => setCopied(false), 1600);
     }, () => undefined);
-  }, [uri]);
+  }, [resolveFull]);
 
   const onSave = useCallback(() => {
-    saveImage(uri, fileName).then(ok => {
+    resolveFull().then(target => saveImage(target, fileName)).then(ok => {
       if (!ok) return;
       setSaved(true);
       if (saveTimer.current !== undefined) clearTimeout(saveTimer.current);
       saveTimer.current = setTimeout(() => setSaved(false), 1600);
     }, () => undefined);
-  }, [uri, fileName]);
+  }, [resolveFull, fileName]);
 
   const openMenu = useCallback(() => {
     openImageContextMenu({
-      uri,
+      uri: fullUri ?? uri,
       suggestedName: fileName,
+      loadFull: fullUri ? undefined : loadFull,
       onCopy,
       onSave,
       onFallback: () => {
         measure(imageRef).then(rect => setMenuAnchor({x: rect.x + rect.width / 2 - 80, y: rect.y + 12, width: 1, height: 1}));
       },
     });
-  }, [uri, fileName, onCopy, onSave]);
+  }, [fullUri, uri, fileName, loadFull, onCopy, onSave]);
+
+  const takeSize = useCallback((event: {nativeEvent?: {source?: {width?: number; height?: number}; target?: {naturalWidth?: number; naturalHeight?: number}}}) => {
+    const src = event.nativeEvent?.source;
+    const target = event.nativeEvent?.target;
+    const w = src?.width && src.width > 0 ? src.width : (target?.naturalWidth ?? 0);
+    const h = src?.height && src.height > 0 ? src.height : (target?.naturalHeight ?? 0);
+    if (w > 0 && h > 0) {
+      setNatural(prev => {
+        if (!prev || prev === 'failed') return {width: w, height: h};
+        // If the lightbox opened from a downscaled legacy thumbnail, grow once full-res dimensions arrive.
+        if (w > prev.width || h > prev.height) return {width: w, height: h};
+        return prev;
+      });
+    }
+  }, []);
+
+  const showThumbLayer = Boolean(thumbUri && (!fullLoaded || !fullUri));
 
   return <>
     <Backdrop label="Close image preview" onPress={onClose} style={styles.backdrop} />
@@ -192,14 +273,26 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
             <Pressable focusable={false}
               onPress={event => { if (isControlClick(event)) openMenu(); }}
               {...secondaryProps(openMenu)}>
-              <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain"
-                onLoad={event => {
-                  const src = event.nativeEvent?.source;
-                  if (src && src.width > 0 && src.height > 0) {
-                    setNatural(prev => (prev && prev !== 'failed' ? prev : {width: src.width, height: src.height}));
-                  }
-                }}
-                onError={() => setNatural(prev => prev ?? 'failed')} />
+              <View style={{width: imgW, height: imgH}}>
+                {showThumbLayer && thumbUri ? (
+                  <Image source={{uri: thumbUri}} style={{width: imgW, height: imgH}} resizeMode="contain"
+                    onLoad={takeSize}
+                    onError={() => setNatural(prev => prev ?? 'failed')} />
+                ) : null}
+                {fullUri ? (
+                  <Image source={{uri: fullUri}}
+                    style={[showThumbLayer ? StyleSheet.absoluteFill : null, {width: imgW, height: imgH}]}
+                    resizeMode="contain"
+                    onLoad={event => {
+                      takeSize(event);
+                      setFullLoaded(true);
+                    }}
+                    onError={() => {
+                      setNatural(prev => prev ?? 'failed');
+                      setFullLoaded(true);
+                    }} />
+                ) : null}
+              </View>
             </Pressable>
           </View>
           <View pointerEvents="box-none" style={narrow ? styles.actionsUnder : styles.actions}>
@@ -223,13 +316,13 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
         </View>
       </View>
     </SafeAreaView>
-    {menuAnchor ? <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={fileName} onClose={() => setMenuAnchor(null)} /> : null}
+    {menuAnchor ? <ImageContextMenu anchor={menuAnchor} uri={fullUri ?? uri} suggestedName={fileName} loadFull={fullUri ? undefined : loadFull} onClose={() => setMenuAnchor(null)} /> : null}
   </>;
 }
 
 /** Full-size image preview modal with Copy, Save, right-click menu, and Escape/backdrop dismiss. */
-export function ImageLightbox({uri, suggestedName, onClose}: {uri: string; suggestedName?: string; onClose: () => void}) {
-  return <Portal><ImageLightboxBody uri={uri} suggestedName={suggestedName} onClose={onClose} /></Portal>;
+export function ImageLightbox(props: LightboxProps) {
+  return <Portal><ImageLightboxBody {...props} /></Portal>;
 }
 
 const BUTTON_SIZE = 32;

@@ -17,6 +17,7 @@ use sha2::Sha256;
 pub const VERSION: u64 = 1;
 const FROM_INTERFACE: &[u8] = b"umbratic interface";
 const FROM_ENGINE: &[u8] = b"umbratic engine";
+const MEDIA_TOKEN: &[u8] = b"umbratic media";
 const SCRATCH_RETAIN_CAP: usize = 256 * 1024;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -159,6 +160,16 @@ impl Key {
         hex(&self.0)
     }
 
+    /// Separate one-way token derived from the launch key for authenticating local HTTP `/media` image fetches
+    /// without ever exposing the launch key itself.
+    pub fn media_token(&self) -> String {
+        let mut token = [0u8; 32];
+        Hkdf::<Sha256>::new(None, &self.0)
+            .expand(MEDIA_TOKEN, &mut token)
+            .expect("32 bytes is a length HKDF-SHA256 gives");
+        hex(&token)
+    }
+
     /// The engine's side of a connection: its opening line, and the two ends that line and the interface's make.
     /// `None` when the interface's opening line is not one.
     pub fn accept(&self, opening: &str) -> Option<(String, Sealer, Opener)> {
@@ -175,9 +186,9 @@ impl Key {
         let ours = random();
         let (to_engine, to_interface) = self.derive(&theirs, &ours);
         let reply = if binary {
-            json!({"umbratic": VERSION, "salt": hex(&ours), "binary": true}).to_string()
+            json!({"umbratic": VERSION, "salt": hex(&ours), "binary": true, "media": true}).to_string()
         } else {
-            json!({"umbratic": VERSION, "salt": hex(&ours)}).to_string()
+            json!({"umbratic": VERSION, "salt": hex(&ours), "media": true}).to_string()
         };
         Some((
             reply,
@@ -343,5 +354,9 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(opener.open(&client_frame).unwrap(), br#"{"id":1,"method":"snapshot","params":{}}"#);
+        assert_eq!(
+            key.media_token(),
+            "7866ca48597d4f4561a1ff55834fd4e7344f2ee90dd56de3f363952ac0ea6775"
+        );
     }
 }

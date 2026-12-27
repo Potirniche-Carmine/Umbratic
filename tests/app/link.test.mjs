@@ -6,6 +6,7 @@ import {link} from '../../packages/app/src/link.ts';
 const KEY_HEX = '11'.repeat(32);
 const INTERFACE_SALT_HEX = '22'.repeat(32);
 const ENGINE_SALT_HEX = '33'.repeat(32);
+const RUST_MEDIA_TOKEN = '7866ca48597d4f4561a1ff55834fd4e7344f2ee90dd56de3f363952ac0ea6775';
 const RUST_ENGINE_FRAME_0 =
   '7a44d14041a57dc22379ec67f6ea73e98c8cd54972d979405ab9d806a7e7d9d92a6dc208439749dfb64bc308d2e14fd6f5e40a42961c3348760c508c0068e3aabb818ee0';
 
@@ -30,7 +31,10 @@ function withFixedRandom(byte, fn) {
 test('link.ts opens the exact AES-256-GCM frame sealed by link.rs (cross-language parity)', () => {
   const session = withFixedRandom(0x22, () => link(KEY_HEX));
   assert.equal(session.opening, JSON.stringify({umbratic: 1, salt: INTERFACE_SALT_HEX}));
-  assert.equal(session.begin(JSON.stringify({umbratic: 1, salt: ENGINE_SALT_HEX})), true);
+  assert.equal(session.mediaToken, RUST_MEDIA_TOKEN);
+  assert.equal(session.hasMedia, false);
+  assert.equal(session.begin(JSON.stringify({umbratic: 1, salt: ENGINE_SALT_HEX, media: true})), true);
+  assert.equal(session.hasMedia, true);
 
   assert.deepEqual(session.open(RUST_ENGINE_FRAME_0), {event: 'message', data: 'héllo 🙂'});
 

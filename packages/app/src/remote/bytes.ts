@@ -82,18 +82,35 @@ export function fromUtf8(bytes: Uint8Array): string {
 
 /** `fromUtf8` by hand, for a runtime without `TextDecoder`. */
 export function decodeUtf8(bytes: Uint8Array): string {
+  const len = bytes.length;
+  if (!len) return '';
   const parts: string[] = [];
-  let units: number[] = [];
-  const bad = () => { throw new Error('Not UTF-8.'); };
-  for (let i = 0; i < bytes.length;) {
-    const b = bytes[i];
+  const units = new Array<number>(8192);
+  let count = 0;
+  const bad = (): never => { throw new Error('Not UTF-8.'); };
+  const flush = () => {
+    if (!count) return;
+    if (count === 8192) parts.push(String.fromCharCode.apply(null, units));
+    else parts.push(String.fromCharCode.apply(null, units.slice(0, count)));
+    count = 0;
+  };
+  for (let i = 0; i < len;) {
+    // Fast path for contiguous ASCII runs (JSON keys, base64 payloads, identifiers).
+    let b = bytes[i];
+    if (b < 0x80) {
+      while (i < len && (b = bytes[i]) < 0x80) {
+        units[count++] = b;
+        i++;
+        if (count === 8192) flush();
+      }
+      continue;
+    }
     let code: number, extra: number, min: number;
-    if (b < 0x80) { code = b; extra = 0; min = 0; }
-    else if (b >= 0xc2 && b < 0xe0) { code = b & 31; extra = 1; min = 0x80; }
+    if (b >= 0xc2 && b < 0xe0) { code = b & 31; extra = 1; min = 0x80; }
     else if (b >= 0xe0 && b < 0xf0) { code = b & 15; extra = 2; min = 0x800; }
     else if (b >= 0xf0 && b < 0xf5) { code = b & 7; extra = 3; min = 0x10000; }
     else return bad();
-    if (i + extra >= bytes.length) bad();
+    if (i + extra >= len) bad();
     for (let k = 1; k <= extra; k++) {
       const c = bytes[i + k];
       if (c === undefined || (c & 0xc0) !== 0x80) bad();
@@ -103,12 +120,16 @@ export function decodeUtf8(bytes: Uint8Array): string {
     i += extra + 1;
     if (code >= 0x10000) {
       code -= 0x10000;
-      units.push(0xd800 + (code >> 10), 0xdc00 + (code & 1023));
-    } else units.push(code);
-    if (units.length >= 8192) { parts.push(String.fromCharCode.apply(null, units)); units = []; }
+      if (count >= 8191) flush();
+      units[count++] = 0xd800 + (code >> 10);
+      units[count++] = 0xdc00 + (code & 1023);
+    } else {
+      units[count++] = code;
+      if (count === 8192) flush();
+    }
   }
-  if (units.length) parts.push(String.fromCharCode.apply(null, units));
-  return parts.join('');
+  flush();
+  return parts.length === 1 ? parts[0] : parts.join('');
 }
 
 export function concat(...parts: Uint8Array[]): Uint8Array {

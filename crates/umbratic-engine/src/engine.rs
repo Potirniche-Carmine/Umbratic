@@ -1005,6 +1005,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Reads raw bytes and MIME type of a stored image inside Umbratic's `images/` folder, optionally returning a
+    /// cached resized thumbnail for the loopback `/media` route.
+    pub(crate) fn read_image_bytes(&self, path: &str, max_px: Option<u32>) -> Answer<(Arc<Vec<u8>>, &'static str)> {
+        self.store.read_image_bytes(path, max_px)
+    }
+
     /// Gracefully flushes queued agent steps, SQLite WAL, and runs `PRAGMA optimize` before process exit or update restart.
     pub fn shutdown(&self) {
         self.flush_steps_sync(Duration::from_secs(2));
@@ -2202,7 +2208,8 @@ impl Engine {
                     Ok(path) => path,
                     Err(error) => return encode::<String>(id, Err(error)),
                 };
-                let res = tokio::task::spawn_blocking(move || engine.store.read_image(&path))
+                let max_px = params["maxPx"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
+                let res = tokio::task::spawn_blocking(move || engine.store.read_image_resized(&path, max_px))
                     .await
                     .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
                 return encode(id, res);
@@ -2400,7 +2407,11 @@ impl Engine {
                 return Ok(Value::Null);
             }
             "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
-            "images.read" => return answer(self.store.read_image(&given::<String>(params, "path")?)?),
+            "images.read" => {
+                let path = given::<String>(params, "path")?;
+                let max_px = params["maxPx"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
+                return answer(self.store.read_image_resized(&path, max_px)?);
+            }
             "projects.readPicture" => return answer(self.store.preview_project_picture(&given::<String>(params, "path")?)?),
             // For the window on this computer alone, as remote control below: a phone's session never reaches these.
             "logs.read" => {

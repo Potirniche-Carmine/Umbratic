@@ -1124,7 +1124,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
       {nextModel ? <ModelLine name={nextModel} last /> : null}
       {limit && !working ? <View style={styles.steps}><LimitFoot limit={limit} /></View> : null}
     </View>
-    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={closePreview} /> : null}
+    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} thumbUri={preview.thumbUri} initialSize={preview.initialSize} loadFull={preview.loadFull} onClose={closePreview} /> : null}
   </ScrollView>;
 });
 

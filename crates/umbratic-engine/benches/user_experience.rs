@@ -958,12 +958,101 @@ fn bench_cli_stream() {
     });
 }
 
+fn bench_images() {
+    println!("\n=== 4. SCREENSHOTS & THUMBNAIL PIPELINE ===");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("images-bench.sqlite")).unwrap();
+    let proj = store.add_project("Img", None, &[], "seed", None).unwrap();
+    let ch = store.add_channel(&proj.id, ChannelKind::Dm, "Img", None, None, false).unwrap().id;
+
+    // Realistic 2560x1440 HiDPI screenshot PNG with UI bands + textured detail.
+    let (w, h) = (2560u32, 1440u32);
+    let mut pixels = vec![0u8; (w * h) as usize * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) as usize) * 3;
+            if y < 64 || x < 240 {
+                pixels[i] = 28;
+                pixels[i + 1] = 28;
+                pixels[i + 2] = 32;
+            } else {
+                let v = ((x.wrapping_mul(13) ^ y.wrapping_mul(7) ^ ((x + y) >> 3)) & 0xff) as u8;
+                pixels[i] = v;
+                pixels[i + 1] = v.wrapping_add(24);
+                pixels[i + 2] = v.wrapping_add(48);
+            }
+        }
+    }
+    let mut raw_png = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut raw_png, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+    }
+    let src_path = dir.path().join("hidpi-shot.png");
+    fs::write(&src_path, &raw_png).unwrap();
+
+    let t_keep = Instant::now();
+    let kept = store.keep_shown(&ch, src_path, "hidpi-shot.png").unwrap();
+    let d_keep = t_keep.elapsed();
+    assert_eq!((kept.width, kept.height), (Some(w), Some(h)));
+
+    let t_legacy = Instant::now();
+    let full_b64 = store.read_image(&kept.path).unwrap();
+    let d_legacy = t_legacy.elapsed();
+
+    let t_cold = Instant::now();
+    let (thumb_reply, _) = store.read_image_bytes(&kept.path, Some(1280)).unwrap();
+    let d_cold = t_cold.elapsed();
+
+    let t_warm = Instant::now();
+    for _ in 0..200 {
+        let _ = store.read_image_bytes(&kept.path, Some(1280)).unwrap();
+    }
+    let d_warm = t_warm.elapsed() / 200;
+
+    let t_step = Instant::now();
+    let (thumb_step, _) = store.read_image_bytes(&kept.path, Some(512)).unwrap();
+    let d_step = t_step.elapsed();
+
+    println!(
+        "  keep_shown 2560x1440 ({:.1} KiB):     {:>10}",
+        raw_png.len() as f64 / 1024.0,
+        fmt_us(d_keep)
+    );
+    println!(
+        "  Legacy full base64 RPC ({:.1} KiB):   {:>10}",
+        full_b64.len() as f64 / 1024.0,
+        fmt_us(d_legacy)
+    );
+    println!(
+        "  Reply thumb 1280px cold ({:.1} KiB):  {:>10} ({:.1}x smaller vs b64)",
+        thumb_reply.len() as f64 / 1024.0,
+        fmt_us(d_cold),
+        full_b64.len() as f64 / thumb_reply.len() as f64
+    );
+    println!(
+        "  Reply thumb 1280px warm cache (avg): {:>10}",
+        fmt_us(d_warm)
+    );
+    println!(
+        "  Step thumb 512px cold ({:.1} KiB):    {:>10} ({:.1}x smaller vs b64)",
+        thumb_step.len() as f64 / 1024.0,
+        fmt_us(d_step),
+        full_b64.len() as f64 / thumb_step.len() as f64
+    );
+}
+
 fn main() {
     println!("Umbratic User-Experience Benchmark Suite\n");
     bench_database();
     bench_engine_rpc();
     bench_link();
     bench_cli_stream();
+    bench_images();
 }
 
 /// One step of an agent's own, as a CLI tells it.

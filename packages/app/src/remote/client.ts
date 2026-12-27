@@ -152,7 +152,21 @@ type Listener = (data: never) => void;
 type Pending = {method: keyof Methods; params: unknown; resolve: (value: unknown) => void; reject: (error: Error) => void;
   /** It was already asked a second time. */
   again?: boolean};
-type Session = {handshake: Handshake; pairing: boolean; phrase: boolean; send?: CipherState; receive?: CipherState; assembler: Assembler};
+/** Payloads below this byte count encrypt/decrypt faster synchronously in JS than hopping to WebCrypto's async pool. */
+const SUBTLE_THRESHOLD = 8192;
+
+type Session = {
+  handshake: Handshake;
+  pairing: boolean;
+  phrase: boolean;
+  send?: CipherState;
+  receive?: CipherState;
+  assembler: Assembler;
+  sendChain: Promise<void>;
+  recvChain: Promise<void>;
+  sendPending: number;
+  recvPending: number;
+};
 
 const defaultTimers: Timers = {
   set: (run, ms) => setTimeout(run, ms),
@@ -235,8 +249,35 @@ export class RemoteEngine implements EngineLink {
       return;
     }
     this.pending.set(id, asked);
-    for (const chunk of chunksOf(message)) {
-      if (!this.sendFrame(this.socket!, SEALED, this.session!.send!.encryptWithAd(NO_AD, chunk))) {
+    const socket = this.socket!;
+    const session = this.session!;
+    const send = session.send!;
+    const chunks = chunksOf(message);
+    if (send.hasSubtle && (session.sendPending > 0 || chunks.length > 1 || chunks[0].length >= SUBTLE_THRESHOLD)) {
+      session.sendPending++;
+      const sealedChunks = chunks.map(chunk => send.encryptWithAdAsync(NO_AD, chunk));
+      session.sendChain = session.sendChain.then(async () => {
+        try {
+          for (let i = 0; i < sealedChunks.length; i++) {
+            let sealed: Uint8Array;
+            try { sealed = await sealedChunks[i]; } catch {
+              if (this.session === session && this.socket === socket) this.dropLive();
+              return;
+            }
+            if (this.session !== session || this.socket !== socket) return;
+            if (!this.sendFrame(socket, SEALED, sealed)) {
+              this.dropLive();
+              return;
+            }
+          }
+        } finally {
+          session.sendPending--;
+        }
+      });
+      return;
+    }
+    for (const chunk of chunks) {
+      if (!this.sendFrame(socket, SEALED, send.encryptWithAd(NO_AD, chunk))) {
         this.dropLive();
         return;
       }
@@ -588,7 +629,10 @@ export class RemoteEngine implements EngineLink {
           rs: fromBase64url(this.pairing.computerKey!)!,
           psk,
         });
-    this.session = {handshake, pairing: !!psk, phrase, assembler: new Assembler(MAX_FROM_COMPUTER)};
+    this.session = {
+      handshake, pairing: !!psk, phrase, assembler: new Assembler(MAX_FROM_COMPUTER),
+      sendChain: Promise.resolve(), recvChain: Promise.resolve(), sendPending: 0, recvPending: 0,
+    };
     this.setState({kind: 'connecting', unreachable: false});
     this.clearHandshakeTimer();
     this.handshakeTimer = this.timers.set(() => {
@@ -622,6 +666,8 @@ export class RemoteEngine implements EngineLink {
         }
       }
       const {send, receive} = session.handshake.split();
+      send.prepareSubtle();
+      receive.prepareSubtle();
       session.send = send;
       session.receive = receive;
       const computer = {
@@ -656,6 +702,29 @@ export class RemoteEngine implements EngineLink {
     if (kind !== SEALED || !session) throw new Error('A frame out of place.');
     // Sent before the computer read this session's hello, for the one before.
     if (!session.receive) return;
+    if (session.receive.hasSubtle && (session.recvPending > 0 || body.length >= SUBTLE_THRESHOLD)) {
+      session.recvPending++;
+      const opened = session.receive.decryptWithAdAsync(NO_AD, body);
+      session.recvChain = session.recvChain.then(async () => {
+        try {
+          let plain: Uint8Array;
+          try { plain = await opened; } catch {
+            if (this.session === session) this.fault();
+            return;
+          }
+          if (this.session !== session) return;
+          try {
+            const message = session.assembler.take(plain);
+            if (message) this.deliver(JSON.parse(fromUtf8(message)));
+          } catch {
+            if (this.session === session) this.fault();
+          }
+        } finally {
+          session.recvPending--;
+        }
+      });
+      return;
+    }
     const message = session.assembler.take(session.receive.decryptWithAd(NO_AD, body));
     if (message) this.deliver(JSON.parse(fromUtf8(message)));
   }

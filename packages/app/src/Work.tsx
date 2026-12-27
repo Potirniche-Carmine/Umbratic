@@ -156,7 +156,7 @@ export function useSteps(source: StepsSource, runId: string, handle: string, ena
     const off = source.listen(step => {
       if ((source.channelId && step.channelId !== source.channelId) || step.runId !== runId || step.handle !== handle) return;
       queued.push(step);
-      if (flushTimer === null) flushTimer = setTimeout(flush, 150);
+      if (flushTimer === null) flushTimer = setTimeout(flush, 32);
     });
 
     source.load(runId, handle, {limit: STEP_PAGE + 1}).then(raw => {
@@ -368,7 +368,7 @@ const Pictures = memo(function Pictures({images}: {images: MessageImage[]}) {
   const close = useCallback(() => setPreview(null), []);
   return <View style={styles.pictures}>
     {images.map((image, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={STEP_PICTURE} label="View the picture" onPreview={setPreview} />)}
-    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} onClose={close} /> : null}
+    {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} thumbUri={preview.thumbUri} initialSize={preview.initialSize} loadFull={preview.loadFull} onClose={close} /> : null}
   </View>;
 });
 

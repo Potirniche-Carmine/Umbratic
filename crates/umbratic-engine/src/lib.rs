@@ -14,6 +14,7 @@ pub mod feedback;
 pub mod finder;
 pub mod gguf;
 pub mod handoff;
+pub mod images;
 pub mod link;
 pub mod local;
 pub mod logging;

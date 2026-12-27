@@ -1160,7 +1160,7 @@ impl Remote {
         let url = relay::room(&origin, id);
         let connector = if url.starts_with("wss://") { tokio_tungstenite::Connector::Rustls(relay::tls()) } else { tokio_tungstenite::Connector::Plain };
         let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
-        let connected = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), false, Some(connector))).await;
+        let connected = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), true, Some(connector))).await;
         let Ok(Ok((socket, _))) = connected else { return Ended::Network };
         let (mut sink, mut stream) = socket.split();
 
@@ -1453,15 +1453,24 @@ impl Remote {
     }
 }
 
-/// Sends one message to the phone, in chunks.
+/// Sends one message to the phone, in chunks, batching `feed` calls before flushing so multi-chunk payloads (like
+/// screenshots) pipeline instead of paying a TLS/socket flush per 48 KiB chunk.
 async fn send<S>(sink: &mut S, channel: &mut Channel, line: &str) -> Result<(), ()>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    for frame in channel.seal(line.as_bytes()) {
-        sink.send(Message::Binary(frame.into())).await.map_err(|_| ())?;
+    let frames = channel.seal(line.as_bytes());
+    if frames.len() == 1 {
+        let frame = frames.into_iter().next().expect("at least one chunk");
+        return sink.send(Message::Binary(frame.into())).await.map_err(|_| ());
     }
-    Ok(())
+    for (index, frame) in frames.into_iter().enumerate() {
+        sink.feed(Message::Binary(frame.into())).await.map_err(|_| ())?;
+        if (index + 1) % 8 == 0 {
+            sink.flush().await.map_err(|_| ())?;
+        }
+    }
+    sink.flush().await.map_err(|_| ())
 }
 
 /// A frame that breaks the rules ends the session: the socket is closed with 1008, and the room joined again.

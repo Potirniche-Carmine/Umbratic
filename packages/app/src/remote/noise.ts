@@ -23,22 +23,47 @@ const TAGLEN = 16;
 export const MAX_MESSAGE = 65535;
 const EMPTY = new Uint8Array(0);
 
+function getSubtle(): SubtleCrypto | null {
+  const c = (globalThis as {crypto?: {subtle?: SubtleCrypto}}).crypto;
+  return c?.subtle && typeof c.subtle.importKey === 'function' ? c.subtle : null;
+}
+
 /** One direction's key and count after the handshake (or during it). */
 export class CipherState {
   private k: Uint8Array | null = null;
   private n = 0;
+  private subtleKey: CryptoKey | null = null;
+  private subtleKeyPromise: Promise<CryptoKey | null> | null = null;
 
   constructor(key?: Uint8Array) { if (key) this.k = key; }
 
   hasKey(): boolean { return this.k !== null; }
 
-  private nonce(): Uint8Array {
-    if (this.n >= Number.MAX_SAFE_INTEGER) throw new Error('Noise nonce used up.');
+  /** Whether hardware-accelerated WebCrypto AES-GCM is available for this cipher. */
+  get hasSubtle(): boolean { return this.k !== null && getSubtle() !== null; }
+
+  /** Starts importing the raw AES-256-GCM key into WebCrypto ahead of the first transport frame. */
+  prepareSubtle(): void {
+    if (!this.k || this.subtleKeyPromise) return;
+    const subtle = getSubtle();
+    if (!subtle) return;
+    const raw = this.k;
+    this.subtleKeyPromise = subtle
+      .importKey('raw', raw as BufferSource, 'AES-GCM', false, ['encrypt', 'decrypt'])
+      .then(key => { this.subtleKey = key; return key; }, () => null);
+  }
+
+  private nonceOf(counter: number): Uint8Array {
+    if (counter >= Number.MAX_SAFE_INTEGER) throw new Error('Noise nonce used up.');
     // AES-256-GCM's nonce in Noise: four zero bytes, then the count, most significant byte first.
     const out = new Uint8Array(12);
-    let n = this.n;
+    let n = counter;
     for (let i = 11; i >= 4; i--) { out[i] = n % 256; n = Math.floor(n / 256); }
     return out;
+  }
+
+  private nonce(): Uint8Array {
+    return this.nonceOf(this.n);
   }
 
   encryptWithAd(ad: Uint8Array, plaintext: Uint8Array): Uint8Array {
@@ -54,6 +79,47 @@ export class CipherState {
     const out = gcm(this.k, this.nonce(), ad).decrypt(ciphertext);
     this.n++;
     return out;
+  }
+
+  /** Hardware-accelerated AES-GCM encryption when WebCrypto is available (falls back to sync JS AES-GCM).
+   * Allocates its Noise nonce counter synchronously so pipelined chunks preserve exact order. */
+  async encryptWithAdAsync(ad: Uint8Array, plaintext: Uint8Array): Promise<Uint8Array> {
+    if (!this.k) return plaintext;
+    const counter = this.n++;
+    const iv = this.nonceOf(counter);
+    const subtle = getSubtle();
+    if (subtle) {
+      if (!this.subtleKey) {
+        this.prepareSubtle();
+        await this.subtleKeyPromise;
+      }
+      if (this.subtleKey) {
+        const algo: AesGcmParams = ad.length ? {name: 'AES-GCM', iv: iv as BufferSource, additionalData: ad as BufferSource} : {name: 'AES-GCM', iv: iv as BufferSource};
+        return new Uint8Array(await subtle.encrypt(algo, this.subtleKey, plaintext as BufferSource));
+      }
+    }
+    return gcm(this.k, iv, ad).encrypt(plaintext);
+  }
+
+  /** Hardware-accelerated AES-GCM decryption when WebCrypto is available (falls back to sync JS AES-GCM).
+   * Allocates its Noise nonce counter synchronously so pipelined chunks decrypt concurrently; callers must end the
+   * session on failure (as Noise transport does). */
+  async decryptWithAdAsync(ad: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array> {
+    if (!this.k) return ciphertext;
+    const counter = this.n++;
+    const iv = this.nonceOf(counter);
+    const subtle = getSubtle();
+    if (subtle) {
+      if (!this.subtleKey) {
+        this.prepareSubtle();
+        await this.subtleKeyPromise;
+      }
+      if (this.subtleKey) {
+        const algo: AesGcmParams = ad.length ? {name: 'AES-GCM', iv: iv as BufferSource, additionalData: ad as BufferSource} : {name: 'AES-GCM', iv: iv as BufferSource};
+        return new Uint8Array(await subtle.decrypt(algo, this.subtleKey, ciphertext as BufferSource));
+      }
+    }
+    return gcm(this.k, iv, ad).decrypt(ciphertext);
   }
 }
 

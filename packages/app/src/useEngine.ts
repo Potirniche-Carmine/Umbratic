@@ -7,7 +7,7 @@ import {ios, notify, onOnline, onReturn, onWillTerminate, onWindowBlur, requestM
 import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {fallbackChat} from './projects';
-import {readKeptPicturesWith, retryKeptPictures} from './Thumb';
+import {prefetchKeptPictures, readKeptPicturesWith, retryKeptPictures} from './Thumb';
 import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
@@ -687,6 +687,16 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         rememberMessages(id, merged);
         return pruneOpenMessages({...prev, [id]: merged}, id);
       });
+      if (activeRef.current) {
+        let prefetched = 0;
+        for (let i = merged.length - 1; i >= 0 && prefetched < 6; i--) {
+          const imgs = merged[i].images;
+          if (imgs?.length) {
+            prefetchKeptPictures(imgs);
+            prefetched += imgs.length;
+          }
+        }
+      }
       setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
       if (activeRef.current) {
         keepNotes(id, result.activity);
@@ -876,7 +886,12 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   useEffect(() => {
     if (!engine || !active) return;
     // Another computer's pictures are on its disk, not this one's: they come through its engine.
-    readKeptPicturesWith(path => engine.call('images.read', {path}), engine !== remote);
+    // Local web/Linux and SSH-tunneled engines serve images directly over authenticated loopback HTTP `/media`.
+    readKeptPicturesWith(
+      (path, maxPx) => engine.call('images.read', maxPx ? {path, maxPx} : {path}),
+      engine !== remote,
+      engine.mediaUrl ? (path, maxPx) => engine.mediaUrl!(path, maxPx) : null,
+    );
     clearLiveContexts();
     return () => { readKeptPicturesWith(null); };
   }, [engine, active]);
@@ -946,8 +961,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       inFlightByIdRef.current.clear();
       if (hasLoadedOnceRef.current) {
         setReloads(count => count + 1);
-        if (activeRef.current) retryKeptPictures();
       }
+      if (activeRef.current) retryKeptPictures();
       hasLoadedOnceRef.current = true;
       // Enable server-side step filtering immediately so unwatched runs send zero step traffic over the socket.
       const targets = Array.from(watchedStepsRef.current.values(), entry => entry.target);
@@ -1028,6 +1043,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           return;
         }
         if (cached) rememberMessages(id, appendMessage(cached, message));
+        if (activeRef.current && message.images?.length) prefetchKeptPictures(message.images);
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
         setMessagesById(prev => {
@@ -1069,7 +1085,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (!bucket) { bucket = []; pendingStepsCacheRef.current.set(key, bucket); }
         bucket.push(step);
         if (pendingStepsTimerRef.current === null) {
-          pendingStepsTimerRef.current = setTimeout(flushPendingStepsCache, 150);
+          pendingStepsTimerRef.current = setTimeout(flushPendingStepsCache, 60);
         }
       }),
       engine.on('activity', item => {
@@ -1171,6 +1187,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       return call('send', {channelId: id, body, ...(images?.length ? {images} : null), ...(threadId ? {threadId} : null),
         ...(queue !== undefined ? {queue} : null)}).then(message => {
         if (id !== openRef.current) return true;
+        if (activeRef.current && message.images?.length) prefetchKeptPictures(message.images);
         const bucket = inFlightByIdRef.current.get(id);
         if (bucket) bucket.push(message);
         setMessagesById(prev => {

@@ -1237,6 +1237,11 @@ pub struct MessageImage {
     /// The address the reply shows it by, `![what it shows](address)`: it is drawn there. None for a picture that was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Intrinsic pixel dimensions read from the image header when kept, so the UI sizes its box before pixels load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]

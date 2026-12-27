@@ -250,11 +250,42 @@ export function canSaveImage(): boolean {
   return (desktop && typeof window_?.saveImage === 'function') || (web && typeof document !== 'undefined');
 }
 
-/** Copies an image (file path, file:// URI, or data: URL) to the system clipboard as image data. */
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  let part = '';
+  let i = 0;
+  for (; i + 2 < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    part += B64[n >> 18] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63];
+    if (part.length >= 16384) { chunks.push(part); part = ''; }
+  }
+  if (i + 1 === bytes.length) {
+    const n = bytes[i] << 16;
+    part += B64[n >> 18] + B64[(n >> 12) & 63] + '==';
+  } else if (i + 2 === bytes.length) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    part += B64[n >> 18] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + '=';
+  }
+  if (part) chunks.push(part);
+  return chunks.length === 1 ? chunks[0] : chunks.join('');
+}
+
+async function resolveDesktopImageUri(uriOrPath: string): Promise<string> {
+  if (!uriOrPath.startsWith('http://') && !uriOrPath.startsWith('https://')) return uriOrPath;
+  const response = await globalThis.fetch(uriOrPath);
+  if (!response.ok) throw new Error('Could not read the image.');
+  const media = response.headers.get('content-type')?.split(';')[0]?.trim() || 'image/png';
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:${media};base64,${bytesToBase64(bytes)}`;
+}
+
+/** Copies an image (file path, file:// URI, http:// loopback media URL, or data: URL) to the system clipboard as image data. */
 export async function copyImage(uriOrPath: string): Promise<boolean> {
   if (!uriOrPath) return false;
   if (desktop && typeof window_?.copyImage === 'function') {
-    return window_.copyImage(uriOrPath).then(Boolean, () => false);
+    return resolveDesktopImageUri(uriOrPath).then(resolved => window_.copyImage!(resolved)).then(Boolean, () => false);
   }
   if (web && typeof globalThis.fetch === 'function') {
     try {
@@ -291,7 +322,7 @@ export async function copyImage(uriOrPath: string): Promise<boolean> {
 export async function saveImage(uriOrPath: string, suggestedName = ''): Promise<boolean> {
   if (!uriOrPath) return false;
   if (desktop && typeof window_?.saveImage === 'function') {
-    return window_.saveImage(uriOrPath, suggestedName).then(Boolean, () => false);
+    return resolveDesktopImageUri(uriOrPath).then(resolved => window_.saveImage!(resolved, suggestedName)).then(Boolean, () => false);
   }
   if (web && typeof document !== 'undefined') {
     try {

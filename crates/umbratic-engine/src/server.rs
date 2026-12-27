@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::header::ORIGIN;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
@@ -36,6 +37,7 @@ const LONGEST_REST: Duration = Duration::from_secs(2);
 struct Door {
     engine: Arc<Engine>,
     key: Arc<Key>,
+    media_token: Arc<String>,
 }
 
 /// Enables `TCP_NODELAY` on every accepted local socket so small RPC replies and delta events never wait on Nagle + delayed ACK.
@@ -63,11 +65,57 @@ impl axum::serve::Listener for NoDelayListener {
 }
 
 pub async fn serve(engine: Arc<Engine>, listener: TcpListener, key: Key, web: Option<PathBuf>) -> std::io::Result<()> {
-    let mut router = Router::new().route("/ws", get(open)).with_state(Door { engine, key: Arc::new(key) });
+    let media_token = Arc::new(key.media_token());
+    let mut router = Router::new()
+        .route("/ws", get(open))
+        .route("/media", get(media))
+        .with_state(Door { engine, key: Arc::new(key), media_token });
     if let Some(web) = web {
         router = router.fallback_service(ServeDir::new(web));
     }
     axum::serve(NoDelayListener(listener), router).await
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    p: String,
+    t: String,
+    w: Option<u32>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Serves a kept picture inside Umbratic's `images/` folder directly as raw bytes over loopback HTTP, authenticated by
+/// the HKDF-derived per-launch media token. Avoids base64, JSON wrapping, and WebSocket head-of-line blocking on web,
+/// Linux, and SSH-tunneled windows while keeping cross-origin pages locked out.
+async fn media(State(door): State<Door>, headers: HeaderMap, Query(query): Query<MediaQuery>) -> Response {
+    if !local(&headers) || !constant_time_eq(query.t.as_bytes(), door.media_token.as_bytes()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let engine = door.engine;
+    let path = query.p;
+    let max_px = query.w.filter(|&w| w > 0);
+    let read = tokio::task::spawn_blocking(move || engine.read_image_bytes(&path, max_px)).await;
+    let Ok(Ok((bytes, media_type))) = read else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+    resp_headers.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    (StatusCode::OK, resp_headers, axum::body::Bytes::copy_from_slice(&bytes)).into_response()
 }
 
 /// A page of some website, open in a browser on this computer, is turned away before it can say anything: the
@@ -478,5 +526,73 @@ mod tests {
         let asked = Instant::now();
         frames.next().await;
         assert_eq!(asked.elapsed(), UNANSWERED);
+    }
+
+    #[tokio::test]
+    async fn media_route_requires_valid_token_and_serves_kept_images() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let key = Key::new();
+        let token = key.media_token();
+        let door = Door { engine: Arc::clone(&engine), key: Arc::new(key), media_token: Arc::new(token.clone()) };
+
+        // Save a valid PNG inside the engine's images/ folder.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![128u8; 4 * 2 * 3]).unwrap();
+        }
+        let img_dir = data.path().join("images/ch1");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("shot.png");
+        std::fs::write(&img_path, &png_bytes).unwrap();
+        let path_str = img_path.display().to_string();
+
+        // Wrong token -> 403.
+        let bad_token = media(
+            State(door.clone()),
+            HeaderMap::new(),
+            Query(MediaQuery { p: path_str.clone(), t: "00".repeat(32), w: None }),
+        )
+        .await;
+        assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin request even with valid token -> 403.
+        let cross_origin = HeaderMap::from_iter([(ORIGIN, "https://evil.example".parse().unwrap())]);
+        let bad_origin = media(
+            State(door.clone()),
+            cross_origin,
+            Query(MediaQuery { p: path_str.clone(), t: token.clone(), w: None }),
+        )
+        .await;
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Outside images/ -> 404.
+        let outside = data.path().join("outside.png");
+        std::fs::write(&outside, &png_bytes).unwrap();
+        let escaped = media(
+            State(door.clone()),
+            HeaderMap::new(),
+            Query(MediaQuery { p: outside.display().to_string(), t: token.clone(), w: None }),
+        )
+        .await;
+        assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
+
+        // Valid token + kept image -> 200 with raw bytes and immutable/same-origin headers.
+        let ok = media(
+            State(door),
+            HeaderMap::new(),
+            Query(MediaQuery { p: path_str, t: token, w: Some(512) }),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(ok.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
+        assert!(ok.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("immutable")));
+        let body = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(body.as_ref(), png_bytes.as_slice());
     }
 }

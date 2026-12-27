@@ -491,7 +491,7 @@ where
     // What it was not allowed since it last wrote anything, and how often it was told to go on after that.
     let mut refused: Vec<String> = Vec::new();
     let mut went_on = 0;
-    const STREAM_INTERVAL: Duration = Duration::from_millis(100);
+    const STREAM_INTERVAL: Duration = Duration::from_millis(50);
     // Only lead/DM turns (which carry the MCP bridge) display live streamed text; skip cloning cumulative text for workers/subagents.
     let emit_streams = launch.bridge.is_some();
     let mut speed_tick = if launch.local.is_some() {

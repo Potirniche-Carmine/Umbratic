@@ -596,7 +596,25 @@ const List = memo(function List({items, marginTop, style, metrics, press, sectio
 });
 
 const SECTIONS_CACHE = new Map<string, Section[]>();
+const BLOCKS_CACHE = new Map<string, ReturnType<typeof parseBlocks>>();
 const MAX_SECTIONS_CACHE = 256;
+
+function blocksOf(body: string, cache = true): ReturnType<typeof parseBlocks> {
+  if (!cache) return parseBlocks(body);
+  const cached = BLOCKS_CACHE.get(body);
+  if (cached) {
+    BLOCKS_CACHE.delete(body);
+    BLOCKS_CACHE.set(body, cached);
+    return cached;
+  }
+  const parsed = parseBlocks(body);
+  if (BLOCKS_CACHE.size >= MAX_SECTIONS_CACHE) {
+    const oldest = BLOCKS_CACHE.keys().next().value;
+    if (oldest !== undefined) BLOCKS_CACHE.delete(oldest);
+  }
+  BLOCKS_CACHE.set(body, parsed);
+  return parsed;
+}
 
 function sectionsOf(body: string, cache = true): Section[] {
   if (!cache) return groupMarkdownSections(parseBlocks(body), ios);
@@ -606,7 +624,7 @@ function sectionsOf(body: string, cache = true): Section[] {
     SECTIONS_CACHE.set(body, cached);
     return cached;
   }
-  const sections = groupMarkdownSections(parseBlocks(body), ios);
+  const sections = groupMarkdownSections(blocksOf(body, true), ios);
   if (SECTIONS_CACHE.size >= MAX_SECTIONS_CACHE) {
     const oldest = SECTIONS_CACHE.keys().next().value;
     if (oldest !== undefined) SECTIONS_CACHE.delete(oldest);
@@ -699,7 +717,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
   const base = useStyles();
   const ground = macos ? opaqueOver(surface ?? colors.bg, colors.bg) : colors.bg;
   const styles = onSurface(base, colors, ground);
-  const sections = useMemo(() => (pictures?.length ? groupMarkdownSections(placePictures(parseBlocks(body), pictures), ios) : sectionsOf(body, !streaming)),
+  const sections = useMemo(() => (pictures?.length ? groupMarkdownSections(placePictures(blocksOf(body, !streaming), pictures), ios) : sectionsOf(body, !streaming)),
     [body, pictures, streaming]);
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);

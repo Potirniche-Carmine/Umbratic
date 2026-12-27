@@ -332,6 +332,31 @@ struct Inner {
     shut: bool,
 }
 
+/// Enables `TCP_NODELAY` on every accepted Tailscale/loopback socket so small RPC replies and chunked images never
+/// stall on Nagle + delayed ACK.
+struct NoDelayListener(TcpListener);
+
+impl axum::serve::Listener for NoDelayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    return (stream, addr);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
 /// The engine's own relay.
 pub struct Direct {
     /// This computer's device key: the one computer it answers to.
@@ -413,7 +438,7 @@ impl Direct {
             .route("/v1/rooms/{id}", get(room))
             .fallback(|| async { not_found() })
             .with_state(self);
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(NoDelayListener(listener), router).await;
     }
 
     /// Whether a request is signed by this computer, as a computer signs what it asks of a relay.

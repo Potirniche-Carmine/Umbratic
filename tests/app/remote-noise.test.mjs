@@ -107,6 +107,29 @@ test('base64url, UTF-8 by hand, claim and signatures', () => {
   });
 });
 
+test('async WebCrypto CipherState matches sync AES-GCM across large and pipelined payloads', async () => {
+  const rsSecret = randomBytes(32), is = randomBytes(32);
+  const prologue = utf8('umbratic-remote-v1\nasync-test');
+  const i = initiator({prologue, s: is, rs: sessionPublic(rsSecret)});
+  const r = responder({prologue, s: rsSecret});
+  r.readMessage(i.writeMessage(new Uint8Array(0)));
+  i.readMessage(r.writeMessage(new Uint8Array(0)));
+  const a = i.split(), b = r.split();
+  a.send.prepareSubtle();
+  b.receive.prepareSubtle();
+  const payloads = [utf8('hello'), new Uint8Array(24 * 1024).fill(0x5a), utf8('héllo world 😀'.repeat(1024))];
+  // Pipeline multiple encryptions and decryptions concurrently while preserving strict Noise nonces.
+  const sealed = await Promise.all(payloads.map(p => a.send.encryptWithAdAsync(new Uint8Array(0), p)));
+  const opened = await Promise.all(sealed.map(c => b.receive.decryptWithAdAsync(new Uint8Array(0), c)));
+  for (let idx = 0; idx < payloads.length; idx++) {
+    assert.deepEqual(opened[idx], payloads[idx]);
+  }
+  // Cross-check async encrypt with sync decrypt on the reverse channel.
+  const revPayload = utf8('cross-check '.repeat(1500));
+  const revSealed = await b.send.encryptWithAdAsync(new Uint8Array(0), revPayload);
+  assert.deepEqual(a.receive.decryptWithAd(new Uint8Array(0), revSealed), revPayload);
+});
+
 test('random bytes come from the source that is set, and never from nowhere', () => {
   setRandomSource(bytes => bytes.fill(7));
   assert.deepEqual(randomBytes(3), Uint8Array.of(7, 7, 7));
