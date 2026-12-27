@@ -15,7 +15,7 @@ import {themed, useTheme} from './theme';
 
 export type PickerAction = {label: string; danger?: boolean; onPress: () => void};
 
-const WIDTH = 300;
+export const MODEL_PICKER_WIDTH = 300;
 const MAX_HEIGHT = 460;
 /** A menu row, as Menu draws it. */
 const ACTION_HEIGHT = 29;
@@ -75,12 +75,14 @@ function ModelRow({id, label, providerMark, local, on, more, aim, onPick}: {
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
-      onPress={() => (more ? aim.press(id, ref) : onPick())} style={[styles.rowPress, providerMark && styles.rowPressLead]}>
-      {providerMark ? <ProviderMark provider={providerMark} size={13} /> : null}
+      onPress={() => (more ? aim.press(id, ref) : onPick())} style={styles.rowPress}>
+      <View style={styles.rowIcon}>{providerMark ? <ProviderMark provider={providerMark} size={13} /> : null}</View>
       <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
-      {local ? <Text selectable={false} style={styles.local}>Local</Text> : null}
-      {on ? <Icon name="check" color={colors.text} size={14} /> : null}
-      {more ? <Icon name="chevronRight" color={colors.secondary} size={13} /> : null}
+      {local || on || more ? <View style={styles.rowTail}>
+        {local ? <Text selectable={false} style={styles.local}>Local</Text> : null}
+        {on ? <Icon name="check" color={colors.text} size={14} /> : null}
+        {more ? <Icon name="chevronRight" color={colors.secondary} size={13} /> : null}
+      </View> : null}
     </Pressable>
   </View>;
 }
@@ -123,7 +125,7 @@ function Efforts({provider, model, current, value, onPick, onClose}: {
 }
 
 type ModelPickerProps = {
-  anchor: Rect; label: string; providers: Provider[]; value: Seat | null;
+  anchor: Rect; width?: number; label: string; providers: Provider[]; value: Seat | null;
   /** The resolved seat currently active, pinned first so changing effort is instant. */
   current?: Seat | null;
   /** Offers a first row "Team" whose pick is null (used for automations that run with the chat's team). */
@@ -142,7 +144,7 @@ export const ModelPicker = memo(function ModelPicker(props: ModelPickerProps) {
 });
 
 /** Kept inside the Portal subtree so the search field's value updates in the same pass as its typing on Windows. */
-function ModelPickerBody({anchor, label, providers, value, current, team, unset, actions, onPick, onClose}: ModelPickerProps) {
+function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, value, current, team, unset, actions, onPick, onClose}: ModelPickerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   // While searching, the list keeps the height it had before, so the field does not move as rows go.
@@ -207,7 +209,7 @@ function ModelPickerBody({anchor, label, providers, value, current, team, unset,
   const above = below < 360 && roomAbove > below;
   const maxHeight = Math.max(80, Math.min(MAX_HEIGHT, above ? roomAbove : below) - SEARCH_HEIGHT - (actions?.length ? actions.length * ACTION_HEIGHT + 9 : 0));
   return <>
-    <PopoverSheet anchor={anchor} width={WIDTH} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
+    <PopoverSheet anchor={anchor} width={width} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
       <View {...fieldOver} style={styles.search}>
         <Icon name="search" color={colors.secondary} size={14} />
         <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
@@ -233,7 +235,7 @@ function ModelPickerBody({anchor, label, providers, value, current, team, unset,
         {groups.map(({provider, models}, index) => <View key={provider.id}>
           {showTeam || pinned || index > 0 ? <MenuRule /> : null}
           <View style={styles.section}>
-            <ProviderMark provider={provider.id} size={12} />
+            <View style={styles.rowIcon}><ProviderMark provider={provider.id} size={12} /></View>
             <Text selectable={false} style={styles.sectionTitle}>{provider.name}</Text>
           </View>
           {models.map(model => {
@@ -245,6 +247,7 @@ function ModelPickerBody({anchor, label, providers, value, current, team, unset,
         {!showTeam && !found.length ? <Text selectable={false} numberOfLines={2} style={styles.empty}>{searching ? `No models match “${query.trim()}”` : 'No models found'}</Text> : null}
       </ScrollView>
       {actions?.length ? <View style={styles.foot}>
+        <View style={styles.footRule} />
         {actions.map(action => <Plain key={action.label} id={`action/${action.label}`} aim={aim}>
           <MenuRow label={action.label} danger={action.danger} onPress={close(action.onPress)} />
         </Plain>)}
@@ -265,12 +268,14 @@ const useStyles = themed(colors => StyleSheet.create({
     backgroundColor: 'transparent', borderWidth: 0},
   list: {paddingVertical: 6},
   empty: {fontSize: 12.5, color: colors.muted, paddingHorizontal: 14, paddingVertical: 10},
-  foot: {paddingVertical: 4, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder},
-  section: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 18, paddingTop: 4, paddingBottom: 4},
+  foot: {paddingBottom: 4},
+  footRule: {height: StyleSheet.hairlineWidth, backgroundColor: colors.menuBorder, marginHorizontal: 8, marginBottom: 4},
+  section: {flexDirection: 'row', alignItems: 'center', marginHorizontal: 8, paddingTop: 4, paddingBottom: 4},
   sectionTitle: {fontSize: 11.5, fontWeight: '600', color: colors.muted},
   row: {height: ACTION_HEIGHT, marginHorizontal: 8, borderRadius: 6},
-  rowPress: {flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 30, paddingRight: 11},
-  rowPressLead: {paddingLeft: 10},
+  rowPress: {flex: 1, flexDirection: 'row', alignItems: 'center', paddingRight: 11},
+  rowIcon: {width: 30, paddingLeft: 2, alignItems: 'center', justifyContent: 'center'},
   rowText: {flex: 1, fontSize: 15, color: colors.text},
+  rowTail: {flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: 6},
   local: {fontSize: 12, color: colors.muted},
 }));

@@ -98,14 +98,12 @@ export const Avatar = memo(function Avatar({provider, userName, size = 26}: {pro
   if (!provider) {
     const initials = userName ? initialsForName(userName) : '';
     if (!initials) {
-      // Drawn as one unified SVG so the circle and optically centred silhouette share exact vector coordinates.
-      return <View style={[styles.circle, {width: size, height: size}]}>
+      return <CircleFill size={size} fill={colors.user}>
         <Svg width={size} height={size} viewBox="0 0 24 24">
-          <Circle cx={12} cy={12} r={11.55} fill={colors.user} />
           <Circle cx={12} cy={8.65} r={2.95} fill={colors.onUser} />
           <Path d="M6.4 17.35C7.05 14.55 9.2 13 12 13C14.8 13 16.95 14.55 17.6 17.35C17.68 17.7 17.42 18 17.06 18H6.94C6.58 18 6.32 17.7 6.4 17.35Z" fill={colors.onUser} />
         </Svg>
-      </View>;
+      </CircleFill>;
     }
     const fontSize = Math.max(9, Math.round(size * 0.42));
     return <CircleFill size={size} fill={colors.user}>

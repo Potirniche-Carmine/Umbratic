@@ -1,6 +1,6 @@
 /** A chat on the phone: its messages as the desktop draws them, what an agent asks, and the message box. */
 import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
-import {ActionSheetIOS, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ActionSheetIOS, Image, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLines, nextUnanswered, ready} from '../asking';
 import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
@@ -9,6 +9,7 @@ import {Chat, type ChatLimit} from '../Chat';
 import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
+import {ImageLightbox} from '../ImageLightbox';
 import {Markdown, SelectableText} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
@@ -344,10 +345,14 @@ const Composer = memo(function Composer({connected, working, suggestion, onSend,
   const {colors} = useTheme(); const styles = useStyles();
   const [text, setText] = useState('');
   const [photos, setPhotos] = useState<ImageAttachment[]>([]);
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
   const dictation = useDictation(onFeed, connected, said => setText(before => joinSpeech(before.trimEnd(), said)));
   // One answered, by sending it or anything else, is not offered again while the chat has yet to say it is over.
   const [answered, setAnswered] = useState<string | null>(null);
   useEffect(() => { if (!suggestion) setAnswered(null); }, [suggestion]);
+  useEffect(() => {
+    if (previewUri && !photos.some(photo => photo.uri === previewUri)) setPreviewUri(null);
+  }, [photos, previewUri]);
   const suggested = connected && suggestion !== answered && !text && !photos.length && dictation.state === 'idle' ? suggestion : null;
   const empty = !text.trim() && !photos.length && !suggested;
   const send = () => {
@@ -356,12 +361,18 @@ const Composer = memo(function Composer({connected, working, suggestion, onSend,
     setAnswered(suggestion);
     setText('');
     setPhotos([]);
+    setPreviewUri(null);
     void onSend(body, photos.length ? photos : undefined).then(taken => {
       if (taken) return;
       setText(since => (body && since.trim() ? `${body}\n${since}` : body || since));
       setPhotos(since => [...photos, ...since].slice(0, MOST_PHOTOS));
     });
   };
+  const openPreview = (uri: string) => {
+    Keyboard.dismiss();
+    setPreviewUri(uri);
+  };
+  const closePreview = useCallback(() => setPreviewUri(null), []);
   const addPhotos = () => {
     pickPhotos(MOST_PHOTOS - photos.length).then(picked => {
       if (picked.length) setPhotos(current => [...current, ...picked].slice(0, MOST_PHOTOS));
@@ -371,9 +382,12 @@ const Composer = memo(function Composer({connected, working, suggestion, onSend,
   const off = !connected || (!stop && empty);
   return <View style={styles.composer}>
     {dictation.error ? <Text accessibilityRole="alert" style={styles.micError} onPress={dictation.clearError}>{dictation.error}</Text> : null}
-    {photos.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.photos}>
+    {photos.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={styles.photos}>
       {photos.map((photo, index) => <View key={index}>
-        <Image source={{uri: photo.uri}} style={styles.photo} accessibilityLabel="Photo" />
+        <Pressable accessibilityRole="button" accessibilityLabel="View photo" onPress={() => openPreview(photo.uri)}
+          style={({pressed}) => pressed && styles.pressed}>
+          <Image source={{uri: photo.uri}} style={styles.photo} accessibilityLabel="Photo" />
+        </Pressable>
         <Pressable accessibilityRole="button" accessibilityLabel="Remove photo" hitSlop={10}
           onPress={() => setPhotos(current => current.filter((_, at) => at !== index))} style={styles.remove}>
           <Icon name="close" size={12} color={colors.onInk} />
@@ -391,6 +405,7 @@ const Composer = memo(function Composer({connected, working, suggestion, onSend,
         {stop ? <View style={[styles.stop, {backgroundColor: off ? colors.faint : colors.onInk}]} /> : <Icon name="arrowUp" size={18} color={off ? colors.faint : colors.onInk} />}
       </Pressable>
     </View>
+    {previewUri ? <ImageLightbox uri={previewUri} onClose={closePreview} /> : null}
   </View>;
 });
 

@@ -1,8 +1,8 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Image, PixelRatio, Pressable, StyleSheet, View} from 'react-native';
+import {Image, PixelRatio, Pressable, SafeAreaView, StyleSheet, View} from 'react-native';
 import {Hoverable} from './controls';
 import {useEscape} from './escape';
-import {canShowNativeContextMenu, copyImage, saveImage, secondaryProps, showNativeContextMenu, type ContextMenuItem} from './host';
+import {canCopyImage, canSaveImage, canShowNativeContextMenu, copyImage, saveImage, secondaryProps, showNativeContextMenu, type ContextMenuItem} from './host';
 import {Icon} from './Icon';
 import {Backdrop, MenuRow, MenuRule, Popover, isControlClick, measure, type Rect} from './Menu';
 import {Portal, useViewport} from './Portal';
@@ -56,12 +56,13 @@ export function openImageContextMenu({
   const name = suggestedName || suggestedImageName(uri);
   const items: ContextMenuItem[] = [];
   if (onOpen) items.push({id: 'open', label: 'Open'});
-  items.push({id: 'copy', label: 'Copy Image'});
-  items.push({id: 'save', label: 'Save Image…'});
+  if (canCopyImage()) items.push({id: 'copy', label: 'Copy Image'});
+  if (canSaveImage()) items.push({id: 'save', label: 'Save Image…'});
   if (onRemove) {
-    items.push({separator: true});
+    if (items.length) items.push({separator: true});
     items.push({id: 'remove', label: 'Remove', destructive: true});
   }
+  if (!items.length) return;
   showNativeContextMenu(items).then(choice => {
     if (choice === 'open') onOpen?.();
     else if (choice === 'copy') {
@@ -79,10 +80,12 @@ export function ImageContextMenu({anchor, above, uri, suggestedName, onOpen, onR
   anchor: Rect; above?: boolean; uri: string; suggestedName?: string; onOpen?: () => void; onRemove?: () => void; onClose: () => void;
 }) {
   const name = suggestedName || suggestedImageName(uri);
+  const showCopy = canCopyImage();
+  const showSave = canSaveImage();
   return <Popover anchor={anchor} above={above} width={174} offset={6} instant label="Image actions" onClose={onClose}>
     {onOpen ? <MenuRow label="Open" icon="external" onPress={() => { onClose(); onOpen(); }} /> : null}
-    <MenuRow label="Copy image" icon="copy" onPress={() => { onClose(); copyImage(uri).catch(() => undefined); }} />
-    <MenuRow label="Save image…" icon="download" onPress={() => { onClose(); saveImage(uri, name).catch(() => undefined); }} />
+    {showCopy ? <MenuRow label="Copy image" icon="copy" onPress={() => { onClose(); copyImage(uri).catch(() => undefined); }} /> : null}
+    {showSave ? <MenuRow label="Save image…" icon="download" onPress={() => { onClose(); saveImage(uri, name).catch(() => undefined); }} /> : null}
     {onRemove ? <>
       <MenuRule />
       <MenuRow label="Remove" icon="trash" danger onPress={() => { onClose(); onRemove(); }} />
@@ -131,11 +134,13 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
   }, [uri]);
 
   const fileName = suggestedName || suggestedImageName(uri);
+  const showCopy = canCopyImage();
+  const showSave = canSaveImage();
   // As large as fits in 90% of the window beside the buttons' column and its spacer, never past the image's own size
   // in points. A window as narrow as a phone's has its buttons under the picture, which takes all its width.
   const narrow = viewport.width < NARROW;
   const maxW = Math.max(1, narrow ? viewport.width - 2 * GAP : viewport.width * 0.9 - 2 * (BUTTON_SIZE + GAP));
-  const maxH = Math.max(1, narrow ? viewport.height * 0.8 : viewport.height * 0.9);
+  const maxH = Math.max(1, narrow ? viewport.height * 0.76 : viewport.height * 0.9);
   let imgW = Math.round(maxW * 0.7);
   let imgH = Math.round(maxH * 0.7);
   if (natural && natural !== 'failed') {
@@ -179,39 +184,45 @@ function ImageLightboxBody({uri, suggestedName, onClose}: {uri: string; suggeste
 
   return <>
     <Backdrop label="Close image preview" onPress={onClose} style={styles.backdrop} />
-    <View pointerEvents="box-none" style={[styles.wrap, !natural && styles.hidden]}>
-      <View pointerEvents="box-none" style={[styles.stage, narrow && styles.stageNarrow]}>
-        {narrow ? null : <View pointerEvents="none" style={styles.sideSpacer} />}
-        <View ref={imageRef} collapsable={false} style={styles.imageFrame}>
-          <Pressable focusable={false}
-            onPress={event => { if (isControlClick(event)) openMenu(); }}
-            {...secondaryProps(openMenu)}>
-            <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain"
-              onLoad={event => {
-                const src = event.nativeEvent?.source;
-                if (src && src.width > 0 && src.height > 0) {
-                  setNatural(prev => (prev && prev !== 'failed' ? prev : {width: src.width, height: src.height}));
-                }
-              }}
-              onError={() => setNatural(prev => prev ?? 'failed')} />
-          </Pressable>
-        </View>
-        <View pointerEvents="box-none" style={narrow ? styles.actionsUnder : styles.actions}>
-          <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
-            <Icon name="close" color={colors.text} size={16} />
-          </Hoverable>
-          <Hoverable accessibilityRole="button" accessibilityLabel="Copy image" onPress={onCopy} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
-            {({hovered}) => <Icon name={copied ? 'check' : 'copy'} color={copied || hovered ? colors.text : colors.secondary} size={16} />}
-          </Hoverable>
-          <Hoverable accessibilityRole="button" accessibilityLabel="Save image" onPress={onSave} hitSlop={4}
-            style={({hovered, pressed}) => [styles.iconBtn, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
-            {({hovered}) => <Icon name={saved ? 'check' : 'download'} color={saved || hovered ? colors.text : colors.secondary} size={16} />}
-          </Hoverable>
+    <SafeAreaView pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+      <View pointerEvents="box-none" style={[styles.wrap, !natural && styles.hidden]}>
+        <View pointerEvents="box-none" style={[styles.stage, narrow && styles.stageNarrow]}>
+          {narrow ? null : <View pointerEvents="none" style={styles.sideSpacer} />}
+          <View ref={imageRef} collapsable={false} style={styles.imageFrame}>
+            <Pressable focusable={false}
+              onPress={event => { if (isControlClick(event)) openMenu(); }}
+              {...secondaryProps(openMenu)}>
+              <Image source={{uri}} style={{width: imgW, height: imgH}} resizeMode="contain"
+                onLoad={event => {
+                  const src = event.nativeEvent?.source;
+                  if (src && src.width > 0 && src.height > 0) {
+                    setNatural(prev => (prev && prev !== 'failed' ? prev : {width: src.width, height: src.height}));
+                  }
+                }}
+                onError={() => setNatural(prev => prev ?? 'failed')} />
+            </Pressable>
+          </View>
+          <View pointerEvents="box-none" style={narrow ? styles.actionsUnder : styles.actions}>
+            <Hoverable accessibilityRole="button" accessibilityLabel="Close image preview" onPress={onClose} hitSlop={narrow ? 6 : 4}
+              style={({hovered, pressed}) => [styles.iconBtn, narrow && styles.iconBtnNarrow, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+              <Icon name="close" color={colors.text} size={narrow ? 18 : 16} />
+            </Hoverable>
+            {showCopy ? (
+              <Hoverable accessibilityRole="button" accessibilityLabel="Copy image" onPress={onCopy} hitSlop={narrow ? 6 : 4}
+                style={({hovered, pressed}) => [styles.iconBtn, narrow && styles.iconBtnNarrow, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+                {({hovered}) => <Icon name={copied ? 'check' : 'copy'} color={copied || hovered ? colors.text : colors.secondary} size={narrow ? 18 : 16} />}
+              </Hoverable>
+            ) : null}
+            {showSave ? (
+              <Hoverable accessibilityRole="button" accessibilityLabel="Save image" onPress={onSave} hitSlop={narrow ? 6 : 4}
+                style={({hovered, pressed}) => [styles.iconBtn, narrow && styles.iconBtnNarrow, hovered && styles.iconBtnHover, pressed && {opacity: 0.72}]}>
+                {({hovered}) => <Icon name={saved ? 'check' : 'download'} color={saved || hovered ? colors.text : colors.secondary} size={narrow ? 18 : 16} />}
+              </Hoverable>
+            ) : null}
+          </View>
         </View>
       </View>
-    </View>
+    </SafeAreaView>
     {menuAnchor ? <ImageContextMenu anchor={menuAnchor} uri={uri} suggestedName={fileName} onClose={() => setMenuAnchor(null)} /> : null}
   </>;
 }
@@ -222,12 +233,13 @@ export function ImageLightbox({uri, suggestedName, onClose}: {uri: string; sugge
 }
 
 const BUTTON_SIZE = 32;
+const BUTTON_SIZE_NARROW = 44;
 const GAP = 10;
 const NARROW = 600;
 
 const useStyles = themed(colors => StyleSheet.create({
   backdrop: {backgroundColor: colors.scrim},
-  wrap: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
+  wrap: {flex: 1, alignItems: 'center', justifyContent: 'center'},
   hidden: {opacity: 0},
   stage: {flexDirection: 'row', alignItems: 'flex-start', gap: GAP},
   stageNarrow: {flexDirection: 'column', alignItems: 'center', gap: 2 * GAP},
@@ -239,6 +251,7 @@ const useStyles = themed(colors => StyleSheet.create({
   iconBtn: {width: BUTTON_SIZE, height: BUTTON_SIZE, borderRadius: BUTTON_SIZE / 2, alignItems: 'center', justifyContent: 'center',
     backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder,
     shadowColor: colors.shadow, shadowOpacity: 0.16, shadowRadius: 8, shadowOffset: {width: 0, height: 2}},
+  iconBtnNarrow: {width: BUTTON_SIZE_NARROW, height: BUTTON_SIZE_NARROW, borderRadius: BUTTON_SIZE_NARROW / 2},
   // Solid, unlike `fill`, so the button does not turn see-through over the dark backdrop.
   iconBtnHover: {backgroundColor: colors.menu, borderColor: colors.inputBorder},
 }));

@@ -240,6 +240,16 @@ export async function showNativeContextMenu(items: ContextMenuItem[]): Promise<s
   return window_.showContextMenu(items).then(result => (typeof result === 'string' && result ? result : null), () => null);
 }
 
+/** Whether the host can copy an image to the system clipboard. */
+export function canCopyImage(): boolean {
+  return (desktop && typeof window_?.copyImage === 'function') || web;
+}
+
+/** Whether the host can save an image to disk or download it. */
+export function canSaveImage(): boolean {
+  return (desktop && typeof window_?.saveImage === 'function') || (web && typeof document !== 'undefined');
+}
+
 /** Copies an image (file path, file:// URI, or data: URL) to the system clipboard as image data. */
 export async function copyImage(uriOrPath: string): Promise<boolean> {
   if (!uriOrPath) return false;

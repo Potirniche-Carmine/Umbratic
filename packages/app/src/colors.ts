@@ -135,7 +135,7 @@ export const darkColors: Colors = {
   scrim: '#000000c7',
   track: '#ffffff29',
   knob: '#ffffff',
-  faceBorder: '#ffffff24',
+  faceBorder: '#ffffff38',
   selection: '#62a8ee59',
   synKeyword: '#c892f0',
   synString: '#7ec993',
