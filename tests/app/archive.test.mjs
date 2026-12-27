@@ -31,7 +31,8 @@ test('daysUntilDelete and deletedInLabel compute remaining days and handle missi
 
   assert.equal(daysUntilDelete(now - ARCHIVE_DELETE_MS, now), 0);
   assert.equal(deletedInLabel(now - ARCHIVE_DELETE_MS, now), 'Deleted today');
-  assert.equal(deletedInLabel(now - 40 * DAY, now), 'Deleted today');
+  // Kept past its day: it has work saved nowhere else.
+  assert.equal(deletedInLabel(now - 40 * DAY, now), null);
 });
 
 test('archivedGroups puts open project first, skips non-archived chats, and sorts newest archived first', () => {

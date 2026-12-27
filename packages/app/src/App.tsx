@@ -710,6 +710,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setFreshSetup(false);
     setLastProjectId(null);
     setNotesAt(null);
+    setArchivedAt(false);
   }, [envKey]);
   const composer = useRef<ComposerHandle>(null);
   const update = useUpdateNotice();
@@ -1377,7 +1378,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const atWorkKey = useMemo(() => atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n'), [atWork]);
   const mentions = useMemo(() => atWork, [atWorkKey]);
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
-  const onHome = useCallback(() => { onCloseSettings(); setNotesAt(null); actions.goHome(); }, [onCloseSettings, actions]);
+  const onHome = useCallback(() => { onCloseSettings(); setNotesAt(null); setArchivedAt(false); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
   const onOpenBoardTask = useCallback((id: string, taskId: string) => {
     if (id === channelId) openTask(taskId);

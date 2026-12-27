@@ -35,10 +35,11 @@ export function daysUntilDelete(archivedAt: number | null | undefined, now: numb
   return Math.ceil(remaining / DAY_MS);
 }
 
-/** Short label shown at the right of an archived chat row, or null when `archivedAt` is missing. */
+/** Short label shown at the right of an archived chat row, or null when `archivedAt` is missing or the engine keeps the
+ * chat past its day, as it does while it has work saved nowhere else. */
 export function deletedInLabel(archivedAt: number | null | undefined, now: number): string | null {
   const days = daysUntilDelete(archivedAt, now);
-  if (days === null) return null;
+  if (days === null || now > archivedAt! + ARCHIVE_DELETE_MS + DAY_MS) return null;
   if (days === 0) return 'Deleted today';
   if (days === 1) return 'Deleted in 1 day';
   return `Deleted in ${days} days`;
