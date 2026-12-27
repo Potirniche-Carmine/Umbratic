@@ -6,10 +6,11 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use tokio::sync::Notify;
+use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::model::Found;
 use crate::providers::Paths;
@@ -24,6 +25,8 @@ const MOST_MTIMES: usize = 4_000;
 const MOST_DEFAULT: usize = 100;
 /// How long a listing is used before a background refresh is kicked off.
 const FRESH: Duration = Duration::from_secs(10);
+/// How long a listing is held after it was made: folders no one searches any more are let go.
+const KEPT: Duration = Duration::from_secs(15 * 60);
 /// Folders a walk leaves out besides hidden ones: what tools build and download, never what the person writes.
 const HEAVY: &[&str] = &["node_modules", "target", "build", "dist"];
 /// What a match in the file's own name is worth over one in its path.
@@ -106,22 +109,19 @@ struct Listing {
 struct Cached {
     at: Instant,
     listing: Arc<Listing>,
-    refreshing: bool,
 }
 
+#[derive(Default)]
 struct Cache {
     kept: HashMap<PathBuf, Cached>,
-    /// Single-flight waiters for folders whose first listing is currently running.
-    in_flight: HashMap<PathBuf, Arc<Notify>>,
+    /// The folders being listed now. Each one's sender goes away when its listing is kept, which wakes who waits for
+    /// it, also when that began waiting just after.
+    listing: HashMap<PathBuf, watch::Receiver<()>>,
 }
 
-fn cache() -> &'static Mutex<Cache> {
+fn lock_cache() -> MutexGuard<'static, Cache> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Cache { kept: HashMap::new(), in_flight: HashMap::new() }))
-}
-
-fn lock_cache() -> std::sync::MutexGuard<'static, Cache> {
-    cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The files and folders in `folder` and `extra_folders` that `query` names best, at most `most`, best first.
@@ -158,9 +158,8 @@ pub async fn find(
 
     // Empty query with no kind: warm listings in the background without blocking or returning rows.
     if query.is_empty() && kind.is_none() {
-        let git_bin = paths.find("git");
         for (root, _) in roots {
-            warm(git_bin.clone(), root);
+            look(paths, &root);
         }
         return Vec::new();
     }
@@ -184,120 +183,72 @@ pub async fn find(
     .unwrap_or_default()
 }
 
-/// Starts a background listing for `folder` if it is missing or stale and no listing for it is already running.
-fn warm(git_bin: Option<PathBuf>, folder: PathBuf) {
-    let notify = {
-        let mut guard = lock_cache();
-        if let Some(cached) = guard.kept.get_mut(&folder) {
-            if cached.at.elapsed() < FRESH || cached.refreshing {
-                return;
-            }
-            cached.refreshing = true;
-            None
-        } else if guard.in_flight.contains_key(&folder) {
-            return;
-        } else {
-            let notify = Arc::new(Notify::new());
-            guard.in_flight.insert(folder.clone(), notify.clone());
-            Some(notify)
-        }
-    };
+/// What is kept of `folder`, and the listing of it that runs now: one is started when what is kept is missing or no
+/// longer fresh, unless one runs already.
+fn look(paths: &Paths, folder: &Path) -> (Option<Arc<Listing>>, Option<watch::Receiver<()>>) {
+    let mut cache = lock_cache();
+    let kept = cache.kept.get(folder).map(|cached| (cached.at.elapsed() < FRESH, cached.listing.clone()));
+    if let Some((true, listing)) = kept {
+        return (Some(listing), None);
+    }
+    let kept = kept.map(|(_, listing)| listing);
+    if let Some(running) = cache.listing.get(folder).filter(|running| running.has_changed().is_ok()) {
+        return (kept, Some(running.clone()));
+    }
+    let (running, wait) = watch::channel(());
+    cache.listing.insert(folder.to_owned(), wait.clone());
+    drop(cache);
+    let git = git_lister(paths, folder);
+    let folder = folder.to_owned();
     tokio::spawn(async move {
-        let listing = build_listing(git_bin, &folder).await;
-        finish_listing(folder, listing, notify);
+        let listing = build_listing(git, &folder).await;
+        let mut cache = lock_cache();
+        cache.kept.retain(|_, cached| cached.at.elapsed() < KEPT);
+        cache.listing.remove(&folder);
+        cache.kept.insert(folder, Cached { at: Instant::now(), listing });
+        drop(cache);
+        drop(running);
     });
+    (kept, Some(wait))
 }
 
-/// Returns the cached listing immediately if present (refreshing stale entries in the background).
-/// On a cold miss, ensures at most one listing runs per folder at a time.
+/// The listing of `folder`: what is kept of it at once, though it may be a little old, or the first one once it is made.
 async fn get_listing(paths: &Paths, folder: &Path) -> Arc<Listing> {
-    enum State {
-        Hit(Arc<Listing>),
-        Stale(Arc<Listing>),
-        Wait(Arc<Notify>),
-        Build(Arc<Notify>),
+    let (kept, running) = look(paths, folder);
+    if let Some(listing) = kept {
+        return listing;
     }
-
-    let state = {
-        let mut guard = lock_cache();
-        if let Some(cached) = guard.kept.get_mut(folder) {
-            if cached.at.elapsed() < FRESH || cached.refreshing {
-                State::Hit(cached.listing.clone())
-            } else {
-                cached.refreshing = true;
-                State::Stale(cached.listing.clone())
-            }
-        } else if let Some(notify) = guard.in_flight.get(folder) {
-            State::Wait(notify.clone())
-        } else {
-            let notify = Arc::new(Notify::new());
-            guard.in_flight.insert(folder.to_path_buf(), notify.clone());
-            State::Build(notify)
-        }
-    };
-
-    match state {
-        State::Hit(listing) => listing,
-        State::Stale(listing) => {
-            let git_bin = paths.find("git");
-            let folder = folder.to_path_buf();
-            tokio::spawn(async move {
-                let fresh = build_listing(git_bin, &folder).await;
-                finish_listing(folder, fresh, None);
-            });
-            listing
-        }
-        State::Wait(notify) => {
-            notify.notified().await;
-            let guard = lock_cache();
-            guard.kept.get(folder).map(|cached| cached.listing.clone()).unwrap_or_else(|| Arc::new(empty_listing()))
-        }
-        State::Build(notify) => {
-            let git_bin = paths.find("git");
-            let listing = build_listing(git_bin, folder).await;
-            finish_listing(folder.to_path_buf(), listing.clone(), Some(notify));
-            listing
-        }
+    if let Some(mut running) = running {
+        // Ends when the sender goes away, whether that was before or after this began to wait.
+        while running.changed().await.is_ok() {}
     }
+    lock_cache().kept.get(folder).map(|cached| cached.listing.clone()).unwrap_or_else(|| Arc::new(empty_listing()))
 }
 
-fn finish_listing(folder: PathBuf, listing: Arc<Listing>, notify: Option<Arc<Notify>>) {
-    let mut guard = lock_cache();
-    guard.kept.insert(folder.clone(), Cached { at: Instant::now(), listing, refreshing: false });
-    if notify.is_some() {
-        guard.in_flight.remove(&folder);
-    }
-    drop(guard);
-    if let Some(notify) = notify {
-        notify.notify_waiters();
-    }
+/// The git command that lists `folder`, or None when git is not installed.
+fn git_lister(paths: &Paths, folder: &Path) -> Option<Command> {
+    let mut command = paths.command(&paths.find("git")?);
+    command
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .current_dir(folder)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    Some(command)
 }
 
 fn empty_listing() -> Listing {
     Listing { entries: Vec::new(), recent_files: Vec::new(), top_folders: Vec::new() }
 }
 
-async fn build_listing(git_bin: Option<PathBuf>, folder: &Path) -> Arc<Listing> {
-    let git_files = if let Some(git) = git_bin {
-        let mut cmd = tokio::process::Command::new(git);
-        cmd.arg("-C")
-            .arg(folder)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+async fn build_listing(git: Option<Command>, folder: &Path) -> Arc<Listing> {
+    let git_files = match git {
+        Some(mut git) => match tokio::time::timeout(Duration::from_secs(10), git.output()).await {
             Ok(Ok(out)) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 Some(stdout.split('\0').filter(|path| !path.is_empty()).take(MOST_LISTED).map(str::to_owned).collect::<Vec<_>>())
             }
             _ => None,
-        }
-    } else {
-        None
+        },
+        None => None,
     };
     let files: Vec<String> = match git_files {
         Some(files) => files,
@@ -471,7 +422,13 @@ fn rank_listings(
         }
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+    // Only the best few are put in order, however many match.
+    let order = |a: &(i32, usize, usize, usize), b: &(i32, usize, usize, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3));
+    if most > 0 && scored.len() > most {
+        scored.select_nth_unstable_by(most - 1, order);
+        scored.truncate(most);
+    }
+    scored.sort_unstable_by(order);
     scored
         .into_iter()
         .take(most)
@@ -747,6 +704,27 @@ mod tests {
         let paths = Paths::within(Vec::new());
         let found = find(&paths, Some(root.path()), &[], "", None, 8).await;
         assert!(found.is_empty());
+    }
+
+    /// Whoever asks while a folder is first listed gets that listing, as does one who asks right as it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_listing_is_shared_and_never_waited_for_in_vain() {
+        let paths = Arc::new(Paths::within(Vec::new()));
+        for _ in 0..200 {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("README.md"), "hi").unwrap();
+            find(&paths, Some(root.path()), &[], "", None, 8).await;
+            let asking: Vec<_> = (0..4)
+                .map(|_| {
+                    let (paths, root) = (paths.clone(), root.path().to_owned());
+                    tokio::spawn(async move { find(&paths, Some(&root), &[], "read", Some(FindKind::File), 8).await })
+                })
+                .collect();
+            for one in asking {
+                let found = tokio::time::timeout(Duration::from_secs(10), one).await.expect("it waited in vain").unwrap();
+                assert_eq!(names(&found), vec!["README.md"]);
+            }
+        }
     }
 
     #[test]

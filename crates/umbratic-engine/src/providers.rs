@@ -228,7 +228,7 @@ impl Paths {
         found
     }
 
-    fn command(&self, program: &Path) -> Command {
+    pub(crate) fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         let places = self.places.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         command.env("PATH", &places.joined).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
