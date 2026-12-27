@@ -83,8 +83,20 @@ export function rank<T>(query: string, items: readonly T[], named: (item: T) => 
   return scored.map(entry => entry.item);
 }
 
+/** A kind the `@` menu can narrow to. Goal and commands sit with Skills. */
+export type MentionKind = 'file' | 'folder' | 'skill' | 'subagent' | 'connector';
+
+export const KIND_LABELS: Record<MentionKind, string> = {
+  file: 'Files',
+  folder: 'Folders',
+  skill: 'Skills',
+  subagent: 'Subagents',
+  connector: 'Connectors',
+};
+
 /** One row `@` offers. */
 export type Offer =
+  | {kind: 'category'; key: string; target: MentionKind; label: string}
   | {kind: 'subagent'; key: string; mention: Mention}
   | {kind: 'goal'; key: string; command: string}
   | {kind: 'file'; key: string; found: Found}
@@ -92,12 +104,12 @@ export type Offer =
   | {kind: 'command'; key: string; skill: Skill}
   | {kind: 'connector'; key: string; connector: Connector};
 
-export type Section = 'subagent' | 'file' | 'skill' | 'command' | 'connector';
+export type Section = 'category' | 'subagent' | 'file' | 'skill' | 'command' | 'connector';
 
 /** The sections in the order they come, with their titles. */
 export const SECTIONS: {section: Section; title: string}[] = [
-  {section: 'subagent', title: 'Subagents'}, {section: 'file', title: 'Files'}, {section: 'skill', title: 'Skills'},
-  {section: 'command', title: 'Commands'}, {section: 'connector', title: 'Connectors'},
+  {section: 'subagent', title: 'Subagents'}, {section: 'category', title: ''}, {section: 'file', title: 'Files'},
+  {section: 'skill', title: 'Skills'}, {section: 'command', title: 'Commands'}, {section: 'connector', title: 'Connectors'},
 ];
 
 /** The section an offer is listed in: the goal command with the other commands. */
@@ -106,8 +118,8 @@ export function sectionOf(offer: Offer): Section {
 }
 
 /** How many of each a section shows: fewer while nothing is typed. */
-const MOST: Record<Section, number> = {subagent: 5, file: 8, skill: 6, command: 5, connector: 4};
-const MOST_UNTYPED: Record<Section, number> = {subagent: 5, file: 0, skill: 4, command: 3, connector: 2};
+const MOST: Record<Exclude<Section, 'category'>, number> = {subagent: 5, file: 8, skill: 6, command: 5, connector: 4};
+const MOST_KIND = 12;
 
 const slug = (skill: Skill) => skill.name.replace(/^\/+/, '');
 
@@ -123,37 +135,97 @@ export type OfferSources = {
   files?: Found[];
   /** The lead CLI's goal command, where it has one: offered when what is typed is the start of "goal". */
   goal?: string | null;
+  /** Narrow to one kind after the person picked it in the first `@` menu. */
+  kind?: MentionKind | null;
+  /** Whether the channel has a searchable folder or extra folder. Defaults to true. */
+  hasFiles?: boolean;
 };
 
-/** Everything `@query` could be, section by section, each short and best first. */
-export function offersFor(query: string, {mentions, skills, connectors, files, goal}: OfferSources): Offer[] {
-  const most = query ? MOST : MOST_UNTYPED;
+function uniqueSkills(skills?: Skill[]): Skill[] {
   const seen = new Set<string>();
-  const unique = (skills ?? []).filter(skill => {
+  return (skills ?? []).filter(skill => {
     const key = slug(skill);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
   });
-  const ranked = rank(query, unique, skill => ({name: slug(skill), more: [skill.description, skill.from]}));
+}
+
+/** The first list `@` alone shows: any subagents at work, then the kinds available in this chat. */
+export function kindOffers({mentions, connectors, hasFiles = true}: Pick<OfferSources, 'mentions' | 'connectors' | 'hasFiles'>): Offer[] {
+  const active = mentions ?? [];
+  const enabledConnectors = (connectors ?? []).filter(connector => connector.enabled);
+  const categories: Offer[] = [];
+  if (hasFiles) {
+    categories.push({kind: 'category', key: 'category:file', target: 'file', label: KIND_LABELS.file});
+    categories.push({kind: 'category', key: 'category:folder', target: 'folder', label: KIND_LABELS.folder});
+  }
+  categories.push({kind: 'category', key: 'category:skill', target: 'skill', label: KIND_LABELS.skill});
+  if (active.length > 0) {
+    categories.push({kind: 'category', key: 'category:subagent', target: 'subagent', label: KIND_LABELS.subagent});
+  }
+  if (enabledConnectors.length > 0) {
+    categories.push({kind: 'category', key: 'category:connector', target: 'connector', label: KIND_LABELS.connector});
+  }
+  return [
+    ...active.slice(0, MOST.subagent).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
+    ...categories,
+  ];
+}
+
+/** Everything `@query` could be: with no query and no picked kind, subagents at work and the kinds; with a picked kind,
+ * only that kind; with letters typed directly after `@`, everything across sections as before. */
+export function offersFor(query: string, {mentions, skills, connectors, files, goal, kind = null, hasFiles = true}: OfferSources): Offer[] {
   const needle = query.toLowerCase();
+  if (kind) {
+    switch (kind) {
+      case 'file':
+        return (files ?? []).filter(found => !found.folder).slice(0, MOST.file)
+          .map(found => ({kind: 'file' as const, key: `file:${found.path}`, found}));
+      case 'folder':
+        return (files ?? []).filter(found => found.folder).slice(0, MOST.file)
+          .map(found => ({kind: 'file' as const, key: `file:${found.path}`, found}));
+      case 'subagent':
+        return rank(query, mentions ?? [], mention => ({name: mention.handle, more: [mention.name, mention.number]}))
+          .slice(0, MOST_KIND).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention}));
+      case 'connector':
+        return rank(query, (connectors ?? []).filter(connector => connector.enabled), connector => ({name: connector.name, more: [connector.target]}))
+          .slice(0, MOST_KIND).map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector}));
+      case 'skill': {
+        const ranked = rank(query, uniqueSkills(skills), skill => ({name: slug(skill), more: [skill.description, skill.from]}));
+        const showGoal = !!goal && (!needle || 'goal'.startsWith(needle));
+        return [
+          ...ranked.filter(skill => skill.kind !== 'command').slice(0, MOST_KIND)
+            .map(skill => ({kind: 'skill' as const, key: `skill:${slug(skill)}`, skill})),
+          ...(showGoal ? [{kind: 'goal' as const, key: 'goal', command: goal}] : []),
+          ...ranked.filter(skill => skill.kind === 'command').slice(0, MOST_KIND)
+            .map(skill => ({kind: 'command' as const, key: `command:${slug(skill)}`, skill})),
+        ];
+      }
+    }
+  }
+  if (!query) {
+    return kindOffers({mentions, connectors, hasFiles});
+  }
+  const ranked = rank(query, uniqueSkills(skills), skill => ({name: slug(skill), more: [skill.description, skill.from]}));
   return [
     ...rank(query, mentions ?? [], mention => ({name: mention.handle, more: [mention.name, mention.number]}))
-      .slice(0, most.subagent).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
-    ...(files ?? []).slice(0, most.file).map(found => ({kind: 'file' as const, key: `file:${found.path}`, found})),
-    ...ranked.filter(skill => skill.kind !== 'command').slice(0, most.skill)
+      .slice(0, MOST.subagent).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
+    ...(files ?? []).slice(0, MOST.file).map(found => ({kind: 'file' as const, key: `file:${found.path}`, found})),
+    ...ranked.filter(skill => skill.kind !== 'command').slice(0, MOST.skill)
       .map(skill => ({kind: 'skill' as const, key: `skill:${slug(skill)}`, skill})),
     ...(goal && needle && 'goal'.startsWith(needle) ? [{kind: 'goal' as const, key: 'goal', command: goal}] : []),
-    ...ranked.filter(skill => skill.kind === 'command').slice(0, most.command)
+    ...ranked.filter(skill => skill.kind === 'command').slice(0, MOST.command)
       .map(skill => ({kind: 'command' as const, key: `command:${slug(skill)}`, skill})),
     ...rank(query, (connectors ?? []).filter(connector => connector.enabled), connector => ({name: connector.name, more: [connector.target]}))
-      .slice(0, most.connector).map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector})),
+      .slice(0, MOST.connector).map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector})),
   ];
 }
 
 /** What a pick writes in place of the `@token`. A path goes in backticks, as the file and folder pickers put it. */
 export function offerText(offer: Offer): string {
   switch (offer.kind) {
+    case 'category': return '';
     case 'subagent': return `@${offer.mention.handle} `;
     case 'goal': return `${offer.command} `;
     case 'file': return `\`${offer.found.path}${offer.found.folder ? '/' : ''}\` `;

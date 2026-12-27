@@ -1531,11 +1531,14 @@ pub struct PageImage {
 }
 
 /// A file or folder in a channel's folder that `files.find` found, its path relative to the folder.
+/// For an extra folder attached to the chat, `path` is absolute and `root` names that folder.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Found {
     pub path: String,
     pub folder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
 }
 
 /// What `channels.git` finds of the branch a chat's model works on, read with local git commands only.

@@ -581,15 +581,40 @@ export class Engine {
   }
 
   /** The demo folder's files and folders that `query` names: those its chats name and those at its top. */
-  private found(kept: Kept, query: string, most: number): Found[] {
-    if (!kept.folder || !query.trim()) return [];
-    const name = kept.folder.split('/').pop() ?? '';
-    const files = new Set([...Object.keys(FILES[name] ?? {}), place(name).code, place(name).tests,
-      ...(DISK[kept.folder] ?? []).filter(entry => !entry.endsWith('/'))]);
-    const folders = new Set((DISK[kept.folder] ?? []).filter(entry => entry.endsWith('/')).map(entry => entry.slice(0, -1)));
-    for (const file of files) for (let cut = file.lastIndexOf('/'); cut > 0; cut = file.lastIndexOf('/', cut - 1)) folders.add(file.slice(0, cut));
-    const listed: Found[] = [...[...files].map(path => ({path, folder: false})), ...[...folders].map(path => ({path, folder: true}))];
-    return rank(query.trim(), listed, item => ({name: baseName(item).replace(/\/$/, ''), more: [item.path]})).slice(0, most);
+  private found(kept: Kept, query: string, most: number, kind?: 'file' | 'folder'): Found[] {
+    const trimmed = query.trim();
+    if (!trimmed && !kind) return [];
+    const listed: Found[] = [];
+    const roots: {folder: string; primary: boolean}[] = [];
+    if (kept.folder) roots.push({folder: kept.folder, primary: true});
+    for (const extra of kept.extraFolders) {
+      if (extra !== kept.folder) roots.push({folder: extra, primary: false});
+    }
+    if (!roots.length) return [];
+    for (const {folder: rootPath, primary} of roots) {
+      const name = rootPath.split('/').pop() ?? '';
+      const files = new Set([...Object.keys(FILES[name] ?? {}), place(name).code, place(name).tests,
+        ...(DISK[rootPath] ?? []).filter(entry => !entry.endsWith('/'))]);
+      const folders = new Set((DISK[rootPath] ?? []).filter(entry => entry.endsWith('/')).map(entry => entry.slice(0, -1)));
+      for (const file of files) for (let cut = file.lastIndexOf('/'); cut > 0; cut = file.lastIndexOf('/', cut - 1)) folders.add(file.slice(0, cut));
+      for (const file of files) {
+        if (!kind || kind === 'file') {
+          listed.push(primary ? {path: file, folder: false} : {path: `${rootPath}/${file}`, folder: false, root: name});
+        }
+      }
+      for (const folder of folders) {
+        if (!kind || kind === 'folder') {
+          listed.push(primary ? {path: folder, folder: true} : {path: `${rootPath}/${folder}`, folder: true, root: name});
+        }
+      }
+    }
+    if (!trimmed) {
+      if (kind === 'folder') {
+        listed.sort((a, b) => (a.path.split('/').length - b.path.split('/').length) || a.path.localeCompare(b.path));
+      }
+      return listed.slice(0, most);
+    }
+    return rank(trimmed, listed, item => ({name: baseName(item).replace(/\/$/, ''), more: [item.path]})).slice(0, most);
   }
 
   /** A download that advances on its own: a few percent each half second, then checking, then ready. */
@@ -866,8 +891,8 @@ export class Engine {
         return this.file(this.find(channelId), path);
       }
       case 'files.find': {
-        const {channelId, query, most} = params as Methods['files.find']['params'];
-        return this.found(this.find(channelId), query, most);
+        const {channelId, query, most, kind} = params as Methods['files.find']['params'];
+        return this.found(this.find(channelId), query, most, kind);
       }
       case 'channels.git': {
         const kept = this.find((params as Methods['channels.git']['params']).id);

@@ -950,8 +950,10 @@ export type BrowseEntry = {name: string; path: string; folder: boolean};
 export type Browse = {path: string; parent: string | null; entries: BrowseEntry[]};
 
 /** One file read from a channel's folder for the in-app file viewer. */
-/** A file or folder in a channel's folder that `files.find` found, its path relative to the folder. */
-export type Found = {path: string; folder: boolean};
+/** A file or folder in a channel's folder that `files.find` found, its path relative to the folder.
+ * For an extra folder attached to the chat, `path` is absolute and `root` names that folder. */
+export type FoundKind = 'file' | 'folder';
+export type Found = {path: string; folder: boolean; root?: string};
 
 /** What `channels.git` finds of the branch a chat's model works on, read with local git commands only. */
 export type GitState = {
@@ -1104,9 +1106,9 @@ export type Methods = {
   'files.read': {params: {channelId: string; path: string}; result: FileView};
   /** Page `page`, from 0, of a PDF or of the PDF a document converts to, about `width` pixels wide. */
   'files.page': {params: {channelId: string; path: string; page: number; width: number}; result: PageImage};
-  /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. None for a
-   * channel or DM without a folder of the person's. */
-  'files.find': {params: {channelId: string; query: string; most: number}; result: Found[]};
+  /** The files and folders of a channel's folder (and extra folders) that `query` names best, at most `most`, best first.
+   * When `kind` is given and `query` is empty, returns the most recent files or shallowest folders. */
+  'files.find': {params: {channelId: string; query: string; most: number; kind?: FoundKind}; result: Found[]};
   /** The git branch a chat's model works on. Null without a folder of the person's, outside a repository, before a
    * chat in a worktree of its own has one, or on any error. */
   'channels.git': {params: {id: string}; result: GitState | null};

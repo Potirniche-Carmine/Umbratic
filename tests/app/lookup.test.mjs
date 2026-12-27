@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {offersFor, offerText, rank, score, sectionOf} from '../../packages/app/src/lookup.ts';
+import {kindOffers, offersFor, offerText, rank, score, sectionOf} from '../../packages/app/src/lookup.ts';
 
 test('a prefix beats a word start, which beats letters scattered through the text', () => {
   const prefix = score('comp', 'composer.tsx');
@@ -40,14 +40,29 @@ const skills = [
 const connectors = [{name: 'github', target: 'https://api.github.com', status: null, enabled: true, removable: true},
   {name: 'off', target: 'x', status: null, enabled: false, removable: true}];
 
-test('@ alone shows a short list: subagents, a few skills, commands and connectors, never files or the goal', () => {
-  const offers = offersFor('', {mentions, skills, connectors, files: [{path: 'a.ts', folder: false}], goal: '/goal'});
-  assert.deepEqual(offers.map(offer => offer.key), [
-    'subagent:subagent-1', 'skill:skill-0', 'skill:skill-1', 'skill:skill-2', 'skill:skill-3', 'command:git:commit', 'connector:github',
+test('@ alone shows subagents at work above the kinds, and omits absent kinds', () => {
+  const full = offersFor('', {mentions, skills, connectors, files: [{path: 'a.ts', folder: false}], goal: '/goal'});
+  assert.deepEqual(full.map(offer => offer.key), [
+    'subagent:subagent-1', 'category:file', 'category:folder', 'category:skill', 'category:subagent', 'category:connector',
   ]);
+  const minimal = kindOffers({mentions: [], connectors: [{...connectors[1]}], hasFiles: false});
+  assert.deepEqual(minimal.map(offer => offer.key), ['category:skill']);
 });
 
-test('sections come in their order, and the goal sits with the commands while "goal" is being typed', () => {
+test('narrowed search returns only the picked kind, with goal and commands under Skills', () => {
+  const files = [{path: 'docs/goals.md', folder: false}, {path: 'docs', folder: true}];
+  assert.deepEqual(offersFor('', {files, kind: 'file'}).map(offer => offer.key), ['file:docs/goals.md']);
+  assert.deepEqual(offersFor('', {files, kind: 'folder'}).map(offer => offer.key), ['file:docs']);
+  const skillList = offersFor('', {skills, goal: '/goal', kind: 'skill'});
+  assert.ok(skillList.some(offer => offer.key === 'goal'));
+  assert.ok(skillList.some(offer => offer.key === 'command:git:commit'));
+  assert.ok(skillList.some(offer => offer.key === 'skill:skill-0'));
+  assert.deepEqual(offersFor('go', {skills, goal: '/goal', kind: 'skill'}).map(offer => offer.key), ['goal', 'command:git:commit']);
+  assert.deepEqual(offersFor('git', {mentions, connectors, kind: 'connector'}).map(offer => offer.key), ['connector:github']);
+  assert.deepEqual(offersFor('1', {mentions, connectors, kind: 'subagent'}).map(offer => offer.key), ['subagent:subagent-1']);
+});
+
+test('sections come in their order when typing straight after @, and the goal sits with the commands', () => {
   const files = [{path: 'docs/goals.md', folder: false}, {path: 'docs', folder: true}];
   const offers = offersFor('go', {mentions, skills, connectors, files, goal: '/goal'});
   assert.deepEqual(offers.map(offer => offer.key), ['file:docs/goals.md', 'file:docs', 'goal', 'command:git:commit']);
@@ -56,11 +71,13 @@ test('sections come in their order, and the goal sits with the commands while "g
   assert.equal(offersFor('gx', {goal: '/goal'}).length, 0);
 });
 
-test('a pick writes what the CLI or the chat reads', () => {
+test('a pick writes what the CLI or the chat reads, including absolute extra folder paths', () => {
   const [goal] = offersFor('goal', {goal: '/goal'});
   assert.equal(offerText(goal), '/goal ');
   assert.equal(offerText({kind: 'file', key: 'f', found: {path: 'src/App.tsx', folder: false}}), '`src/App.tsx` ');
   assert.equal(offerText({kind: 'file', key: 'f', found: {path: 'src', folder: true}}), '`src/` ');
+  assert.equal(offerText({kind: 'file', key: 'f', found: {path: '/other/docs/README.md', folder: false, root: 'docs'}}), '`/other/docs/README.md` ');
+  assert.equal(offerText({kind: 'category', key: 'category:file', target: 'file', label: 'Files'}), '');
   const [command] = offersFor('commit', {skills});
   assert.equal(offerText(command), '/git:commit ');
   const [subagent] = offersFor('1', {mentions});

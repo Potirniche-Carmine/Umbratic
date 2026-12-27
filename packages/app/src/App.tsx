@@ -1365,10 +1365,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   extensionsByProviderRef.current = extensionsByProvider;
   // The lead CLI's goal command, where it has one that works as Umbratic runs it.
   const leadGoal = leadProvider ? snapshot?.providers.find(item => item.id === leadProvider)?.goal ?? null : null;
-  // `@` finds files only in a folder of the person's: a chat without one works in a scratch folder.
+  // `@` finds files in the channel's folder or any extra folders attached to it.
+  const hasSearchableFolder = !!folderPath || !!channel?.extraFolders.length;
   const onFindFiles = useMemo(
-    () => (channelId && folderPath ? (query: string) => actions.findFiles(channelId, query, 8) : undefined),
-    [channelId, folderPath, actions],
+    () => (channelId && hasSearchableFolder ? (query: string, kind?: 'file' | 'folder') => actions.findFiles(channelId, query, 8, kind) : undefined),
+    [channelId, hasSearchableFolder, actions],
   );
   const onEnsureLeadActions = useCallback(() => {
     if (leadProvider && !extensionsByProviderRef.current[leadProvider]) actions.extensions(leadProvider).catch(() => undefined);

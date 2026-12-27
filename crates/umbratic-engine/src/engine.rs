@@ -2295,12 +2295,20 @@ impl Engine {
             }
             "files.find" => {
                 let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
-                // A chat without a folder of the person's works in a scratch folder, with nothing to find.
-                let Some(folder) = stored.folder else { return answer(Vec::<Found>::new()) };
+                let extra: Vec<PathBuf> = stored.extra_folders.iter().map(PathBuf::from).collect();
+                // A chat without a folder of the person's or extra folders works in a scratch folder, with nothing to find.
+                if stored.folder.is_none() && extra.is_empty() {
+                    return answer(Vec::<Found>::new());
+                }
                 let query = params["query"].as_str().unwrap_or_default();
+                let kind = match params["kind"].as_str() {
+                    Some("file") => Some(finder::FindKind::File),
+                    Some("folder") => Some(finder::FindKind::Folder),
+                    _ => None,
+                };
                 let most = params["most"].as_u64().unwrap_or(20).min(100) as usize;
                 let paths = self.ready().await;
-                return answer(finder::find(paths, Path::new(&folder), query, most).await);
+                return answer(finder::find(paths, stored.folder.as_deref().map(Path::new), &extra, query, kind, most).await);
             }
             "skills.list" => {
                 let folder = self.skills_folder();

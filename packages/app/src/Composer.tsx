@@ -15,9 +15,9 @@ import {joinSpeech} from './speech';
 import {MenuRow, MenuRule, Popover, PopoverSheet, isControlClick, measure, type Rect} from './Menu';
 import {EASE_OUT, NATIVE_DRIVER, useReducedMotion} from './motion';
 import {Portal, useViewport} from './Portal';
-import {baseName, offersFor, offerText, rank, sectionOf, SECTIONS, type Offer} from './lookup';
+import {baseName, KIND_LABELS, offersFor, offerText, rank, sectionOf, SECTIONS, type MentionKind, type Offer} from './lookup';
 import {folderName} from './projects';
-import type {Access, Connector, Dictated, DictationDevice, DictationEngine, Found, ImageAttachment, ProviderId, Skill} from './protocol';
+import type {Access, Connector, Dictated, DictationDevice, DictationEngine, Found, FoundKind, ImageAttachment, ProviderId, Skill} from './protocol';
 import {ACCESS, type Mention} from './team';
 
 export const COMPOSER_WIDTH = 860;
@@ -78,8 +78,8 @@ export type ComposerProps = {
   connectors?: Connector[];
   /** The lead CLI's goal command ("/goal"), offered by `+` and `@` where it has one. */
   goal?: string | null;
-  /** Finds the files and folders of the channel's folder that `@` names, best first. Absent without a folder. */
-  onFindFiles?: (query: string) => Promise<Found[]>;
+  /** Finds the files and folders of the channel's folder (and extra folders) that `@` names, best first. Absent without a folder. */
+  onFindFiles?: (query: string, kind?: FoundKind) => Promise<Found[]>;
   /** Opens the folder browser on files; `insert` puts the chosen path in the draft. */
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
@@ -122,7 +122,7 @@ export type ComposerProps = {
 const SUGGESTION_SETTLES = 500;
 
 const EMPTY_IMAGES: (ImageAttachment & {id: number})[] = [];
-const EMPTY_FOUND: {query: string; files: Found[]} = {query: '', files: []};
+const EMPTY_FOUND: {query: string; kind: 'all' | 'file' | 'folder'; files: Found[]} = {query: '', kind: 'all', files: []};
 
 /** Dictation engine & microphone selection passed from App. */
 export type DictationControls = {
@@ -334,11 +334,13 @@ const OFFER_ROWS = 9;
 const OFFER_WIDTH = 340;
 
 /** How long typing rests before `@` asks for files. */
-const FIND_PAUSE = 90;
+const FIND_PAUSE = 30;
 
 /** How an offer reads: whose face it has, its name, what stands at its right, and what a screen reader says of it. */
 function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; detail?: string | null; tag?: string | null; label: string} {
   switch (offer.kind) {
+    case 'category':
+      return {name: offer.label, label: offer.label};
     case 'subagent':
       return {provider: offer.mention.provider, name: offer.mention.name, detail: `#${offer.mention.number}`,
         label: `Write to ${offer.mention.name}, subagent ${offer.mention.number}`};
@@ -347,7 +349,7 @@ function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; de
     case 'file': {
       const cut = offer.found.path.lastIndexOf('/');
       const folder = cut > 0 ? offer.found.path.slice(0, cut) : null;
-      return {name: baseName(offer.found), detail: folder, label: `${offer.found.folder ? 'Folder' : 'File'} ${offer.found.path}`};
+      return {name: baseName(offer.found), detail: offer.found.root ?? folder, label: `${offer.found.folder ? 'Folder' : 'File'} ${offer.found.path}`};
     }
     case 'skill': case 'command': {
       const slug = offer.skill.name.replace(/^\/+/, '');
@@ -360,64 +362,96 @@ function offerRow(offer: Offer): {provider?: ProviderId | null; name: string; de
 }
 
 const OFFER_ICONS = {goal: 'goal', skill: 'slash', command: 'slash', connector: 'plug'} as const;
+const OFFER_CATEGORY_ICONS: Record<MentionKind, 'file' | 'folder' | 'slash' | 'users' | 'plug'> = {
+  file: 'file', folder: 'folder', skill: 'slash', subagent: 'users', connector: 'plug',
+};
 
 /** What the `@token` being typed could be, over the message box. The field keeps the keys: the arrows move `picked`,
  * and Enter or Tab takes it. */
-function OfferMenu({anchor, offers, picked, onPick, onClose}: {
-  anchor: Rect; offers: Offer[]; picked: number; onPick: (offer: Offer) => void; onClose: () => void;
+function OfferMenu({anchor, offers, picked, activeKind, query, loading, onPick, onBack, onClose}: {
+  anchor: Rect; offers: Offer[]; picked: number; activeKind: MentionKind | null; query: string; loading: boolean;
+  onPick: (offer: Offer) => void; onBack: () => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const list = useRef<ScrollView>(null);
   const scrolled = useRef(0);
+  const showHeads = !activeKind;
   // Each row and section header has its own fixed height, so where a row sits is known without measuring it.
   const tops = useMemo(() => {
     const out: number[] = [];
     let y = 0;
     let section: string | null = null;
     for (const offer of offers) {
-      if (sectionOf(offer) !== section) { section = sectionOf(offer); y += OFFER_HEAD; }
+      const nextSection = sectionOf(offer);
+      if (nextSection !== section) {
+        section = nextSection;
+        if (showHeads && section !== 'category') y += OFFER_HEAD;
+      }
       out.push(y);
       y += OFFER_ROW;
     }
     return out;
-  }, [offers]);
+  }, [offers, showHeads]);
   // A long list scrolls: the arrows keep the one they are on in view, with its section's header at the top.
   useEffect(() => {
     const top = tops[picked];
     if (top === undefined) return;
     const view = OFFER_ROW * OFFER_ROWS;
-    const first = picked === 0 || sectionOf(offers[picked - 1]) !== sectionOf(offers[picked]);
+    const currentSection = sectionOf(offers[picked]);
+    const hasHead = showHeads && currentSection !== 'category';
+    const first = hasHead && (picked === 0 || sectionOf(offers[picked - 1]) !== currentSection);
     let y = scrolled.current;
     if (top - (first ? OFFER_HEAD : 0) < y) y = Math.max(0, top - (first ? OFFER_HEAD : 0));
     else if (top + OFFER_ROW > y + view) y = top + OFFER_ROW - view;
     if (y === scrolled.current) return;
     scrolled.current = y;
     list.current?.scrollTo({y, animated: false});
-  }, [picked, tops, offers]);
+  }, [picked, tops, offers, showHeads]);
   let section: string | null = null;
+  const kindLabel = activeKind ? KIND_LABELS[activeKind] : null;
   return <Portal>
     <PopoverSheet above anchor={anchor} width={OFFER_WIDTH} offset={8} label="Mention" onClose={onClose} style={styles.plusMenu}>
+      {kindLabel ? <>
+        <Hoverable accessibilityRole="button" accessibilityLabel={`Back from ${kindLabel}`} onPress={onBack}
+          style={({hovered, pressed}) => [styles.actionsHeader, hovered && {backgroundColor: colors.menuField}, pressed && {opacity: 0.72}]}>
+          <Icon name="chevronLeft" color={colors.secondary} size={14} stroke={2} />
+          <Text selectable={false} style={styles.actionsTitle}>{kindLabel}</Text>
+        </Hoverable>
+        <MenuRule />
+      </> : null}
       <ScrollView ref={list} {...noFocusRing} style={styles.offers} keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
         onScroll={event => { scrolled.current = event.nativeEvent.contentOffset.y; }}>
         {offers.flatMap((offer, index) => {
           const row = offerRow(offer);
-          const head = sectionOf(offer) !== section
-            ? <Text key={`head:${sectionOf(offer)}`} selectable={false} numberOfLines={1} style={styles.offerHead}>
-              {SECTIONS.find(item => item.section === sectionOf(offer))?.title}
+          const nextSection = sectionOf(offer);
+          const headTitle = showHeads && nextSection !== 'category' && nextSection !== section
+            ? SECTIONS.find(item => item.section === nextSection)?.title
+            : null;
+          const head = headTitle
+            ? <Text key={`head:${nextSection}`} selectable={false} numberOfLines={1} style={styles.offerHead}>
+              {headTitle}
             </Text> : null;
-          section = sectionOf(offer);
+          section = nextSection;
           const item = <Hoverable key={offer.key} accessibilityRole="menuitem" accessibilityLabel={row.label}
             accessibilityState={{selected: index === picked}} onPress={() => onPick(offer)}
             style={({hovered}) => [styles.mention, index === picked ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.menuField}]}>
             {offer.kind === 'subagent' ? <Avatar provider={row.provider ?? null} size={18} />
-              : <Icon name={offer.kind === 'file' ? (offer.found.folder ? 'folder' : 'file') : OFFER_ICONS[offer.kind]}
+              : <Icon name={offer.kind === 'category' ? OFFER_CATEGORY_ICONS[offer.target] : offer.kind === 'file' ? (offer.found.folder ? 'folder' : 'file') : OFFER_ICONS[offer.kind]}
                 color={colors.secondary} size={15} stroke={1.8} />}
             <Text selectable={false} numberOfLines={1} style={styles.mentionName}>{row.name}</Text>
             {row.tag ? <Text selectable={false} numberOfLines={1} style={styles.actionTag}>{row.tag}</Text> : null}
             {row.detail ? <Text selectable={false} numberOfLines={1} style={styles.mentionDetail}>{row.detail}</Text> : null}
+            {offer.kind === 'category' ? <View style={styles.mentionArrow}>
+              <Icon name="chevronRight" color={colors.secondary} size={14} stroke={1.8} />
+            </View> : null}
           </Hoverable>;
           return head ? [head, item] : [item];
         })}
+        {activeKind && offers.length === 0 && !loading ? (
+          <Text selectable={false} style={styles.actionsEmpty}>
+            {query ? `No ${kindLabel!.toLowerCase()} matching “${query}”` : `No ${kindLabel!.toLowerCase()}`}
+          </Text>
+        ) : null}
       </ScrollView>
     </PopoverSheet>
   </Portal>;
@@ -1033,34 +1067,66 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     requestAnimationFrame(() => input.current?.focus());
   }, []);
 
-  // An unfinished @token at the caret offers the subagents at work, the files of the channel's folder, the lead CLI's
-  // goal command, skills and commands, and its connectors over the box.
+  // An unfinished @token at the caret offers kinds (Files, Folders, Skills, plus Subagents/Connectors when present)
+  // when `@` is alone, narrows to a chosen kind in menu state, or searches everything when typed straight after `@`.
   const selectionNow = selectionRef.current;
   const token = selectionNow.start === selectionNow.end ? tokenAt(draft, Math.min(draft.length, caretRef.current)) : null;
   const named = token?.query;
+  const [pickedKind, setPickedKind] = useState<MentionKind | null>(null);
+  // Reset the chosen kind when the token goes away or the chat changes.
+  useEffect(() => { if (named === undefined) setPickedKind(null); }, [named === undefined]);
+  useEffect(() => { setPickedKind(null); }, [channelId]);
+  const activeKind = named !== undefined ? pickedKind : null;
+  const searchKind: 'all' | 'file' | 'folder' | null = activeKind === 'file' || activeKind === 'folder'
+    ? activeKind
+    : activeKind === null && named
+      ? 'all'
+      : null;
   // The files the engine found for what was typed. Until it answers what is typed now, those it found before that still
   // match stay, so the list does not jump; a late answer to something typed before is left out.
-  const [found, setFound] = useState<{query: string; files: Found[]}>(EMPTY_FOUND);
+  const [found, setFound] = useState<{query: string; kind: 'all' | 'file' | 'folder'; files: Found[]}>(EMPTY_FOUND);
   const findRef = useRef(0);
+  // Warm the engine's folder listing as soon as `@` is typed.
+  const warmedRef = useRef(false);
+  useEffect(() => {
+    if (named === undefined) { warmedRef.current = false; return; }
+    if (!onFindFiles || warmedRef.current) return;
+    warmedRef.current = true;
+    if (!searchKind) onFindFiles('').catch(() => undefined);
+  }, [named !== undefined, onFindFiles, searchKind]);
   useEffect(() => {
     const asked = ++findRef.current;
-    if (!named || !onFindFiles) return;
-    const wait = setTimeout(() => {
-      onFindFiles(named).then(files => { if (findRef.current === asked) setFound({query: named, files}); }, () => undefined);
-    }, FIND_PAUSE);
+    if (!onFindFiles || named === undefined || !searchKind) return;
+    const rpcKind: FoundKind | undefined = searchKind === 'all' ? undefined : searchKind;
+    const run = () => {
+      onFindFiles(named, rpcKind).then(
+        files => { if (findRef.current === asked) setFound({query: named, kind: searchKind, files}); },
+        () => { if (findRef.current === asked) setFound({query: named, kind: searchKind, files: []}); },
+      );
+    };
+    if (!named && rpcKind) {
+      run();
+      return;
+    }
+    const wait = setTimeout(run, FIND_PAUSE);
     return () => clearTimeout(wait);
-  }, [named, onFindFiles]);
-  useEffect(() => { setFound(prev => (prev.query || prev.files.length ? EMPTY_FOUND : prev)); }, [channelId]);
+  }, [named, searchKind, onFindFiles]);
+  useEffect(() => { setFound(prev => (prev.query || prev.files.length || prev.kind !== 'all' ? EMPTY_FOUND : prev)); }, [channelId]);
+  const loadingFiles = !!onFindFiles && !!searchKind && (found.kind !== searchKind || found.query !== (named ?? ''));
   const files = useMemo(() => {
-    if (!named || !onFindFiles) return [];
-    if (found.query === named) return found.files;
-    return rank(named, found.files, item => ({name: baseName(item), more: [item.path]}));
-  }, [named, onFindFiles, found]);
+    if (!onFindFiles || named === undefined || !searchKind) return [];
+    if (found.kind === searchKind && found.query === named) return found.files;
+    if (named) {
+      const pool = searchKind === 'all' ? found.files : found.files.filter(item => item.folder === (searchKind === 'folder'));
+      return rank(named, pool, item => ({name: baseName(item), more: [item.path]}));
+    }
+    return [];
+  }, [named, searchKind, onFindFiles, found]);
   const offered = useMemo<Offer[]>(() => (named !== undefined
-    ? offersFor(named, {mentions, skills: leadActions, connectors, files, goal}) : []),
-  [named, mentions, leadActions, connectors, files, goal]);
-  const offering = offered.length > 0 && !mentionsClosed;
-  const picked = Math.max(0, Math.min(mentionPicked, offered.length - 1));
+    ? offersFor(named, {mentions, skills: leadActions, connectors, files, goal, kind: activeKind, hasFiles: !!onFindFiles}) : []),
+  [named, mentions, leadActions, connectors, files, goal, activeKind, onFindFiles]);
+  const offering = named !== undefined && !mentionsClosed && (offered.length > 0 || activeKind !== null);
+  const picked = offered.length ? Math.max(0, Math.min(mentionPicked, offered.length - 1)) : 0;
   // The lists load as soon as an `@` is typed, so they are there when the menu opens.
   const naming = named !== undefined;
   const onEnsureLeadActionsRef = useRef(onEnsureLeadActions);
@@ -1071,7 +1137,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     setMentionsClosed(false);
   }, [draft]);
   // The arrows start from the first offer.
-  useEffect(() => { setMentionPicked(0); }, [named]);
+  useEffect(() => { setMentionPicked(0); }, [named, activeKind]);
   useEffect(() => {
     if (!offering) { setMentionAnchor(null); setMentionPicked(0); return; }
     let open = true;
@@ -1079,11 +1145,23 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     return () => { open = false; };
   }, [offering]);
   const closeMentions = useCallback(() => setMentionsClosed(true), []);
+  const backToKinds = useCallback(() => {
+    setPickedKind(null);
+    setMentionPicked(0);
+    requestAnimationFrame(() => input.current?.focus());
+  }, []);
   /** The pick takes the place of the `@token` at the caret; the rest of the draft stays, and the caret goes after it. */
   const take = (offer: Offer) => {
+    if (offer.kind === 'category') {
+      setPickedKind(offer.target);
+      setMentionPicked(0);
+      requestAnimationFrame(() => input.current?.focus());
+      return;
+    }
     const text = draftRef.current;
     const at = tokenAt(text, Math.min(text.length, caretRef.current));
     if (!at) return;
+    setPickedKind(null);
     // A CLI takes its goal command only first in a message: the rest of the draft becomes the goal.
     if (offer.kind === 'goal') {
       startWith(offer.command, text.slice(0, at.start) + text.slice(at.end));
@@ -1178,11 +1256,21 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   /** Returns true for a key it used. */
   const onKey = ({key, shift, mod}: KeyInfo): boolean => {
     if (offering) {
-      if (key === 'ArrowDown' || key === 'ArrowUp') {
-        setMentionPicked((picked + (key === 'ArrowDown' ? 1 : offered.length - 1)) % offered.length);
+      if (key === 'Backspace' && activeKind !== null && named === '') {
+        backToKinds();
         return true;
       }
-      if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
+      if (key === 'Escape' && activeKind !== null) {
+        backToKinds();
+        return true;
+      }
+      if (offered.length > 0) {
+        if (key === 'ArrowDown' || key === 'ArrowUp') {
+          setMentionPicked((picked + (key === 'ArrowDown' ? 1 : offered.length - 1)) % offered.length);
+          return true;
+        }
+        if (key === 'Tab' || (key === 'Enter' && !shift && !mod)) { take(offered[picked]); return true; }
+      }
     }
     const offer = !draftRef.current && suggested;
     if (offer && key === 'Tab' && !mod && !shift) { startWith(offer, ''); return true; }
@@ -1218,6 +1306,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (onKeyRef.current(pressedKey(event as unknown as {nativeEvent: {key: string; shiftKey?: boolean}}))) event.preventDefault();
   }, []);
   const hasSuggestion = !!suggested;
+  const canBackToKinds = offering && activeKind !== null && named === '';
   // The keys that choose what is offered are the field's own again once nothing is.
   const desktopKeys = useMemo(() => {
     if (!desktop) return {};
@@ -1225,9 +1314,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       ? ['Escape', 'Enter', {key: 'Enter', mod: true}]
       : ['Escape', {key: 'Enter', mod: true}, {key: 'Enter', mod: true, shift: true}];
     const listKeys: WantedKey[] = onListLine && !offering ? ['Tab', {key: 'Tab', shift: true}] : hasSuggestion ? ['Tab'] : [];
-    const choosing: WantedKey[] = ['ArrowUp', 'ArrowDown', 'Tab', ...(sendWithEnter ? [] : ['Enter'])];
+    const choosing: WantedKey[] = ['ArrowUp', 'ArrowDown', 'Tab', ...(sendWithEnter ? [] : ['Enter']), ...(canBackToKinds ? ['Backspace'] : [])];
     return keyProps(offering ? [...wanted, ...choosing] : [...wanted, ...listKeys], info => onKeyRef.current(info));
-  }, [sendWithEnter, offering, onListLine, hasSuggestion]);
+  }, [sendWithEnter, offering, onListLine, hasSuggestion, canBackToKinds]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
   const openPlus = () => {
@@ -1451,7 +1540,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       onPickFiles={pickFiles} onPickFolder={pickFolder} folderLabel={folderLabel} onPickGoal={() => { if (goal) startWith(goal); }} onPickAction={insertAction} onClose={closePlus} />}
     {accessAnchor && <AccessMenu anchor={accessAnchor} access={access} onPick={onAccess} onClose={closeAccess} />}
     {dictation && dictationAnchor && <DictationMenu anchor={dictationAnchor} controls={dictation} devices={dictationDevices} onClose={closeDictationMenu} />}
-    {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked} onPick={take} onClose={closeMentions} />}
+    {offering && mentionAnchor && <OfferMenu anchor={mentionAnchor} offers={offered} picked={picked}
+      activeKind={activeKind} query={named ?? ''} loading={loadingFiles}
+      onPick={take} onBack={backToKinds} onClose={closeMentions} />}
   </View>;
 }));
 
@@ -1506,6 +1597,7 @@ const useStyles = themed(colors => StyleSheet.create({
   mention: {height: 29, marginHorizontal: 8, borderRadius: 6, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8},
   mentionName: {flexShrink: 1, maxWidth: '62%', fontSize: 14.5, color: colors.text},
   mentionDetail: {flex: 1, minWidth: 0, fontSize: 12.5, color: colors.muted},
+  mentionArrow: {flex: 1, alignItems: 'flex-end'},
   offerHead: {height: OFFER_HEAD, lineHeight: OFFER_HEAD, paddingHorizontal: 16, fontSize: 12, fontWeight: '500', color: colors.secondary},
   offers: {maxHeight: OFFER_ROW * OFFER_ROWS},
   access: {flexDirection: 'row', alignItems: 'center', gap: 5, height: 28, paddingLeft: 8, paddingRight: 7, borderRadius: 14},

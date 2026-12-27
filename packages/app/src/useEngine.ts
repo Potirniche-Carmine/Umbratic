@@ -1512,8 +1512,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     readFile(channelId: string, path: string) { return call('files.read', {channelId, path}); },
     /** One page of a PDF or a document, drawn for the file viewer. */
     readPage(channelId: string, path: string, page: number, width: number) { return call('files.page', {channelId, path, page, width}); },
-    /** The files and folders of a channel's folder that `query` names best, at most `most`, best first. */
-    findFiles(channelId: string, query: string, most: number) { return call('files.find', {channelId, query, most}); },
+    /** The files and folders of a channel's folder (and extra folders) that `query` names best, at most `most`, best first. */
+    findFiles(channelId: string, query: string, most: number, kind?: 'file' | 'folder') {
+      return call('files.find', kind ? {channelId, query, most, kind} : {channelId, query, most});
+    },
     /** The git branch a chat's model works on, for the buttons over the message box; null where there is none. */
     gitState(channelId: string) { return call('channels.git', {id: channelId}); },
     /** Lands a held-up task's changes again, takes them off, pushes them or opens a pull request for them: the task as
