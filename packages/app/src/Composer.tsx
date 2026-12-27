@@ -84,7 +84,7 @@ export type ComposerProps = {
   onPickFile: (insert: (relative: string) => void) => void;
   /** Opens the folder browser on folders; `insert` puts the chosen path in the draft. */
   onPickFolder?: (insert: (relative: string) => void) => void;
-  /** Extra context folders attached to this chat beyond its project's primary folder. */
+  /** Extra context folders attached to this chat only: its project's own folders are left out. */
   extraFolders?: string[];
   /** Attaches an extra context folder to this chat via the `+` menu. */
   onAddFolder?: () => void;

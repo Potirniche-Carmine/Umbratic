@@ -4,6 +4,7 @@
 
 - **The Members panel and its model menu line up.** The menu that opens from a face in **Members** now opens to the right from the faces' left edge and stays inside the panel, where it used to stick out over the edge. Its names, icons and lines share the same columns, and so do the panel's title, faces, names and buttons.
 - **Open a photo before you send it on the iPhone.** Tap a photo you added to the message box to see it large, and tap outside it or press **×** to close it. Pictures opened on the iPhone no longer show copy and save buttons that did nothing there.
+- **The message box shows only the folders you add.** Your project's own folders no longer appear above the message box. Only a folder you attach to that chat with **+** and **Add folder…** does.
 
 ## [0.5.1](docs/releases/0.5.1.md)
 

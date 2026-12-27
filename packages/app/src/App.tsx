@@ -30,7 +30,7 @@ import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
 import {ShellRunnerContext, type ShellRunner} from './Markdown';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
-import {withFolder} from './folders';
+import {addedFolders, withFolder} from './folders';
 import {FreshStart} from './FreshStart';
 import {PastChats} from './PastChats';
 import {PortalHost} from './Portal';
@@ -1327,6 +1327,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       },
     });
   }, [channel, homePath, actions]);
+  const contextFolders = useMemo(
+    () => (channel ? addedFolders(channel, snapshot?.projects.find(item => item.id === channel.projectId)) : undefined),
+    [channel, snapshot?.projects],
+  );
   const onRemoveContextFolder = useCallback((path: string) => {
     if (!channel) return;
     actions.setFolder(channel.id, channel.folder, channel.extraFolders.filter(item => item !== path));
@@ -1678,7 +1682,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           onSendNow={channel.sendNow ? sendNow : undefined}
           onEditQueued={editQueued} onCancelQueued={cancelQueued}
           above={composerAbove} suggestion={suggestedReply(channel, settings.suggestReplies)} speech={speech} dictation={dictationControls}
-          onPickFile={onPickFile} extraFolders={channel.extraFolders}
+          onPickFile={onPickFile} extraFolders={contextFolders}
           onAddFolder={can('channels.setFolder') ? onAddContextFolder : undefined}
           onRemoveFolder={can('channels.setFolder') ? onRemoveContextFolder : undefined}
           remote={away && !fullControl} disconnected={composerDisconnected} />

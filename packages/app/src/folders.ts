@@ -1,4 +1,4 @@
-import type {Channel} from './protocol';
+import type {Channel, Project} from './protocol';
 
 /** A path without the separators it may end with, as two paths to one folder are compared. */
 function bare(path: string): string {
@@ -8,6 +8,12 @@ function bare(path: string): string {
 /** A channel's folders, the one it works in first. */
 export function channelFolders(channel: Pick<Channel, 'folder' | 'extraFolders'>): string[] {
   return channel.folder ? [channel.folder, ...channel.extraFolders] : [];
+}
+
+/** The folders added to one chat only: its extra folders that are not its project's, which every chat there has. */
+export function addedFolders(channel: Pick<Channel, 'folder' | 'extraFolders'>, project?: Pick<Project, 'folder' | 'extraFolders'> | null): string[] {
+  const known = new Set([channel.folder, project?.folder, ...(project?.extraFolders ?? [])].flatMap(path => (path ? [bare(path)] : [])));
+  return channel.extraFolders.filter(path => !known.has(bare(path)));
 }
 
 /** The folders with `path` at the end, unless it is one of them already. */
