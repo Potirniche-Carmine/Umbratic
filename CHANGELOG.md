@@ -5,6 +5,7 @@
 - **See what the lead is doing in the chat.** A chat now shows the lead's work live under your message, as direct chats do: what it writes on the way, the files it reads, the commands it runs, and its answer as it writes it. When it answers, the work folds into one line, such as **Worked for 2m 14s**. Click it to see the steps again. The iPhone app does the same.
 - **The lead answers while it works.** Write to the lead during a long job and its answer shows as soon as it gives it. Before, it could wait until the whole job was done.
 - **Screenshots appear faster and stay steady.** Pictures an agent shows in a reply, in its steps, or attached to a message now keep their size before they load, start loading as soon as the message arrives, and open right away when clicked. On Linux and in the browser preview they load directly instead of crossing the chat socket as base64, and over remote connections (iPhone, Tailscale, or a relay) inline previews use smaller thumbnails and upgrade to full resolution when opened, copied, or saved. Live responses and steps also update more smoothly.
+- **Highlights no longer get stuck.** Pointing at a worker in **Members**, or at any other row or button, no longer leaves it lit, or its **×** showing, after the pointer has moved away.
 
 ## [0.5.2](docs/releases/0.5.2.md)
 

@@ -3,7 +3,7 @@ import {Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextI
 import {themed, useTheme} from './theme';
 import {Button} from './controls';
 import {pressEscape, useConfirm, useEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressableHover, pressedKey, useHoverCursor, windows} from './host';
 import {Backdrop} from './Menu';
 import {Appear, FadeBackdrop, SPRING} from './motion';
 import {Portal} from './Portal';
@@ -49,7 +49,7 @@ export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus,
   const ref = useRef<TextInput>(null);
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
   // The box only hands a click to its field: Tab goes from field to field, past it.
-  return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
+  return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()} {...pressableHover(setOver)}
     style={[styles.inputBox, focused && {borderColor: colors.muted}, style]}>
     <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint} selectionColor={windows ? undefined : colors.selection}
       {...props} {...desktopKeys}

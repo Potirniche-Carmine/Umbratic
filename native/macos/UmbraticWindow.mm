@@ -61,6 +61,37 @@ static char UmbraticShadowColorKey;
 
 @end
 
+@interface RCTView (UmbraticHover)
+@end
+
+@implementation RCTView (UmbraticHover)
+
++ (void)load
+{
+  method_exchangeImplementations(class_getInstanceMethod(self, @selector(updateTrackingAreas)),
+                                 class_getInstanceMethod(self, @selector(umbratic_updateTrackingAreas)));
+}
+
+// RCTView replaces its tracking area when its size changes, as a member's row does when its × appears. AppKit says
+// nothing of a pointer that left before the new area was in place, so the view would stay hovered: it is told here.
+- (void)umbratic_updateTrackingAreas
+{
+  [self umbratic_updateTrackingAreas];
+  if (!self.onMouseLeave || !self.window) return;
+  static Ivar hovered;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ hovered = class_getInstanceVariable(RCTView.class, "_hasMouseOver"); });
+  if (!hovered) return;
+  BOOL *over = (BOOL *)((uint8_t *)(__bridge void *)self + ivar_getOffset(hovered));
+  if (!*over) return;
+  NSPoint inWindow = self.window.mouseLocationOutsideOfEventStream;
+  if (NSPointInRect([self convertPoint:inWindow fromView:nil], self.bounds)) return;
+  *over = NO;
+  self.onMouseLeave(@{@"screenX": @(inWindow.x), @"screenY": @(inWindow.y)});
+}
+
+@end
+
 // Process-lifetime sleep prevention state (accessed on the main queue).
 static IOPMAssertionID UmbraticSleepAssertion = kIOPMNullAssertionID;
 static id UmbraticSleepActivity = nil;

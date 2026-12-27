@@ -6,7 +6,7 @@ import {type Colors} from './colors';
 import {AnimatedChevron, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
-import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressableHover, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
@@ -463,7 +463,7 @@ function EntryCopyButton({body, label, onKeepVisible}: {body: string; label: str
     timer.current = setTimeout(() => setCopied(false), 1600);
   };
   return <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Copy ${label}`} onPress={onCopy} hitSlop={6}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    {...pressableHover(setHovered)}
     style={({pressed}) => [styles.entryCopy, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={13} />
     <Text selectable={false} style={[styles.entryCopyText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>

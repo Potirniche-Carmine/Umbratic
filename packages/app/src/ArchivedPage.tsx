@@ -6,7 +6,7 @@ import {useNow} from './Chat';
 import {Tip} from './controls';
 import {SingleLineInput} from './Dialog';
 import {HEADER_HEIGHT} from './Header';
-import {cursorStyle, hoverProps, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, noFocusRing, pressableHover, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import type {Channel, Project} from './protocol';
@@ -111,8 +111,7 @@ function RowActionButton({icon, label, danger, onPress}: {icon: IconName; label:
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={event => { event.stopPropagation?.(); onPress(); }}
-      onHoverIn={() => setHovered(true)}
-      onHoverOut={() => setHovered(false)}
+      {...pressableHover(setHovered)}
       style={({pressed}) => [styles.actionButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
       <Icon name={icon} size={15} color={danger ? (hovered ? colors.danger : colors.secondary) : (hovered ? colors.text : colors.secondary)} />
     </Pressable>

@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
+import {holdHover, releaseHover, settleHover} from './hover';
 import {installRandom, type RandomModule} from './remote/systemRandom';
 
 export type ContextMenuItem =
@@ -572,13 +573,27 @@ export function isScrolling(): boolean {
   return Date.now() < scrollingUntil;
 }
 
+if (web && typeof document !== 'undefined' && typeof window !== 'undefined') {
+  document.addEventListener('pointerover', event => settleHover(event.target), {capture: true, passive: true});
+  window.addEventListener('blur', () => settleHover(null));
+}
+
+/** Hover handlers for a Pressable. Use these rather than `onHoverIn` and `onHoverOut` alone, which can miss the
+ * pointer leaving in a browser and stay lit. */
+export function pressableHover(set: (hovered: boolean, event?: unknown) => void) {
+  return {
+    onHoverIn: (event: unknown) => { if (web) holdHover(event, () => set(false)); set(true, event); },
+    onHoverOut: (event: unknown) => { if (web) releaseHover(event); set(false, event); },
+  };
+}
+
 /** Props that tell whether the pointer is over a view, its children included. Pressable's own hover leaves the view
  * when the pointer moves onto a button inside it in a browser; these do not. The event goes along, for `pointerAt`. */
 export function hoverProps(set: (hovered: boolean, event?: unknown) => void): object {
   if (web) {
     return {
-      onPointerEnter: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(true, e); },
-      onPointerLeave: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') set(false, e); },
+      onPointerEnter: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') { holdHover(e, () => set(false)); set(true, e); } },
+      onPointerLeave: (e: {pointerType?: string}) => { if (e?.pointerType !== 'touch') { releaseHover(e); set(false, e); } },
     };
   }
   if (desktop) return {onMouseEnter: (e: unknown) => set(true, e), onMouseLeave: (e: unknown) => set(false, e)};

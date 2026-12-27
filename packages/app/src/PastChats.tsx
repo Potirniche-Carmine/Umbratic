@@ -6,7 +6,7 @@ import {Button} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pastModelChats} from './dms';
 import {FadingScroll} from './FadingScroll';
-import {cursorStyle, hoverProps, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, noFocusRing, pressableHover, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
 import {lastAt} from './projects';
@@ -113,7 +113,7 @@ function MoreButton({label, shown, open, onPress}: {label: string; shown: boolea
   useHoverCursor('pointer', over);
   return <View style={[styles.more, !shown && styles.hidden]} pointerEvents={shown ? 'auto' : 'none'}>
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: open}}
-      onPress={onPress} onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
+      onPress={onPress} {...pressableHover(setOver)}
       style={({pressed}) => [styles.moreButton, (over || open) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       <Icon name="more" color={over || open ? colors.text : colors.secondary} size={16} />
     </Pressable>

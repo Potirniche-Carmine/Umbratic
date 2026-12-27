@@ -4,7 +4,7 @@ import {answersAtOnce, answersOf, nextUnanswered, ready, stepOf} from './asking'
 import {DictateGlyph, type Speech} from './Composer';
 import {Button, Hoverable, IconButton, Tip} from './controls';
 import {pressEscape} from './escape';
-import {desktop, keyProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressableHover, pressedKey, useHoverCursor, windows} from './host';
 import {Icon} from './Icon';
 import type {AskQuestion, Asking} from './protocol';
 import {chosen as cleanLabel, formatQuestionAnswers, matchQuestionAnswers, recommended as isRecommendedLabel, type ParsedQuestion} from './runs';
@@ -344,7 +344,7 @@ function OwnAnswer({number, multi, value, question, disabled, field, dictation, 
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
   const micTip = dictation.loading ? 'Loading dictation\u2026' : dictation.dictating ? 'Stop dictation' : 'Dictate';
   return <Pressable focusable={false} tabIndex={-1} disabled={disabled} onPress={() => field.current?.focus()}
-    onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
+    {...pressableHover(setOver)}
     style={[styles.row, styles.ownRow, filled ? {backgroundColor: colors.menuSelected} : over && !disabled && {backgroundColor: colors.fill}]}>
     <Marker number={number} multi={multi} selected={filled} />
     <TextInput ref={field} {...noFocusRing} editable={!disabled} value={value} placeholder={'Type something\u2026'} placeholderTextColor={colors.faint}

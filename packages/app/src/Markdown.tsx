@@ -1,7 +1,7 @@
 import React, {createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type TextStyle} from 'react-native';
 import {mono, sans, type Colors} from './colors';
-import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, useHoverCursor, web, windows} from './host';
+import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, pressableHover, useHoverCursor, web, windows} from './host';
 import {Icon} from './Icon';
 import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, placePictures, prepareShellCommand,
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
@@ -469,14 +469,14 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
   const actionButtons = <View style={styles.codeActions}>
     {canRun ? <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={runLabel}
       onPress={runState.status === 'running' ? onStop : onRun} hitSlop={4}
-      onHoverIn={() => setRunHovered(true)} onHoverOut={() => setRunHovered(false)}
+      {...pressableHover(setRunHovered)}
       style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), buttonsVisible && styles.copyBtnVisible,
         runHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       <Icon name={runState.status === 'running' ? 'close' : 'play'} color={colors.muted} size={11} />
       <Text selectable={false} style={styles.copyText}>{runState.status === 'running' ? 'Stop' : runLabel}</Text>
     </Pressable> : null}
     <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy code" onPress={onCopy} hitSlop={4}
-      onHoverIn={() => setCopyHovered(true)} onHoverOut={() => setCopyHovered(false)}
+      {...pressableHover(setCopyHovered)}
       style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), buttonsVisible && styles.copyBtnVisible,
         copyHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
@@ -513,7 +513,7 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
               placeholder="Type input..." placeholderTextColor={colors.faint} returnKeyType="send" blurOnSubmit={false}
               autoCapitalize="none" autoCorrect={false} style={[styles.shellInput, noFocusRing]} />
             <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Stop command" onPress={onStop} hitSlop={4}
-              onHoverIn={() => setStopHovered(true)} onHoverOut={() => setStopHovered(false)}
+              {...pressableHover(setStopHovered)}
               style={({pressed}) => [styles.shellStopBtn, cursorStyle('pointer'), stopHovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
               <Text selectable={false} style={styles.copyText}>Stop</Text>
             </Pressable>

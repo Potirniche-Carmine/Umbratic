@@ -9,7 +9,7 @@ import {DragList} from './DragList';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
 import type {EnvironmentPresence} from './environments';
 import {HEADER_HEIGHT} from './Header';
-import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
+import {cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressableHover, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon, type IconName} from './Icon';
 import {hasRing, LimitRings} from './LimitRings';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, rowMenu, type Rect} from './Menu';
@@ -123,7 +123,7 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
     </Pressable>
     {menu ? <View style={[styles.more, !menuShown && styles.hidden]} pointerEvents={menuShown ? 'auto' : 'none'}>
       <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: !!open}}
-        onPress={menu} onHoverIn={() => setOverMore(true)} onHoverOut={() => setOverMore(false)}
+        onPress={menu} {...pressableHover(setOverMore)}
         style={({pressed}) => [styles.moreButton, (overMore || open) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
         <Icon name="more" color={overMore || open ? colors.text : colors.secondary} size={16} />
       </Pressable>

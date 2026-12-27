@@ -5,7 +5,7 @@ import {DialogSheet, SingleLineInput} from './Dialog';
 import {pressEscape} from './escape';
 import {sshAddress} from './environments';
 import {FolderBrowser} from './FolderBrowser';
-import {desktop, keyProps, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
+import {desktop, keyProps, noFocusRing, pressableHover, pressedKey, useHoverCursor, windows} from './host';
 import {Portal} from './Portal';
 import {parsePairInput, type Pairing} from './remote/pairing';
 import {parsePhrase, phraseWords, WORD_COUNT} from './remote/phrase';
@@ -144,7 +144,7 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: 
       <Button label="Choose…" onPress={() => setChoosingKey(true)} accessibilityLabel="Choose a private key" />
     </View> : <>
     <Pressable focusable={false} tabIndex={-1} onPress={() => inputRef.current?.focus()}
-      onHoverIn={() => setOver(true)} onHoverOut={() => setOver(false)}
+      {...pressableHover(setOver)}
       style={[styles.phraseBox, focused && {borderColor: colors.muted}]}>
       <TextInput ref={inputRef} {...noFocusRing} {...desktopKeys} autoFocus multiline spellCheck={false}
         autoCapitalize="none" autoCorrect={false} placeholder="Enter 16-word pairing phrase"

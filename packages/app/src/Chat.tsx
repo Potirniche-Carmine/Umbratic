@@ -4,7 +4,7 @@ import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
 import {Button, Checkbox, Hoverable} from './controls';
 import {SingleLineInput} from './Dialog';
-import {copyText, cursorStyle, desktop, hoverProps, ios, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, useHoverCursor} from './host';
+import {copyText, cursorStyle, desktop, hoverProps, ios, isScrolling, noFocusRing, noteScrolling, onReturn, onWindowBlur, pressableHover, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {ImageLightbox} from './ImageLightbox';
 import {Markdown} from './Markdown';
@@ -224,7 +224,7 @@ function MessageCopyButton({body, onKeepVisible, floating}: {
     timer.current = setTimeout(() => setCopied(false), 1600);
   };
   const btn = <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel="Copy message" onPress={onCopy} hitSlop={6}
-    onHoverIn={() => setHovered(true)} onHoverOut={() => setHovered(false)}
+    {...pressableHover(setHovered)}
     style={({pressed}) => [styles.copyBtn, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
     <Icon name={copied ? 'check' : 'copy'} color={copied ? colors.text : colors.muted} size={12} />
     <Text selectable={false} style={[styles.copyBtnText, copied && {color: colors.text}]}>{copied ? 'Copied' : 'Copy'}</Text>
