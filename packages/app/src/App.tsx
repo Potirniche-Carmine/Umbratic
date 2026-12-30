@@ -25,7 +25,7 @@ import {ChannelHeader, DmHeader} from './Header';
 import {AutomationDialog} from './AutomationDialog';
 import {Board} from './Board';
 import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, serverMayAnswer, serverSetup, serverVersionDiffers, thisComputer, viewSettings, type EnvironmentPresence} from './environments';
-import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onOnline, onReturn, restartEngine, setKeepAwake, windowReady, windows} from './host';
+import {canRestartEngine, installDesktopRandom, keyProps, macos, onEngineStopped, onNotificationClick, onOnline, onReturn, restartEngine, setKeepAwake, windowReady, windows, type NotificationTarget} from './host';
 import {Button} from './controls';
 import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
@@ -257,7 +257,7 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   const activeTarget = opened && (opened.ssh || (!randomError && readPairing(opened.pairing))) ? opened : null;
 
   // Always keep This Mac / This PC mounted so returning to it is instant.
-  const localApi = useEngine(engine, !activeTarget);
+  const localApi = useEngine(engine, !activeTarget, {computer: 'local'});
   const here = localApi.snapshot ? localApi.settings : null;
   // This computer's setting and its agents, whichever computer is on screen.
   const awake = staysAwake(localApi.settings.keepAwake, localApi.snapshot?.channels);
@@ -293,6 +293,17 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
     if (id) connect(id, true);
     setOpenId(id);
   }, [connect]);
+
+  // A click on a system notification switches to its computer (if needed) and opens its channel or task once loaded.
+  const [pendingNotice, setPendingNotice] = useState<NotificationTarget | null>(null);
+  const environmentsRef = useRef(environments);
+  environmentsRef.current = environments;
+  useEffect(() => onNotificationClick(target => {
+    if (target.computer === 'local') setOpenId(null);
+    else if (target.computer && environmentsRef.current.some(item => item.id === target.computer)) openEnvironment(target.computer);
+    setPendingNotice(target);
+  }), [openEnvironment]);
+  const clearPendingNotice = useCallback(() => setPendingNotice(null), []);
 
   const warmTargets = useMemo(() => {
     if (!hasSettings || randomError) return [];
@@ -403,6 +414,9 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
   const shownApi = activeTarget && activeWarm ? activeWarm.api : localApi;
   const mine = localApi.snapshot?.looked ? localApi.snapshot.providers : undefined;
 
+  const envKey = activeTarget?.id ?? 'local';
+  const activeNotice = pendingNotice && (!pendingNotice.computer || pendingNotice.computer === envKey) ? pendingNotice : null;
+
   return <ThemeProvider theme={theme} syncNative={!!localApi.snapshot || !!engine.theme}><Frame>
     {warmTargets.map(({environment, pairing}) => <WarmEnvironment
       key={environment.id}
@@ -427,12 +441,14 @@ function Main({engine, hasSettings}: {engine: EngineProps; hasSettings: boolean}
       onReport={onWarmReport}
     />)}
     <Screens
-      envKey={activeTarget?.id ?? 'local'}
+      envKey={envKey}
       api={shownApi}
       homeApi={localApi}
       hasSettings={activeTarget ? fullControl : hasSettings}
       environments={hasSettings ? switcher : undefined}
       elsewhere={elsewhere}
+      pendingNotice={activeNotice}
+      onClearPendingNotice={clearPendingNotice}
     />
     {questions[0] ? <ServerPromptDialog key={questions[0].id} question={questions[0]} onAnswer={(answer, remember) => answerQuestion(questions[0].id, answer, remember)} /> : null}
   </Frame></ThemeProvider>;
@@ -481,7 +497,7 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
     const name = namedAfter(environmentRef.current, computer);
     if (name) updateRef.current(id, {name}).catch(() => undefined);
   }, [computer, id]);
-  const api = useEngine(useMemo(() => ({link}), [link]), active);
+  const api = useEngine(useMemo(() => ({link}), [link]), active, {computer: id, name: environment.name});
   const resume = useCallback(() => {
     if (link.state.kind === 'paused' || link.state.kind === 'replaced') link.resume();
     else link.wake();
@@ -549,7 +565,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
     setStatus(link.status);
     return off;
   }, [link]);
-  const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active);
+  const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active, {computer: id, name: environment.name});
   const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
     if (why) return {kind: 'failed', message: why};
@@ -630,10 +646,12 @@ function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name};
 }
 
-function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
+function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pendingNotice, onClearPendingNotice}: {
   envKey: string; api: ReturnType<typeof useEngine>; homeApi: ReturnType<typeof useEngine>; hasSettings: boolean; environments?: Switcher;
   /** Another computer is on screen: full control or phone-only according to `elsewhere.fullControl` (`environments.ts`). */
   elsewhere?: Elsewhere;
+  pendingNotice?: NotificationTarget | null;
+  onClearPendingNotice?: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const {
@@ -1408,20 +1426,15 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     else { taskToOpen.current = taskId; setPanelOpen(true); }
     onOpenChannel(id);
   }, [channelId, openTask, onOpenChannel]);
-  // A click on a system notification opens its channel, or its task: once the channels are known, when the click
-  // is what opened Umbratic.
-  const clicked = useRef<{channelId?: string; taskId?: string} | null>(null);
-  const openClicked = useRef<() => void>(() => undefined);
-  openClicked.current = () => {
-    const id = clicked.current?.channelId;
+  // A click on a system notification opens its channel, or its task, once this environment's channels are known.
+  useEffect(() => {
+    const id = pendingNotice?.channelId;
     if (!id || !channels?.some(item => item.id === id)) return;
-    const taskId = clicked.current?.taskId;
-    clicked.current = null;
+    const taskId = pendingNotice.taskId;
+    onClearPendingNotice?.();
     if (taskId) onOpenBoardTask(id, taskId);
     else onOpenChannel(id);
-  };
-  useEffect(() => onNotificationClick(target => { clicked.current = target; openClicked.current(); }), []);
-  useEffect(() => { if (clicked.current) openClicked.current(); }, [channels]);
+  }, [pendingNotice, channels, onClearPendingNotice, onOpenBoardTask, onOpenChannel]);
   const onNewProject = useCallback(() => setDialog({kind: 'newProject'}), []);
   const onEditProject = useCallback((project: Project) => setDialog({kind: 'editProject', project}), []);
   const onRemoveProject = useCallback((project: Project) => setDialog({kind: 'removeProject', project}), []);
@@ -1618,6 +1631,15 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   } : undefined), [environments]);
 
   const onOpenSkill = useCallback((name: string) => { setOpenSkillName(name); }, []);
+  const onSetSettings = useCallback((change: Partial<Settings>) => {
+    if (away && change.notifications !== undefined) {
+      homeApi.actions.setSettings({notifications: change.notifications});
+      const {notifications: _local, ...rest} = change;
+      if (Object.keys(rest).length) actions.setSettings(rest);
+      return;
+    }
+    actions.setSettings(change);
+  }, [away, homeApi.actions, actions]);
   const canOpenSkill = can('skills.get');
   const canEditSkill = can('skills.save');
   const canRemoveSkill = can('skills.remove');
@@ -1859,7 +1881,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
             working={anyWorking}
             recording={recording}
             onRecord={onRecord}
-            onSet={actions.setSettings}
+            onSet={onSetSettings}
             browser={snapshot.browser}
             onDownloadBrowser={actions.downloadBrowser}
             providers={providerActions}

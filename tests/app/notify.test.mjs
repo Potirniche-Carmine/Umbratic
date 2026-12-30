@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {chooseNotices, createNotifier, noticeShown} from '../../packages/app/src/notify.ts';
+import {chooseNotices, createNotifier, formatNoticeTitle, noticeShown} from '../../packages/app/src/notify.ts';
 
 const author = (name = 'Codex') => ({name, role: 'lead', provider: 'codex', model: 'gpt'});
 const channel = (id, more = {}) => ({id, kind: 'channel', name: id, folder: null, model: null, worktree: true, working: false, unread: 0, waiting: null,
@@ -148,4 +148,20 @@ test('a limit that reset while the chat waits for the person is told once', () =
   notifier.channel({...chat, waiting: 'limit'});
   notifier.channel({...chat, waiting: 'limit', unread: 1});
   assert.deepEqual(sent, [{kind: 'questions', title: 'Release', body: 'Limit reset', channelId: 'c'}]);
+});
+
+test('remote environment names prefix notification titles cleanly', () => {
+  assert.equal(formatNoticeTitle('Release'), 'Release');
+  assert.equal(formatNoticeTitle('Release', ''), 'Release');
+  assert.equal(formatNoticeTitle('Release', 'Home Mac'), 'Home Mac · Release');
+  assert.equal(formatNoticeTitle('web: Task done', ' Dev Server '), 'Dev Server · web: Task done');
+  assert.equal(formatNoticeTitle('', 'Home Mac'), 'Home Mac');
+});
+
+test('channel updates from a live snapshot notify for known channels and stay quiet for new ones', () => {
+  const {sent, notifier} = setup();
+  // Live snapshot carries a known channel that started asking, plus a brand-new channel already waiting.
+  notifier.channel(channel('web', {waiting: 'question', question: 'Deploy now?', repliedAt: 12}));
+  notifier.channel(channel('brand-new', {waiting: 'question', question: 'Old?', repliedAt: 1}));
+  assert.deepEqual(sent, [{kind: 'questions', title: 'web', body: 'Deploy now?', channelId: 'web'}]);
 });

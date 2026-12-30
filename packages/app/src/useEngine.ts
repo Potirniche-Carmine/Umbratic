@@ -4,7 +4,7 @@ import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraft
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {saysUnreachable} from './unreachable';
 import {ios, notify, onOnline, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
-import {createNotifier, noticeShown} from './notify';
+import {createNotifier, formatNoticeTitle, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {fallbackChat} from './projects';
 import {prefetchKeptPictures, readKeptPicturesWith, retryKeptPictures} from './Thumb';
@@ -468,15 +468,21 @@ const EMPTY_SKILLS: UmbraticSkill[] = [];
 /** The methods of remote control. */
 type RemoteMethod = Extract<keyof Methods, `remote.${string}`>;
 
+/** Optional identity for notifications produced by an engine: `computer` is echoed back on click/tap, and `name`
+ * prefixes the notification title when this engine is a remote environment. */
+export type NoticeSource = {computer?: string; name?: string};
+
 /**
  * The engine as the interface sees it: the latest snapshot, the open channel's or DM's chat and live agent activity,
  * and every action the screens take. One instance, at the root.
  */
-export function useEngine(props: EngineProps | RemoteProps | undefined, active = true) {
+export function useEngine(props: EngineProps | RemoteProps | undefined, active = true, noticeSource?: NoticeSource) {
   const remote = props && 'link' in props ? props.link : null;
   const local = props && 'url' in props ? props : undefined;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const noticeSourceRef = useRef(noticeSource);
+  noticeSourceRef.current = noticeSource;
   const engine = useMemo<EngineLink | null>(
     () => remote ?? (local ? new Engine(local.url, local.key) : null), [remote, local?.url, local?.key]);
   const [status, setStatus] = useState<EngineStatus>('connecting');
@@ -913,8 +919,16 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     const notices = createNotifier(
       notice => {
         const shown = noticeShown(notice.kind);
-        if (!shown || (phone && !activeRef.current)) return;
-        notify({title: notice.title, body: notice.body, channelId: notice.channelId, taskId: notice.taskId, sound: shown.sound});
+        if (!shown) return;
+        const source = noticeSourceRef.current;
+        notify({
+          title: formatNoticeTitle(notice.title, source?.name),
+          body: notice.body,
+          channelId: notice.channelId,
+          taskId: notice.taskId,
+          computer: source?.computer,
+          sound: shown.sound,
+        });
       },
       id => focused && activeRef.current && id === openRef.current,
     );
@@ -1114,7 +1128,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           return {...prev, [task.channelId]: next};
         });
       }),
-      engine.on('snapshot', next => notices.seedChannels(next.channels)),
+      engine.on('snapshot', next => { for (const item of next.channels) notices.channel(item); }),
       engine.on('channel', notices.channel),
       engine.on('task', notices.task),
       engine.on('message', notices.message),

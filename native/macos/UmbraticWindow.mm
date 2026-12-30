@@ -973,11 +973,15 @@ RCT_EXPORT_METHOD(notify:(NSDictionary *)notice)
   // Silent only when Settings › Notifications › Notification sound is off.
   content.sound = [notice[@"sound"] isEqual:@NO] ? nil : UNNotificationSound.defaultSound;
   NSMutableDictionary *target = [NSMutableDictionary new];
-  for (NSString *key in @[@"channelId", @"taskId"]) {
+  for (NSString *key in @[@"channelId", @"taskId", @"computer"]) {
     if ([notice[key] isKindOfClass:NSString.class]) target[key] = notice[key];
   }
   content.userInfo = target;
-  if (target[@"channelId"]) content.threadIdentifier = target[@"channelId"];
+  if (target[@"channelId"]) {
+    content.threadIdentifier = target[@"computer"]
+      ? [NSString stringWithFormat:@"%@/%@", target[@"computer"], target[@"channelId"]]
+      : target[@"channelId"];
+  }
   UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:content trigger:nil];
   UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
   [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *error) {
@@ -1067,7 +1071,7 @@ RCT_EXPORT_METHOD(setLaunchAtLogin:(BOOL)on resolver:(RCTPromiseResolveBlock)res
 void UmbraticNotificationClicked(NSDictionary *userInfo)
 {
   NSMutableDictionary *target = [NSMutableDictionary new];
-  for (NSString *key in @[@"channelId", @"taskId"]) {
+  for (NSString *key in @[@"channelId", @"taskId", @"computer"]) {
     if ([userInfo[key] isKindOfClass:NSString.class]) target[key] = userInfo[key];
   }
   UmbraticWindow *module = UmbraticActiveWindowModule;

@@ -715,8 +715,11 @@ export function setKeepAwakeLidClosed(enabled: boolean): Promise<boolean> {
   return window_.setKeepAwakeLidClosed(enabled).then(Boolean);
 }
 
-/** A system notification, the channel or task a click on it opens, and whether it plays the system's sound. */
-export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string; sound?: boolean};
+/** A system notification, the channel, task or environment a click on it opens, and whether it plays the system's sound. */
+export type SystemNotice = {title: string; body: string; channelId?: string; taskId?: string; computer?: string; sound?: boolean};
+
+/** Where a clicked or tapped system notification leads. */
+export type NotificationTarget = {channelId?: string; taskId?: string; computer?: string};
 
 /** The iPhone app's notifications (`native/ios/UMNotifications.mm`). */
 const phoneNotices = Platform.OS === 'ios'
@@ -731,17 +734,17 @@ export function notify(notice: SystemNotice) {
   else if (linux) askLinux({notify: {title: notice.title, body: notice.body, sound: notice.sound !== false}});
 }
 
-/** Calls `open` with the channel or task of each notification the person clicks. Returns what stops it. */
-export function onNotificationClick(open: (target: {channelId?: string; taskId?: string}) => void): () => void {
+/** Calls `open` with the channel, task or environment of each notification the person clicks. Returns what stops it. */
+export function onNotificationClick(open: (target: NotificationTarget) => void): () => void {
   if (phoneNotices) {
     const listening = new NativeEventEmitter(NativeModules.UmbraticNotifications).addListener(
-      'UmbraticNotificationClick', (event: {channelId?: string; taskId?: string}) => { if (event) open(event); });
+      'UmbraticNotificationClick', (event: NotificationTarget) => { if (event) open(event); });
     return () => listening.remove();
   }
   if (!desktop || !window_) return () => undefined;
   const listening = windowEmitter().addListener(
     'UmbraticNotificationClick',
-    (event: {channelId?: string; taskId?: string}) => { if (event) open(event); },
+    (event: NotificationTarget) => { if (event) open(event); },
   );
   return () => listening.remove();
 }

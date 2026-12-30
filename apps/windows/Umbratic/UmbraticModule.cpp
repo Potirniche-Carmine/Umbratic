@@ -464,11 +464,12 @@ static std::string Field(JSValueObject const& object, char const* name) {
 }
 
 void UmbraticWindowModule::Notify(JSValueObject notice) noexcept {
-  auto title = Field(notice, "title"), body = Field(notice, "body"), channelId = Field(notice, "channelId"), taskId = Field(notice, "taskId");
+  auto title = Field(notice, "title"), body = Field(notice, "body"), channelId = Field(notice, "channelId"),
+       taskId = Field(notice, "taskId"), computer = Field(notice, "computer");
   // Silent only when Settings › Notifications › Notification sound is off.
   auto sound = notice.find("sound");
   bool silent = sound != notice.end() && sound->second.Type() == JSValueType::Boolean && !sound->second.AsBoolean();
-  context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId), silent]() {
+  context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId), computer = std::move(computer), silent]() {
     try {
       using namespace Windows::UI::Notifications;
       Windows::Data::Xml::Dom::XmlDocument xml;
@@ -479,14 +480,15 @@ void UmbraticWindowModule::Notify(JSValueObject notice) noexcept {
       texts.Item(0).AppendChild(xml.CreateTextNode(to_hstring(title.empty() ? std::string("Umbratic") : title)));
       texts.Item(1).AppendChild(xml.CreateTextNode(to_hstring(body)));
       ToastNotification toast{xml};
-      // A click while Umbratic runs opens the window on the channel or task. Raised on a thread of the system's.
-      toast.Activated([channelId, taskId](ToastNotification const&, Windows::Foundation::IInspectable const&) {
+      // A click while Umbratic runs opens the window on the channel, task or environment. Raised on a thread of the system's.
+      toast.Activated([channelId, taskId, computer](ToastNotification const&, Windows::Foundation::IInspectable const&) {
         if (!windowContext.Handle()) return;
-        windowContext.UIDispatcher().Post([channelId, taskId]() {
+        windowContext.UIDispatcher().Post([channelId, taskId, computer]() {
           OpenWindow();
           JSValueObject target;
           if (!channelId.empty()) target["channelId"] = channelId;
           if (!taskId.empty()) target["taskId"] = taskId;
+          if (!computer.empty()) target["computer"] = computer;
           windowContext.EmitJSEvent(L"RCTDeviceEventEmitter", L"UmbraticNotificationClick", std::move(target));
         });
       });

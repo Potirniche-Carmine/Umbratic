@@ -153,7 +153,11 @@ RCT_EXPORT_METHOD(notify:(NSDictionary *)notice)
     if ([notice[key] isKindOfClass:NSString.class]) target[key] = notice[key];
   }
   content.userInfo = target;
-  if (target[@"channelId"]) content.threadIdentifier = target[@"channelId"];
+  if (target[@"channelId"]) {
+    content.threadIdentifier = target[@"computer"]
+      ? [NSString stringWithFormat:@"%@/%@", target[@"computer"], target[@"channelId"]]
+      : target[@"channelId"];
+  }
   UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString content:content trigger:nil];
   [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
 }

@@ -16,7 +16,7 @@ import {automationTargetChannel} from '../projects';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {useLinkState} from '../remote/useLinkState';
-import {onNotificationClick} from '../host';
+import {onNotificationClick, type NotificationTarget} from '../host';
 import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
 import {DEFAULT, effortKey, teamSetup} from '../team';
@@ -60,14 +60,18 @@ export default function Phone() {
 }
 
 type Kept = {kind: 'reading'} | {kind: 'locked'; message: string} | {kind: 'kept'; computers: Computers};
+type PhoneComputerEntry = {link: RemoteEngine; state: RemoteState; api: ReturnType<typeof useEngine>};
 
 function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void}) {
   const {dark} = useTheme(); const styles = useStyles();
   const [kept, setKept] = useState<Kept>({kind: 'reading'});
   const [error, setError] = useState<string | null>(randomError);
   const [pairingNow, setPairingNow] = useState(false);
+  const [entries, setEntries] = useState<Record<string, PhoneComputerEntry>>({});
+  const [pendingTap, setPendingTap] = useState<NotificationTarget | null>(null);
   // Null until the Keychain was read: nothing is written over what it holds before then.
   const computersRef = useRef<Computers | null>(null);
+  const linksRef = useRef<Map<string, RemoteEngine>>(new Map());
   const pendingUrlRef = useRef<string | null>(null);
   const pairTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (pairTimerRef.current) clearTimeout(pairTimerRef.current); }, []);
@@ -162,74 +166,14 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
     });
   }, [rename, remove]);
 
-  const open = kept.kind === 'kept' ? openComputer(kept.computers) : null;
-  let body: React.ReactNode;
-  if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
-  else if (pairingNow) body = <View style={styles.center}><ActivityIndicator size="large" /><Text style={styles.why}>Pairing…</Text></View>;
-  else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
-    {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
-    <WideButton label="Unlock" onPress={read} />
-  </View>;
-  else if (!open) body = <Pair onLink={offer} error={error} />;
-  else body = <Paired key={open.pairing.pairingId} computer={open} computers={kept.computers} error={error} onLink={offer}
-    prefs={prefs} onPrefs={onPrefs} onRename={() => rename(open.pairing.pairingId)}
-    onSwitch={id => change(computers => switchComputer(computers, id))} onMenu={menu} onRemove={() => remove(open.pairing.pairingId)}
-    onKept={pairing => change(computers => updateComputer(computers, pairing))}
-    onRevoked={() => {
-      const name = computerName(open);
-      change(computers => removeComputer(computers, open.pairing.pairingId));
-      if (computersRef.current?.list.length) Alert.alert(`No longer paired with ${name}`); else setError(`No longer paired with ${name}`);
-    }} />;
-  // Fills the window, so the keyboard's top is where its padding ends.
-  return <KeyboardAvoidingView behavior="padding" style={styles.root}>
-    <SafeAreaView style={styles.fill}>
-      <StatusBar barStyle={dark ? 'light-content' : 'dark-content'} />
-      {body}
-    </SafeAreaView>
-  </KeyboardAvoidingView>;
-}
-
-type Screen =
-  | {kind: 'project'; projectId: string}
-  | {kind: 'dmChats'; projectId: string; seat: Seat}
-  | {kind: 'notes'; projectId: string}
-  | {kind: 'archived'; projectId: string}
-  | {kind: 'chat'}
-  | {kind: 'team'; channelId: string}
-  | {kind: 'newProject'}
-  | {kind: 'limits'}
-  | {kind: 'model'; props: ModelSelectProps}
-  | {kind: 'task'; channelId: string; taskId: string}
-  | {kind: 'board'}
-  | {kind: 'pair'}
-  | {kind: 'settings'};
-
-/** Everything while a computer is open: the link through the relay, and the screens over it. */
-function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onRemove, onKept, onRevoked, prefs, onPrefs, onRename}: {
-  computer: Computer; computers: Computers; error: string | null; onLink: (text: string, address?: string) => string | null;
-  prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void; onRename: () => void;
-  onSwitch: (id: string) => void; onMenu: (id: string) => void; onRemove: () => void;
-  onKept: (pairing: StoredPairing) => void; onRevoked: () => void;
-}) {
-  const styles = useStyles();
-  const pairing = open.pairing;
-  // Captured on mount so the label does not flip from Pairing… to Connecting… right before the first snapshot arrives.
-  const firstPairingRef = useRef(isFirstPairing(pairing));
-  const keptRef = useRef({onKept, onRevoked});
-  keptRef.current = {onKept, onRevoked};
-  // One link for this pairing; what it changes of the pairing is kept, but does not make another.
-  const link = useMemo(() => new RemoteEngine({pairing, name: deviceName,
-    onPairing: updated => { if (updated) keptRef.current.onKept(updated); else keptRef.current.onRevoked(); }}),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pairing.pairingId]);
-  useEffect(() => () => link.close(), [link]);
-  const state = useLinkState(link);
-  // With a notification wanted, the link stays up a short while after the app is left, so what finishes meanwhile is told.
+  // With a notification wanted, paired links stay up a short while after the app is left, so what finishes meanwhile is told.
   const notices = prefs.notices;
   const linger = notices.questions || notices.tasks || notices.replies || notices.automations;
   const lingerRef = useRef(linger);
   lingerRef.current = linger;
+  const hasComputers = kept.kind === 'kept' && kept.computers.list.length > 0;
   useEffect(() => {
+    if (!hasComputers) return;
     let away = false;
     let gen = 0;
     let lingerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -238,17 +182,20 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       if (lingerTimer !== null) { clearTimeout(lingerTimer); lingerTimer = null; }
       if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
     };
+    const setAllActive = (active: boolean) => {
+      for (const link of linksRef.current.values()) link.setActive(active);
+    };
     const disconnectAndEnd = (token: number, releaseAfterFlush: boolean) => {
       if (token !== gen || !away || AppState.currentState === 'active') return;
       clearTimers();
-      link.setActive(false);
+      setAllActive(false);
       if (!releaseAfterFlush) return;
       flushTimer = setTimeout(() => {
         flushTimer = null;
         if (token === gen) endAwhile();
       }, FLUSH_CLOSE_MS);
     };
-    // `inactive` is Control Center or a system question over the app: the room is kept.
+    // `inactive` is Control Center or a system question over the app: the rooms are kept.
     const listening = AppState.addEventListener('change', next => {
       if (next === 'inactive') return;
       if (next === 'active') {
@@ -256,7 +203,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
         away = false;
         clearTimers();
         endAwhile();
-        link.setActive(true);
+        setAllActive(true);
         return;
       }
       if (away) return;
@@ -265,7 +212,7 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       clearTimers();
       const expiring = keepAwhile();
       if (!lingerRef.current) {
-        // Hold the background task briefly so iOS flushes the WebSocket close frame before suspending.
+        // Hold the background task briefly so iOS flushes the WebSocket close frames before suspending.
         disconnectAndEnd(token, true);
         return;
       }
@@ -284,14 +231,153 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
       listening.remove();
       endAwhile();
     };
-  }, [link]);
-  // Asked once, the first time a computer is open with a notification wanted; iOS remembers the answer.
+  }, [hasComputers]);
+
+  // Asked once, the first time a computer is paired with a notification wanted; iOS remembers the answer.
   useEffect(() => {
-    if (!lingerRef.current) return;
+    if (!linger || !hasComputers) return;
     noticeStatus().then(status => { if (status === 'undetermined') void askToNotify(); }, () => undefined);
+  }, [linger, hasComputers]);
+
+  // A tap on a notification switches to its computer (when paired with more than one) and opens its chat or task.
+  useEffect(() => onNotificationClick(target => {
+    if (target.computer && computersRef.current?.list.some(item => item.pairing.pairingId === target.computer)) {
+      change(computers => switchComputer(computers, target.computer!));
+    }
+    setPendingTap(target);
+  }), [change]);
+  const clearTap = useCallback(() => setPendingTap(null), []);
+
+  const registerLink = useCallback((id: string, link: RemoteEngine | null) => {
+    if (link) linksRef.current.set(id, link);
+    else linksRef.current.delete(id);
   }, []);
 
-  const api = useEngine(useMemo(() => ({link}), [link]));
+  const onReport = useCallback((id: string, entry: PhoneComputerEntry | null) => {
+    setEntries(prev => {
+      if (!entry) {
+        if (!(id in prev)) return prev;
+        const {[id]: _gone, ...rest} = prev;
+        return rest;
+      }
+      const existing = prev[id];
+      if (existing && existing.link === entry.link && existing.state === entry.state && existing.api === entry.api) return prev;
+      return {...prev, [id]: entry};
+    });
+  }, []);
+
+  const onKeptPairing = useCallback((pairing: StoredPairing) => {
+    change(computers => updateComputer(computers, pairing));
+  }, [change]);
+
+  const onRevokedComputer = useCallback((id: string, name: string) => {
+    change(computers => removeComputer(computers, id));
+    if (computersRef.current?.list.length) Alert.alert(`No longer paired with ${name}`); else setError(`No longer paired with ${name}`);
+  }, [change]);
+
+  const open = kept.kind === 'kept' ? openComputer(kept.computers) : null;
+  const openEntry = open ? entries[open.pairing.pairingId] : undefined;
+  const activeTap = open && pendingTap && (!pendingTap.computer || pendingTap.computer === open.pairing.pairingId) ? pendingTap : null;
+  let body: React.ReactNode;
+  if (kept.kind === 'reading') body = <View style={styles.center}><ActivityIndicator /></View>;
+  else if (pairingNow) body = <View style={styles.center}><ActivityIndicator size="large" /><Text style={styles.why}>Pairing…</Text></View>;
+  else if (kept.kind === 'locked') body = <View style={[styles.center, styles.padded]}>
+    {kept.message ? <Text accessibilityRole="alert" style={styles.why}>{kept.message}</Text> : null}
+    <WideButton label="Unlock" onPress={read} />
+  </View>;
+  else if (!open) body = <Pair onLink={offer} error={error} />;
+  else if (!openEntry) body = <View style={styles.center}><ActivityIndicator /></View>;
+  else body = <Paired key={open.pairing.pairingId} computer={open} entry={openEntry} computers={kept.computers} error={error} onLink={offer}
+    prefs={prefs} onPrefs={onPrefs} onRename={() => rename(open.pairing.pairingId)}
+    pendingTap={activeTap} onClearTap={clearTap}
+    onSwitch={id => change(computers => switchComputer(computers, id))} onMenu={menu} onRemove={() => remove(open.pairing.pairingId)} />;
+  // Fills the window, so the keyboard's top is where its padding ends.
+  return <KeyboardAvoidingView behavior="padding" style={styles.root}>
+    <SafeAreaView style={styles.fill}>
+      <StatusBar barStyle={dark ? 'light-content' : 'dark-content'} />
+      {kept.kind === 'kept' ? kept.computers.list.map(item => <PhoneComputer
+        key={item.pairing.pairingId}
+        computer={item}
+        active={open?.pairing.pairingId === item.pairing.pairingId}
+        multi={kept.computers.list.length > 1}
+        registerLink={registerLink}
+        onReport={onReport}
+        onKept={onKeptPairing}
+        onRevoked={onRevokedComputer}
+      />) : null}
+      {body}
+    </SafeAreaView>
+  </KeyboardAvoidingView>;
+}
+
+/** Headless warm link for one paired computer so every environment on the phone receives notifications and switches instantaneously. */
+function PhoneComputer({computer, active, multi, registerLink, onReport, onKept, onRevoked}: {
+  computer: Computer; active: boolean; multi: boolean;
+  registerLink: (id: string, link: RemoteEngine | null) => void;
+  onReport: (id: string, entry: PhoneComputerEntry | null) => void;
+  onKept: (pairing: StoredPairing) => void;
+  onRevoked: (id: string, name: string) => void;
+}) {
+  const id = computer.pairing.pairingId;
+  const nameRef = useRef(computerName(computer));
+  nameRef.current = computerName(computer);
+  const keptRef = useRef({onKept, onRevoked, registerLink, onReport});
+  keptRef.current = {onKept, onRevoked, registerLink, onReport};
+  // One link for this pairing; what it changes of the pairing is kept, but does not make another.
+  const link = useMemo(() => new RemoteEngine({
+    pairing: computer.pairing,
+    name: deviceName,
+    onPairing: updated => {
+      if (updated) keptRef.current.onKept(updated);
+      else keptRef.current.onRevoked(id, nameRef.current);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [id]);
+  useEffect(() => {
+    keptRef.current.registerLink(id, link);
+    return () => {
+      keptRef.current.registerLink(id, null);
+      link.close();
+      keptRef.current.onReport(id, null);
+    };
+  }, [id, link]);
+  const state = useLinkState(link);
+  const label = computer.name ?? state.computer?.name ?? computerName(computer);
+  nameRef.current = label;
+  const api = useEngine(useMemo(() => ({link}), [link]), active, {computer: id, name: multi ? label : undefined});
+  useEffect(() => {
+    keptRef.current.onReport(id, {link, state, api});
+  }, [id, link, state, api]);
+  return null;
+}
+
+type Screen =
+  | {kind: 'project'; projectId: string}
+  | {kind: 'dmChats'; projectId: string; seat: Seat}
+  | {kind: 'notes'; projectId: string}
+  | {kind: 'archived'; projectId: string}
+  | {kind: 'chat'}
+  | {kind: 'team'; channelId: string}
+  | {kind: 'newProject'}
+  | {kind: 'limits'}
+  | {kind: 'model'; props: ModelSelectProps}
+  | {kind: 'task'; channelId: string; taskId: string}
+  | {kind: 'board'}
+  | {kind: 'pair'}
+  | {kind: 'settings'};
+
+/** Everything while a computer is open: the screens over its warm link. */
+function Paired({computer: open, entry, computers, error, onLink, onSwitch, onMenu, onRemove, prefs, onPrefs, onRename, pendingTap, onClearTap}: {
+  computer: Computer; entry: PhoneComputerEntry; computers: Computers; error: string | null; onLink: (text: string, address?: string) => string | null;
+  prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs) => void; onRename: () => void;
+  pendingTap: NotificationTarget | null; onClearTap: () => void;
+  onSwitch: (id: string) => void; onMenu: (id: string) => void; onRemove: () => void;
+}) {
+  const styles = useStyles();
+  const pairing = open.pairing;
+  const {link, state, api} = entry;
+  // Captured on mount so the label does not flip from Pairing… to Connecting… right before the first snapshot arrives.
+  const firstPairingRef = useRef(isFirstPairing(pairing));
   const {snapshot, actions, settings} = api;
   const [waitElapsed, setWaitElapsed] = useState(false);
   const [waitHadError, setWaitHadError] = useState(false);
@@ -307,8 +393,10 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   const [screens, setScreens] = useState<Screen[]>([]);
   const [pendingChat, setPendingChat] = useState(0);
   const pendingCreateRef = useRef<{prevChannelId: string | null} | null>(null);
+  const pendingTapRef = useRef(pendingTap);
+  pendingTapRef.current = pendingTap;
   // The list is the first screen: nothing is open, so nothing is read by being looked at.
-  useEffect(() => { actions.goHome(); }, [actions]);
+  useEffect(() => { if (!pendingTapRef.current) actions.goHome(); }, [actions]);
   const screensRef = useRef(screens);
   screensRef.current = screens;
   const push = useCallback((screen: Screen) => setScreens(current => [...current, screen]), []);
@@ -321,16 +409,14 @@ function Paired({computer: open, computers, error, onLink, onSwitch, onMenu, onR
   const rememberReviewer = useCallback((seat: Seat) => { lastReviewerRef.current = seat; }, []);
 
   // A tap on a notification opens its chat, or its task, once the computer's channels are known.
-  const [tapped, setTapped] = useState<{channelId?: string; taskId?: string} | null>(null);
-  useEffect(() => onNotificationClick(setTapped), []);
   useEffect(() => {
-    const channelId = tapped?.channelId;
+    const channelId = pendingTap?.channelId;
     if (!channelId || !snapshot) return;
-    setTapped(null);
+    onClearTap();
     if (!snapshot.channels.some(item => item.id === channelId)) return;
     actions.open(channelId);
-    setScreens(tapped.taskId ? [{kind: 'chat'}, {kind: 'task', channelId, taskId: tapped.taskId}] : [{kind: 'chat'}]);
-  }, [tapped, snapshot, actions]);
+    setScreens(pendingTap.taskId ? [{kind: 'chat'}, {kind: 'task', channelId, taskId: pendingTap.taskId}] : [{kind: 'chat'}]);
+  }, [pendingTap, snapshot, actions, onClearTap]);
 
   const computer = open.name ?? state.computer?.name ?? computerName(open);
   const words = stateWords(state, computer, !!snapshot);

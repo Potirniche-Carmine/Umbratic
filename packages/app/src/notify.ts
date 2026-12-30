@@ -31,6 +31,14 @@ const REMEMBERED = 500;
 
 const TASK_TITLES: Partial<Record<TaskStatus, string>> = {waiting: 'Task waiting', done: 'Task done', failed: 'Task failed'};
 
+/** Prefixes a notification title with its remote environment's name when one is given. */
+export function formatNoticeTitle(title: string, environmentName?: string): string {
+  const env = environmentName?.trim();
+  const base = title.trim();
+  if (!env) return base;
+  return base ? `${env} · ${base}` : env;
+}
+
 function clip(text: string): string {
   const line = text.trim().replace(/\s+/g, ' ');
   return line.length > BODY_LIMIT ? `${line.slice(0, BODY_LIMIT - 1)}…` : line;
