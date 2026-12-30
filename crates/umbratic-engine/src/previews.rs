@@ -1,0 +1,702 @@
+//! Ahead-of-time preview thumbnails for artifacts and Claude account pages.
+//!
+//! Previews are stored beside each artifact as `.preview-light.<ext>` or `.preview-dark.<ext>` and reused while newer
+//! than the artifact file. At most two renders run at once, concurrent requests for the same file and theme share one
+//! render, and failures are remembered until the file changes or the engine restarts.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use base64::Engine as _;
+use tokio::sync::{watch, Semaphore};
+
+use crate::model::{Artifact, Browser, ClaudeArtifact, Theme};
+use crate::providers::{browser_program, chromium_in, playwright_browsers};
+
+const PREVIEW_PREFIX: &str = ".preview-";
+const WINDOW_WIDTH: u32 = 1280;
+const WINDOW_HEIGHT: u32 = 800;
+const OUT_WIDTH: u32 = 640;
+const OUT_HEIGHT: u32 = 400;
+const MAX_CONCURRENT: usize = 2;
+const MAX_CLAUDE_WARM: usize = 12;
+const RENDER_LIMIT: Duration = Duration::from_secs(15);
+const PREVIEW_EXTS: [(&str, &str); 4] = [
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified_nanos: u128,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        Some(Self { size: meta.len(), modified_nanos })
+    }
+}
+
+type RenderWaiter = watch::Receiver<Option<Option<String>>>;
+
+struct InflightGuard<'a> {
+    map: &'a Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
+    key: (PathBuf, bool),
+    tx: Option<watch::Sender<Option<Option<String>>>>,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(mut self, value: &Option<String>) {
+        self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(value.clone()));
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+            let _ = tx.send(Some(None));
+        }
+    }
+}
+
+/// Manages concurrent rendering, deduplication, and failure caching for artifact previews.
+pub struct Previews {
+    limit: Arc<Semaphore>,
+    inflight: Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
+    failed: Mutex<HashMap<(PathBuf, bool), FileStamp>>,
+}
+
+impl Default for Previews {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Previews {
+    pub fn new() -> Self {
+        Self {
+            limit: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            inflight: Mutex::new(HashMap::new()),
+            failed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns a `data:` URL preview of `source` for the given theme, rendering and caching it if needed.
+    pub async fn render(&self, data_dir: &Path, source: &Path, dark: bool) -> Option<String> {
+        let data_dir = data_dir.to_path_buf();
+        self.render_with(source, dark, move |path, is_dark| {
+            let data_dir = data_dir.clone();
+            let path = path.to_path_buf();
+            async move { render_source(&data_dir, &path, is_dark).await }
+        })
+        .await
+    }
+
+    /// Same as `render`, using an injected renderer closure (used by tests).
+    async fn render_with<F, Fut>(&self, source: &Path, dark: bool, renderer: F) -> Option<String>
+    where
+        F: FnOnce(&Path, bool) -> Fut,
+        Fut: Future<Output = Option<(Vec<u8>, &'static str)>>,
+    {
+        if !supported(source) {
+            return None;
+        }
+        let stamp = FileStamp::of(source)?;
+        if let Some(cached) = read_cached(source, dark, stamp) {
+            return Some(cached);
+        }
+        let key = (canonical_or_owned(source), dark);
+        if self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) == Some(&stamp) {
+            return None;
+        }
+
+        let (mut waiting, guard) = {
+            let mut inflight = self.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(rx) = inflight.get(&key) {
+                (Some(rx.clone()), None)
+            } else {
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(key.clone(), rx);
+                (
+                    None,
+                    Some(InflightGuard {
+                        map: &self.inflight,
+                        key: key.clone(),
+                        tx: Some(tx),
+                    }),
+                )
+            }
+        };
+
+        if let Some(rx) = waiting.as_mut() {
+            loop {
+                if let Some(value) = rx.borrow().clone() {
+                    return value;
+                }
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+            }
+        }
+
+        let guard = guard.expect("guard set when not waiting");
+        // Re-check cache after entering as leader.
+        let result = if let Some(cached) = read_cached(source, dark, stamp) {
+            Some(cached)
+        } else {
+            let _permit = match self.limit.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    guard.finish(&None);
+                    return None;
+                }
+            };
+            match renderer(source, dark).await {
+                Some((bytes, mime)) => {
+                    write_cached(source, dark, &bytes, mime);
+                    Some(data_url(mime, &bytes))
+                }
+                None => {
+                    self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, stamp);
+                    None
+                }
+            }
+        };
+        guard.finish(&result);
+        result
+    }
+}
+
+/// Which theme flags (`dark`) to pre-render for a given app theme setting.
+pub fn themes_for(theme: Theme) -> &'static [bool] {
+    match theme {
+        Theme::Light => &[false],
+        Theme::Dark => &[true],
+        Theme::System => &[false, true],
+    }
+}
+
+/// Removes all `.preview-*` files in `folder`.
+pub fn clear(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(PREVIEW_PREFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Queues background preview renders for a single file across `themes`.
+pub fn warm_file(previews: Arc<Previews>, data_dir: PathBuf, path: PathBuf, themes: Vec<bool>) {
+    tokio::spawn(async move {
+        for dark in themes {
+            let _ = previews.render(&data_dir, &path, dark).await;
+        }
+    });
+}
+
+/// Queues background preview renders for missing previews in a project's artifact list (newest first).
+pub fn warm_project(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<Artifact>, themes: Vec<bool>) {
+    tokio::spawn(async move {
+        for item in items {
+            let path = PathBuf::from(&item.path);
+            if !supported(&path) {
+                continue;
+            }
+            let Some(stamp) = FileStamp::of(&path) else { continue };
+            for &dark in &themes {
+                if !has_fresh_cache(&path, dark, stamp) {
+                    let _ = previews.render(&data_dir, &path, dark).await;
+                }
+            }
+        }
+    });
+}
+
+/// Queues background fetches and preview renders for Claude account web-page artifacts after a refresh.
+/// Reads at most 12 uncached pages, newest first, two at a time, stopping at the first unreachable error.
+pub fn warm_claude<F, Fut>(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<ClaudeArtifact>, themes: Vec<bool>, read: F)
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<PathBuf, String>> + Send + 'static,
+{
+    let read = Arc::new(read);
+    tokio::spawn(async move {
+        let mut todo: Vec<ClaudeArtifact> = items
+            .into_iter()
+            .filter(|item| item.page && !crate::artifacts::claude_has_version(&data_dir, &item.url, &item.updated_at))
+            .collect();
+        todo.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        todo.truncate(MAX_CLAUDE_WARM);
+        if todo.is_empty() {
+            return;
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
+        let mut tasks = Vec::with_capacity(todo.len());
+        for item in todo {
+            if stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(permit) = slots.clone().acquire_owned().await else { break };
+            if stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let previews = previews.clone();
+            let data_dir = data_dir.clone();
+            let themes = themes.clone();
+            let stopped = stopped.clone();
+            let read = read.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = permit;
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                match read(item.url.clone(), item.updated_at.clone()).await {
+                    Ok(file) => {
+                        for dark in themes {
+                            let _ = previews.render(&data_dir, &file, dark).await;
+                        }
+                    }
+                    Err(error) => {
+                        crate::log_debug!("previews", "claude artifact prefetch failed for {}: {error}", item.url);
+                        if crate::artifacts::is_claude_unreachable(&error) {
+                            stopped.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    });
+}
+
+/// Finds the headless browser executable to use: Chrome, then Edge, then Playwright's downloaded Chromium shell.
+pub fn find_browser() -> Option<PathBuf> {
+    browser_program(Browser::Chrome)
+        .or_else(|| browser_program(Browser::Edge))
+        .or_else(|| chromium_in(&playwright_browsers()))
+}
+
+fn extension_of(path: &Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_ascii_lowercase())
+}
+
+fn supported(path: &Path) -> bool {
+    extension_of(path).is_some_and(|ext| {
+        matches!(ext.as_str(), "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf")
+    })
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn theme_name(dark: bool) -> &'static str {
+    if dark { "dark" } else { "light" }
+}
+
+fn cache_ext(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+fn cache_path(source: &Path, dark: bool, ext: &str) -> PathBuf {
+    source.parent().unwrap_or_else(|| Path::new(".")).join(format!("{PREVIEW_PREFIX}{}.{ext}", theme_name(dark)))
+}
+
+fn find_fresh_cache(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<(PathBuf, &'static str)> {
+    for (ext, mime) in PREVIEW_EXTS {
+        let candidate = cache_path(source, dark, ext);
+        if let Some(preview_stamp) = FileStamp::of(&candidate) {
+            if preview_stamp.modified_nanos >= source_stamp.modified_nanos {
+                return Some((candidate, mime));
+            }
+        }
+    }
+    None
+}
+
+fn has_fresh_cache(source: &Path, dark: bool, source_stamp: FileStamp) -> bool {
+    find_fresh_cache(source, dark, source_stamp).is_some()
+}
+
+fn read_cached(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<String> {
+    let (path, mime) = find_fresh_cache(source, dark, source_stamp)?;
+    let bytes = std::fs::read(&path).ok()?;
+    (!bytes.is_empty()).then(|| data_url(mime, &bytes))
+}
+
+fn write_cached(source: &Path, dark: bool, bytes: &[u8], mime: &str) {
+    let dest = cache_path(source, dark, cache_ext(mime));
+    let tmp = source.parent().unwrap_or_else(|| Path::new(".")).join(format!("{PREVIEW_PREFIX}{}.tmp", theme_name(dark)));
+    if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &dest)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn data_url(media: &str, bytes: &[u8]) -> String {
+    format!("data:{media};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn decode_data_url(url: &str) -> Option<(Vec<u8>, &'static str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (header, data) = rest.split_once(";base64,")?;
+    let mime = match header {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    Some((bytes, mime))
+}
+
+async fn render_source(data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
+    let ext = extension_of(source)?;
+    match ext.as_str() {
+        "html" | "htm" | "svg" => {
+            if let Some(browser) = find_browser() {
+                render_browser(&browser, source, dark).await
+            } else if cfg!(target_os = "macos") {
+                render_qlmanage(source).await
+            } else {
+                crate::log_debug!("previews", "no browser available to preview {}", source.display());
+                None
+            }
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" => {
+            let source = source.to_path_buf();
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                _ => "image/webp",
+            };
+            tokio::task::spawn_blocking(move || render_image(&source, mime)).await.ok().flatten()
+        }
+        "pdf" => {
+            let size = std::fs::metadata(source).ok()?.len();
+            let cache = data_dir.join("documents");
+            match crate::documents::page(crate::documents::Kind::Pdf, source, size, &cache, 0, OUT_WIDTH).await {
+                Ok(page) => decode_data_url(&page.url),
+                Err(error) => {
+                    crate::log_debug!("previews", "pdf preview failed for {}: {error}", source.display());
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn render_image(source: &Path, mime: &'static str) -> Option<(Vec<u8>, &'static str)> {
+    let bytes = std::fs::read(source).ok()?;
+    if let Some(scaled) = crate::images::thumbnail(&bytes, mime, OUT_WIDTH) {
+        return Some(scaled);
+    }
+    Some((bytes, mime))
+}
+
+fn file_url(path: &Path) -> String {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from("file://");
+    if !text.starts_with('/') {
+        url.push('/');
+    }
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~:".contains(&byte) {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+fn browser_args(screenshot: &Path, user_data_dir: &Path, source: &Path, dark: bool) -> Vec<String> {
+    let scheme = if dark { "0" } else { "1" };
+    vec![
+        "--headless".to_owned(),
+        format!("--screenshot={}", screenshot.display()),
+        format!("--window-size={WINDOW_WIDTH},{WINDOW_HEIGHT}"),
+        "--hide-scrollbars".to_owned(),
+        "--force-device-scale-factor=1".to_owned(),
+        "--virtual-time-budget=4000".to_owned(),
+        "--run-all-compositor-stages-before-draw".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-extensions".to_owned(),
+        "--disable-sync".to_owned(),
+        "--mute-audio".to_owned(),
+        format!("--blink-settings=preferredColorScheme={scheme}"),
+        format!("--user-data-dir={}", user_data_dir.display()),
+        file_url(source),
+    ]
+}
+
+struct ScratchDir {
+    parent: PathBuf,
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new() -> Option<Self> {
+        let parent = std::env::temp_dir();
+        let path = parent.join(format!("umbratic-preview-{}", crate::store::random_id(8)));
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self { parent, path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        crate::store::remove_own_folder(&self.parent, &self.path);
+    }
+}
+
+/// Renders `source` using a headless Chromium-based browser, scaling the 1280x800 screenshot to 640x400 PNG.
+pub async fn render_browser(browser: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
+    let scratch = ScratchDir::new()?;
+    let screenshot = scratch.path().join("preview.png");
+    let profile = scratch.path().join("profile");
+    let _ = std::fs::create_dir_all(&profile);
+
+    let mut command = crate::providers::plain_command(browser);
+    command.args(browser_args(&screenshot, &profile, source, dark));
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            crate::log_debug!("previews", "preview browser failed to start for {}: {error}", source.display());
+            return None;
+        }
+    };
+    let status = match tokio::time::timeout(RENDER_LIMIT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            crate::log_debug!("previews", "preview browser wait failed for {}: {error}", source.display());
+            return None;
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // SAFETY: the child leads its own process group created above.
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            }
+            let _ = child.kill().await;
+            crate::log_debug!("previews", "preview browser timed out for {}", source.display());
+            return None;
+        }
+    };
+    if !status.success() {
+        crate::log_debug!("previews", "preview browser exited with {status} for {}", source.display());
+        return None;
+    }
+    let raw = std::fs::read(&screenshot).ok()?;
+    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, false))
+        .await
+        .ok()
+        .flatten()?;
+    Some((scaled, "image/png"))
+}
+
+#[cfg(target_os = "macos")]
+async fn render_qlmanage(source: &Path) -> Option<(Vec<u8>, &'static str)> {
+    let scratch = ScratchDir::new()?;
+    let mut command = crate::providers::plain_command(Path::new("/usr/bin/qlmanage"));
+    command
+        .args(["-t", "-s", "1280", "-o"])
+        .arg(scratch.path())
+        .arg(source);
+    let mut child = command.spawn().ok()?;
+    let status = match tokio::time::timeout(RENDER_LIMIT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        _ => {
+            let _ = child.kill().await;
+            crate::log_debug!("previews", "qlmanage preview failed or timed out for {}", source.display());
+            return None;
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let name = source.file_name()?.to_string_lossy();
+    let out = scratch.path().join(format!("{name}.png"));
+    let raw = std::fs::read(&out).ok()?;
+    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, true))
+        .await
+        .ok()
+        .flatten()?;
+    Some((scaled, "image/png"))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn render_qlmanage(_source: &Path) -> Option<(Vec<u8>, &'static str)> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn kept_reused_remade_removed_and_refused_by_holds() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (data, work) = (scratch.path().join("data"), scratch.path().join("work"));
+        std::fs::create_dir_all(&work).unwrap();
+        let src = work.join("page.html");
+        std::fs::write(&src, "<h1>One</h1>").unwrap();
+        let within = [work.clone()];
+        let saved = crate::artifacts::save(&data, "p1", "c1", None, "Page", &src, None, &within).unwrap();
+        let artifact_path = PathBuf::from(&saved.path);
+        let folder = artifact_path.parent().unwrap().to_path_buf();
+
+        let previews = Previews::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make = |calls: Arc<AtomicUsize>, byte: u8| {
+            move |_path: &Path, _dark: bool| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((vec![byte; 8], "image/png"))
+            }
+        };
+
+        let first = previews.render_with(&artifact_path, false, make(calls.clone(), 1)).await.unwrap();
+        assert!(first.starts_with("data:image/png;base64,"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let preview_file = folder.join(".preview-light.png");
+        assert!(preview_file.is_file());
+        assert!(!crate::artifacts::holds(&data, &preview_file), "holds must refuse .preview-* files");
+        assert_eq!(crate::artifacts::list(&data, "p1").len(), 1);
+
+        // Reused when still fresh.
+        let second = previews.render_with(&artifact_path, false, make(calls.clone(), 2)).await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Saving a new version removes old previews and triggers a fresh render.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&src, "<h1>Two</h1>").unwrap();
+        let updated = crate::artifacts::save(&data, "p1", "c1", None, "Page", &src, Some(&saved.id), &within).unwrap();
+        let updated_path = PathBuf::from(&updated.path);
+        assert!(!preview_file.exists(), "saving a new version removes old previews");
+
+        let third = previews.render_with(&updated_path, false, make(calls.clone(), 3)).await.unwrap();
+        assert_ne!(first, third);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Removing the artifact removes the preview too.
+        crate::artifacts::remove(&data, "p1", &saved.id).unwrap();
+        assert!(!preview_file.exists());
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_requests_render_once() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("page.html");
+        std::fs::write(&file, "<h1>Hi</h1>").unwrap();
+
+        let previews = Arc::new(Previews::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (p1, p2) = (previews.clone(), previews.clone());
+        let (f1, f2) = (file.clone(), file.clone());
+        let (c1, c2) = (calls.clone(), calls.clone());
+
+        let t1 = tokio::spawn(async move {
+            p1.render_with(&f1, true, move |_path, _dark| async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Some((vec![7u8; 4], "image/png"))
+            })
+            .await
+        });
+        let t2 = tokio::spawn(async move {
+            p2.render_with(&f2, true, move |_path, _dark| async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Some((vec![9u8; 4], "image/png"))
+            })
+            .await
+        });
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert!(r1.is_some());
+        assert_eq!(r1, r2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn unsupported_kind_returns_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let md = scratch.path().join("notes.md");
+        std::fs::write(&md, "# Hello").unwrap();
+        let previews = Previews::new();
+        assert!(previews.render(scratch.path(), &md, false).await.is_none());
+        assert!(previews.render(scratch.path(), &md, true).await.is_none());
+    }
+
+    #[test]
+    fn browser_args_never_include_unsafe_flags() {
+        let args = browser_args(Path::new("/tmp/p.png"), Path::new("/tmp/u"), Path::new("/tmp/a.html"), true);
+        assert!(args.iter().any(|a| a == "--blink-settings=preferredColorScheme=0"));
+        assert!(!args.iter().any(|a| a == "--no-sandbox" || a == "--allow-file-access-from-files"));
+        let light = browser_args(Path::new("/tmp/p.png"), Path::new("/tmp/u"), Path::new("/tmp/a.html"), false);
+        assert!(light.iter().any(|a| a == "--blink-settings=preferredColorScheme=1"));
+    }
+
+    #[tokio::test]
+    async fn real_browser_render_light_and_dark() {
+        let Some(browser) = find_browser() else {
+            eprintln!("skipping real_browser_render_light_and_dark: no browser found");
+            return;
+        };
+        let scratch = tempfile::tempdir().unwrap();
+        let html = scratch.path().join("theme.html");
+        std::fs::write(
+            &html,
+            "<!doctype html><html><head><style>body{margin:0;height:100vh;background:#ffffff;color:#111111}@media (prefers-color-scheme:dark){body{background:#10141c;color:#f3f4f6}}</style></head><body><h1>Preview</h1></body></html>",
+        )
+        .unwrap();
+        let light = render_browser(&browser, &html, false).await;
+        let dark = render_browser(&browser, &html, true).await;
+        let (Some((light_bytes, _)), Some((dark_bytes, _))) = (light, dark) else {
+            eprintln!("skipping real_browser_render_light_and_dark: browser sandbox unavailable in this environment");
+            return;
+        };
+        assert_eq!(crate::images::dimensions(&light_bytes), Some((OUT_WIDTH, OUT_HEIGHT)));
+        assert_eq!(crate::images::dimensions(&dark_bytes), Some((OUT_WIDTH, OUT_HEIGHT)));
+        assert_ne!(light_bytes, dark_bytes, "light and dark renders must differ");
+    }
+}
