@@ -18,12 +18,21 @@ function toldKey(at: string) {
 
 const pendingStreamKeys = new Set<string>();
 let streamFlushScheduled = false;
+let lastStreamFlushAt = 0;
+const LONG_STREAM_CHARS = 600;
+const LONG_STREAM_INTERVAL_MS = 90;
 
 function scheduleStreamFlush() {
   if (streamFlushScheduled) return;
   streamFlushScheduled = true;
+  let longest = 0;
+  for (const at of pendingStreamKeys) {
+    const len = streams.get(at)?.length ?? 0;
+    if (len > longest) longest = len;
+  }
   const run = () => {
     streamFlushScheduled = false;
+    lastStreamFlushAt = Date.now();
     if (!pendingStreamKeys.size) return;
     for (const at of pendingStreamKeys) {
       const scoped = streamListeners.get(at);
@@ -31,8 +40,14 @@ function scheduleStreamFlush() {
     }
     pendingStreamKeys.clear();
   };
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
-  else setTimeout(run, 16);
+  const wait = longest > LONG_STREAM_CHARS ? Math.max(0, LONG_STREAM_INTERVAL_MS - (Date.now() - lastStreamFlushAt)) : 0;
+  if (wait > 16) {
+    setTimeout(run, wait);
+  } else if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(run);
+  } else {
+    setTimeout(run, 16);
+  }
 }
 
 /** Keeps what an agent is doing now. One that is not at work is doing nothing. */

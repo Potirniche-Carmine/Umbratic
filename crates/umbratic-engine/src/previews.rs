@@ -35,7 +35,6 @@ const RENDER_LIMIT: Duration = Duration::from_secs(15);
 const CDP_START_LIMIT: Duration = Duration::from_secs(5);
 const CDP_LOAD_LIMIT: Duration = Duration::from_secs(4);
 const CDP_CMD_LIMIT: Duration = Duration::from_secs(8);
-const CDP_SETTLE: Duration = Duration::from_millis(30);
 const BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PREVIEW_EXTS: [(&str, &str); 4] = [
     ("png", "image/png"),
@@ -170,6 +169,9 @@ struct PooledBrowser {
     _scratch: ScratchDir,
     child: tokio::process::Child,
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    session_id: String,
+    last_source: Option<PathBuf>,
+    last_dark: Option<bool>,
     next_id: u64,
     last_used: Instant,
 }
@@ -250,14 +252,54 @@ impl PooledBrowser {
             }
         };
 
-        Some(Self {
+        let mut pooled = Self {
             path: browser.to_path_buf(),
             _scratch: scratch,
             child,
             ws,
+            session_id: String::new(),
+            last_source: None,
+            last_dark: None,
             next_id: 1,
             last_used: Instant::now(),
-        })
+        };
+
+        // Reuse one persistent incognito page target inside this pooled browser so consecutive renders (and light/dark
+        // pairs of the same artifact) avoid spawning a fresh Chromium renderer process per screenshot.
+        let ctx_res = pooled.send_cmd(None, "Target.createBrowserContext", json!({})).await?;
+        let context_id = ctx_res.get("browserContextId")?.as_str()?.to_owned();
+        let target_res = pooled
+            .send_cmd(
+                None,
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "width": WINDOW_WIDTH,
+                    "height": WINDOW_HEIGHT,
+                    "browserContextId": context_id
+                }),
+            )
+            .await?;
+        let target_id = target_res.get("targetId")?.as_str()?.to_owned();
+        let attach_res = pooled
+            .send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
+            .await?;
+        let session_id = attach_res.get("sessionId")?.as_str()?.to_owned();
+        pooled.send_cmd(Some(&session_id), "Page.enable", json!({})).await?;
+        pooled
+            .send_cmd(
+                Some(&session_id),
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": WINDOW_WIDTH,
+                    "height": WINDOW_HEIGHT,
+                    "deviceScaleFactor": 1,
+                    "mobile": false
+                }),
+            )
+            .await?;
+        pooled.session_id = session_id;
+        Some(pooled)
     }
 
     async fn send_cmd(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Option<Value> {
@@ -289,86 +331,72 @@ impl PooledBrowser {
         .flatten()
     }
 
-    async fn wait_load_event(&mut self, session_id: &str) {
-        let _ = tokio::time::timeout(CDP_LOAD_LIMIT, async {
+    /// Sends `Page.navigate` and waits for BOTH its command reply AND `Page.loadEventFired` in one loop so a fast
+    /// local `file://` load event that arrives before the RPC reply is never dropped.
+    async fn navigate_and_wait_load(&mut self, url: &str) -> bool {
+        let id = self.next_id;
+        self.next_id += 1;
+        let sid = self.session_id.clone();
+        let msg = json!({ "id": id, "sessionId": sid, "method": "Page.navigate", "params": { "url": url } });
+        let Ok(text) = serde_json::to_string(&msg) else { return false };
+        if tokio::time::timeout(CDP_CMD_LIMIT, self.ws.send(WsMessage::Text(text.into()))).await.ok().and_then(Result::ok).is_none() {
+            return false;
+        }
+        let mut got_reply = false;
+        let mut got_load = false;
+        let done = tokio::time::timeout(CDP_LOAD_LIMIT, async {
             while let Some(Ok(frame)) = self.ws.next().await {
                 let WsMessage::Text(body) = frame else { continue };
                 let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
-                if value.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
-                    && value.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                if value.get("id").and_then(Value::as_u64) == Some(id) {
+                    if value.get("error").is_some() {
+                        return false;
+                    }
+                    got_reply = true;
+                } else if value.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
+                    && value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str())
                 {
-                    break;
+                    got_load = true;
+                }
+                if got_reply && got_load {
+                    return true;
                 }
             }
+            false
         })
         .await;
+        done.unwrap_or(got_reply)
     }
 
     async fn capture(&mut self, source: &Path, dark: bool) -> Option<Vec<u8>> {
-        let ctx_res = self.send_cmd(None, "Target.createBrowserContext", json!({})).await?;
-        let context_id = ctx_res.get("browserContextId")?.as_str()?.to_owned();
-
-        let captured = self.capture_in_context(&context_id, source, dark).await;
-
-        let _ = self
-            .send_cmd(None, "Target.disposeBrowserContext", json!({ "browserContextId": context_id }))
-            .await;
-
-        captured
-    }
-
-    async fn capture_in_context(&mut self, context_id: &str, source: &Path, dark: bool) -> Option<Vec<u8>> {
-        let target_res = self
-            .send_cmd(
-                None,
-                "Target.createTarget",
+        let sid = self.session_id.clone();
+        if self.last_dark != Some(dark) {
+            self.send_cmd(
+                Some(&sid),
+                "Emulation.setEmulatedMedia",
                 json!({
-                    "url": "about:blank",
-                    "width": WINDOW_WIDTH,
-                    "height": WINDOW_HEIGHT,
-                    "browserContextId": context_id
+                    "features": [{
+                        "name": "prefers-color-scheme",
+                        "value": if dark { "dark" } else { "light" }
+                    }]
                 }),
             )
             .await?;
-        let target_id = target_res.get("targetId")?.as_str()?.to_owned();
+            self.last_dark = Some(dark);
+        }
 
-        let attach_res = self
-            .send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
-            .await?;
-        let session_id = attach_res.get("sessionId")?.as_str()?.to_owned();
-
-        self.send_cmd(Some(&session_id), "Page.enable", json!({})).await?;
-        self.send_cmd(
-            Some(&session_id),
-            "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": WINDOW_WIDTH,
-                "height": WINDOW_HEIGHT,
-                "deviceScaleFactor": 1,
-                "mobile": false
-            }),
-        )
-        .await?;
-        self.send_cmd(
-            Some(&session_id),
-            "Emulation.setEmulatedMedia",
-            json!({
-                "features": [{
-                    "name": "prefers-color-scheme",
-                    "value": if dark { "dark" } else { "light" }
-                }]
-            }),
-        )
-        .await?;
-
-        let url = file_url(source);
-        self.send_cmd(Some(&session_id), "Page.navigate", json!({ "url": url })).await?;
-        self.wait_load_event(&session_id).await;
-        tokio::time::sleep(CDP_SETTLE).await;
+        if self.last_source.as_deref() != Some(source) {
+            let url = file_url(source);
+            if !self.navigate_and_wait_load(&url).await {
+                self.last_source = None;
+                return None;
+            }
+            self.last_source = Some(source.to_path_buf());
+        }
 
         let shot = self
             .send_cmd(
-                Some(&session_id),
+                Some(&sid),
                 "Page.captureScreenshot",
                 json!({
                     "format": "png",
@@ -740,10 +768,10 @@ async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark:
     match ext.as_str() {
         "html" | "htm" | "svg" => {
             if let Some(browser) = find_browser() {
-                if let Some(rendered) = pool.render(&browser, source, dark).await {
+                if let Some(rendered) = Box::pin(pool.render(&browser, source, dark)).await {
                     return Some(rendered);
                 }
-                render_browser(&browser, source, dark).await
+                Box::pin(render_browser(&browser, source, dark)).await
             } else if cfg!(target_os = "macos") {
                 render_qlmanage(source).await
             } else {

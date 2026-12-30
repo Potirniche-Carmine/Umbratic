@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View, type ViewStyle} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {ArchivedPage} from './ArchivedPage';
@@ -98,6 +98,19 @@ const EMPTY_ACTIVITY: Record<string, Activity> = {};
 const EMPTY_TASKS: Task[] = [];
 const EMPTY_PROJECTS: Project[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
+
+/** Holds the live chat workspace mounted underneath Board/Artifacts/Notes/Archived without remounting or re-rendering
+ * the hidden chat tree on view switches. */
+const FrozenWorkspace = memo(
+  function FrozenWorkspace({active, children}: {active: boolean; children: React.ReactNode}) {
+    const styles = useStyles();
+    return <View accessibilityElementsHidden={!active} pointerEvents={active ? 'auto' : 'none'}
+      style={[styles.workspace, !active && styles.workspaceAway]}>
+      {children}
+    </View>;
+  },
+  (prev, next) => prev.active === next.active && !next.active,
+);
 const EMPTY_PROVIDERS: Provider[] = [];
 const EMPTY_BROWSERS: BrowserSession[] = [];
 const EMPTY_COMPUTERS: ComputerSession[] = [];
@@ -1597,7 +1610,6 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const loadingEarlier = channelId ? !!loadingEarlierById[channelId] : false;
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const settingsPaused = !!settingsAt;
-  const workspacePaused = settingsPaused || !inMain;
 
   const onSetChannelTeam = useCallback((setup: TeamSetup) => {
     if (channelId) actions.setTeam(setup, channelId);
@@ -1608,7 +1620,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     return <PastChats
       chat={dm}
       channels={channels ?? snapshot?.channels ?? EMPTY_CHANNELS}
-      paused={workspacePaused}
+      paused={settingsPaused}
       onOpen={onOpenChannel}
       onNewChat={onSameModelChat}
       onClose={onClosePanel}
@@ -1617,14 +1629,14 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
       onDelete={can('channels.remove') ? onDeleteDmChats : undefined}
       onMenu={setChatsMenuOpen}
     />;
-  }, [dm, channels, snapshot?.channels, workspacePaused, onOpenChannel, onSameModelChat, onClosePanel, actions.renameChannel, onArchiveDmChats, onDeleteDmChats, can]);
+  }, [dm, channels, snapshot?.channels, settingsPaused, onOpenChannel, onSameModelChat, onClosePanel, actions.renameChannel, onArchiveDmChats, onDeleteDmChats, can]);
 
   const channelPanelHome = useMemo(() => {
     if (!snapshotTeam || !providers || !channel || dm) return null;
     return <Members channelId={channel.id} team={channelTeam ?? snapshotTeam} userName={settings.userName} providers={providers}
-      latestRun={latestRun} activity={activity} working={channel.working} paused={workspacePaused}
+      latestRun={latestRun} activity={activity} working={channel.working} paused={settingsPaused}
       onSelectAgent={onSelectAgent} onSetTeam={can('team.set') ? onSetChannelTeam : undefined} onClose={onClosePanel} />;
-  }, [snapshotTeam, providers, channel, channelTeam, dm, settings.userName, latestRun, activity, workspacePaused, onSelectAgent, onSetChannelTeam, onClosePanel, can]);
+  }, [snapshotTeam, providers, channel, channelTeam, dm, settings.userName, latestRun, activity, settingsPaused, onSelectAgent, onSetChannelTeam, onClosePanel, can]);
 
   const panelHome = hasSnapshot ? (dm ? dmPanelHome : channelPanelHome) : null;
 
@@ -1683,17 +1695,21 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   // Keep the most recent live chat workspace mounted while viewing Board / Artifacts / Notes / Archived.
   const keptEnvRef = useRef(envKey);
   const keptChannelRef = useRef<Channel | null>(null);
+  const frozenWorkspaceRef = useRef<React.ReactNode>(null);
   if (keptEnvRef.current !== envKey) {
     keptEnvRef.current = envKey;
     keptChannelRef.current = null;
+    frozenWorkspaceRef.current = null;
   }
   const connectionBlocked = !!connectionView && (connectionView.kind === 'error' || connectionView.kind === 'connecting');
   if (connect || freshStage || noProjects || connectionBlocked) {
     keptChannelRef.current = null;
+    frozenWorkspaceRef.current = null;
   } else if (channel) {
     keptChannelRef.current = channel;
   } else if (keptChannelRef.current && !liveChats.has(keptChannelRef.current.id)) {
     keptChannelRef.current = null;
+    frozenWorkspaceRef.current = null;
   }
 
   const navShown = !!snapshot && !connect && !unlooked && !freshStage;
@@ -1777,64 +1793,70 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   }
 
   if (snapshot && !connect && !unlooked && !freshStage && !noProjects && wsChannel) {
-    const panelTip = wsDm
-      ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle')
-      : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
-    const showPanel = panelOpen;
-    const shownError = error ?? teamError;
-    const workspace = <View accessibilityElementsHidden={!inChat} pointerEvents={inChat ? 'auto' : 'none'}
-      style={[styles.workspace, !inChat && styles.workspaceAway]}>
-      <View style={styles.chatColumn}>
-        {wsDm ? <DmHeader channel={wsDm} fresh={dmFresh}
-          providers={snapshot.providers} working={wsDm.working}
-          panelOpen={panelOpen} panelTip={panelTip}
-          loaded={loadedHere} onUnload={actions.unloadLocalNow}
-          onPickModel={onPickModel} onWorkspace={can('dms.setWorkspace') ? onWorkspace : undefined}
-          onEffort={can('dms.setEffort') ? onDmEffort : undefined} onCompact={can('channels.compact') ? onCompact : undefined}
-          onNewChat={onSameModelChat} onTogglePanel={onTogglePanel} />
-          : <ChannelHeader channel={wsChannel} panelOpen={panelOpen} panelTip={panelTip}
+    if (inChat || !frozenWorkspaceRef.current) {
+      const panelTip = wsDm
+        ? tip(panelOpen ? 'Hide chats' : 'Show chats', 'threads.toggle')
+        : tip(panelOpen ? 'Hide members' : 'Show members', 'threads.toggle');
+      const showPanel = panelOpen;
+      const shownError = error ?? teamError;
+      frozenWorkspaceRef.current = <>
+        <View style={styles.chatColumn}>
+          {wsDm ? <DmHeader channel={wsDm} fresh={dmFresh}
+            providers={snapshot.providers} working={wsDm.working}
+            panelOpen={panelOpen} panelTip={panelTip}
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
-            onTogglePanel={onTogglePanel} />}
-        <View style={styles.chatArea}>
-          <KeptChats live={liveChats} shell={shellRunner} channelId={wsChannel.id} working={wsChannel.working} limit={limit} agents={agents} messages={wsMessages} runs={wsRuns} tasks={wsTasks}
-            landing={wsChannel.landing} providers={snapshot.providers} activity={wsActivity} userName={settings.userName} direct={!!wsDm} paused={workspacePaused} loading={loading}
-            hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
-            steps={stepsSource} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
-            automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
-            onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
-            queued={wsChannel.queued} sent={wsChannel.sent} read={wsChannel.read} onSendNow={wsChannel.sendNow ? sendNow : undefined} />
-          <RunningCard channelId={wsChannel.id} direct={!!wsDm} working={wsChannel.working} paused={workspacePaused} runId={latestRun?.id ?? null} activity={wsActivity}
-            tasks={wsTasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers} computers={channelComputers}
-            onOpenBrowser={onOpenBrowser} onOpenComputer={onOpenComputer} onOpenAgent={openAgent} onOpenTask={openTask} />
+            onPickModel={onPickModel} onWorkspace={can('dms.setWorkspace') ? onWorkspace : undefined}
+            onEffort={can('dms.setEffort') ? onDmEffort : undefined} onCompact={can('channels.compact') ? onCompact : undefined}
+            onNewChat={onSameModelChat} onTogglePanel={onTogglePanel} />
+            : <ChannelHeader channel={wsChannel} panelOpen={panelOpen} panelTip={panelTip}
+              loaded={loadedHere} onUnload={actions.unloadLocalNow}
+              onTogglePanel={onTogglePanel} />}
+          <View style={styles.chatArea}>
+            <KeptChats live={liveChats} shell={shellRunner} channelId={wsChannel.id} working={wsChannel.working} limit={limit} agents={agents} messages={wsMessages} runs={wsRuns} tasks={wsTasks}
+              landing={wsChannel.landing} providers={snapshot.providers} activity={wsActivity} userName={settings.userName} direct={!!wsDm} paused={settingsPaused} loading={loading}
+              hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
+              steps={stepsSource} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
+              automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
+              onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
+              queued={wsChannel.queued} sent={wsChannel.sent} read={wsChannel.read} onSendNow={wsChannel.sendNow ? sendNow : undefined} />
+            <RunningCard channelId={wsChannel.id} direct={!!wsDm} working={wsChannel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={wsActivity}
+              tasks={wsTasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers} computers={channelComputers}
+              onOpenBrowser={onOpenBrowser} onOpenComputer={onOpenComputer} onOpenAgent={openAgent} onOpenTask={openTask} />
+          </View>
+          {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
+          {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
+            <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
+          </View></View> : null}
+          <Composer ref={composer} channelId={wsChannel.id} working={wsChannel.working || !!wsChannel.pausedUntil} agentName={dmName ?? undefined}
+            sendWithEnter={settings.sendWithEnter} queueMessages={settings.queueMessages} autoFocus={!held && !settingsAt}
+            savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
+            tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={can('providers.extensions') ? onEnsureLeadActions : undefined}
+            connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={can('files.find') ? onFindFiles : undefined}
+            access={snapshot.team.access} onAccess={onAccess}
+            onSend={send} onStop={stop} onHeld={setComposerHeld}
+            queuedItems={pendingComposer.queued}
+            onSendNow={wsChannel.sendNow ? sendNow : undefined}
+            onEditQueued={editQueued} onCancelQueued={cancelQueued}
+            above={composerAbove} suggestion={suggestedReply(wsChannel, settings.suggestReplies)} speech={speech} dictation={dictationControls}
+            onPickFile={onPickFile} extraFolders={contextFolders}
+            onAddFolder={can('channels.setFolder') ? onAddContextFolder : undefined}
+            onRemoveFolder={can('channels.setFolder') ? onRemoveContextFolder : undefined}
+            remote={away && !fullControl} disconnected={composerDisconnected} />
         </View>
-        {/* Over the foot of the chat, above the composer: it comes and goes without moving either. */}
-        {shownError ? <View style={styles.errorRow}><View style={styles.errorPlace} pointerEvents="box-none">
-          <Text accessibilityRole="alert" style={styles.error} onPress={error ? actions.dismissError : actions.dismissTeamError}>{shownError}</Text>
-        </View></View> : null}
-        <Composer ref={composer} channelId={wsChannel.id} working={wsChannel.working || !!wsChannel.pausedUntil} agentName={dmName ?? undefined}
-          sendWithEnter={settings.sendWithEnter} queueMessages={settings.queueMessages} autoFocus={inChat && !held && !settingsAt}
-          savedWidth={settings.composerWidth} onSaveWidth={onSaveWidth}
-          tips={composerTips} mentions={mentions} leadActions={leadActions} onEnsureLeadActions={can('providers.extensions') ? onEnsureLeadActions : undefined}
-          connectors={leadProvider ? extensionsByProvider[leadProvider]?.connectors : undefined} goal={leadGoal} onFindFiles={can('files.find') ? onFindFiles : undefined}
-          access={snapshot.team.access} onAccess={onAccess}
-          onSend={send} onStop={stop} onHeld={setComposerHeld}
-          queuedItems={pendingComposer.queued}
-          onSendNow={wsChannel.sendNow ? sendNow : undefined}
-          onEditQueued={editQueued} onCancelQueued={cancelQueued}
-          above={composerAbove} suggestion={suggestedReply(wsChannel, settings.suggestReplies)} speech={speech} dictation={dictationControls}
-          onPickFile={onPickFile} extraFolders={contextFolders}
-          onAddFolder={can('channels.setFolder') ? onAddContextFolder : undefined}
-          onRemoveFolder={can('channels.setFolder') ? onRemoveContextFolder : undefined}
-          remote={away && !fullControl} disconnected={composerDisconnected} />
-      </View>
-      <ThreadsPanel open={showPanel} channelId={wsChannel.id} paused={workspacePaused} view={panelView} width={panelWidth} runs={wsRuns} agents={agents}
-        direct={!!wsDm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={wsActivity}
-        working={wsChannel.working} steps={stepsSource}
-        onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd} onOpenFile={fileOpener} />
+        <ThreadsPanel open={showPanel} channelId={wsChannel.id} paused={settingsPaused} view={panelView} width={panelWidth} runs={wsRuns} agents={agents}
+          direct={!!wsDm} home={panelHome} side={panelSide} providers={snapshot.providers} activity={wsActivity}
+          working={wsChannel.working} steps={stepsSource}
+          onView={setPanelView} onResize={setPanelWidth} onResizeEnd={onResizeEnd} onOpenFile={fileOpener} />
+      </>;
+    }
+    // Always keep the exact same `<View style={styles.main}>` wrapper so toggling Board/Artifacts/Notes/Archived
+    // never changes React tree depth or unmounts/remounts the live chat workspace.
+    body = <View style={styles.main}>
+      <FrozenWorkspace active={inChat}>{frozenWorkspaceRef.current}</FrozenWorkspace>
+      {overlay}
     </View>;
-    body = overlay ? <View style={styles.main}>{workspace}{overlay}</View> : workspace;
   } else if (overlay) {
-    body = overlay;
+    body = <View style={styles.main}>{overlay}</View>;
   }
 
   const animateSettingsTransform = !reduceMotion && NATIVE_DRIVER;

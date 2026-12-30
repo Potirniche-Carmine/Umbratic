@@ -2,7 +2,11 @@
 
 ## [0.5.5](docs/releases/0.5.5.md)
 
-- **Artifacts open and load much faster.** Opening an artifact reuses cached content, starts loading when you point at a card, and skips slow encoding and repeated setup on web, Linux, macOS, and Windows.
+- **Artifacts open and preview much faster.** Pointing at a card in **Artifacts** starts reading it ahead of time, recently opened artifacts reopen at once from memory, HTML pages no longer spend time URL-encoding on Linux and in the browser preview, and preview pictures load directly over local HTTP instead of crossing the chat socket as base64. The engine also reuses a headless browser across preview renders and caches project artifact lists. On the Mac and Windows, opening an HTML artifact reuses a warm web view setup instead of starting one from scratch each time.
+- **PDFs and large files open sooner and block less.** The file viewer starts drawing PDFs on its first frame and keeps parsed PDFs and drawn pages cached in memory, so reopening a PDF shows its pages almost immediately. Switching an artifact to **Source** or opening a large code file highlights the visible lines first and finishes the rest in the background without freezing the window.
+- **Switching between chats, Board, Artifacts, Notes, and Archived feels lighter.** Your open chat stays mounted out of sight while you visit **Board**, **Artifacts**, **Notes**, or **Archived**, so going back to it no longer rebuilds the chat from scratch. **Board** and **Artifacts** also draw the cards on screen first and fill in the rest on the next frames.
+- **Menus, Jump, and Settings answer quicker.** `⌘K` (**Jump to a chat**), **Settings › Skills**, the **Add folder…** browser, and the model menu in **Members** open faster by mounting only the visible rows first, caching layout anchors, and skipping redundant menu row redraws while hovering submenus.
+- **Busy teams stay smooth while agents write.** Streaming long answers and bursts of agent activity batch cleanly and redraw only the growing end of the reply, cutting main-thread stalls sharply when several agents work at once.
 
 ## [0.5.4](docs/releases/0.5.4.md)
 

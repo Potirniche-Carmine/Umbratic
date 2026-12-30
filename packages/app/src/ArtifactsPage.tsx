@@ -36,8 +36,8 @@ function keptFor(actions: ArtifactActions): Kept {
   return kept;
 }
 const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
-const INITIAL_CARDS = 24;
-const CARD_CHUNK = 24;
+const INITIAL_CARDS = 12;
+const CARD_CHUNK = 12;
 const artifactFileKey = (item: ArtifactItem) => (item.url ? `${item.url}@${item.version ?? ''}` : `${item.artifact!.path}@${item.artifact!.updatedAt}`);
 
 /** A project's artifacts, and with Claude Code connected those of the person's Claude account, the last changed first,

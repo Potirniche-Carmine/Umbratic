@@ -2541,7 +2541,7 @@ impl Engine {
             }
             _ => {}
         }
-        encode(id, self.call(method, params).await)
+        encode(id, Box::pin(self.call(method, params)).await)
     }
 
     /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.

@@ -216,13 +216,14 @@ export function inline(
   onMentionPress?: (handle: string) => void,
   personHandle?: string,
   onFilePress?: (path: string) => void,
+  streaming = false,
 ): ReactNode[] {
   if (!HAS_INLINE.test(text)) return [text];
   const out: ReactNode[] = [];
   const personLower = personHandle?.toLowerCase();
   // A link's own text opens no file of its own, so a link is never a press inside a press.
   const nested = (inner: string, id: string, next: number, inLink = false) => {
-    const nodes = inline(inner, styles, `${id}.`, onMentionPress, personHandle, inLink ? undefined : onFilePress);
+    const nodes = inline(inner, styles, `${id}.`, onMentionPress, personHandle, inLink ? undefined : onFilePress, streaming);
     INLINE.lastIndex = next;
     return nodes;
   };
@@ -253,7 +254,7 @@ export function inline(
       if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ') code = code.slice(1, -1);
       const link = codedFileLink(code);
       out.push(link || namesFile(code)
-        ? (onFilePress
+        ? (onFilePress && !streaming
           ? <FileLinkInner key={id} code={link?.path ?? code} label={link?.label} onPress={onFilePress} styles={styles} />
           : <Text key={id} style={styles.file}>{link?.label ?? code}</Text>)
         : codeSpan(id, code, styles));
@@ -273,15 +274,19 @@ export function inline(
       const address = linkAddress(token.slice(split + 2, -1));
       const opensFile = !OPENS_IN_BROWSER.test(address) && !!onFilePress && namesFile(address);
       if (OPENS_IN_BROWSER.test(address) || opensFile) {
-        out.push(<LinkText key={id} target={address} styles={styles} onOpen={opensFile ? onFilePress! : openAddress}>
-          {label ? nested(label, id, next, true) : address}
-        </LinkText>);
+        out.push(streaming
+          ? <Text key={id} style={styles.link}>{label ? nested(label, id, next, true) : address}</Text>
+          : <LinkText key={id} target={address} styles={styles} onOpen={opensFile ? onFilePress! : openAddress}>
+            {label ? nested(label, id, next, true) : address}
+          </LinkText>);
       } else {
         out.push(<React.Fragment key={id}>{nested(label || address, id, next)}</React.Fragment>);
       }
     } else if (match[9]) {
       const address = token.charCodeAt(0) === 60 ? token.slice(1, -1) : token;
-      out.push(<LinkText key={id} target={address} styles={styles} onOpen={openAddress}>{address}</LinkText>);
+      out.push(streaming
+        ? <Text key={id} style={styles.link}>{address}</Text>
+        : <LinkText key={id} target={address} styles={styles} onOpen={openAddress}>{address}</LinkText>);
     } else if (match[11]) {
       // What a reply writes as HTML: a key or code as code, the rest as bold, italic or struck.
       const tag = match[12];
@@ -696,10 +701,10 @@ function renderProseBlocks(
   return drawn;
 }
 
-const StreamingInlineChunk = memo(function StreamingInlineChunk({text, styles, keyPrefix, person, onMentionPress, onFilePress}: {
-  text: string; styles: InlineStyles; keyPrefix: string; person: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
+const StreamingInlineChunk = memo(function StreamingInlineChunk({text, styles, keyPrefix, person}: {
+  text: string; styles: InlineStyles; keyPrefix: string; person: string;
 }) {
-  return <>{inline(text, styles, keyPrefix, onMentionPress, person, onFilePress)}</>;
+  return <>{inline(text, styles, keyPrefix, undefined, person, undefined, true)}</>;
 });
 
 const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press, streaming = false}: {
@@ -720,7 +725,7 @@ const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, s
   if (streamChunks && streamChunks.length > 1) {
     return <SelectableText streaming style={top ? [textStyle, top] : textStyle}>
       {streamChunks.map((chunk, i) => <StreamingInlineChunk key={i} text={chunk} styles={styles} keyPrefix={`${sectionIndex}.0.${i}.`}
-        person={press.person} onMentionPress={press.onMentionPress} onFilePress={press.onFilePress} />)}
+        person={press.person} />)}
     </SelectableText>;
   }
   if (runs!.length === 1) {

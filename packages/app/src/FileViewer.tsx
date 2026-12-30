@@ -16,10 +16,12 @@ import {themed, useTheme} from './theme';
 
 const LINE_HEIGHT = 20;
 const VIRTUALIZE_AT = 120;
-const SYNC_TOKENIZE_LINES = 220;
-const TOKENIZE_CHUNK_LINES = 400;
+const SYNC_TOKENIZE_LINES = 80;
+const TOKENIZE_CHUNK_LINES = 100;
+const TOKENIZE_INITIAL_DELAY_MS = 180;
+const TOKENIZE_STEP_DELAY_MS = 40;
 const TOKEN_CACHE_MAX = 12;
-const OVERSCAN = 25;
+const OVERSCAN = 8;
 const BODY_PAD = 10;
 const GUTTER_GAP = 12;
 const ROW_PAD_RIGHT = 16;
@@ -157,7 +159,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   const [top, setTop] = useState(0);
   const [version, setVersion] = useState(0);
   // A height is kept with the width it was measured at, so after a resize it is ignored rather than trusted.
-  const measured = useMemo(() => ({height: new Float64Array(tokenized.length), width: new Float64Array(tokenized.length)}), [tokenized]);
+  const measured = useMemo(() => ({height: new Float64Array(cells.length), width: new Float64Array(cells.length)}), [cells.length]);
   const rowWidth = sheetWidth || fallbackWidth;
   const cols = Math.max(1, Math.floor((rowWidth - gutterWidth - GUTTER_GAP - ROW_PAD_RIGHT) / (charWidth || CHAR_WIDTH_FALLBACK)));
   // Rebuilt when the width changes or `version` says a batch of rows measured differently from what was assumed.
@@ -236,7 +238,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   for (let index = start; index < end; index++) {
     const lineNo = index + 1;
     const highlighted = !!targetStart && lineNo >= targetStart && lineNo <= (targetEnd ?? targetStart);
-    rows.push(<CodeRow key={lineNo} lineNo={lineNo} tokens={tokenized[index]} highlighted={highlighted} gutterWidth={gutterWidth} wrap styles={styles} onMeasure={onRowLayout} />);
+    rows.push(<CodeRow key={lineNo} lineNo={lineNo} tokens={tokenized[index]} highlighted={highlighted} gutterWidth={gutterWidth} wrap styles={styles} onMeasure={cells[index] > cols ? onRowLayout : undefined} />);
   }
   return <ScrollView ref={scroll} onScroll={onScroll} scrollEventThrottle={16} horizontal={false} showsHorizontalScrollIndicator={false} {...noFocusRing}
     style={styles.fill} contentContainerStyle={styles.bodyContent}>
@@ -364,18 +366,22 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   const [progressive, setProgressive] = useState<{key: string; tokens: Token[][]} | null>(null);
   const tokenized = progressive && progressive.key === tokenCacheKey ? progressive.tokens : initialTokenized;
 
+  const noWrapScrollYRef = useRef(0);
+  noWrapScrollYRef.current = noWrapScrollY;
+
   useEffect(() => {
     if (!file || !isSource || !tokenCacheKey || rawLines.length <= SYNC_TOKENIZE_LINES) return;
     if (getTokenizedCache(tokenCacheKey)) return;
     let cancelled = false;
     let cursor = 0;
-    const focusStart = targetStart && targetStart > SYNC_TOKENIZE_LINES - 60
-      ? Math.max(0, targetStart - 60)
+    const focusStart = targetStart && targetStart > SYNC_TOKENIZE_LINES - 40
+      ? Math.max(0, targetStart - 40)
       : 0;
-    const focusEnd = Math.min(rawLines.length, Math.max(focusStart + SYNC_TOKENIZE_LINES, (targetEnd ?? 0) + 60));
+    const focusEnd = Math.min(rawLines.length, Math.max(focusStart + SYNC_TOKENIZE_LINES, (targetEnd ?? 0) + 40));
     const working = initialTokenized.slice();
-    let frame = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const step = () => {
+      timer = null;
       if (cancelled) return;
       if (cursor >= focusStart && cursor < focusEnd) cursor = focusEnd;
       if (cursor >= rawLines.length) {
@@ -390,19 +396,24 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
       for (let i = 0; i < chunk.length && cursor + i < working.length; i++) {
         working[cursor + i] = chunk[i];
       }
+      const chunkStart = cursor;
       cursor = nextEnd;
-      if (cursor >= rawLines.length) {
-        setTokenizedCache(tokenCacheKey, working);
+      const done = cursor >= rawLines.length;
+      if (done) setTokenizedCache(tokenCacheKey, working);
+      // Only trigger a React commit while filling offscreen chunks if the chunk overlaps the visible window or completes.
+      const visibleStart = Math.max(0, Math.floor(noWrapScrollYRef.current / LINE_HEIGHT) - OVERSCAN);
+      const visibleEnd = visibleStart + 90;
+      if (done || (chunkStart < visibleEnd && nextEnd > visibleStart)) {
+        setProgressive({key: tokenCacheKey, tokens: working.slice()});
       }
-      setProgressive({key: tokenCacheKey, tokens: working.slice()});
-      if (cursor < rawLines.length) {
-        frame = requestAnimationFrame(step);
+      if (!done) {
+        timer = setTimeout(step, TOKENIZE_STEP_DELAY_MS);
       }
     };
-    frame = requestAnimationFrame(step);
+    timer = setTimeout(step, TOKENIZE_INITIAL_DELAY_MS);
     return () => {
       cancelled = true;
-      cancelAnimationFrame(frame);
+      if (timer !== null) clearTimeout(timer);
     };
   }, [file, isSource, tokenCacheKey, rawLines, lang, initialTokenized, targetStart, targetEnd]);
 
