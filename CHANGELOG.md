@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.5](docs/releases/0.5.5.md)
+
+- **Artifacts open and load much faster.** Opening an artifact reuses cached content, starts loading when you point at a card, and skips slow encoding and repeated setup on web, Linux, macOS, and Windows.
+
 ## [0.5.4](docs/releases/0.5.4.md)
 
 - **Artifacts open as real pages on the Mac and Windows.** Click an artifact and the page itself opens in Umbratic, with its styles, buttons and charts, where the app used to show its code. HTML files opened from a chat do the same. **Source** at the top still shows the code.
