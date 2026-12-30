@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
+import {patchById, removeByIds, reorderByIds, restoreById, restoreRemoved} from './optimistic';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts, keepDraft} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {saysUnreachable} from './unreachable';
@@ -521,6 +522,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
   const settingTicket = useRef(0);
   const teamTicket = useRef(0);
+  const optimisticTicket = useRef(0);
+  const projectTickets = useRef(new Map<string, number>());
+  const channelTickets = useRef(new Map<string, number>());
+  const automationTickets = useRef(new Map<string, number>());
   const openRef = useRef<string | null>(null);
   const homeRef = useRef(Boolean(remote && !active));
   const snapshotRef = useRef<Snapshot | null>(null);
@@ -1343,26 +1348,85 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       return project;
     },
     updateProject(id: string, change: {name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}) {
-      call('projects.update', {id, ...change}).then(acceptProject, fail);
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Project | null = null;
+      if (current) {
+        const patched = patchById(current.projects, id, change);
+        if (patched.prev) {
+          previous = patched.prev;
+          projectTickets.current.set(id, ticket);
+          const next = {...current, projects: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('projects.update', {id, ...change}).then(updated => {
+        if (projectTickets.current.get(id) === ticket) projectTickets.current.delete(id);
+        acceptProject(updated);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.projects, previous, projectTickets.current.get(id), ticket);
+            if (restored !== latest.projects) {
+              const next = {...latest, projects: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (projectTickets.current.get(id) === ticket) projectTickets.current.delete(id);
+        }
+        fail(cause);
+      });
     },
     /** Keeps a project's notes; fails when the engine would not take them. */
     saveNotes(id: string, notes: string): Promise<void> {
       return call('projects.update', {id, notes}).then(acceptProject, cause => { fail(cause); throw cause; });
     },
     removeProject(id: string) {
-      call('projects.remove', {id}).then(refresh, fail);
+      const current = snapshotRef.current;
+      const removedProjects = current ? removeByIds(current.projects, [id]) : {next: [], removed: []};
+      const removedChannels = current ? removeByIds(current.channels, current.channels.filter(item => item.projectId === id).map(item => item.id)) : {next: [], removed: []};
+      if (current && removedProjects.removed.length) {
+        const next = {...current, projects: removedProjects.next, channels: removedChannels.next};
+        snapshotRef.current = next;
+        setSnapshot(next);
+      }
+      call('projects.remove', {id}).then(refresh, cause => {
+        const latest = snapshotRef.current;
+        if (latest && removedProjects.removed.length) {
+          const next = {
+            ...latest,
+            projects: restoreRemoved(latest.projects, removedProjects.removed),
+            channels: restoreRemoved(latest.channels, removedChannels.removed),
+          };
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+        fail(cause);
+        refresh();
+      });
     },
     /** Puts the projects in this order, on screen at once, taken back if refused. */
     reorderProjects(ids: string[]) {
       const current = snapshotRef.current;
+      const previousProjects = current ? current.projects : null;
       if (current) {
-        const at = new Map(ids.map((id, index) => [id, index]));
-        const projects = current.projects.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
-        const next = {...current, projects};
+        const next = {...current, projects: reorderByIds(current.projects, ids)};
         snapshotRef.current = next;
         setSnapshot(next);
       }
-      call('projects.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
+      call('projects.reorder', {ids}).catch(cause => {
+        const latest = snapshotRef.current;
+        if (latest && previousProjects) {
+          const next = {...latest, projects: previousProjects};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+        fail(cause);
+        refresh();
+      });
     },
     /** A new team chat in a project, opened at once. */
     newChat(projectId: string, draft?: string): Promise<void> {
@@ -1388,24 +1452,204 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     },
     /** Puts a direct chat on another model before its first message. */
     setModel(id: string, seat: Seat) {
-      call('dms.setModel', {id, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast}).then(acceptChannel, fail);
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const patched = patchById(current.channels, id, {model: seat});
+        if (patched.prev) {
+          previous = patched.prev;
+          channelTickets.current.set(id, ticket);
+          const next = {...current, channels: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('dms.setModel', {id, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast}).then(updated => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        acceptChannel(updated);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
     },
-    renameChannel(id: string, name: string) { call('channels.rename', {id, name}).catch(fail); },
+    renameChannel(id: string, name: string) {
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const patched = patchById(current.channels, id, {name});
+        if (patched.prev) {
+          previous = patched.prev;
+          channelTickets.current.set(id, ticket);
+          const next = {...current, channels: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('channels.rename', {id, name}).then(() => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
+    },
     /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. Says whether every removal went through. */
     removeChats(ids: string[]): Promise<boolean> {
+      const current = snapshotRef.current;
+      const {next: remaining, removed} = current ? removeByIds(current.channels, ids) : {next: [], removed: []};
+      if (current && removed.length) {
+        const next = {...current, channels: remaining};
+        snapshotRef.current = next;
+        setSnapshot(next);
+      }
       return ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve())
-        .then(() => refresh().then(() => true), cause => { fail(cause); return false; });
+        .then(() => refresh().then(() => true), cause => {
+          const latest = snapshotRef.current;
+          if (latest && removed.length) {
+            const next = {...latest, channels: restoreRemoved(latest.channels, removed)};
+            snapshotRef.current = next;
+            setSnapshot(next);
+          }
+          fail(cause);
+          return false;
+        });
     },
     /** Archives chats, or with `archived` false brings them back. Says whether it went through. */
     archiveChats(ids: string[], archived: boolean): Promise<boolean> {
-      return call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).then(() => true, cause => { fail(cause); return false; });
+      const current = snapshotRef.current;
+      const ticket = ++optimisticTicket.current;
+      const prevs: Channel[] = [];
+      if (current && ids.length) {
+        const archivedAt = archived ? Date.now() : null;
+        let channels = current.channels;
+        for (const id of ids) {
+          const patched = patchById(channels, id, {archived, archivedAt});
+          if (patched.prev) {
+            prevs.push(patched.prev);
+            channelTickets.current.set(id, ticket);
+            channels = patched.next;
+          }
+        }
+        if (prevs.length) {
+          const next = {...current, channels};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      return call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).then(() => {
+        for (const prev of prevs) if (channelTickets.current.get(prev.id) === ticket) channelTickets.current.delete(prev.id);
+        return true;
+      }, cause => {
+        if (prevs.length) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            let channels = latest.channels;
+            for (const prev of prevs) channels = restoreById(channels, prev, channelTickets.current.get(prev.id), ticket);
+            if (channels !== latest.channels) {
+              const next = {...latest, channels};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          for (const prev of prevs) if (channelTickets.current.get(prev.id) === ticket) channelTickets.current.delete(prev.id);
+        }
+        fail(cause);
+        return false;
+      });
     },
     /** Whether what a usage limit pauses in a chat goes on by itself. */
-    setAutoContinue(id: string, on: boolean) { call('channels.autoContinue', {id, on}).catch(fail); },
+    setAutoContinue(id: string, on: boolean) {
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const patched = patchById(current.channels, id, {autoContinue: on});
+        if (patched.prev) {
+          previous = patched.prev;
+          channelTickets.current.set(id, ticket);
+          const next = {...current, channels: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('channels.autoContinue', {id, on}).then(() => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
+    },
     /** Has what a usage limit paused in a chat go on now. */
     continueChat(id: string) { call('channels.continue', {id}).catch(fail); },
     /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
-    setFolder(id: string, folder: string | null, extraFolders?: string[]) { call('channels.setFolder', {id, folder, extraFolders}).then(acceptChannel, fail); },
+    setFolder(id: string, folder: string | null, extraFolders?: string[]) {
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const patch: Partial<Channel> = extraFolders !== undefined ? {folder, extraFolders} : {folder};
+        const patched = patchById(current.channels, id, patch);
+        if (patched.prev) {
+          previous = patched.prev;
+          channelTickets.current.set(id, ticket);
+          const next = {...current, channels: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('channels.setFolder', {id, folder, extraFolders}).then(updated => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        acceptChannel(updated);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
+    },
     /** Keeps the team for one channel (when `channelId` is given) or the global default, shown at once and taken back if refused. */
     setTeam(setup: TeamSetup, channelId?: string) {
       const ticket = ++teamTicket.current;
@@ -1421,8 +1665,80 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       });
     },
     compact(id: string) { call('channels.compact', {id}).catch(fail); },
-    setWorkspace(id: string, worktree: boolean) { call('dms.setWorkspace', {id, worktree}).then(acceptChannel, fail); },
-    setEffort(id: string, change: {effort?: string; fast?: boolean}) { call('dms.setEffort', {id, ...change}).then(acceptChannel, fail); },
+    setWorkspace(id: string, worktree: boolean) {
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const patched = patchById(current.channels, id, {worktree});
+        if (patched.prev) {
+          previous = patched.prev;
+          channelTickets.current.set(id, ticket);
+          const next = {...current, channels: patched.next};
+          snapshotRef.current = next;
+          setSnapshot(next);
+        }
+      }
+      call('dms.setWorkspace', {id, worktree}).then(updated => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        acceptChannel(updated);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
+    },
+    setEffort(id: string, change: {effort?: string; fast?: boolean}) {
+      const ticket = ++optimisticTicket.current;
+      const current = snapshotRef.current;
+      let previous: Channel | null = null;
+      if (current) {
+        const existing = current.channels.find(item => item.id === id);
+        if (existing?.model) {
+          const nextModel: Seat = {
+            ...existing.model,
+            ...(change.effort !== undefined ? {effort: change.effort} : null),
+            ...(change.fast !== undefined ? {fast: change.fast} : null),
+          };
+          const patched = patchById(current.channels, id, {model: nextModel});
+          if (patched.prev) {
+            previous = patched.prev;
+            channelTickets.current.set(id, ticket);
+            const next = {...current, channels: patched.next};
+            snapshotRef.current = next;
+            setSnapshot(next);
+          }
+        }
+      }
+      call('dms.setEffort', {id, ...change}).then(updated => {
+        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        acceptChannel(updated);
+      }, cause => {
+        if (previous) {
+          const latest = snapshotRef.current;
+          if (latest) {
+            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
+            if (restored !== latest.channels) {
+              const next = {...latest, channels: restored};
+              snapshotRef.current = next;
+              setSnapshot(next);
+            }
+          }
+          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
+        }
+        fail(cause);
+      });
+    },
     land(id: string, action: LandingAction) {
       return call('channels.land', {id, action}).then(updated => { acceptChannel(updated); return updated; }, cause => { fail(cause); throw cause; });
     },
@@ -1576,9 +1892,41 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     removeSkill(name: string) { return call('skills.remove', {name}); },
     /** Runs an automation now; its schedule stays as it is. */
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
-    /** Pauses, resumes or edits an automation. Whoever asks says what went wrong. */
-    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) { return call('automations.set', {id, ...change}); },
-    removeAutomation(id: string) { call('automations.remove', {id}).catch(fail); },
+    /** Pauses, resumes or edits an automation. Shows the change at once and restores it if refused. */
+    setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) {
+      const ticket = ++optimisticTicket.current;
+      automationTickets.current.set(id, ticket);
+      let previous: Automation | null = null;
+      setAutomations(prev => {
+        const patched = patchById(prev, id, change);
+        previous = patched.prev;
+        return patched.prev ? patched.next : prev;
+      });
+      return call('automations.set', {id, ...change}).then(result => {
+        if (automationTickets.current.get(id) === ticket) automationTickets.current.delete(id);
+        return result;
+      }, cause => {
+        if (previous) {
+          const prevItem = previous;
+          setAutomations(list => restoreById(list, prevItem, automationTickets.current.get(id), ticket));
+        }
+        if (automationTickets.current.get(id) === ticket) automationTickets.current.delete(id);
+        fail(cause);
+        throw cause;
+      });
+    },
+    removeAutomation(id: string) {
+      let removed: {item: Automation; index: number}[] = [];
+      setAutomations(prev => {
+        const out = removeByIds(prev, [id]);
+        removed = out.removed;
+        return out.removed.length ? out.next : prev;
+      });
+      call('automations.remove', {id}).catch(cause => {
+        if (removed.length) setAutomations(prev => restoreRemoved(prev, removed));
+        fail(cause);
+      });
+    },
     dismissError() { setError(null); },
     dismissTeamError() { setTeamError(null); },
     /**

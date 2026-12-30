@@ -2,12 +2,12 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Animated, Pressable, ScrollView, StyleSheet, View, type GestureResponderEvent} from 'react-native';
 import {readable, summary, type Dot} from './attention';
 import {CircleFill} from './Avatar';
-import {Tip} from './controls';
+import {INSTANT_PRESS, Tip} from './controls';
 import {DragList} from './DragList';
 import {cursorStyle, hoverProps, noFocusRing, pressedAt, secondaryProps, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {isControlClick, measure, MenuRow, MenuRule, pointed, Popover, type Rect} from './Menu';
-import {useReducedMotion, useSpring} from './motion';
+import {SPRING, useReducedMotion, useSpring} from './motion';
 import {ProjectIcon} from './ProjectIcon';
 import {projectDot} from './projects';
 import type {Channel, Project} from './protocol';
@@ -44,8 +44,8 @@ const RailTile = memo(function RailTile({
   const targetRadius = selected || hovered ? SQUARED : ROUND;
   const targetPill = selected ? 34 : hovered ? 20 : (state === 'waiting' || state === 'unread') ? 8 : 0;
   // Layout properties (`borderRadius`, `height`) animate in JS; `useSpring` settles immediately under Reduce Motion.
-  const radius = useSpring(targetRadius, 0.18, false);
-  const pill = useSpring(targetPill, 0.18, false);
+  const radius = useSpring(targetRadius, SPRING.pressOut, false);
+  const pill = useSpring(targetPill, SPRING.pressOut, false);
   const pillOpacity = reduced
     ? (targetPill > 0 ? 1 : 0)
     : pill.interpolate({inputRange: [0, 4], outputRange: [0, 1], extrapolate: 'clamp'});
@@ -65,7 +65,7 @@ const RailTile = memo(function RailTile({
     <Animated.View pointerEvents="none" style={[styles.pill, {height: reduced ? targetPill : pill, opacity: pillOpacity}]} />
     <Tip text={tip} right>
       <View ref={ref} collapsable={false} {...hover} style={styles.tileWrap}>
-        <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={accessible}
+        <Pressable {...noFocusRing} {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel={accessible}
           accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menuAt)}
           style={({pressed}) => [cursorStyle('pointer'), pressed && {opacity: 0.85}]}>
           <Animated.View style={[

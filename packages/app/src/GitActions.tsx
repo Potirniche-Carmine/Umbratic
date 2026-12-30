@@ -24,7 +24,7 @@ export const GitActions = memo(function GitActions({channel, load, onSend}: {
   return <View style={styles.row}>
     {actions.map(action => <Tip key={action.label} text={action.tip}>
       <View style={styles.chip}>
-        <Hoverable accessibilityRole="button" accessibilityLabel={action.label} onPress={() => take(action)}
+        <Hoverable accessibilityRole="button" accessibilityLabel={action.label} hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => take(action)}
           style={({hovered, pressed}) => [styles.press, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
           {({hovered}) => <Text selectable={false} numberOfLines={1} style={[styles.label, hovered && {color: colors.text}]}>{action.label}</Text>}
         </Hoverable>

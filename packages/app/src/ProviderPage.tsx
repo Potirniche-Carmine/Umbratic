@@ -345,7 +345,7 @@ const PluginRow = memo(function PluginRow({plugin, switches, changing, onSelect,
   const whose = pluginWhose(plugin);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${plugin.name}, view plugin details`}
     onPress={() => onSelect(plugin)}
-    style={({hovered}) => [styles.row, styles.rowClickable, changing === `remove:${plugin.id}` && styles.leaving, hovered && {backgroundColor: colors.fill}]}>
+    style={({hovered, pressed}) => [styles.row, styles.rowClickable, changing === `remove:${plugin.id}` && styles.leaving, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.78}]}>
     <View style={styles.copy}>
       <View style={styles.nameRow}>
         <Text numberOfLines={1} style={styles.name}>{plugin.name}</Text>

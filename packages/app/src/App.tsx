@@ -1479,7 +1479,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
         actions.open(next.id);
         void actions.archiveChats([item.id], true);
       } else if (can('channels.create')) {
-        void actions.archiveChats([item.id], true).then(ok => { if (ok) void actions.newChat(channel.projectId); });
+        void actions.archiveChats([item.id], true);
+        void actions.newChat(channel.projectId);
       } else {
         actions.goHome();
         void actions.archiveChats([item.id], true);
@@ -1494,7 +1495,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (!channel || item.id !== channel.id) { void remove(); return; }
     const next = chatAfter(channels ?? [], channel, new Set([item.id]));
     if (next) { actions.open(next.id); void remove(); }
-    else if (can('channels.create')) void remove().then(ok => { if (ok) void actions.newChat(channel.projectId); });
+    else if (can('channels.create')) { void remove(); void actions.newChat(channel.projectId); }
     else { actions.goHome(); void remove(); }
   }, [channel, channels, actions, can]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => setView({sidebarWidth}), [setView]);
@@ -1537,7 +1538,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
         actions.open(next.id);
         void actions.archiveChats(ids, true);
       } else if (can('dms.create')) {
-        void actions.archiveChats(ids, true).then(ok => { if (ok) onSameModelChat(); });
+        void actions.archiveChats(ids, true);
+        onSameModelChat();
       } else {
         actions.goHome();
         void actions.archiveChats(ids, true);
@@ -1551,7 +1553,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (!dm || !ids.includes(dm.id)) { void remove(); return; }
     const next = nextModelChat(channels ?? snapshot?.channels ?? EMPTY_CHANNELS, dm, new Set(ids));
     if (next) { actions.open(next.id); void remove(); }
-    else if (can('dms.create')) void remove().then(ok => { if (ok) onSameModelChat(); });
+    else if (can('dms.create')) { void remove(); onSameModelChat(); }
     else { actions.goHome(); void remove(); }
   }, [dm, channels, snapshot?.channels, actions, can, onSameModelChat]);
 

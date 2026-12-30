@@ -3,7 +3,7 @@ import {FlatList, Pressable, StyleSheet, Text, View, type GestureResponderEvent}
 import {archivedGroups, ARCHIVED_FILTER_MIN, deletedInLabel, flattenArchivedGroups, type ArchivedRowEntry} from './archive';
 import {Avatar} from './Avatar';
 import {useNow} from './Chat';
-import {Tip} from './controls';
+import {INSTANT_PRESS, Tip} from './controls';
 import {SingleLineInput} from './Dialog';
 import {HEADER_HEIGHT} from './Header';
 import {cursorStyle, hoverProps, noFocusRing, pressableHover, pressedAt, secondaryProps, useHoverCursor} from './host';
@@ -52,20 +52,24 @@ export const ArchivedPage = memo(function ArchivedPage({
 
   const renderItem = useCallback(({item}: {item: ArchivedRowEntry}) => {
     if (item.kind === 'header') {
-      return <View style={styles.section}>
-        <Text selectable={false} accessibilityRole="header" numberOfLines={1} style={styles.sectionTitle}>{item.projectName}</Text>
+      return <View style={styles.column}>
+        <View style={styles.section}>
+          <Text selectable={false} accessibilityRole="header" numberOfLines={1} style={styles.sectionTitle}>{item.projectName}</Text>
+        </View>
       </View>;
     }
-    return <ArchivedRow
-      channel={item.channel}
-      now={now}
-      menuOpen={shown?.id === item.channel.id}
-      onOpen={onOpen}
-      onUnarchive={onUnarchive}
-      onDelete={onDelete}
-      onOpenMenu={hasMenu ? openMenu : undefined}
-    />;
-  }, [styles.section, styles.sectionTitle, now, shown?.id, onOpen, onUnarchive, onDelete, hasMenu, openMenu]);
+    return <View style={styles.column}>
+      <ArchivedRow
+        channel={item.channel}
+        now={now}
+        menuOpen={shown?.id === item.channel.id}
+        onOpen={onOpen}
+        onUnarchive={onUnarchive}
+        onDelete={onDelete}
+        onOpenMenu={hasMenu ? openMenu : undefined}
+      />
+    </View>;
+  }, [styles.column, styles.section, styles.sectionTitle, now, shown?.id, onOpen, onUnarchive, onDelete, hasMenu, openMenu]);
 
   return <View style={styles.page}>
     <View style={styles.header}>
@@ -81,7 +85,7 @@ export const ArchivedPage = memo(function ArchivedPage({
         autoCapitalize="none"
       />
     </View> : null}
-    {rows.length === 0 ? <View style={[styles.column, styles.empty]}>
+    {rows.length === 0 ? <View style={styles.empty}>
       <Text selectable={false} style={styles.emptyText}>No archived chats</Text>
     </View> : <FlatList
       data={rows}
@@ -89,7 +93,7 @@ export const ArchivedPage = memo(function ArchivedPage({
       renderItem={renderItem}
       initialNumToRender={30}
       windowSize={11}
-      contentContainerStyle={[styles.column, styles.list, showFilter && styles.listWithFilter]}
+      contentContainerStyle={[styles.list, showFilter && styles.listWithFilter]}
       keyboardShouldPersistTaps="handled"
     />}
     {shown && menu && hasMenu ? <Popover anchor={rowMenu(menu.anchor, MENU_WIDTH)} width={MENU_WIDTH} offset={0}
@@ -108,6 +112,8 @@ function RowActionButton({icon, label, danger, onPress}: {icon: IconName; label:
   return <Tip text={label}>
     <Pressable
       {...noFocusRing}
+      {...INSTANT_PRESS}
+      hitSlop={1}
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={event => { event.stopPropagation?.(); onPress(); }}
@@ -147,6 +153,7 @@ const ArchivedRow = memo(function ArchivedRow({
   return <View ref={ref} collapsable={false} {...hover}>
     <Pressable
       {...noFocusRing}
+      {...INSTANT_PRESS}
       accessibilityRole="button"
       accessibilityLabel={remaining ? `${channel.name}, ${remaining}` : channel.name}
       onPress={handlePress}
@@ -175,8 +182,8 @@ const useStyles = themed(colors => StyleSheet.create({
   filterWrap: {paddingTop: 18, paddingBottom: 4},
   list: {paddingTop: 12, paddingBottom: 40},
   listWithFilter: {paddingTop: 8},
-  empty: {flex: 1, paddingTop: 28},
-  emptyText: {fontSize: 14, color: colors.muted},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 28},
+  emptyText: {fontSize: 14, color: colors.muted, textAlign: 'center'},
   section: {paddingTop: 16, paddingBottom: 6, paddingHorizontal: 10},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary},
   row: {height: 36, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 10, borderRadius: 8},

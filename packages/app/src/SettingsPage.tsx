@@ -365,7 +365,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   return <View style={styles.page}>
     <View style={styles.nav}>
       <Hoverable accessibilityRole="button" accessibilityLabel="Close Settings" onPress={onClose}
-        style={({hovered}) => [styles.back, hovered && {backgroundColor: colors.fill}]}>
+        style={({hovered, pressed}) => [styles.back, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Icon name="chevronLeft" color={colors.secondary} size={15} stroke={2} />
         <Text selectable={false} style={styles.backText}>Back</Text>
       </Hoverable>
@@ -377,7 +377,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           {found.map(item => {
             const page = sectionLabel(item.section);
             return <Hoverable key={`${item.section}/${item.label}`} accessibilityRole="button" accessibilityLabel={item.label === page ? page : `${item.label}, in ${page}`}
-              onPress={() => goTo(item.section)} style={({hovered}) => [styles.foundRow, hovered && {backgroundColor: colors.fill}]}>
+              onPress={() => goTo(item.section)} style={({hovered, pressed}) => [styles.foundRow, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.78}]}>
               <Text selectable={false} numberOfLines={1} style={styles.navText}>{item.label}</Text>
               {item.label === page ? null : <Text selectable={false} numberOfLines={1} style={styles.foundIn}>{page}</Text>}
             </Hoverable>;
@@ -390,7 +390,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             {pages.map(page => {
               const here = page.id === section;
               return <Hoverable key={page.id} accessibilityRole="tab" accessibilityLabel={page.label} accessibilityState={{selected: here}} onPress={() => choose(page.id)}
-                style={({hovered}) => [styles.navRow, (here || hovered) && {backgroundColor: here ? colors.menuSelected : colors.fill}]}>
+                style={({hovered, pressed}) => [styles.navRow, (here || hovered) && {backgroundColor: here ? colors.menuSelected : colors.fill}, pressed && {opacity: 0.78}]}>
                 <Icon name={page.icon} size={16} color={here ? colors.text : colors.secondary} />
                 <Text selectable={false} numberOfLines={1} style={styles.navText}>{page.label}</Text>
               </Hoverable>;
@@ -404,7 +404,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <View style={styles.head}>
           {opened ? <View style={styles.crumbs}>
             <Hoverable accessibilityRole="button" accessibilityLabel={`Back to ${title}`} onPress={() => onProvider(null)}
-              style={({hovered}) => (hovered ? {opacity: 0.6} : null)}>
+              style={({hovered, pressed}) => ((hovered || pressed) ? {opacity: 0.6} : null)}>
               <Text selectable={false} style={[styles.title, styles.crumb]}>{title}</Text>
             </Hoverable>
             <Icon name="chevronRight" color={colors.muted} size={18} stroke={2} />
@@ -530,7 +530,7 @@ const ShortcutRow = memo(function ShortcutRow({item, chord, isChanged, active, r
     ? <View style={styles.capsRow}><Keycaps chord={fixedChords[0]} /><Text style={styles.through}>to</Text><Keycaps chord={fixedChords[8]} /></View>
     : <Hoverable accessibilityRole="button" accessibilityLabel={active ? `Press a chord for ${item.label}` : `Change the shortcut for ${item.label}`}
       accessibilityState={{selected: active}} onPress={() => onRecord(active ? null : item.id)}
-      style={({hovered}) => [styles.record, hovered && {backgroundColor: colors.fill}, active && styles.recording]}>
+      style={({hovered, pressed}) => [styles.record, hovered && {backgroundColor: colors.fill}, active && styles.recording, pressed && {opacity: 0.78}]}>
       {/* The keycaps and Press a chord… each keep room for the other, so the button keeps its width while it records. */}
       <View style={active ? styles.recordCenter : styles.recordEnd}>
         <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.recordWidth}>
