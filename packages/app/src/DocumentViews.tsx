@@ -190,13 +190,13 @@ export function MarkdownPreview({body, onOpenFile}: {body: string; onOpenFile?: 
   </ScrollView>;
 }
 
-/** Whether this host can draw an HTML file as a page: a browser, the Linux app and the Mac app. */
+/** Whether this host can draw an HTML file as a page: a browser, and the app on Linux, the Mac and Windows. */
 export const canShowPage = web || NativePage !== null;
 
 /**
  * An HTML file as a page, with its scripts. The file is an agent's, so it gets no origin of its own.
  *
- * On the Mac it is WebKit's. In a browser it is a frame: never `allow-same-origin`, and no referrer. It is a `data:`
+ * On the Mac it is WebKit's, on Windows Edge's. In a browser it is a frame: never `allow-same-origin`, and no referrer. It is a `data:`
  * address rather than `srcdoc`, because a `srcdoc` frame takes this page's address, with the key in its fragment, as its
  * base, where its script could read it. In the Linux app its script can reach the app's message handler, which takes
  * nothing without that key (`apps/linux/src/window.rs`).

@@ -1,6 +1,7 @@
 import {requireNativeComponent, UIManager, type ViewProps} from 'react-native';
-import {macos} from './host';
+import {macos, windows} from './host';
 
-/** The Mac app's own web view (`native/macos/UMPageView.mm`), showing `html` as a page. Null where there is none. */
-export const NativePage = macos && UIManager.hasViewManagerConfig('UmbraticPage')
+/** The desktop app's own web view, showing `html` as a page: `native/macos/UMPageView.mm` on the Mac, and on Windows
+ * `apps/windows/Umbratic/PageView.cpp`. Null where there is none, as on a Windows without the WebView2 Runtime. */
+export const NativePage = (macos || windows) && UIManager.hasViewManagerConfig('UmbraticPage')
   ? requireNativeComponent<ViewProps & {html: string}>('UmbraticPage') : null;

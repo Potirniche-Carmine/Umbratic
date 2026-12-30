@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "UmbraticModule.h"
+#include "PageView.h"
 #include "UmbraticVersion.h"
 #include "../../../native/shared/UpdateRelease.h"
 #include <fstream>
@@ -868,5 +869,6 @@ JSValue UmbraticRandomModule::Bytes(double count) noexcept {
 
 void PackageProvider::CreatePackage(IReactPackageBuilder const& builder) noexcept {
   AddAttributedModules(builder);
+  AddPageView(builder);
 }
 }

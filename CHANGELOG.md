@@ -2,7 +2,7 @@
 
 ## [0.5.4](docs/releases/0.5.4.md)
 
-- **Artifacts open as real pages on the Mac.** Click an artifact and the page itself opens in Umbratic, with its styles, buttons and charts, where the Mac app used to show its code. HTML files opened from a chat do the same. **Source** at the top still shows the code.
+- **Artifacts open as real pages on the Mac and Windows.** Click an artifact and the page itself opens in Umbratic, with its styles, buttons and charts, where the app used to show its code. HTML files opened from a chat do the same. **Source** at the top still shows the code.
 - **See an artifact before you open it.** **Artifacts** is now a grid of pictures of your pages, made ahead of time in light and dark. The pictures are made with Chrome, Edge or Chromium when your computer has one; a Mac without them uses Quick Look. Under **Claude**, the 12 newest web pages get pictures. Each is read once through Claude Code for every version, which uses a little of your Claude plan.
 - **Artifacts, Archived and Notes sit in the middle.** On the Mac, these pages no longer lean to one side of the window.
 - **Chats open faster, and going back is faster still.** The chats you opened last stay ready, so going back to one takes about half the time it did. A chat you open for the first time shows sooner too.
