@@ -60,22 +60,22 @@ function submenuSize(model: Model): Size {
 
 /** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. A model that runs on
  * this computer says Local, quietly, among its CLI's hosted ones. */
-function ModelRow({id, label, providerMark, local, on, more, aim, onPick}: {
-  id: string; label: string; providerMark?: Provider['id']; local?: boolean; on: boolean; more: boolean; aim: SubmenuAim; onPick: () => void;
+const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, more, open, pointer, press, onPick}: {
+  id: string; label: string; providerMark?: Provider['id']; local?: boolean; on: boolean; more: boolean;
+  open: boolean; pointer: SubmenuAim['pointer']; press: SubmenuAim['press']; onPick: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const latest = useRef(aim); latest.current = aim;
+  const pointerRef = useRef(pointer); pointerRef.current = pointer;
   const hover = useMemo(() => hoverProps((over, event) => {
     setHovered(over);
-    latest.current.pointer(id, more ? ref : null)(over, event);
+    pointerRef.current(id, more ? ref : null)(over, event);
   }), [id, more]);
-  const open = aim.open?.id === id;
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
-      onPress={() => (more ? aim.press(id, ref) : onPick())} style={styles.rowPress}>
+      onPress={() => (more ? press(id, ref) : onPick())} style={styles.rowPress}>
       <View style={styles.rowIcon}>{providerMark ? <ProviderMark provider={providerMark} size={13} /> : null}</View>
       <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
       {local || on || more ? <View style={styles.rowTail}>
@@ -85,7 +85,7 @@ function ModelRow({id, label, providerMark, local, on, more, aim, onPick}: {
       </View> : null}
     </Pressable>
   </View>;
-}
+});
 
 /** A row with no submenu of its own: pointing at it closes the one open, as `useSubmenuAim` allows. */
 function Plain({id, aim, children}: {id: string; aim: SubmenuAim; children: ReactNode}) {
@@ -151,8 +151,8 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
   const [listHeight, setListHeight] = useState<number | null>(null);
   const fieldOver = useCursorOver('field');
   const searching = query.trim().length > 0;
-  const found = modelsMatching(providers, query);
-  const showTeam = !!team && searchWords(query).every(word => 'team'.includes(word));
+  const found = useMemo(() => modelsMatching(providers, query), [providers, query]);
+  const showTeam = useMemo(() => !!team && searchWords(query).every(word => 'team'.includes(word)), [team, query]);
   const close = (action: () => void) => () => { onClose(); action(); };
   const activeModel = useMemo(() => (!unset && value ? resolvedModel(value, providers) : undefined), [unset, value, providers]);
   const isOn = (provider: Provider['id'], model: Model) => !unset && !!value && value.provider === provider
@@ -188,7 +188,10 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
       if (!isOn(first.provider.id, model)) onPick(pickModel(value, first.provider.id, model));
     }
   };
-  const byId = new Map<string, {provider: Provider['id']; model: Model}>(found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const)));
+  const byId = useMemo(
+    () => new Map<string, {provider: Provider['id']; model: Model}>(found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const))),
+    [found],
+  );
   const aim = useSubmenuAim(id => {
     const entry = byId.get(id);
     return entry ? submenuSize(entry.model) : {width: SUBMENU_WIDTH, height: 0};
@@ -229,7 +232,8 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
           {showTeam ? <MenuRule /> : null}
           <ModelRow key={`${pinned.provider.id}/${pinned.model.id}`} id={`${pinned.provider.id}/${pinned.model.id}`}
             providerMark={pinned.provider.id} label={modelLabel(pinned.model)} local={pinned.model.local}
-            on={isOn(pinned.provider.id, pinned.model)} more={hasSubmenu(pinned.model)} aim={aim}
+            on={isOn(pinned.provider.id, pinned.model)} more={hasSubmenu(pinned.model)}
+            open={aim.open?.id === `${pinned.provider.id}/${pinned.model.id}`} pointer={aim.pointer} press={aim.press}
             onPick={close(() => { if (!isOn(pinned.provider.id, pinned.model)) onPick(pickModel(value, pinned.provider.id, pinned.model)); })} />
         </> : null}
         {groups.map(({provider, models}, index) => <View key={provider.id}>
@@ -240,7 +244,9 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
           </View>
           {models.map(model => {
             const on = isOn(provider.id, model);
-            return <ModelRow key={model.id} id={`${provider.id}/${model.id}`} label={modelLabel(model)} local={model.local} on={on} more={hasSubmenu(model)} aim={aim}
+            const rowId = `${provider.id}/${model.id}`;
+            return <ModelRow key={model.id} id={rowId} label={modelLabel(model)} local={model.local} on={on} more={hasSubmenu(model)}
+              open={aim.open?.id === rowId} pointer={aim.pointer} press={aim.press}
               onPick={close(() => { if (!on) onPick(pickModel(value, provider.id, model)); })} />;
           })}
         </View>)}

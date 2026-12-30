@@ -8,9 +8,17 @@ export type Rect = {
   pointed?: boolean;
 };
 
-type Layers = {set: (key: string, node: ReactNode | null) => void};
-const PortalContext = createContext<Layers>({set: () => undefined});
+type Layers = {
+  set: (key: string, node: ReactNode | null) => void;
+  subscribe: (listener: () => void) => () => void;
+  list: () => [string, ReactNode][];
+};
+const PortalContext = createContext<Layers>({set: () => undefined, subscribe: () => () => undefined, list: () => []});
 const ViewportContext = createContext<Viewport>({width: 1028, height: 636});
+
+function setLayerNode(node: View | null) {
+  layer = node;
+}
 
 /**
  * Live logical dimensions of the app window, measured from the root container's own layout rather than relying solely
@@ -20,6 +28,15 @@ export function useViewport(): Viewport {
   return useContext(ViewportContext);
 }
 
+/** Renders open portal layers independently so opening/closing a menu never reconciles the app tree. */
+function PortalLayers({store}: {store: Layers}) {
+  const [, setTick] = useState(0);
+  useLayoutEffect(() => store.subscribe(() => setTick(t => t + 1)), [store]);
+  const layers = store.list();
+  if (!layers.length) return null;
+  return <>{layers.map(([key, node]) => <View key={key} style={StyleSheet.absoluteFill} pointerEvents="box-none">{node}</View>)}</>;
+}
+
 /**
  * Where menus, popovers and dialogs draw: over the whole window, whatever part of the interface opened them, so a
  * popover from the composer is not clipped by it and a click anywhere outside reaches its backdrop.
@@ -27,18 +44,35 @@ export function useViewport(): Viewport {
 export function PortalHost({children}: {children: ReactNode}) {
   const win = useWindowDimensions();
   const [measured, setMeasured] = useState<{width: number; height: number}>({width: 0, height: 0});
-  const [layers, setLayers] = useState<[string, ReactNode][]>([]);
-  const [api] = useState<Layers>(() => ({
-    set: (key, node) => setLayers(list => {
-      const at = list.findIndex(([item]) => item === key);
-      if (node === null) return at < 0 ? list : list.filter(([item]) => item !== key);
-      if (at >= 0 && Object.is(list[at][1], node)) return list;
-      if (at < 0) return [...list, [key, node]];
-      const next = [...list];
-      next[at] = [key, node];
-      return next;
-    }),
-  }));
+  const [api] = useState<Layers>(() => {
+    let entries: [string, ReactNode][] = [];
+    const listeners = new Set<() => void>();
+    const emit = () => { for (const listener of listeners) listener(); };
+    return {
+      set: (key, node) => {
+        const at = entries.findIndex(([item]) => item === key);
+        if (node === null) {
+          if (at < 0) return;
+          entries = entries.filter(([item]) => item !== key);
+          emit();
+          return;
+        }
+        if (at >= 0 && Object.is(entries[at][1], node)) return;
+        if (at < 0) entries = [...entries, [key, node]];
+        else {
+          const next = [...entries];
+          next[at] = [key, node];
+          entries = next;
+        }
+        emit();
+      },
+      subscribe: listener => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      list: () => entries,
+    };
+  });
   const viewport = useMemo<Viewport>(() => ({
     width: measured.width > 0 ? measured.width : (win.width > 0 ? win.width : 1028),
     height: measured.height > 0 ? measured.height : (win.height > 0 ? win.height : 636),
@@ -53,9 +87,9 @@ export function PortalHost({children}: {children: ReactNode}) {
 
   return <ViewportContext.Provider value={viewport}>
     <PortalContext.Provider value={api}>
-      <View ref={node => { layer = node; }} collapsable={false} style={styles.root} onLayout={onLayout}>
+      <View ref={setLayerNode} collapsable={false} style={styles.root} onLayout={onLayout}>
         {children}
-        {layers.map(([key, node]) => <View key={key} style={StyleSheet.absoluteFill} pointerEvents="box-none">{node}</View>)}
+        <PortalLayers store={api} />
       </View>
     </PortalContext.Provider>
   </ViewportContext.Provider>;
