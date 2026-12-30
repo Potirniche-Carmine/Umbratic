@@ -58,41 +58,26 @@ static HWND NewPageWindow() {
 
 static std::wstring g_envFolder;
 static CoreWebView2Environment g_cachedEnv{nullptr};
-static Windows::Foundation::IAsyncOperation<CoreWebView2Environment> g_pendingEnv{nullptr};
 static event_token g_envExitedToken{};
 
-static Windows::Foundation::IAsyncOperation<CoreWebView2Environment> GetSharedEnvironment(std::wstring const& folder) {
+static Windows::Foundation::IAsyncOperation<CoreWebView2Environment> GetSharedEnvironment(std::wstring folder) {
   if (g_cachedEnv && g_envFolder == folder) {
     co_return g_cachedEnv;
   }
-  if (g_pendingEnv && g_envFolder == folder) {
-    co_return co_await g_pendingEnv;
-  }
+  auto env = co_await CoreWebView2Environment::CreateWithOptionsAsync(L"", folder.c_str(), CoreWebView2EnvironmentOptions{});
   if (g_cachedEnv && g_envExitedToken.value) {
     try { g_cachedEnv.BrowserProcessExited(g_envExitedToken); } catch (...) {}
     g_envExitedToken = {};
   }
   g_envFolder = folder;
-  g_cachedEnv = nullptr;
-  auto op = CoreWebView2Environment::CreateWithOptionsAsync(L"", folder.c_str(), CoreWebView2EnvironmentOptions{});
-  g_pendingEnv = op;
-  try {
-    auto env = co_await op;
-    if (g_pendingEnv == op) {
-      g_pendingEnv = nullptr;
-      g_cachedEnv = env;
-      g_envExitedToken = env.BrowserProcessExited([folder](auto&&, auto&&) {
-        if (g_envFolder == folder) {
-          g_cachedEnv = nullptr;
-          g_envExitedToken = {};
-        }
-      });
+  g_cachedEnv = env;
+  g_envExitedToken = env.BrowserProcessExited([folder](auto&&, auto&&) {
+    if (g_envFolder == folder) {
+      g_cachedEnv = nullptr;
+      g_envExitedToken = {};
     }
-    co_return env;
-  } catch (...) {
-    if (g_pendingEnv == op) g_pendingEnv = nullptr;
-    throw;
-  }
+  });
+  co_return env;
 }
 
 // One page, held by the handlers of the element whose place it takes. Used by the window's thread alone.
