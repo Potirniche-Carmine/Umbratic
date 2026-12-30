@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {keepNotes, keepSpeeds, listenNotes, listenSpeed, noteOf, speedOf, tellNote, tellSpeed} from '../../packages/app/src/notes.ts';
+import {keepNotes, keepSpeeds, listenNotes, listenSpeed, listenStream, noteOf, speedOf, streamOf, tellNote, tellSpeed, tellStream} from '../../packages/app/src/notes.ts';
 
 test('what an agent says it is doing is kept in its own words, and gone when it stops', () => {
   let heard = 0;
@@ -50,4 +50,18 @@ test('live local-model speed is kept per agent, skips unchanged ticks, and clear
   assert.equal(workerHeard, 2);
   offLead();
   offWorker();
+});
+
+test('an answer being written is told once a frame, however fast it comes', async () => {
+  let heard = 0;
+  const stop = listenStream('w1', 'lead', () => { heard++; });
+  for (let n = 1; n <= 20; n++) tellStream('w1', 'lead', 'word '.repeat(n));
+  assert.equal(heard, 0);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(heard, 1);
+  assert.equal(streamOf('w1', 'lead'), 'word '.repeat(20));
+  // The end is told at once.
+  tellStream('w1', 'lead', '');
+  assert.deepEqual([heard, streamOf('w1', 'lead')], [2, '']);
+  stop();
 });

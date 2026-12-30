@@ -772,7 +772,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   autoFocusRef.current = autoFocus;
   const draftRef = useRef(draft);
   draftRef.current = draft;
-  const prevDraftLenRef = useRef(draft.length);
+  /** The text the field was last measured with; null when it has to be measured anew. */
+  const measuredDraftRef = useRef<string | null>(null);
   const prevMeasureWidthRef = useRef(0);
   const heightRef = useRef(height);
   heightRef.current = height;
@@ -812,9 +813,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (node.style.scrollbarWidth !== 'none') node.style.scrollbarWidth = 'none';
     const widthKey = Math.min(boxWidthRef.current, preferredWidth);
     const widthChanged = prevMeasureWidthRef.current !== widthKey;
-    const prevLen = prevDraftLenRef.current;
+    const measuredDraft = measuredDraftRef.current;
     prevMeasureWidthRef.current = widthKey;
-    prevDraftLenRef.current = draft.length;
+    measuredDraftRef.current = draft;
     // Fast path: empty or short single-line text already at MIN_HEIGHT cannot wrap, skipping a forced layout reflow.
     if (pendingWebCursorRef.current === null && draft.indexOf('\n') === -1) {
       const safeChars = Math.max(20, Math.floor((widthKey - 32) / 11));
@@ -828,8 +829,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         return;
       }
     }
-    // Fast path: already clamped at MAX_HEIGHT and text grew with same width — height cannot change, skip reflow.
-    if (!widthChanged && pendingWebCursorRef.current === null && heightRef.current === MAX_HEIGHT && draft.length >= prevLen) {
+    // Fast path: already clamped at MAX_HEIGHT and text added at the end with same width — height cannot change, skip reflow.
+    if (!widthChanged && pendingWebCursorRef.current === null && heightRef.current === MAX_HEIGHT && measuredDraft !== null && draft.startsWith(measuredDraft)) {
       if (node.style.height !== `${MAX_HEIGHT}px`) node.style.height = `${MAX_HEIGHT}px`;
       if (node.style.overflowY !== 'auto') node.style.overflowY = 'auto';
       return;
@@ -986,6 +987,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     const nextHeight = initialDraftHeight(channelId, nextDraft);
     draftRef.current = nextDraft;
     heightRef.current = nextHeight;
+    measuredDraftRef.current = null;
     caretRef.current = nextDraft.length;
     selectionRef.current = {start: nextDraft.length, end: nextDraft.length};
     pendingWebCursorRef.current = null;

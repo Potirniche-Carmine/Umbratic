@@ -162,6 +162,8 @@ async function main() {
   const page = await connect(port);
   await page.send('Page.enable');
   await page.send('Emulation.setCPUThrottlingRate', {rate: throttle});
+  // The page's own link to the engine, for feeding it what agents at work would say.
+  await page.send('Page.addScriptToEvaluateOnNewDocument', {source: `window.WebSocket = class extends WebSocket { constructor(...given) { super(...given); window.perfLink = this; this.addEventListener('message', event => { if (window.perfFed && event.isTrusted && event.data.startsWith('{"event"')) return event.stopImmediatePropagation(); const chats = event.data.includes('"channels"') && JSON.parse(event.data).result?.channels; if (chats) window.perfChats = chats; }); } };`});
   const address = `http://127.0.0.1:${new URL(engine.url).port}/#${engine.key}`;
   const results = [];
   const record = (name, times) => {
@@ -229,6 +231,40 @@ async function main() {
     await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key, text: key});
     await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key});
   }, round => (round === 0 ? page.run("document.querySelector('textarea').focus()") : undefined));
+  if (!only || 'five agents at work'.includes(only)) {
+    // Five agents, each with 20 things to say a second: their notes, and the lead's answer as it is written.
+    await press2(page, chat(58));
+    const working = on => page.run(`perfLink.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({event: 'channel', data: {...perfChats.find(item => item.id === 'chat-58'), working: ${on}}})}))`);
+    await page.run('perfFed = true');
+    await page.run(`perfLink.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({event: 'message', data: {id: 'asked', channelId: 'chat-58', runId: 'r-asked', seq: 301, from: 'user', to: ['lead'], kind: 'message', main: true, body: 'And now all of it.', author: null, images: [], at: Date.now()}})}))`);
+    await working(true);
+    const said = await page.run(`(async () => {
+      const agents = ['lead', 'worker-1', 'worker-2', 'worker-3', 'reviewer'], blocks = [], frames = [];
+      const say = (event, data) => perfLink.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({event, data: {channelId: 'chat-58', ...data}})}));
+      const watch = new PerformanceObserver(list => { for (const item of list.getEntries()) blocks.push(item.duration); });
+      watch.observe({entryTypes: ['longtask']});
+      let going = true, last = performance.now(), text = '';
+      requestAnimationFrame(function look(now) { frames.push(now - last); last = now; if (going) requestAnimationFrame(look); });
+      const from = performance.now();
+      for (let n = 0; performance.now() - from < 10000; n++) {
+        agents.forEach((handle, i) => setTimeout(() => {
+          if (handle !== 'lead' || n % 10 === 0) say('activity', {handle, working: true, note: 'Reading part ' + n + '.rs'});
+          else say('stream', {handle, text: text += 'The next **part** reads one page of \`store.rs\`. '});
+        }, i * 10));
+        await new Promise(resolve => setTimeout(resolve, Math.max(0, from + (n + 1) * 50 - performance.now())));
+      }
+      going = false; watch.disconnect();
+      const shown = document.body.innerText.includes('reads one page of');
+      frames.sort((a, b) => a - b);
+      return {shown, blocks: blocks.length, blocked: blocks.reduce((sum, item) => sum + item, 0), longest: Math.max(0, ...blocks), frame: frames[frames.length >> 1], worst: frames.at(-1)};
+    })()`);
+    console.log(`five agents at work for 10 s: ${said.blocks} blocks over 50 ms, ${Math.round(said.blocked)} ms in all${said.shown ? '' : ' (the answer was NOT shown)'}`);
+    results.push({action: 'five agents at work (a frame)', 'median ms': Math.round(said.frame), 'worst ms': Math.round(said.worst), 'longest block ms': Math.round(said.longest)});
+    if (shots) { mkdirSync(shots, {recursive: true}); writeFileSync(join(shots, 'five-agents.png'), Buffer.from((await page.send('Page.captureScreenshot')).data, 'base64')); }
+    for (const handle of ['lead', 'worker-1', 'worker-2', 'worker-3', 'reviewer']) await page.run(`perfLink.dispatchEvent(new MessageEvent('message', {data: JSON.stringify({event: 'activity', data: {channelId: 'chat-58', handle: '${handle}', working: false, note: ''}})}))`);
+    await working(false);
+    await page.run('perfFed = false');
+  }
   await measure('open the + menu', () => 'Add files, folder', 'mousedown', () => has('Add folder…'), press, round => (round ? escape(page) : undefined));
   await escape(page);
   await measure('open the access menu', () => 'Access:', 'mousedown', () => `() => !!document.querySelector('[aria-label="Access"]')`, press, round => (round ? escape(page) : undefined));

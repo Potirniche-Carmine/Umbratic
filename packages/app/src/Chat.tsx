@@ -759,7 +759,8 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   const follow = useRef(createFollow());
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
-  const [shownState, setShownState] = useState<{channelId: string | null; count: number}>({channelId, count: FIRST_PAINT_THREADS});
+  // How many threads were drawn when `last` was the last one; those that came after it are drawn as well.
+  const [shownState, setShownState] = useState<{channelId: string | null; count: number; last: string | null}>({channelId, count: FIRST_PAINT_THREADS, last: null});
   const prevChannelIdRef = useRef<string | null>(channelId);
   // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
   const measuredHeights = useRef<Map<string, number>>(new Map());
@@ -771,10 +772,9 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     measuredHeights.current.clear();
     resetFollow(follow.current);
     anchorAdjustRef.current = null;
-    setShownState({channelId, count: FIRST_PAINT_THREADS});
+    setShownState({channelId, count: FIRST_PAINT_THREADS, last: null});
     setWindowState({channelId, range: [0, INITIAL_WINDOW_TAIL]});
   }
-  const activeShownThreads = shownState.channelId === channelId ? shownState.count : FIRST_PAINT_THREADS;
   const person = userName?.trim() || 'You';
 
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
@@ -906,6 +906,15 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
   const hasThreads = threads.length > 0;
+  const lastKey = hasThreads ? threads[threads.length - 1].key : null;
+  // A new thread takes none away at the top: that would move the page, which looks like the person scrolling up.
+  let arrivedSince = 0;
+  if (shownState.last !== null) {
+    let at = threads.length - 1;
+    while (at >= 0 && threads[at].key !== shownState.last) at--;
+    if (at >= 0) arrivedSince = threads.length - 1 - at;
+  }
+  const activeShownThreads = shownState.channelId === channelId ? shownState.count + arrivedSince : FIRST_PAINT_THREADS;
   const hiddenCount = Math.max(0, threads.length - activeShownThreads);
   const visibleThreads = useMemo(
     () => (hiddenCount > 0 ? threads.slice(hiddenCount) : threads),
@@ -950,10 +959,10 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
       if (!following && hiddenCount && !anchorAdjustRef.current) {
         anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: contentHeight, prevY: lastY};
       }
-      setShownState(prev => (prev.channelId === channelId && prev.count >= INITIAL_THREADS ? prev : {channelId, count: INITIAL_THREADS}));
+      setShownState(prev => (prev.channelId === channelId && prev.count >= INITIAL_THREADS ? prev : {channelId, count: INITIAL_THREADS, last: lastKey}));
     });
     return () => cancelAnimationFrame(raf);
-  }, [channelId, activeShownThreads, hasThreads, hiddenCount]);
+  }, [channelId, activeShownThreads, hasThreads, hiddenCount, lastKey]);
 
   const activeWindowRange: [number, number] = windowState.channelId === channelId
     ? windowState.range
@@ -1009,14 +1018,11 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   const showEarlier = useCallback(() => {
     pauseFollow(follow.current);
     anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: follow.current.contentHeight, prevY: follow.current.lastY};
-    setShownState(prev => {
-      const base = prev.channelId === channelId ? prev.count : FIRST_PAINT_THREADS;
-      return {channelId, count: Math.max(INITIAL_THREADS, base) + OLDER_THREADS_STEP};
-    });
+    setShownState({channelId, count: Math.max(INITIAL_THREADS, activeShownThreads) + OLDER_THREADS_STEP, last: lastKey});
     if (hasMoreEarlier && hiddenCount <= OLDER_THREADS_STEP) {
       onLoadEarlier?.();
     }
-  }, [channelId, hasMoreEarlier, hiddenCount, onLoadEarlier]);
+  }, [channelId, activeShownThreads, hasMoreEarlier, hiddenCount, lastKey, onLoadEarlier]);
 
   // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
