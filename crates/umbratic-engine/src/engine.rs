@@ -6120,8 +6120,12 @@ impl Engine {
         if kept.task.writes {
             if let Some(wt) = wt {
                 let dir = {
+                    let merge_lock = self.merge_lock(&context.channel_id);
+                    let _merge = merge_lock.lock().await;
                     let repo_lock = self.repo_lock(&wt.repo_root);
                     let _repo = repo_lock.lock().await;
+                    // What the lead or the person committed since the last task is there for this one to build on.
+                    worktrees::catch_up(self.paths(), &wt.team_dir, &format!("refs/heads/{}", wt.base_branch)).await;
                     worktrees::prepare_worker_worktree(
                         self.paths(),
                         &self.store,

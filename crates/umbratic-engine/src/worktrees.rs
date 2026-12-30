@@ -1781,7 +1781,7 @@ pub async fn apply_to_base(
 
 /// Brings what the folder's branch holds now into the channel's worktree, so the next task starts from it and nothing
 /// lands twice. One that would not merge cleanly is left as it was.
-async fn catch_up(paths: &Paths, team_dir: &Path, base_ref: &str) {
+pub async fn catch_up(paths: &Paths, team_dir: &Path, base_ref: &str) {
     let prefix = commit_prefix(paths, team_dir).await;
     let message = format!("umbratic: bring in {}", base_ref.trim_start_matches("refs/heads/"));
     let merged = git_prefixed(paths, team_dir, &prefix, &["merge", "--no-edit", "--no-verify", "-m", &message, base_ref]).await;

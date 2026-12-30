@@ -37,6 +37,9 @@ case "$prompt" in
   *'): Never good'*) start Stubborn 'Write the stubborn part.' true; reply='@You Started.' ;;
   *'): Review off edit'*) start Off 'Write the review-off part.' true; reply='@You Started.' ;;
   *'): Conflict test'*) start 'Conflict one' 'Write conflict one.' true; start 'Conflict two' 'Write conflict two.' true; reply='@You Starting conflicting workers.' ;;
+  *'): Build on mine'*)
+    printf '%s\n' 'the standard' > reference.txt; git add reference.txt; git commit -q --no-verify -m 'The reference part' -- reference.txt
+    start Follow 'Follow the reference.' true; reply='@You Started.' ;;
   *'): Question test'*) start Question 'Ask about the port.' true; reply='@You Asking worker-1.' ;;
   *'reply with only NOTHING.'*)
     reply=NOTHING
@@ -81,6 +84,7 @@ case "$prompt" in
   *'Task:'*'Write the review-off part.'*) printf '%s\n' 'review off edit' > off.txt; reply='Wrote off.txt.' ;;
   *'Task:'*'Write conflict one.'*) printf '%s\n' 'from worker one' > conflict.txt; reply='Wrote conflict.txt.' ;;
   *'Task:'*'Write conflict two.'*) printf '%s\n' 'from worker two' > conflict.txt; reply='Wrote conflict.txt.' ;;
+  *'Task:'*'Follow the reference.'*) sed 's/^/follows /' reference.txt > follow.txt; reply='Followed it.' ;;
   *'Task:'*'Ask about the port.'*) printf '%s\n' 'in-progress question edit' > wip.txt; reply='QUESTION: Which port should we use?' ;;
   *) reply='@You Handled.' ;;
 esac
@@ -293,6 +297,10 @@ async fn worktree_isolation_end_to_end() {
     // 7 (checked here too). `files.read` reads from the channel's `team/`.
     let read_ws2 = ask(&engine, "files.read", json!({"path": "stream.txt", "channelId": ws2})).await;
     assert_eq!(read_ws2["content"], "stream two value\n");
+
+    // A task started later in a chat builds on what its lead committed in the folder since.
+    request(&engine, &ws1, "Build on mine").await;
+    assert_eq!(std::fs::read_to_string(repo.join("follow.txt")).unwrap(), "follows the standard\n");
 
     // 2. Parallel writing tasks, each reviewed once in `team/` without creating `reviewer/`.
     let msgs = request(&engine, &ws1, "Parallel build").await;
