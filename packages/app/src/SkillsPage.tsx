@@ -78,8 +78,15 @@ function SkillDialogBody({name, load, onSave, onRemove, onClose}: SkillDialogPro
 
   const remove = () => {
     if (!onRemove || busy) return;
-    onClose();
-    void onRemove(name).catch(() => undefined);
+    setBusy(true);
+    setError(null);
+    onRemove(name).then(
+      () => onClose(),
+      cause => {
+        setBusy(false);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      },
+    );
   };
 
   const field = {placeholderTextColor: colors.faint, selectionColor: windows ? undefined : colors.selection};

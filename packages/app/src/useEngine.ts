@@ -708,14 +708,20 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           }
         }
       }
-      setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
-      if (activeRef.current) {
+      setTasksById(prev => {
+        if (!prev[id] && !result.tasks.length) return prev;
+        return sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks};
+      });
+      if (activeRef.current && result.activity.length) {
         keepNotes(id, result.activity);
         keepSpeeds(id, result.activity);
       }
-      const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
         const currentAct = prev[id] ?? EMPTY_ACTIVITY;
+        if (!result.activity.length) {
+          return Object.keys(currentAct).length === 0 ? prev : {...prev, [id]: EMPTY_ACTIVITY};
+        }
+        const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
         if (sameActivityMap(currentAct, nextActivity)) return prev;
         return {...prev, [id]: nextActivity};
       });
@@ -1441,6 +1447,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     removeArtifact(projectId: string, id: string): Promise<null> { return call('artifacts.remove', {projectId, id}); },
     claudeArtifacts(refresh: boolean): Promise<ClaudeArtifacts> { return call('artifacts.claude', {refresh}); },
     readClaudeArtifact(url: string, version: string): Promise<FileView> { return call('artifacts.claudeRead', {url, version}); },
+    artifactPreview(path: string, dark: boolean): Promise<string | null> { return call('artifacts.preview', {path, dark}); },
+    claudeArtifactPreview(url: string, version: string, dark: boolean): Promise<string | null> { return call('artifacts.claudePreview', {url, version, dark}); },
     /** Calls `heard` with the project whose artifacts changed. Returns what stops it. */
     onArtifacts(heard: (projectId: string) => void): () => void {
       return engine ? engine.on('artifacts', changed => heard(changed.projectId)) : () => undefined;

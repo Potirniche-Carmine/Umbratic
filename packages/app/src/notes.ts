@@ -16,6 +16,25 @@ function toldKey(at: string) {
   for (const listener of listeners) listener();
 }
 
+const pendingStreamKeys = new Set<string>();
+let streamFlushScheduled = false;
+
+function scheduleStreamFlush() {
+  if (streamFlushScheduled) return;
+  streamFlushScheduled = true;
+  const run = () => {
+    streamFlushScheduled = false;
+    if (!pendingStreamKeys.size) return;
+    for (const at of pendingStreamKeys) {
+      const scoped = streamListeners.get(at);
+      if (scoped) for (const listener of scoped) listener();
+    }
+    pendingStreamKeys.clear();
+  };
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+  else setTimeout(run, 16);
+}
+
 /** Keeps what an agent is doing now. One that is not at work is doing nothing. */
 export function tellNote(channelId: string, doing: Doing) {
   const at = key(channelId, doing.handle);
@@ -91,10 +110,16 @@ const streamListeners = new Map<string, Set<() => void>>();
 export function tellStream(channelId: string, handle: string, text: string) {
   const at = key(channelId, handle);
   if ((streams.get(at) ?? '') === text) return;
-  if (text) streams.set(at, text);
-  else streams.delete(at);
-  const scoped = streamListeners.get(at);
-  if (scoped) for (const listener of scoped) listener();
+  if (text) {
+    streams.set(at, text);
+    pendingStreamKeys.add(at);
+    scheduleStreamFlush();
+  } else {
+    streams.delete(at);
+    pendingStreamKeys.delete(at);
+    const scoped = streamListeners.get(at);
+    if (scoped) for (const listener of scoped) listener();
+  }
 }
 
 /** Current live streaming response text for `(channelId, handle)`, or empty when none. */

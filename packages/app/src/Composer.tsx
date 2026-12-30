@@ -249,17 +249,36 @@ type PlusMenuProps = {
   onPickFiles: () => void; onPickFolder?: () => void; folderLabel: string; onPickGoal: () => void; onPickAction: (name: string) => void; onClose: () => void;
 };
 
+/** How many skill rows mount initially before expanding on scroll (keeps opening 143+ skills instant). */
+const SKILLS_INITIAL = 30;
+const SKILLS_STEP = 40;
+
 /** Context menu body rendered inside its own Portal so hovering/filtering never churns PortalHost. */
 function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolder, folderLabel, onPickGoal, onPickAction, onClose}: PlusMenuProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [screen, setScreen] = useState<'root' | 'skills'>('root');
   const [query, setQuery] = useState('');
+  const [shownCount, setShownCount] = useState(SKILLS_INITIAL);
   const fieldOver = useCursorOver('field');
   const needle = query.trim();
   const filtered = useMemo(
-    () => rank(needle, actions, action => ({name: action.name.replace(/^\/+/, ''), more: [action.description, action.from]})),
-    [actions, needle],
+    () => (screen === 'skills'
+      ? rank(needle, actions, action => ({name: action.name.replace(/^\/+/, ''), more: [action.description, action.from]}))
+      : []),
+    [screen, actions, needle],
   );
+  useEffect(() => { setShownCount(SKILLS_INITIAL); }, [needle, screen]);
+  const visible = useMemo(
+    () => (filtered.length > shownCount ? filtered.slice(0, shownCount) : filtered),
+    [filtered, shownCount],
+  );
+  const onListScroll = useCallback((event: {nativeEvent: {contentOffset: {y: number}; contentSize: {height: number}; layoutMeasurement: {height: number}}}) => {
+    if (shownCount >= filtered.length) return;
+    const {contentOffset, contentSize, layoutMeasurement} = event.nativeEvent;
+    if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 120) {
+      setShownCount(prev => Math.min(filtered.length, prev + SKILLS_STEP));
+    }
+  }, [shownCount, filtered.length]);
 
   return <PopoverSheet above anchor={anchor} width={252} offset={8} label="Add context" onClose={onClose} style={styles.plusMenu}>
     {screen === 'root' ? <>
@@ -287,8 +306,8 @@ function PlusMenuBody({anchor, leadName, actions, goal, onPickFiles, onPickFolde
           accessibilityLabel="Filter skills" style={styles.actionsSearchInput} />
         <Icon name="search" color={colors.secondary} size={15} />
       </View>}
-      <ScrollView {...noFocusRing} style={styles.actionsList} keyboardShouldPersistTaps="handled">
-        {filtered.map(action => {
+      <ScrollView {...noFocusRing} style={styles.actionsList} keyboardShouldPersistTaps="handled" scrollEventThrottle={32} onScroll={onListScroll}>
+        {visible.map(action => {
           const slug = action.name.replace(/^\/+/, '');
           return <Hoverable key={`${action.from ?? ''}:${action.name}`} accessibilityRole="menuitem"
             accessibilityLabel={`/${slug}${action.description ? `, ${action.description}` : ''}`}
@@ -507,6 +526,185 @@ function DictationMenu({anchor, controls, devices, onClose}: {
   </Popover>;
 }
 
+const ComposerQueueBar = memo(function ComposerQueueBar({items, preferredWidth, onSendNow, onEditQueued, onCancelQueued}: {
+  items: PendingMessageItem[]; preferredWidth: number;
+  onSendNow?: () => void; onEditQueued?: (id: string) => void; onCancelQueued?: (id: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const latestItem = items[items.length - 1];
+  const previewItem = items[0];
+  const barLabel = items.length === 1 ? '1 message queued' : `${items.length} messages queued`;
+  return <View accessibilityLiveRegion="polite" style={[styles.queueBar, {width: '100%', maxWidth: preferredWidth}]}>
+    <View style={styles.queueCopy}>
+      <Text selectable={false} numberOfLines={1} style={styles.queueCount}>{barLabel}</Text>
+      {previewItem?.preview ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.queuePreview}>{previewItem.preview}</Text> : null}
+    </View>
+    <View style={styles.queueActions}>
+      {onSendNow ? <Tip text="Send now">
+        <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
+          style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
+        </Hoverable>
+      </Tip> : null}
+      {onEditQueued && !latestItem.readOnly ? <Tip text="Edit queued message">
+        <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
+          style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
+        </Hoverable>
+      </Tip> : null}
+      {onCancelQueued ? <Tip text="Remove queued message">
+        <Hoverable accessibilityRole="button" accessibilityLabel="Remove queued message" hitSlop={4} onPress={() => onCancelQueued(latestItem.id)}
+          style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+          {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.8} />}
+        </Hoverable>
+      </Tip> : null}
+    </View>
+  </View>;
+});
+
+const ComposerFolders = memo(function ComposerFolders({extraFolders, working, onRemoveFolder}: {
+  extraFolders: string[]; working: boolean; onRemoveFolder?: (path: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  return <View style={styles.contextFolders}>
+    {extraFolders.map(path => {
+      const label = folderName(path);
+      return <Tip key={path} text={path}>
+        <View style={[styles.contextFolderChip, !onRemoveFolder && styles.contextFolderChipStatic]}>
+          <Icon name="folder" color={colors.secondary} size={13} />
+          <Text selectable={false} numberOfLines={1} style={styles.contextFolderName}>{label}</Text>
+          {onRemoveFolder && !working ? (
+            <Hoverable accessibilityRole="button" accessibilityLabel={`Remove folder ${label}`} hitSlop={4}
+              onPress={() => onRemoveFolder(path)}
+              style={({hovered, pressed}) => [styles.contextFolderRemove, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.72}]}>
+              {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={11} stroke={2.1} />}
+            </Hoverable>
+          ) : null}
+        </View>
+      </Tip>;
+    })}
+  </View>;
+});
+
+const ComposerThumbs = memo(function ComposerThumbs({images, onPreview, onRemove}: {
+  images: (ImageAttachment & {id: number})[]; onPreview: (uri: string) => void; onRemove: (id: number) => void;
+}) {
+  const styles = useStyles();
+  return <View style={styles.thumbs}>
+    {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={onPreview} onRemove={() => onRemove(item.id)} />)}
+  </View>;
+});
+
+const ComposerFooter = memo(function ComposerFooter({
+  remote, plusRef, accessRef, micMenuRef, plusOpen, accessOpen, accessLabel,
+  working, empty, isDirect, leadName, stopTip, sendTip, disconnected,
+  dictateAvailable, dictationOn, dictationLoading, micTip, hasDictation, dictationOpen,
+  onOpenPlus, onOpenAccess, onStop, onToggleDictation, onOpenDictationMenu, onSend,
+}: {
+  remote?: boolean;
+  plusRef: React.RefObject<View | null>;
+  accessRef: React.RefObject<View | null>;
+  micMenuRef: React.RefObject<View | null>;
+  plusOpen: boolean;
+  accessOpen: boolean;
+  accessLabel: string;
+  working: boolean;
+  empty: boolean;
+  isDirect: boolean;
+  leadName: string;
+  stopTip: string;
+  sendTip: string;
+  disconnected?: string | null;
+  dictateAvailable: boolean;
+  dictationOn: boolean;
+  dictationLoading: boolean;
+  micTip: string;
+  hasDictation: boolean;
+  dictationOpen: boolean;
+  onOpenPlus: () => void;
+  onOpenAccess: () => void;
+  onStop: () => void;
+  onToggleDictation: () => void;
+  onOpenDictationMenu: () => void;
+  onSend: () => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [plusHovered, setPlusHovered] = useState(false);
+  const [accessHovered, setAccessHovered] = useState(false);
+  const [micHovered, setMicHovered] = useState(false);
+  const [micMenuHovered, setMicMenuHovered] = useState(false);
+  return <View style={styles.row}>
+    <View style={styles.rowLeft}>
+      {remote ? null : <View ref={plusRef} collapsable={false}>
+        <Tip text="Add files, folder, or skills">
+          <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or skills" accessibilityState={{expanded: plusOpen}}
+            hitSlop={6} onPress={onOpenPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
+            style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
+            <CircleFill size={28} fill={plusHovered || plusOpen ? colors.fill : 'transparent'}>
+              <Icon name="plus" color={plusHovered || plusOpen ? colors.text : colors.secondary} size={18} stroke={1.6} />
+            </CircleFill>
+          </Hoverable>
+        </Tip>
+      </View>}
+      {remote ? null : <View ref={accessRef} collapsable={false}>
+        <Tip text="Access: what agents may do unattended">
+          <Hoverable accessibilityRole="button" accessibilityLabel={`Access: ${accessLabel}`} accessibilityState={{expanded: accessOpen}}
+            hitSlop={4} onPress={onOpenAccess} onHoverIn={() => setAccessHovered(true)} onHoverOut={() => setAccessHovered(false)}
+            style={({pressed}) => [styles.access, (accessHovered || accessOpen) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+            <Icon name="shieldCheck" color={accessHovered || accessOpen ? colors.text : colors.secondary} size={15} stroke={1.7} />
+            <Text selectable={false} numberOfLines={1} style={[styles.accessLabel, (accessHovered || accessOpen) && {color: colors.text}]}>{accessLabel}</Text>
+            <Icon name="chevronDown" color={accessHovered || accessOpen ? colors.text : colors.secondary} size={13} stroke={1.8} />
+          </Hoverable>
+        </Tip>
+      </View>}
+    </View>
+    <View style={styles.spacer} />
+    {/* Left of the mic, so that the mic and send never move as the team starts and stops or as the draft fills. */}
+    {working ? (
+      <Tip text={stopTip}>
+        <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `Stop ${leadName}` : 'Stop the team'} hitSlop={6} onPress={onStop}
+          style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
+          <CircleFill size={28} fill={empty ? colors.ink : colors.fill}>
+            <View style={empty ? styles.stopSquare : styles.stopSquareMuted} />
+          </CircleFill>
+        </Hoverable>
+      </Tip>
+    ) : null}
+    <View style={styles.micGroup}>
+      <Tip text={micTip}>
+        <Hoverable accessibilityRole="button" focusable={false}
+          accessibilityLabel={dictationLoading ? 'Loading dictation' : dictationOn ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
+          accessibilityState={{disabled: !dictateAvailable, selected: dictationOn}} disabled={!dictateAvailable} hitSlop={6}
+          onPress={onToggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
+          style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
+          <DictateGlyph active={dictationOn} loading={dictationLoading} hovered={micHovered} available={dictateAvailable} />
+        </Hoverable>
+      </Tip>
+      {hasDictation ? (
+        <View ref={micMenuRef} collapsable={false}>
+          <Tip text="Dictation options">
+            <Hoverable accessibilityRole="button" focusable={false} accessibilityLabel="Dictation options"
+              accessibilityState={{expanded: dictationOpen}} hitSlop={4}
+              onPress={onOpenDictationMenu} onHoverIn={() => setMicMenuHovered(true)} onHoverOut={() => setMicMenuHovered(false)}
+              style={({pressed}) => [styles.micChevron, (micMenuHovered || dictationOpen) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+              <Icon name="chevronDown" color={micMenuHovered || dictationOpen ? colors.text : colors.secondary} size={12} stroke={1.8} />
+            </Hoverable>
+          </Tip>
+        </View>
+      ) : null}
+    </View>
+    <Tip text={disconnected || sendTip}>
+      <Hoverable accessibilityRole="button" accessibilityLabel={working ? (isDirect ? `Send to ${leadName}` : 'Send to lead') : 'Send'}
+        accessibilityState={{disabled: empty || !!disconnected}} disabled={empty || !!disconnected} hitSlop={6} onPress={onSend}
+        style={({hovered, pressed}) => [styles.send, (empty || !!disconnected) && styles.sendDisabled, hovered && !empty && !disconnected && {opacity: 0.88}, pressed && !empty && !disconnected && {opacity: 0.72}]}>
+        <CircleFill size={28} fill={colors.ink}>
+          <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
+        </CircleFill>
+      </Hoverable>
+    </Tip>
+  </View>;
+});
+
 /**
  * Where the person writes to the lead. With Send with Enter on, Enter sends and Shift-Enter starts a new line;
  * off, Enter starts a new line and Mod-Enter sends. + (at the foot, left of Access) opens Files, Folder, Goal and Skills; the
@@ -532,8 +730,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const [userWidth, setUserWidth] = useState<number | null>(() => savedWidth ?? null);
   const [resizingX, setResizingX] = useState<'left' | 'right' | null>(null);
   const [sideHovered, setSideHovered] = useState<'left' | 'right' | null>(null);
-  const [plusHovered, setPlusHovered] = useState(false);
-  const [micHovered, setMicHovered] = useState(false);
   /** The system's dictation, or a browser's, types into this box. */
   const [systemOn, setSystemOn] = useState(false);
   /** The model's dictation, which goes on in the chat it began in while others are open (`dictating.ts`). */
@@ -543,19 +739,19 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const dictationLoading = !!live?.loading;
   const [dictationAnchor, setDictationAnchor] = useState<Rect | null>(null);
   const [dictationDevices, setDictationDevices] = useState<DictationDevice[]>([]);
-  const [micMenuHovered, setMicMenuHovered] = useState(false);
   /** The model on this computer is writing what is said into this chat: its words are in the field, faint until it is
    * stopped. */
   const writing = modelOn && live.channelId === channelId;
   const [focused, setFocused] = useState(false);
   const [plusAnchor, setPlusAnchor] = useState<Rect | null>(null);
   const [accessAnchor, setAccessAnchor] = useState<Rect | null>(null);
-  const [accessHovered, setAccessHovered] = useState(false);
   const micMenuRef = useRef<View>(null);
   const dictationMeasureRef = useRef(0);
   const [mentionAnchor, setMentionAnchor] = useState<Rect | null>(null);
   const [mentionPicked, setMentionPicked] = useState(0);
   const [mentionsClosed, setMentionsClosed] = useState(false);
+  const mentionsClosedRef = useRef(false);
+  mentionsClosedRef.current = mentionsClosed;
   /** Where the caret was last told to be: a caret moved without typing re-reads the `@token` it is in. */
   const [, setCaretSeen] = useState(-1);
   const [onListLine, setOnListLine] = useState(() => isMarkdownListLine(draft, draft.length));
@@ -576,6 +772,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   autoFocusRef.current = autoFocus;
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const prevDraftLenRef = useRef(draft.length);
+  const prevMeasureWidthRef = useRef(0);
   const heightRef = useRef(height);
   heightRef.current = height;
   const caretRef = useRef(draft.length);
@@ -612,9 +810,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     if (!node || typeof node.scrollHeight !== 'number' || !node.style) return;
     // A scrollbar that takes room (a mouse's, always shown) would re-wrap the text as the field reaches its last line.
     if (node.style.scrollbarWidth !== 'none') node.style.scrollbarWidth = 'none';
+    const widthKey = Math.min(boxWidthRef.current, preferredWidth);
+    const widthChanged = prevMeasureWidthRef.current !== widthKey;
+    const prevLen = prevDraftLenRef.current;
+    prevMeasureWidthRef.current = widthKey;
+    prevDraftLenRef.current = draft.length;
     // Fast path: empty or short single-line text already at MIN_HEIGHT cannot wrap, skipping a forced layout reflow.
     if (pendingWebCursorRef.current === null && draft.indexOf('\n') === -1) {
-      const safeChars = Math.max(20, Math.floor((Math.min(boxWidthRef.current, preferredWidth) - 32) / 11));
+      const safeChars = Math.max(20, Math.floor((widthKey - 32) / 11));
       if (draft.length === 0 || (draft.length <= safeChars && heightRef.current === MIN_HEIGHT)) {
         if (node.style.height !== `${MIN_HEIGHT}px`) node.style.height = `${MIN_HEIGHT}px`;
         if (node.style.overflowY !== 'hidden') node.style.overflowY = 'hidden';
@@ -624,6 +827,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         setHeight(prev => (prev === MIN_HEIGHT ? prev : MIN_HEIGHT));
         return;
       }
+    }
+    // Fast path: already clamped at MAX_HEIGHT and text grew with same width — height cannot change, skip reflow.
+    if (!widthChanged && pendingWebCursorRef.current === null && heightRef.current === MAX_HEIGHT && draft.length >= prevLen) {
+      if (node.style.height !== `${MAX_HEIGHT}px`) node.style.height = `${MAX_HEIGHT}px`;
+      if (node.style.overflowY !== 'auto') node.style.overflowY = 'auto';
+      return;
     }
     const prevScroll = node.scrollTop ?? 0;
     node.style.height = '0px';
@@ -925,6 +1134,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       dictationFinalRef.current = '';
       dictationInterimRef.current = '';
     }
+    if (mentionsClosedRef.current) setMentionsClosed(false);
     const prev = draftRef.current;
     const edited = continueMarkdownList(prev, text, caretRef.current) ?? startMarkdownList(prev, text, caretRef.current);
     if (edited) {
@@ -1132,10 +1342,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const onEnsureLeadActionsRef = useRef(onEnsureLeadActions);
   onEnsureLeadActionsRef.current = onEnsureLeadActions;
   useEffect(() => { if (naming) onEnsureLeadActionsRef.current?.(); }, [naming]);
-  // A menu closed with Esc or a click outside comes back as soon as the name is typed on.
-  useEffect(() => {
-    setMentionsClosed(false);
-  }, [draft]);
+  // A menu closed with Esc or a click outside comes back as soon as the name is typed on (cleared in `change`).
   // The arrows start from the first offer.
   useEffect(() => { setMentionPicked(0); }, [named, activeKind]);
   useEffect(() => {
@@ -1319,34 +1526,46 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [sendWithEnter, offering, onListLine, hasSuggestion, canBackToKinds]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
-  const openPlus = () => {
-    if (plusAnchor) { closePlus(); return; }
-    onEnsureLeadActions?.();
-    const token = ++plusMeasureRef.current;
-    measure(plus).then(rect => {
-      if (plusMeasureRef.current === token) setPlusAnchor(rect);
+  const openPlus = useCallback(() => {
+    setPlusAnchor(prev => {
+      if (prev) { plusMeasureRef.current++; return null; }
+      onEnsureLeadActionsRef.current?.();
+      const token = ++plusMeasureRef.current;
+      measure(plus).then(rect => {
+        if (plusMeasureRef.current === token) setPlusAnchor(rect);
+      });
+      return prev;
     });
-  };
+  }, []);
   const accessMeasureRef = useRef(0);
   const closeAccess = useCallback(() => { accessMeasureRef.current++; setAccessAnchor(null); }, []);
-  const openAccess = () => {
-    if (accessAnchor) { closeAccess(); return; }
-    const token = ++accessMeasureRef.current;
-    measure(accessRef).then(rect => {
-      if (accessMeasureRef.current === token) setAccessAnchor(rect);
+  const openAccess = useCallback(() => {
+    setAccessAnchor(prev => {
+      if (prev) { accessMeasureRef.current++; return null; }
+      const token = ++accessMeasureRef.current;
+      measure(accessRef).then(rect => {
+        if (accessMeasureRef.current === token) setAccessAnchor(rect);
+      });
+      return prev;
     });
-  };
+  }, []);
   const closeDictationMenu = useCallback(() => { dictationMeasureRef.current++; setDictationAnchor(null); }, []);
-  const openDictationMenu = () => {
-    if (dictationAnchor) { closeDictationMenu(); return; }
-    if (dictation) {
-      dictation.loadDevices().then(setDictationDevices, () => setDictationDevices([]));
-    }
-    const token = ++dictationMeasureRef.current;
-    measure(micMenuRef).then(rect => {
-      if (dictationMeasureRef.current === token) setDictationAnchor(rect);
+  const dictationRef = useRef(dictation);
+  dictationRef.current = dictation;
+  const openDictationMenu = useCallback(() => {
+    setDictationAnchor(prev => {
+      if (prev) { dictationMeasureRef.current++; return null; }
+      const currentDictation = dictationRef.current;
+      if (currentDictation) {
+        currentDictation.loadDevices().then(setDictationDevices, () => setDictationDevices([]));
+      }
+      const token = ++dictationMeasureRef.current;
+      measure(micMenuRef).then(rect => {
+        if (dictationMeasureRef.current === token) setDictationAnchor(rect);
+      });
+      return prev;
     });
-  };
+  }, []);
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
   const pickFolder = useMemo(
     () => (onAddFolder ?? (onPickFolder ? () => onPickFolder(insertPath) : undefined)),
@@ -1362,11 +1581,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const accessLabel = ACCESS.find(option => option.id === access)?.label ?? access;
   const sendTip = working && tips.alternate ? `${tips.send} · ${tips.alternate} to ${queueMessages ? 'steer' : 'queue'}` : tips.send;
 
+  const toggleDictationRef = useRef(toggleDictation);
+  toggleDictationRef.current = toggleDictation;
+  const stableToggleDictation = useCallback(() => toggleDictationRef.current(), []);
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const stableSend = useCallback(() => sendRef.current(), []);
   const queuedCount = queuedItems?.length ?? 0;
   const barItems = queuedCount > 0 ? queuedItems! : null;
-  const latestItem = barItems ? barItems[barItems.length - 1] : null;
-  const previewItem = barItems ? barItems[0] : null;
-  const barLabel = queuedCount === 1 ? '1 message queued' : `${queuedCount} messages queued`;
 
   return <View style={[styles.wrap, {paddingHorizontal: side}]} onLayout={onTrayLayout}>
     {/* The line over the box, as wide as it: the git buttons or an agent's permission question. It keeps its room
@@ -1376,32 +1598,8 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     <View pointerEvents="box-none" style={[styles.over, {width: '100%', maxWidth: preferredWidth}]}>
       {above}
     </View>
-    {barItems && latestItem ? <View accessibilityLiveRegion="polite" style={[styles.queueBar, {width: '100%', maxWidth: preferredWidth}]}>
-      <View style={styles.queueCopy}>
-        <Text selectable={false} numberOfLines={1} style={styles.queueCount}>{barLabel}</Text>
-        {previewItem?.preview ? <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.queuePreview}>{previewItem.preview}</Text> : null}
-      </View>
-      <View style={styles.queueActions}>
-        {onSendNow ? <Tip text="Send now">
-          <Hoverable accessibilityRole="button" accessibilityLabel="Send now" hitSlop={4} onPress={onSendNow}
-            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            {({hovered}) => <Icon name="arrowUp" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.9} />}
-          </Hoverable>
-        </Tip> : null}
-        {onEditQueued && !latestItem.readOnly ? <Tip text="Edit queued message">
-          <Hoverable accessibilityRole="button" accessibilityLabel="Edit queued message" hitSlop={4} onPress={() => onEditQueued(latestItem.id)}
-            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            {({hovered}) => <Icon name="pencil" color={hovered ? colors.text : colors.secondary} size={14} stroke={1.8} />}
-          </Hoverable>
-        </Tip> : null}
-        {onCancelQueued ? <Tip text="Remove queued message">
-          <Hoverable accessibilityRole="button" accessibilityLabel="Remove queued message" hitSlop={4} onPress={() => onCancelQueued(latestItem.id)}
-            style={({hovered, pressed}) => [styles.queueBtn, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-            {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.secondary} size={15} stroke={1.8} />}
-          </Hoverable>
-        </Tip> : null}
-      </View>
-    </View> : null}
+    {barItems ? <ComposerQueueBar items={barItems} preferredWidth={preferredWidth}
+      onSendNow={onSendNow} onEditQueued={onEditQueued} onCancelQueued={onCancelQueued} /> : null}
     <View ref={box} onLayout={onBoxLayout} style={[styles.box, {width: '100%', maxWidth: preferredWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
       {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
@@ -1412,29 +1610,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
       {extraFolders && extraFolders.length > 0 ? (
-        <View style={styles.contextFolders}>
-          {extraFolders.map(path => {
-            const label = folderName(path);
-            return <Tip key={path} text={path}>
-              <View style={[styles.contextFolderChip, !onRemoveFolder && styles.contextFolderChipStatic]}>
-                <Icon name="folder" color={colors.secondary} size={13} />
-                <Text selectable={false} numberOfLines={1} style={styles.contextFolderName}>{label}</Text>
-                {onRemoveFolder && !working ? (
-                  <Hoverable accessibilityRole="button" accessibilityLabel={`Remove folder ${label}`} hitSlop={4}
-                    onPress={() => onRemoveFolder(path)}
-                    style={({hovered, pressed}) => [styles.contextFolderRemove, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.72}]}>
-                    {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={11} stroke={2.1} />}
-                  </Hoverable>
-                ) : null}
-              </View>
-            </Tip>;
-          })}
-        </View>
+        <ComposerFolders extraFolders={extraFolders} working={working} onRemoveFolder={onRemoveFolder} />
       ) : null}
       {images.length > 0 && (
-        <View style={styles.thumbs}>
-          {images.map(item => <ComposerThumb key={item.id} uri={item.uri} onPreview={setPreviewImageUri} onRemove={() => removeImage(item.id)} />)}
-        </View>
+        <ComposerThumbs images={images} onPreview={setPreviewImageUri} onRemove={removeImage} />
       )}
       <View style={styles.inputRow}>
         <TextInput ref={input} multiline {...noFocusRing} value={draft} onChangeText={change}
@@ -1447,8 +1626,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             selectionRef.current = nextSel;
             caretRef.current = nextSel.end;
             setOnListLine(isMarkdownListLine(draftRef.current, nextSel.end));
-            if (token !== null || draft.includes('@')) {
-              setCaretSeen(nextSel.start === nextSel.end ? nextSel.end : -1);
+            if (draftRef.current.includes('@')) {
+              const nextCaret = nextSel.start === nextSel.end ? nextSel.end : -1;
+              setCaretSeen(prev => (prev === nextCaret ? prev : nextCaret));
             }
             if (selection) setSelection(undefined);
           }}
@@ -1464,76 +1644,34 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}
           style={[styles.text, styles.input, desktop ? styles.inputDesktop : {height: shownHeight}, writing && styles.heard]} />
       </View>
-      <View style={styles.row}>
-        <View style={styles.rowLeft}>
-          {remote ? null : <View ref={plus} collapsable={false}>
-            <Tip text="Add files, folder, or skills">
-              <Hoverable accessibilityRole="button" accessibilityLabel="Add files, folder, or skills" accessibilityState={{expanded: !!plusAnchor}}
-                hitSlop={6} onPress={openPlus} onHoverIn={() => setPlusHovered(true)} onHoverOut={() => setPlusHovered(false)}
-                style={({pressed}) => [styles.plus, pressed && {opacity: 0.65}]}>
-                <CircleFill size={28} fill={plusHovered || plusAnchor ? colors.fill : 'transparent'}>
-                  <Icon name="plus" color={plusHovered || plusAnchor ? colors.text : colors.secondary} size={18} stroke={1.6} />
-                </CircleFill>
-              </Hoverable>
-            </Tip>
-          </View>}
-          {remote ? null : <View ref={accessRef} collapsable={false}>
-            <Tip text="Access: what agents may do unattended">
-              <Hoverable accessibilityRole="button" accessibilityLabel={`Access: ${accessLabel}`} accessibilityState={{expanded: !!accessAnchor}}
-                hitSlop={4} onPress={openAccess} onHoverIn={() => setAccessHovered(true)} onHoverOut={() => setAccessHovered(false)}
-                style={({pressed}) => [styles.access, (accessHovered || !!accessAnchor) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-                <Icon name="shieldCheck" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={15} stroke={1.7} />
-                <Text selectable={false} numberOfLines={1} style={[styles.accessLabel, (accessHovered || !!accessAnchor) && {color: colors.text}]}>{accessLabel}</Text>
-                <Icon name="chevronDown" color={accessHovered || accessAnchor ? colors.text : colors.secondary} size={13} stroke={1.8} />
-              </Hoverable>
-            </Tip>
-          </View>}
-        </View>
-        <View style={styles.spacer} />
-        {/* Left of the mic, so that the mic and send never move as the team starts and stops or as the draft fills. */}
-        {working ? (
-          <Tip text={tips.stop}>
-            <Hoverable accessibilityRole="button" accessibilityLabel={isDirect ? `Stop ${leadName}` : 'Stop the team'} hitSlop={6} onPress={onStop}
-              style={({hovered, pressed}) => [styles.send, hovered && {opacity: 0.88}, pressed && {opacity: 0.72}]}>
-              <CircleFill size={28} fill={empty ? colors.ink : colors.fill}>
-                <View style={empty ? styles.stopSquare : styles.stopSquareMuted} />
-              </CircleFill>
-            </Hoverable>
-          </Tip>
-        ) : null}
-        <View style={styles.micGroup}>
-          <Tip text={micTip}>
-            <Hoverable accessibilityRole="button" focusable={false}
-              accessibilityLabel={dictationLoading ? 'Loading dictation' : dictationOn ? 'Stop dictation' : dictateAvailable ? 'Dictate' : 'Dictation is unavailable in this browser'}
-              accessibilityState={{disabled: !dictateAvailable, selected: dictationOn}} disabled={!dictateAvailable} hitSlop={6}
-              onPress={toggleDictation} onHoverIn={() => setMicHovered(true)} onHoverOut={() => setMicHovered(false)}
-              style={({pressed}) => [styles.mic, !dictateAvailable && styles.micDisabled, pressed && dictateAvailable && {opacity: 0.72}]}>
-              <DictateGlyph active={dictationOn} loading={dictationLoading} hovered={micHovered} available={dictateAvailable} />
-            </Hoverable>
-          </Tip>
-          {dictation ? (
-            <View ref={micMenuRef} collapsable={false}>
-              <Tip text="Dictation options">
-                <Hoverable accessibilityRole="button" focusable={false} accessibilityLabel="Dictation options"
-                  accessibilityState={{expanded: !!dictationAnchor}} hitSlop={4}
-                  onPress={openDictationMenu} onHoverIn={() => setMicMenuHovered(true)} onHoverOut={() => setMicMenuHovered(false)}
-                  style={({pressed}) => [styles.micChevron, (micMenuHovered || !!dictationAnchor) && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
-                  <Icon name="chevronDown" color={micMenuHovered || dictationAnchor ? colors.text : colors.secondary} size={12} stroke={1.8} />
-                </Hoverable>
-              </Tip>
-            </View>
-          ) : null}
-        </View>
-        <Tip text={disconnected || sendTip}>
-          <Hoverable accessibilityRole="button" accessibilityLabel={working ? (isDirect ? `Send to ${leadName}` : 'Send to lead') : 'Send'}
-            accessibilityState={{disabled: empty || !!disconnected}} disabled={empty || !!disconnected} hitSlop={6} onPress={() => send()}
-            style={({hovered, pressed}) => [styles.send, (empty || !!disconnected) && styles.sendDisabled, hovered && !empty && !disconnected && {opacity: 0.88}, pressed && !empty && !disconnected && {opacity: 0.72}]}>
-            <CircleFill size={28} fill={colors.ink}>
-              <Icon name="arrowUp" color={colors.onInk} size={15} stroke={2.2} />
-            </CircleFill>
-          </Hoverable>
-        </Tip>
-      </View>
+      <ComposerFooter
+        remote={remote}
+        plusRef={plus}
+        accessRef={accessRef}
+        micMenuRef={micMenuRef}
+        plusOpen={!!plusAnchor}
+        accessOpen={!!accessAnchor}
+        accessLabel={accessLabel}
+        working={working}
+        empty={empty}
+        isDirect={isDirect}
+        leadName={leadName}
+        stopTip={tips.stop}
+        sendTip={sendTip}
+        disconnected={disconnected}
+        dictateAvailable={dictateAvailable}
+        dictationOn={dictationOn}
+        dictationLoading={dictationLoading}
+        micTip={micTip}
+        hasDictation={!!dictation}
+        dictationOpen={!!dictationAnchor}
+        onOpenPlus={openPlus}
+        onOpenAccess={openAccess}
+        onStop={onStop}
+        onToggleDictation={stableToggleDictation}
+        onOpenDictationMenu={openDictationMenu}
+        onSend={stableSend}
+      />
     </View>
     {previewImageUri && <ImageLightbox uri={previewImageUri} onClose={closeImagePreview} />}
     {plusAnchor && <PlusMenu anchor={plusAnchor} leadName={leadName} actions={leadActions ?? []} goal={goal}
