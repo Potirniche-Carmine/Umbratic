@@ -771,6 +771,8 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     measuredHeights.current.clear();
     resetFollow(follow.current);
     anchorAdjustRef.current = null;
+    setShownState({channelId, count: FIRST_PAINT_THREADS});
+    setWindowState({channelId, range: [0, INITIAL_WINDOW_TAIL]});
   }
   const activeShownThreads = shownState.channelId === channelId ? shownState.count : FIRST_PAINT_THREADS;
   const person = userName?.trim() || 'You';
@@ -903,6 +905,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   }, [baseThreads, working, lastRunId, liveWork]);
   const leadName = useMemo(() => (lead ? agentModelName(lead, providers) : 'Agent'), [lead, providers]);
 
+  const hasThreads = threads.length > 0;
   const hiddenCount = Math.max(0, threads.length - activeShownThreads);
   const visibleThreads = useMemo(
     () => (hiddenCount > 0 ? threads.slice(hiddenCount) : threads),
@@ -940,18 +943,17 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   }, []);
 
   useEffect(() => {
-    const target = Math.min(INITIAL_THREADS, threads.length);
-    if (activeShownThreads >= target || !follow.current.following) return;
+    // Only the first paint is short: from then on there is room for what comes, so that it hides nothing above it.
+    if (!hasThreads || activeShownThreads >= INITIAL_THREADS) return;
     const raf = requestAnimationFrame(() => {
-      if (!follow.current.following) return;
-      setShownState(prev => {
-        const base = prev.channelId === channelId ? prev.count : FIRST_PAINT_THREADS;
-        if (base >= target) return prev;
-        return {channelId, count: target};
-      });
+      const {following, contentHeight, lastY} = follow.current;
+      if (!following && hiddenCount && !anchorAdjustRef.current) {
+        anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: contentHeight, prevY: lastY};
+      }
+      setShownState(prev => (prev.channelId === channelId && prev.count >= INITIAL_THREADS ? prev : {channelId, count: INITIAL_THREADS}));
     });
     return () => cancelAnimationFrame(raf);
-  }, [channelId, activeShownThreads, threads.length]);
+  }, [channelId, activeShownThreads, hasThreads, hiddenCount]);
 
   const activeWindowRange: [number, number] = windowState.channelId === channelId
     ? windowState.range
@@ -989,16 +991,20 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   }, [channelId, virtualize, visibleThreads.length, updateWindow]);
 
   // Switching between two non-empty channels of the same height skips onContentSizeChange/onLayout: scroll explicitly.
-  const hasThreads = threads.length > 0;
   useEffect(() => {
     if (hasThreads && follow.current.following) scroll.current?.scrollToEnd({animated: false});
   }, [channelId, hasThreads]);
   // A chat opens at its end, also one that was kept.
   const wasOpen = useRef(open);
   useLayoutEffect(() => {
-    if (open && !wasOpen.current) { resetFollow(follow.current); scroll.current?.scrollToEnd({animated: false}); }
+    if (open && !wasOpen.current) {
+      resetFollow(follow.current);
+      const end = visibleLenRef.current;
+      setWindowState({channelId, range: [Math.max(0, end - INITIAL_WINDOW_TAIL), end]});
+      scroll.current?.scrollToEnd({animated: false});
+    }
     wasOpen.current = open;
-  }, [open]);
+  }, [channelId, open]);
 
   const showEarlier = useCallback(() => {
     pauseFollow(follow.current);

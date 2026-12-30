@@ -711,7 +711,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (!prev[id] && !result.tasks.length) return prev;
         return sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks};
       });
-      if (activeRef.current && result.activity.length) {
+      if (activeRef.current) {
         keepNotes(id, result.activity);
         keepSpeeds(id, result.activity);
       }

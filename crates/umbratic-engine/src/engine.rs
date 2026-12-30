@@ -2368,6 +2368,8 @@ impl Engine {
                     Ok(on) => on,
                     Err(error) => return encode::<Value>(id, Err(error)),
                 };
+                // What goes on runs a CLI.
+                self.ready().await;
                 let engine = self.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     engine.store.set_auto_continue(&ch_id, on)?;
@@ -2405,6 +2407,8 @@ impl Engine {
                     .unwrap_or_else(|e| encode::<Settings>(id, Err(format!("Umbratic could not write its data: {e}."))));
             }
             "team.set" => {
+                // The seats left open are filled from the CLIs that are there.
+                self.ready().await;
                 let engine = self.clone();
                 let params = params.clone();
                 let id_wire = id.clone();
@@ -9958,6 +9962,19 @@ mod tests {
 
         let back = engine.call("channels.setFolder", &json!({"id": id, "folder": project})).await.unwrap();
         assert_eq!(back["folder"], project.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn what_needs_the_clis_waits_for_them_at_the_start() {
+        for (method, params) in [
+            ("channels.autoContinue", json!({"id": "gone", "on": true})),
+            ("team.set", json!({"lead": null, "workers": [null], "reviewer": null, "review": true, "access": "auto"})),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let engine = Engine::start(scratch.path(), false).unwrap();
+            engine.call_wire(&json!(1), method, &params).await;
+            assert!(engine.paths.initialized(), "{method}");
+        }
     }
 
     #[tokio::test]

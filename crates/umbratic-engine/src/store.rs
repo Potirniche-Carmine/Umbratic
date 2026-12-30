@@ -3701,9 +3701,6 @@ impl Store {
 
     /// Refreshes one channel's entry in the cached snapshot's `paused_tasks` map. Must be called while holding `self.inner`.
     fn sync_paused_task_in(&self, db: &Connection, channel_id: &str) {
-        if self.snapshot_read().is_none() {
-            return;
-        }
         let next = Self::channel_paused_task_in(db, channel_id).unwrap_or_default();
         self.mutate_snapshot(|slot| {
             if let Some(cached) = slot.as_mut() {
@@ -6875,7 +6872,10 @@ mod tests {
 
         // Channel b: a task paused at a usage limit.
         let t_b = store.add_task(&b.id, "worker-1", "Paused task", true, "Wait", &author, 1, &[]).unwrap();
+        // With no snapshot kept yet, a read of one already under way must still learn that it is out of date.
+        let epoch = store.snapshot_epoch.load(Ordering::Acquire);
         store.set_task_status(&b.id, &t_b.task.id, TaskStatus::Paused).unwrap();
+        assert!(store.snapshot_epoch.load(Ordering::Acquire) > epoch);
 
         // Channel c: working, queued, reviewing and done are not paused.
         let t_c = store.add_task(&c.id, "worker-1", "Done", false, "Read", &author, 1, &[]).unwrap();

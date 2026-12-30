@@ -429,11 +429,21 @@ fn render_image(source: &Path, mime: &'static str) -> Option<(Vec<u8>, &'static 
 
 fn file_url(path: &Path) -> String {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = path.to_string_lossy().replace('\\', "/");
-    let mut url = String::from("file://");
-    if !text.starts_with('/') {
-        url.push('/');
+    url_of(&path.to_string_lossy())
+}
+
+/// The address of a real path, also one as Windows gives it: `\\?\C:\…`, or `\\?\UNC\server\…` for a shared folder.
+fn url_of(path: &str) -> String {
+    let text = match path.strip_prefix(r"\\?\UNC\") {
+        Some(shared) => format!("//{shared}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
     }
+    .replace('\\', "/");
+    let mut url = String::from(match &text {
+        shared if shared.starts_with("//") => "file:",
+        rooted if rooted.starts_with('/') => "file://",
+        _ => "file:///",
+    });
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-_.~:".contains(&byte) {
             url.push(byte as char);
@@ -574,6 +584,13 @@ async fn render_qlmanage(_source: &Path) -> Option<(Vec<u8>, &'static str)> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_page_is_addressed_by_its_path_on_every_system() {
+        assert_eq!(url_of("/home/me/a page.html"), "file:///home/me/a%20page.html");
+        assert_eq!(url_of(r"\\?\C:\Users\me\page.html"), "file:///C:/Users/me/page.html");
+        assert_eq!(url_of(r"\\?\UNC\server\share\page.html"), "file://server/share/page.html");
+    }
 
     #[tokio::test]
     async fn kept_reused_remade_removed_and_refused_by_holds() {
