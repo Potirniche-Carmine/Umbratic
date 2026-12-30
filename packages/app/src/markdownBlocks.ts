@@ -417,6 +417,188 @@ export function placePictures(blocks: Block[], images: MessageImage[]): Block[] 
 }
 
 /**
+ * Splits a streaming Markdown document into a stable prefix of completed top-level blocks and a growing tail.
+ * Only breaks after a blank line outside an open fenced code block and not immediately after a list item or pipe table,
+ * so appending text to the tail never changes how the prefix parses.
+ */
+export function splitStablePrefix(source: string): {stable: string; tail: string} {
+  const total = source.length;
+  let pos = 0;
+  let lastSafe = 0;
+  let fenceChar = 0;
+  let fenceSize = 0;
+  let prevKind: 'blank' | 'other' | 'list' | 'table' = 'blank';
+  while (pos < total) {
+    let nl = source.indexOf('\n', pos);
+    const hasNewline = nl >= 0;
+    if (!hasNewline) nl = total;
+    let lineEnd = nl;
+    if (lineEnd > pos && source.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+    let lead = pos;
+    while (lead < lineEnd && isSpace(source.charCodeAt(lead))) lead++;
+    if (fenceChar) {
+      if (lead < lineEnd && source.charCodeAt(lead) === fenceChar) {
+        let close = lead;
+        while (close < lineEnd && source.charCodeAt(close) === fenceChar) close++;
+        if (close - lead >= fenceSize) {
+          while (close < lineEnd && isSpace(source.charCodeAt(close))) close++;
+          if (close === lineEnd) {
+            fenceChar = 0;
+            fenceSize = 0;
+            prevKind = 'other';
+          }
+        }
+      }
+    } else if (lead === lineEnd) {
+      if (hasNewline && prevKind === 'other') {
+        lastSafe = nl + 1;
+      }
+      prevKind = 'blank';
+    } else {
+      const first = source.charCodeAt(lead);
+      if (first === 96 || first === 126) {
+        let run = lead;
+        while (run < lineEnd && source.charCodeAt(run) === first) run++;
+        const size = run - lead;
+        if (size >= 3) {
+          const info = source.slice(run, lineEnd);
+          if (!(first === 96 && info.indexOf('`') >= 0)) {
+            fenceChar = first;
+            fenceSize = size;
+            prevKind = 'other';
+            pos = nl + 1;
+            continue;
+          }
+        }
+      }
+      let isList = false;
+      if (first === 45 || first === 42 || first === 43) {
+        isList = lead + 1 < lineEnd && isSpace(source.charCodeAt(lead + 1));
+      } else if (first >= 48 && first <= 57) {
+        let digits = lead;
+        while (digits < lineEnd && digits - lead < 9 && source.charCodeAt(digits) >= 48 && source.charCodeAt(digits) <= 57) digits++;
+        const after = source.charCodeAt(digits);
+        isList = (after === 46 || after === 41) && digits + 1 < lineEnd && isSpace(source.charCodeAt(digits + 1));
+      }
+      if (isList || (prevKind === 'list' && lead > pos)) {
+        prevKind = 'list';
+      } else if (source.indexOf('|', lead) >= 0 && source.indexOf('|', lead) < lineEnd) {
+        prevKind = 'table';
+      } else {
+        prevKind = 'other';
+      }
+    }
+    pos = nl + 1;
+  }
+  return {stable: source.slice(0, lastSafe), tail: source.slice(lastSafe)};
+}
+
+const STREAM_CHUNK_MIN = 240;
+const isAsciiWord = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+const isAngleOpener = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 47;
+
+/**
+ * Splits a long streaming paragraph into deterministic chunks (~240+ chars each) only at whitespace boundaries where
+ * inline delimiters are balanced. Once a chunk passes the threshold and hits a safe boundary, its text never changes
+ * as more characters append to the paragraph.
+ */
+export function splitStreamingParagraph(text: string): string[] {
+  const len = text.length;
+  if (len <= STREAM_CHUNK_MIN) return [text];
+  const chunks: string[] = [];
+  let chunkStart = 0;
+  let inBacktick = 0;
+  let star1 = false;
+  let star2 = false;
+  let tilde2 = false;
+  let under1 = false;
+  let under2 = false;
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let angleDepth = 0;
+  let i = 0;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (inBacktick > 0) {
+      if (c === 96) {
+        let run = i;
+        while (run < len && text.charCodeAt(run) === 96) run++;
+        if (run - i === inBacktick) inBacktick = 0;
+        i = run;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (c === 92 && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (c === 96) {
+      let run = i;
+      while (run < len && text.charCodeAt(run) === 96) run++;
+      const count = run - i;
+      if (count === 1 || count === 2) inBacktick = count;
+      i = run;
+      continue;
+    }
+    if (c === 42) {
+      let run = i;
+      while (run < len && text.charCodeAt(run) === 42) run++;
+      const count = run - i;
+      if (count === 3) { star2 = !star2; star1 = !star1; }
+      else if (count === 2) star2 = !star2;
+      else if (count === 1) star1 = !star1;
+      i = run;
+      continue;
+    }
+    if (c === 126) {
+      let run = i;
+      while (run < len && text.charCodeAt(run) === 126) run++;
+      if (run - i === 2) tilde2 = !tilde2;
+      i = run;
+      continue;
+    }
+    if (c === 95) {
+      let run = i;
+      while (run < len && text.charCodeAt(run) === 95) run++;
+      const count = run - i;
+      const prevWord = i > 0 && isAsciiWord(text.charCodeAt(i - 1));
+      const nextWord = run < len && isAsciiWord(text.charCodeAt(run));
+      if (!(prevWord && nextWord)) {
+        if (count === 2) under2 = !under2;
+        else if (count === 1) under1 = !under1;
+      }
+      i = run;
+      continue;
+    }
+    if (c === 91) { bracketDepth++; i++; continue; }
+    if (c === 93) { if (bracketDepth > 0) bracketDepth--; i++; continue; }
+    if (c === 40) { parenDepth++; i++; continue; }
+    if (c === 41) { if (parenDepth > 0) parenDepth--; i++; continue; }
+    if (c === 60) {
+      if (i + 1 < len && isAngleOpener(text.charCodeAt(i + 1))) angleDepth++;
+      i++;
+      continue;
+    }
+    if (c === 62) { if (angleDepth > 0) angleDepth--; i++; continue; }
+    if (
+      (c === 32 || c === 9 || c === 10) &&
+      i - chunkStart >= STREAM_CHUNK_MIN &&
+      i + 1 < len &&
+      !star1 && !star2 && !tilde2 && !under1 && !under2 &&
+      bracketDepth === 0 && parenDepth === 0 && angleDepth === 0
+    ) {
+      chunks.push(text.slice(chunkStart, i + 1));
+      chunkStart = i + 1;
+    }
+    i++;
+  }
+  chunks.push(text.slice(chunkStart));
+  return chunks;
+}
+
+/**
  * Groups contiguous prose blocks so native text selection spans across paragraphs, headings, and quotes in one drag.
  * When `mergeLists` is true (iOS), list blocks join the same prose section so a single read-only `UITextView` covers
  * multi-paragraph messages with lists seamlessly.

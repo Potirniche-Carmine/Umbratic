@@ -3,7 +3,7 @@ import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp
 import {mono, sans, type Colors} from './colors';
 import {copyText, cursorStyle, hoverProps, ios, isScrolling, macos, noFocusRing, openLink, pressableHover, useHoverCursor, web, windows} from './host';
 import {Icon} from './Icon';
-import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, placePictures, prepareShellCommand,
+import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks, placePictures, prepareShellCommand, splitStablePrefix, splitStreamingParagraph,
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
 import {holdsPress, proseRuns} from './pressable';
 import type {MessageImage, ShellEvent} from './protocol';
@@ -90,17 +90,20 @@ function usePressLook() {
   const hovered = (web || windows) && (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered);
-  const onHover = useCallback((next: boolean) => {
-    setBits(b => (next ? (b | 1) : 0));
-  }, []);
   // RCTVirtualTextView / RCTTextView on react-native-macos do not implement setOnMouseEnter:/setOnMouseLeave:;
   // cursorStyle('pointer') already sets the native pointer cursor on macOS without attaching View hover handlers.
   // Windows has no cursor style, but tells of the pointer over a text inside a text, so there the hover sets it.
-  const props: object = {
-    ...(web || windows ? hoverProps(onHover) : {}),
-    ...(web ? {onPointerDown: () => setBits(b => b | 2), onPointerUp: () => setBits(b => b & ~2), onPointerCancel: () => setBits(b => b & ~2)} : {}),
-    onPressIn: () => setBits(b => b | 2), onPressOut: () => setBits(b => b & ~2),
-  };
+  const props = useMemo<object>(() => {
+    const onHover = (next: boolean) => setBits(b => (next ? (b | 1) : 0));
+    const pressIn = () => setBits(b => b | 2);
+    const pressOut = () => setBits(b => b & ~2);
+    return {
+      ...(web || windows ? hoverProps(onHover) : {}),
+      ...(web ? {onPointerDown: pressIn, onPointerUp: pressOut, onPointerCancel: pressOut} : {}),
+      onPressIn: pressIn,
+      onPressOut: pressOut,
+    };
+  }, []);
   return {hovered, pressed, props};
 }
 
@@ -108,10 +111,11 @@ const FileLinkInner = memo(function FileLinkInner({code, label, onPress, style, 
   code: string; label?: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
 }) {
   const {hovered, pressed, props} = usePressLook();
+  const handlePress = useCallback(() => { if (!hasWebSelection()) onPress(code); }, [onPress, code]);
   const textStyle = !hovered && !pressed
     ? (style ? [styles.fileCursor, style] : styles.fileCursor)
     : [styles.fileCursor, style, hovered && styles.fileHovered, pressed && styles.filePressed];
-  return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(code); }}
+  return <Text {...props} onPress={handlePress}
     accessibilityRole="link" accessibilityLabel={`Open ${code}`}
     style={textStyle}>
     {label ?? code}
@@ -129,7 +133,8 @@ const LinkText = memo(function LinkText({target, onOpen, styles, children}: {
   target: string; onOpen: (target: string) => void; styles: InlineStyles; children: ReactNode;
 }) {
   const {hovered, pressed, props} = usePressLook();
-  return <Text {...props} onPress={() => { if (!hasWebSelection()) onOpen(target); }}
+  const handlePress = useCallback(() => { if (!hasWebSelection()) onOpen(target); }, [onOpen, target]);
+  return <Text {...props} onPress={handlePress}
     accessibilityRole="link" accessibilityLabel={target}
     style={!hovered && !pressed ? styles.link : [styles.link, hovered && styles.linkHovered, pressed && styles.filePressed]}>
     {children}
@@ -145,10 +150,11 @@ const MentionLink = memo(function MentionLink({label, handle, onPress, styles}: 
   label: string; handle: string; onPress: (handle: string) => void; styles: InlineStyles;
 }) {
   const {hovered, pressed, props} = usePressLook();
+  const handlePress = useCallback(() => { if (!hasWebSelection()) onPress(handle); }, [onPress, handle]);
   const textStyle = !hovered && !pressed
     ? styles.mentionCursor
     : [styles.mentionCursor, hovered && styles.mentionHovered, pressed && styles.filePressed];
-  return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(handle); }}
+  return <Text {...props} onPress={handlePress}
     accessibilityRole="button" accessibilityLabel={`Inspect ${handle}`}
     style={textStyle}>
     {turns(label, styles.groundTurn)}
@@ -690,21 +696,38 @@ function renderProseBlocks(
   return drawn;
 }
 
+const StreamingInlineChunk = memo(function StreamingInlineChunk({text, styles, keyPrefix, person, onMentionPress, onFilePress}: {
+  text: string; styles: InlineStyles; keyPrefix: string; person: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void;
+}) {
+  return <>{inline(text, styles, keyPrefix, onMentionPress, person, onFilePress)}</>;
+});
+
 const ProseSection = memo(function ProseSection({blocks, sectionIndex, styles, style, marginTop, metrics, press, streaming = false}: {
   blocks: ProseBlock[]; sectionIndex: number; styles: Styles; style?: StyleProp<TextStyle>; marginTop?: number; metrics: Metrics; press: Press; streaming?: boolean;
 }) {
-  // Only the iPhone's finished text is a text field, so only there is it split around what can be tapped.
-  const runs = useMemo(
-    () => proseRuns(renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press), ios && !streaming),
-    [blocks, sectionIndex, styles, style, metrics, press, streaming],
-  );
   const textStyle = style ? [styles.proseText, style] : styles.proseText;
   const top = marginTop ? {marginTop} : null;
-  if (runs.length === 1) {
-    return <SelectableText streaming={streaming} style={top ? [textStyle, top] : textStyle}>{runs[0].nodes}</SelectableText>;
+  const streamChunks = streaming && blocks.length === 1 && blocks[0].type === 'paragraph'
+    ? splitStreamingParagraph(blocks[0].text)
+    : null;
+  // Only the iPhone's finished text is a text field, so only there is it split around what can be tapped.
+  const runs = useMemo(
+    () => (streamChunks && streamChunks.length > 1
+      ? null
+      : proseRuns(renderProseBlocks(blocks, sectionIndex, styles, style, metrics, press), ios && !streaming)),
+    [blocks, sectionIndex, styles, style, metrics, press, streaming, !!(streamChunks && streamChunks.length > 1)],
+  );
+  if (streamChunks && streamChunks.length > 1) {
+    return <SelectableText streaming style={top ? [textStyle, top] : textStyle}>
+      {streamChunks.map((chunk, i) => <StreamingInlineChunk key={i} text={chunk} styles={styles} keyPrefix={`${sectionIndex}.0.${i}.`}
+        person={press.person} onMentionPress={press.onMentionPress} onFilePress={press.onFilePress} />)}
+    </SelectableText>;
+  }
+  if (runs!.length === 1) {
+    return <SelectableText streaming={streaming} style={top ? [textStyle, top] : textStyle}>{runs![0].nodes}</SelectableText>;
   }
   return <View style={[styles.root, top]}>
-    {runs.map((run, i) => <SelectableText key={i} streaming={streaming}
+    {runs!.map((run, i) => <SelectableText key={i} streaming={streaming}
       style={i && !run.afterHeading ? [textStyle, {marginTop: metrics.lineHeight ?? 22}] : textStyle}>{run.nodes}</SelectableText>)}
   </View>;
 });
@@ -719,8 +742,30 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
   const base = useStyles();
   const ground = macos ? opaqueOver(surface ?? colors.bg, colors.bg) : colors.bg;
   const styles = onSurface(base, colors, ground);
-  const sections = useMemo(() => (pictures?.length ? groupMarkdownSections(placePictures(blocksOf(body, !streaming), pictures), ios) : sectionsOf(body, !streaming)),
-    [body, pictures, streaming]);
+  const streamCacheRef = useRef<{stableText: string; stableSections: Section[]}>({stableText: '', stableSections: []});
+  const sections = useMemo(() => {
+    if (streaming && !pictures?.length) {
+      const cache = streamCacheRef.current;
+      if (!body.startsWith(cache.stableText)) {
+        cache.stableText = '';
+        cache.stableSections = [];
+      }
+      const {stable, tail} = splitStablePrefix(body);
+      if (stable.length > cache.stableText.length) {
+        const added = stable.slice(cache.stableText.length);
+        const addedSections = groupMarkdownSections(parseBlocks(added), ios);
+        cache.stableSections = cache.stableSections.length ? [...cache.stableSections, ...addedSections] : addedSections;
+        cache.stableText = stable;
+      }
+      if (!tail) return cache.stableSections;
+      const tailSections = groupMarkdownSections(parseBlocks(tail), ios);
+      return cache.stableSections.length ? [...cache.stableSections, ...tailSections] : tailSections;
+    }
+    if (streamCacheRef.current.stableText) {
+      streamCacheRef.current = {stableText: '', stableSections: []};
+    }
+    return pictures?.length ? groupMarkdownSections(placePictures(blocksOf(body, !streaming), pictures), ios) : sectionsOf(body, !streaming);
+  }, [body, pictures, streaming]);
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
   const metrics = useMemo<Metrics>(() => {
@@ -736,26 +781,28 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
   if (sections.length === 1 && sections[0].type === 'prose') {
     return <ProseSection blocks={sections[0].blocks} sectionIndex={0} styles={styles} style={style} metrics={metrics} press={press} streaming={streaming} />;
   }
+  const lastIndex = sections.length - 1;
   return <View style={styles.root}>
     {sections.map((section, sectionIndex) => {
       // A list sits close under the line that leads into it, and what follows a heading close under the heading.
       const before = sectionIndex > 0 ? sections[sectionIndex - 1] : null;
       const underHeading = before?.type === 'prose' && before.blocks[before.blocks.length - 1].type === 'heading';
       const gap = !before ? 0 : section.type === 'list' || underHeading ? 6 : 10;
+      const sectionStreaming = streaming && sectionIndex === lastIndex;
       if (section.type === 'list') {
         return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
       if (section.type === 'pictures') return <ReplyPictures key={sectionIndex} pictures={section.pictures} marginTop={gap} onPreview={onPreviewImage} />;
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap}
-          streaming={streaming && sectionIndex === sections.length - 1} hideRun={streaming} />;
+          streaming={sectionStreaming} hideRun={streaming} />;
       }
       if (section.type === 'table') {
         // A table's head row has the code's gray ground, which the code in it is laid over.
         return <Table key={sectionIndex} section={section} marginTop={gap} metrics={metrics} press={press} sectionIndex={sectionIndex}
-          styles={styles} headStyles={macos ? onSurface(base, colors, opaqueOver(colors.code, ground)) : styles} streaming={streaming} />;
+          styles={styles} headStyles={macos ? onSurface(base, colors, opaqueOver(colors.code, ground)) : styles} streaming={sectionStreaming} />;
       }
-      return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} streaming={streaming} />;
+      return <ProseSection key={sectionIndex} blocks={section.blocks} sectionIndex={sectionIndex} styles={styles} style={style} marginTop={gap} metrics={metrics} press={press} streaming={sectionStreaming} />;
     })}
   </View>;
 });

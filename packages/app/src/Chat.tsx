@@ -1001,15 +1001,16 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
 
   // Switching between two non-empty channels of the same height skips onContentSizeChange/onLayout: scroll explicitly.
   useEffect(() => {
-    if (hasThreads && follow.current.following) scroll.current?.scrollToEnd({animated: false});
-  }, [channelId, hasThreads]);
+    if (open && hasThreads && follow.current.following) scroll.current?.scrollToEnd({animated: false});
+  }, [channelId, hasThreads, open]);
   // A chat opens at its end, also one that was kept.
   const wasOpen = useRef(open);
   useLayoutEffect(() => {
     if (open && !wasOpen.current) {
       resetFollow(follow.current);
       const end = visibleLenRef.current;
-      setWindowState({channelId, range: [Math.max(0, end - INITIAL_WINDOW_TAIL), end]});
+      const start = Math.max(0, end - INITIAL_WINDOW_TAIL);
+      setWindowState(prev => (prev.channelId === channelId && prev.range[0] === start && prev.range[1] === end ? prev : {channelId, range: [start, end]}));
       scroll.current?.scrollToEnd({animated: false});
     }
     wasOpen.current = open;
