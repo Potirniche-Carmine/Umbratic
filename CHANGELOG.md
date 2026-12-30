@@ -2,6 +2,7 @@
 
 ## [0.5.4](docs/releases/0.5.4.md)
 
+- **Chats open again on the iPhone.** In 0.5.3, tapping a chat in the iPhone app asked your computer for it and then went straight back to the list. Every chat now opens, and so does one you reach from a notification or the **Board**.
 - **File names agents link to are links.** Some models write a link to a file inside code marks, and a reply then showed the whole address, such as `[App.tsx](file:///Users/…)`. It now shows just the file's name. Click it to open the file.
 
 ## [0.5.3](docs/releases/0.5.3.md)
