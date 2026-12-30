@@ -703,14 +703,20 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
           }
         }
       }
-      setTasksById(prev => (sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks}));
-      if (activeRef.current) {
+      setTasksById(prev => {
+        if (!prev[id] && !result.tasks.length) return prev;
+        return sameTaskList(prev[id], result.tasks) ? prev : {...prev, [id]: result.tasks};
+      });
+      if (activeRef.current && result.activity.length) {
         keepNotes(id, result.activity);
         keepSpeeds(id, result.activity);
       }
-      const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
       setActivityById(prev => {
         const currentAct = prev[id] ?? EMPTY_ACTIVITY;
+        if (!result.activity.length) {
+          return Object.keys(currentAct).length === 0 ? prev : {...prev, [id]: EMPTY_ACTIVITY};
+        }
+        const nextActivity = Object.fromEntries(result.activity.map(item => [item.handle, item]));
         if (sameActivityMap(currentAct, nextActivity)) return prev;
         return {...prev, [id]: nextActivity};
       });

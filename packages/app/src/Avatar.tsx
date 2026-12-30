@@ -92,29 +92,47 @@ const faces: Record<ProviderId, {background: string; mark?: string; border: bool
   opencode: {background: brandColors.opencode, border: true, scale: 0.54},
 };
 
+const AVATAR_CACHE = new Map<string, React.ReactElement>();
+const MAX_AVATAR_CACHE = 128;
+
+function cacheAvatar(key: string, el: React.ReactElement): React.ReactElement {
+  if (AVATAR_CACHE.size >= MAX_AVATAR_CACHE) {
+    const oldest = AVATAR_CACHE.keys().next().value;
+    if (oldest !== undefined) AVATAR_CACHE.delete(oldest);
+  }
+  AVATAR_CACHE.set(key, el);
+  return el;
+}
+
 /** Who wrote something: the person (`provider` absent, showing initials when named) or an agent of a provider. */
 export const Avatar = memo(function Avatar({provider, userName, size = 26}: {provider?: ProviderId | null; userName?: string; size?: number}) {
   const {colors} = useTheme();
   if (!provider) {
     const initials = userName ? initialsForName(userName) : '';
+    const key = `u:${initials}:${size}:${colors.user}:${colors.onUser}`;
+    const hit = AVATAR_CACHE.get(key);
+    if (hit) return hit;
     if (!initials) {
-      return <CircleFill size={size} fill={colors.user}>
+      return cacheAvatar(key, <CircleFill size={size} fill={colors.user}>
         <Svg width={size} height={size} viewBox="0 0 24 24">
           <Circle cx={12} cy={8.65} r={2.95} fill={colors.onUser} />
           <Path d="M6.4 17.35C7.05 14.55 9.2 13 12 13C14.8 13 16.95 14.55 17.6 17.35C17.68 17.7 17.42 18 17.06 18H6.94C6.58 18 6.32 17.7 6.4 17.35Z" fill={colors.onUser} />
         </Svg>
-      </CircleFill>;
+      </CircleFill>);
     }
     const fontSize = Math.max(9, Math.round(size * 0.42));
-    return <CircleFill size={size} fill={colors.user}>
+    return cacheAvatar(key, <CircleFill size={size} fill={colors.user}>
       <Text selectable={false} numberOfLines={1} style={[styles.initials, {color: colors.onUser, fontSize, lineHeight: Math.round(fontSize * 1.15)}]}>{initials}</Text>
-    </CircleFill>;
+    </CircleFill>);
   }
   const face = faces[provider];
+  const key = `p:${provider}:${size}:${face.border ? colors.faceBorder : ''}`;
+  const hit = AVATAR_CACHE.get(key);
+  if (hit) return hit;
   const markSize = snapMarkSize(size, face.scale);
-  return <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
+  return cacheAvatar(key, <CircleFill size={size} fill={face.background} stroke={face.border ? colors.faceBorder : undefined} strokeWidth={1}>
     <ProviderMark provider={provider} size={markSize} color={face.mark} badge />
-  </CircleFill>;
+  </CircleFill>);
 });
 
 /** Faces side by side, each a little over the one before it, as on the pills. A crisp vector ring of the surface's

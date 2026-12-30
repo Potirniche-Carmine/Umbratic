@@ -207,6 +207,19 @@ function fit(name: keyof typeof drawings, size: number, points: number, scale: n
   return known;
 }
 
+/** Shared leaf SVG elements keyed by icon, colour, size, stroke and pixel ratio. */
+const ELEMENT_CACHE = new Map<string, React.ReactElement>();
+const MAX_ELEMENT_CACHE = 256;
+
+function cacheElement(key: string, el: React.ReactElement): React.ReactElement {
+  if (ELEMENT_CACHE.size >= MAX_ELEMENT_CACHE) {
+    const oldest = ELEMENT_CACHE.keys().next().value;
+    if (oldest !== undefined) ELEMENT_CACHE.delete(oldest);
+  }
+  ELEMENT_CACHE.set(key, el);
+  return el;
+}
+
 /**
  * A glyph in one colour. `stroke` (1.8 by default) is in the 24-unit grid of the drawing, so it thins as the icon
  * shrinks: below 16px it is thickened to draw as wide a line as at 16px, so small icons do not fade. A Lucide drawing
@@ -214,16 +227,20 @@ function fit(name: keyof typeof drawings, size: number, points: number, scale: n
  * glyphs take `stroke` as given, or their own.
  */
 export const Icon = React.memo(function Icon({name, color, size = 16, stroke}: {name: IconName; color: string; size?: number; stroke?: number}) {
+  const scale = PixelRatio.get() || 1;
+  const cacheKey = `${name}:${color}:${size}:${stroke ?? ''}:${scale}`;
+  const cached = ELEMENT_CACHE.get(cacheKey);
+  if (cached) return cached;
   if (name in glyphs) {
     const Glyph = glyphs[name as keyof typeof glyphs];
     const line = stroke ?? 1.8;
     const strokeWidth = snapped.has(name) ? stroke : size < 16 ? Math.min(line * 16 / size, 3) : line;
-    return <Glyph accessible={false} size={size} color={color} strokeWidth={strokeWidth} />;
+    return cacheElement(cacheKey, <Glyph accessible={false} size={size} color={color} strokeWidth={strokeWidth} />);
   }
   const line = stroke ?? 1.8;
   const points = (size < 16 ? Math.min(line * 16 / size, 3) : line) * size / 24;
-  const {d, box, line: width} = fit(name as keyof typeof drawings, size, points, PixelRatio.get() || 1);
-  return <Svg width={size} height={size} viewBox={`0 0 ${box} ${box}`} fill="none" accessible={false}>
+  const {d, box, line: width} = fit(name as keyof typeof drawings, size, points, scale);
+  return cacheElement(cacheKey, <Svg width={size} height={size} viewBox={`0 0 ${box} ${box}`} fill="none" accessible={false}>
     <Path d={d} stroke={color} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" />
-  </Svg>;
+  </Svg>);
 });
