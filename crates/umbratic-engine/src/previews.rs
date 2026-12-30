@@ -9,10 +9,16 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::model::{Artifact, Browser, ClaudeArtifact, Theme};
 use crate::providers::{browser_program, chromium_in, playwright_browsers};
@@ -26,6 +32,11 @@ const MAX_CONCURRENT: usize = 2;
 /// How many pages of the Claude account are read ahead of being opened.
 const MAX_CLAUDE_WARM: usize = 12;
 const RENDER_LIMIT: Duration = Duration::from_secs(15);
+const CDP_START_LIMIT: Duration = Duration::from_secs(5);
+const CDP_LOAD_LIMIT: Duration = Duration::from_secs(4);
+const CDP_CMD_LIMIT: Duration = Duration::from_secs(8);
+const CDP_SETTLE: Duration = Duration::from_millis(30);
+const BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const PREVIEW_EXTS: [(&str, &str); 4] = [
     ("png", "image/png"),
     ("jpg", "image/jpeg"),
@@ -51,16 +62,17 @@ impl FileStamp {
     }
 }
 
-type RenderWaiter = watch::Receiver<Option<Option<String>>>;
+type RenderPayload = Arc<(Vec<u8>, &'static str)>;
+type RenderWaiter = watch::Receiver<Option<Option<RenderPayload>>>;
 
 struct InflightGuard<'a> {
     map: &'a Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
     key: (PathBuf, bool),
-    tx: Option<watch::Sender<Option<Option<String>>>>,
+    tx: Option<watch::Sender<Option<Option<RenderPayload>>>>,
 }
 
 impl<'a> InflightGuard<'a> {
-    fn finish(mut self, value: &Option<String>) {
+    fn finish(mut self, value: &Option<RenderPayload>) {
         self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(value.clone()));
@@ -77,11 +89,311 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Manages a small pool of persistent headless Chromium CDP processes for fast batch preview rendering.
+struct BrowserPool {
+    idle: Arc<tokio::sync::Mutex<Vec<PooledBrowser>>>,
+    reaper_running: Arc<AtomicBool>,
+}
+
+impl Default for BrowserPool {
+    fn default() -> Self {
+        Self {
+            idle: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            reaper_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl BrowserPool {
+    async fn render(&self, browser_path: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
+        let mut session = self.take(browser_path).await;
+        if session.is_none() {
+            session = PooledBrowser::spawn(browser_path).await;
+        }
+        let Some(mut browser) = session else {
+            return None;
+        };
+        match browser.capture(source, dark).await {
+            Some(bytes) => {
+                browser.last_used = Instant::now();
+                self.put_back(browser).await;
+                Some((bytes, "image/png"))
+            }
+            None => {
+                // Drop invalidates and cleans up the broken browser process + profile dir.
+                drop(browser);
+                None
+            }
+        }
+    }
+
+    async fn take(&self, browser_path: &Path) -> Option<PooledBrowser> {
+        let mut idle = self.idle.lock().await;
+        while let Some(browser) = idle.pop() {
+            if browser.path == browser_path && browser.last_used.elapsed() < BROWSER_IDLE_TIMEOUT {
+                return Some(browser);
+            }
+            drop(browser);
+        }
+        None
+    }
+
+    async fn put_back(&self, browser: PooledBrowser) {
+        {
+            let mut idle = self.idle.lock().await;
+            if idle.len() >= MAX_CONCURRENT {
+                drop(browser);
+                return;
+            }
+            idle.push(browser);
+        }
+        if !self.reaper_running.swap(true, Ordering::AcqRel) {
+            let idle = self.idle.clone();
+            let running = self.reaper_running.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let mut guard = idle.lock().await;
+                    guard.retain(|b| b.last_used.elapsed() < BROWSER_IDLE_TIMEOUT);
+                    if guard.is_empty() {
+                        running.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            });
+        }
+    }
+}
+
+struct PooledBrowser {
+    path: PathBuf,
+    _scratch: ScratchDir,
+    child: tokio::process::Child,
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    last_used: Instant,
+}
+
+impl Drop for PooledBrowser {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: the child leads its own process group created by `plain_command`.
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+impl PooledBrowser {
+    async fn spawn(browser: &Path) -> Option<Self> {
+        let scratch = ScratchDir::new()?;
+        let profile = scratch.path().join("profile");
+        let _ = std::fs::create_dir_all(&profile);
+
+        let mut command = crate::providers::plain_command(browser);
+        command
+            .args([
+                "--headless",
+                "--remote-debugging-port=0",
+                "--hide-scrollbars",
+                "--force-device-scale-factor=1",
+                &format!("--window-size={WINDOW_WIDTH},{WINDOW_HEIGHT}"),
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-sync",
+                "--mute-audio",
+                &format!("--user-data-dir={}", profile.display()),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = command.spawn().ok()?;
+        let stderr = child.stderr.take()?;
+
+        let ws_url = tokio::time::timeout(CDP_START_LIMIT, async {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some((_, after)) = line.split_once("DevTools listening on ") {
+                    let url = after.trim().to_owned();
+                    if url.starts_with("ws://127.0.0.1:") {
+                        return Some(url);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(ws_url) = ws_url else {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            }
+            let _ = child.kill().await;
+            return None;
+        };
+
+        let (ws, _) = match tokio::time::timeout(CDP_START_LIMIT, tokio_tungstenite::connect_async(&ws_url)).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                }
+                let _ = child.kill().await;
+                return None;
+            }
+        };
+
+        Some(Self {
+            path: browser.to_path_buf(),
+            _scratch: scratch,
+            child,
+            ws,
+            next_id: 1,
+            last_used: Instant::now(),
+        })
+    }
+
+    async fn send_cmd(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Option<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = Value::String(sid.to_owned());
+        }
+        let text = serde_json::to_string(&msg).ok()?;
+        tokio::time::timeout(CDP_CMD_LIMIT, self.ws.send(WsMessage::Text(text.into()))).await.ok()?.ok()?;
+
+        tokio::time::timeout(CDP_CMD_LIMIT, async {
+            while let Some(frame) = self.ws.next().await {
+                let frame = frame.ok()?;
+                let WsMessage::Text(body) = frame else { continue };
+                let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
+                if value.get("id").and_then(Value::as_u64) == Some(id) {
+                    if value.get("error").is_some() {
+                        return None;
+                    }
+                    return Some(value.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn wait_load_event(&mut self, session_id: &str) {
+        let _ = tokio::time::timeout(CDP_LOAD_LIMIT, async {
+            while let Some(Ok(frame)) = self.ws.next().await {
+                let WsMessage::Text(body) = frame else { continue };
+                let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
+                if value.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
+                    && value.get("sessionId").and_then(Value::as_str) == Some(session_id)
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn capture(&mut self, source: &Path, dark: bool) -> Option<Vec<u8>> {
+        let ctx_res = self.send_cmd(None, "Target.createBrowserContext", json!({})).await?;
+        let context_id = ctx_res.get("browserContextId")?.as_str()?.to_owned();
+
+        let captured = self.capture_in_context(&context_id, source, dark).await;
+
+        let _ = self
+            .send_cmd(None, "Target.disposeBrowserContext", json!({ "browserContextId": context_id }))
+            .await;
+
+        captured
+    }
+
+    async fn capture_in_context(&mut self, context_id: &str, source: &Path, dark: bool) -> Option<Vec<u8>> {
+        let target_res = self
+            .send_cmd(
+                None,
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "width": WINDOW_WIDTH,
+                    "height": WINDOW_HEIGHT,
+                    "browserContextId": context_id
+                }),
+            )
+            .await?;
+        let target_id = target_res.get("targetId")?.as_str()?.to_owned();
+
+        let attach_res = self
+            .send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
+            .await?;
+        let session_id = attach_res.get("sessionId")?.as_str()?.to_owned();
+
+        self.send_cmd(Some(&session_id), "Page.enable", json!({})).await?;
+        self.send_cmd(
+            Some(&session_id),
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": WINDOW_WIDTH,
+                "height": WINDOW_HEIGHT,
+                "deviceScaleFactor": 1,
+                "mobile": false
+            }),
+        )
+        .await?;
+        self.send_cmd(
+            Some(&session_id),
+            "Emulation.setEmulatedMedia",
+            json!({
+                "features": [{
+                    "name": "prefers-color-scheme",
+                    "value": if dark { "dark" } else { "light" }
+                }]
+            }),
+        )
+        .await?;
+
+        let url = file_url(source);
+        self.send_cmd(Some(&session_id), "Page.navigate", json!({ "url": url })).await?;
+        self.wait_load_event(&session_id).await;
+        tokio::time::sleep(CDP_SETTLE).await;
+
+        let shot = self
+            .send_cmd(
+                Some(&session_id),
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "clip": {
+                        "x": 0,
+                        "y": 0,
+                        "width": WINDOW_WIDTH,
+                        "height": WINDOW_HEIGHT,
+                        "scale": 0.5
+                    }
+                }),
+            )
+            .await?;
+        let encoded = shot.get("data")?.as_str()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        (!bytes.is_empty()).then_some(bytes)
+    }
+}
+
 /// Manages concurrent rendering, deduplication, and failure caching for artifact previews.
 pub struct Previews {
     limit: Arc<Semaphore>,
     inflight: Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
     failed: Mutex<HashMap<(PathBuf, bool), FileStamp>>,
+    pool: Arc<BrowserPool>,
 }
 
 impl Default for Previews {
@@ -96,22 +408,41 @@ impl Previews {
             limit: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             inflight: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
+            pool: Arc::new(BrowserPool::default()),
         }
     }
 
     /// Returns a `data:` URL preview of `source` for the given theme, rendering and caching it if needed.
     pub async fn render(&self, data_dir: &Path, source: &Path, dark: bool) -> Option<String> {
+        let (bytes, mime) = self.render_bytes(data_dir, source, dark).await?;
+        Some(data_url(mime, &bytes))
+    }
+
+    /// Returns raw `(bytes, mime)` preview of `source` for the given theme without base64 encoding.
+    pub async fn render_bytes(&self, data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
         let data_dir = data_dir.to_path_buf();
-        self.render_with(source, dark, move |path, is_dark| {
+        let pool = self.pool.clone();
+        self.render_bytes_with(source, dark, move |path, is_dark| {
             let data_dir = data_dir.clone();
             let path = path.to_path_buf();
-            async move { render_source(&data_dir, &path, is_dark).await }
+            let pool = pool.clone();
+            async move { render_source(&pool, &data_dir, &path, is_dark).await }
         })
         .await
     }
 
     /// Same as `render`, using an injected renderer closure (used by tests).
+    #[cfg(test)]
     async fn render_with<F, Fut>(&self, source: &Path, dark: bool, renderer: F) -> Option<String>
+    where
+        F: FnOnce(&Path, bool) -> Fut,
+        Fut: Future<Output = Option<(Vec<u8>, &'static str)>>,
+    {
+        let (bytes, mime) = self.render_bytes_with(source, dark, renderer).await?;
+        Some(data_url(mime, &bytes))
+    }
+
+    async fn render_bytes_with<F, Fut>(&self, source: &Path, dark: bool, renderer: F) -> Option<(Vec<u8>, &'static str)>
     where
         F: FnOnce(&Path, bool) -> Fut,
         Fut: Future<Output = Option<(Vec<u8>, &'static str)>>,
@@ -120,7 +451,8 @@ impl Previews {
             return None;
         }
         let stamp = FileStamp::of(source)?;
-        if let Some(cached) = read_cached(source, dark, stamp) {
+        let cache_src = source.to_path_buf();
+        if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || read_cached_bytes(&cache_src, dark, stamp)).await {
             return Some(cached);
         }
         let key = (canonical_or_owned(source), dark);
@@ -149,7 +481,7 @@ impl Previews {
         if let Some(rx) = waiting.as_mut() {
             loop {
                 if let Some(value) = rx.borrow().clone() {
-                    return value;
+                    return value.map(|payload| (*payload).clone());
                 }
                 if rx.changed().await.is_err() {
                     return None;
@@ -159,8 +491,9 @@ impl Previews {
 
         let guard = guard.expect("guard set when not waiting");
         // Re-check cache after entering as leader.
-        let result = if let Some(cached) = read_cached(source, dark, stamp) {
-            Some(cached)
+        let cache_src = source.to_path_buf();
+        let result: Option<RenderPayload> = if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || read_cached_bytes(&cache_src, dark, stamp)).await {
+            Some(Arc::new(cached))
         } else {
             let _permit = match self.limit.clone().acquire_owned().await {
                 Ok(permit) => permit,
@@ -171,8 +504,10 @@ impl Previews {
             };
             match renderer(source, dark).await {
                 Some((bytes, mime)) => {
-                    write_cached(source, dark, &bytes, mime);
-                    Some(data_url(mime, &bytes))
+                    let write_src = source.to_path_buf();
+                    let write_bytes = bytes.clone();
+                    let _ = tokio::task::spawn_blocking(move || write_cached(&write_src, dark, &write_bytes, mime)).await;
+                    Some(Arc::new((bytes, mime)))
                 }
                 None => {
                     self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, stamp);
@@ -181,7 +516,7 @@ impl Previews {
             }
         };
         guard.finish(&result);
-        result
+        result.map(|payload| (*payload).clone())
     }
 }
 
@@ -214,19 +549,38 @@ pub fn warm_file(previews: Arc<Previews>, data_dir: PathBuf, path: PathBuf, them
 }
 
 /// Queues background preview renders for missing previews in a project's artifact list (newest first).
+/// Active theme (first in `themes`) is warmed before secondary themes, up to `MAX_CONCURRENT` at once.
 pub fn warm_project(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<Artifact>, themes: Vec<bool>) {
     tokio::spawn(async move {
-        for item in items {
-            let path = PathBuf::from(&item.path);
-            if !supported(&path) {
-                continue;
-            }
-            let Some(stamp) = FileStamp::of(&path) else { continue };
-            for &dark in &themes {
+        let mut todo: Vec<(PathBuf, bool)> = Vec::new();
+        for &dark in &themes {
+            for item in &items {
+                let path = PathBuf::from(&item.path);
+                if !supported(&path) {
+                    continue;
+                }
+                let Some(stamp) = FileStamp::of(&path) else { continue };
                 if !has_fresh_cache(&path, dark, stamp) {
-                    let _ = previews.render(&data_dir, &path, dark).await;
+                    todo.push((path, dark));
                 }
             }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
+        let mut tasks = Vec::with_capacity(todo.len());
+        for (path, dark) in todo {
+            let Ok(permit) = slots.clone().acquire_owned().await else { break };
+            let previews = previews.clone();
+            let data_dir = data_dir.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = permit;
+                let _ = previews.render_bytes(&data_dir, &path, dark).await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     });
 }
@@ -349,10 +703,10 @@ fn has_fresh_cache(source: &Path, dark: bool, source_stamp: FileStamp) -> bool {
     find_fresh_cache(source, dark, source_stamp).is_some()
 }
 
-fn read_cached(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<String> {
+fn read_cached_bytes(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<(Vec<u8>, &'static str)> {
     let (path, mime) = find_fresh_cache(source, dark, source_stamp)?;
     let bytes = std::fs::read(&path).ok()?;
-    (!bytes.is_empty()).then(|| data_url(mime, &bytes))
+    (!bytes.is_empty()).then_some((bytes, mime))
 }
 
 fn write_cached(source: &Path, dark: bool, bytes: &[u8], mime: &str) {
@@ -381,11 +735,14 @@ fn decode_data_url(url: &str) -> Option<(Vec<u8>, &'static str)> {
     Some((bytes, mime))
 }
 
-async fn render_source(data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
+async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
     let ext = extension_of(source)?;
     match ext.as_str() {
         "html" | "htm" | "svg" => {
             if let Some(browser) = find_browser() {
+                if let Some(rendered) = pool.render(&browser, source, dark).await {
+                    return Some(rendered);
+                }
                 render_browser(&browser, source, dark).await
             } else if cfg!(target_os = "macos") {
                 render_qlmanage(source).await

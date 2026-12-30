@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,6 +51,43 @@ fn root(data: &Path) -> PathBuf {
     data.join("artifacts")
 }
 
+struct CachedList {
+    dir_mtime_nanos: u128,
+    items: Vec<Artifact>,
+}
+
+static CANONICAL_ROOTS: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> = LazyLock::new(Default::default);
+static LIST_CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), CachedList>>> = LazyLock::new(Default::default);
+static CLAUDE_LIST_CACHE: LazyLock<Mutex<HashMap<PathBuf, (u64, u128, ClaudeArtifacts)>>> = LazyLock::new(Default::default);
+
+fn modified_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos())
+}
+
+fn canonical_root(data: &Path) -> Option<PathBuf> {
+    if let Some(cached) = CANONICAL_ROOTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(data).cloned() {
+        if cached.is_dir() {
+            return Some(cached);
+        }
+    }
+    let resolved = std::fs::canonicalize(root(data)).ok()?;
+    CANONICAL_ROOTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(data.to_path_buf(), resolved.clone());
+    Some(resolved)
+}
+
+fn invalidate_list(data: &Path, project: &str) {
+    LIST_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(data.to_path_buf(), project.to_owned()));
+}
+
 /// A name of Umbratic's own making, and so one folder deep: ids come back from a window or an agent.
 fn plain(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
@@ -84,7 +121,22 @@ pub fn list(data: &Path, project: &str) -> Vec<Artifact> {
     if !plain(project) {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir(root(data).join(project)) else { return Vec::new() };
+    let project_dir = root(data).join(project);
+    let Ok(dir_meta) = std::fs::metadata(&project_dir) else {
+        invalidate_list(data, project);
+        return Vec::new();
+    };
+    let dir_mtime = modified_nanos(&dir_meta);
+    let key = (data.to_path_buf(), project.to_owned());
+    if let Some(cached) = LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        if cached.dir_mtime_nanos == dir_mtime && dir_mtime != 0 {
+            return cached.items.clone();
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(&project_dir) else {
+        invalidate_list(data, project);
+        return Vec::new();
+    };
     let mut out: Vec<Artifact> = entries
         .flatten()
         .filter_map(|entry| {
@@ -93,6 +145,10 @@ pub fn list(data: &Path, project: &str) -> Vec<Artifact> {
         })
         .collect();
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    LIST_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, CachedList { dir_mtime_nanos: dir_mtime, items: out.clone() });
     out
 }
 
@@ -152,12 +208,14 @@ pub fn save(data: &Path, project: &str, channel: &str, provider: Option<Provider
     if before.is_some() {
         crate::previews::clear(&folder);
     }
+    invalidate_list(data, project);
     Ok(told(project, &id, &folder, kept))
 }
 
 pub fn remove(data: &Path, project: &str, id: &str) -> Result<(), String> {
     let folder = folder(data, project, id)?;
     remove_own_folder(&root(data).join(project), &folder);
+    invalidate_list(data, project);
     Ok(())
 }
 
@@ -165,12 +223,13 @@ pub fn remove(data: &Path, project: &str, id: &str) -> Result<(), String> {
 pub fn remove_project(data: &Path, project: &str) {
     if plain(project) {
         remove_own_folder(&root(data), &root(data).join(project));
+        invalidate_list(data, project);
     }
 }
 
 /// Whether `path` is an artifact's file, or a page read from the person's Claude account.
 pub fn holds(data: &Path, path: &Path) -> bool {
-    let (Ok(root), Ok(path)) = (std::fs::canonicalize(root(data)), std::fs::canonicalize(path)) else { return false };
+    let (Some(root), Ok(path)) = (canonical_root(data), std::fs::canonicalize(path)) else { return false };
     path.starts_with(root)
         && path.is_file()
         && path.file_name().is_some_and(|name| {
@@ -268,13 +327,35 @@ fn claude_listed(data: &Value) -> Option<Vec<ClaudeArtifact>> {
 pub async fn claude(paths: &Paths, data: &Path, refresh: bool) -> Result<ClaudeArtifacts, String> {
     let kept = root(data).join(CLAUDE).join("list.json");
     if !refresh {
-        return Ok(std::fs::read(&kept).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default());
+        let Ok(meta) = std::fs::metadata(&kept) else {
+            CLAUDE_LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&kept);
+            return Ok(ClaudeArtifacts::default());
+        };
+        let (len, mtime) = (meta.len(), modified_nanos(&meta));
+        if let Some((c_len, c_mtime, cached)) = CLAUDE_LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&kept) {
+            if *c_len == len && *c_mtime == mtime && mtime != 0 {
+                return Ok(cached.clone());
+            }
+        }
+        let parsed: ClaudeArtifacts = std::fs::read(&kept).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        CLAUDE_LIST_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(kept, (len, mtime, parsed.clone()));
+        return Ok(parsed);
     }
     let (_, listed) = ask_claude(paths, data, &json!({"action": "list", "limit": 200})).await?;
     let items = claude_listed(&listed).ok_or("Claude Code listed no artifacts.")?;
     let listed = ClaudeArtifacts { at: Some(now()), items };
     if let Ok(bytes) = serde_json::to_vec(&listed) {
-        let _ = std::fs::write(&kept, bytes);
+        if std::fs::write(&kept, bytes).is_ok() {
+            if let Ok(meta) = std::fs::metadata(&kept) {
+                CLAUDE_LIST_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(kept, (meta.len(), modified_nanos(&meta), listed.clone()));
+            }
+        }
     }
     Ok(listed)
 }

@@ -1017,6 +1017,15 @@ impl Engine {
         self.store.read_image_bytes(path, max_px)
     }
 
+    /// Reads raw bytes and MIME type of an artifact preview inside Umbratic's `artifacts/` folder for the loopback `/preview` route.
+    pub async fn read_preview_bytes(&self, path: &str, dark: bool) -> Option<(Vec<u8>, &'static str)> {
+        let candidate = Path::new(path);
+        if !crate::artifacts::holds(&self.data_dir, candidate) {
+            return None;
+        }
+        self.previews.render_bytes(&self.data_dir, candidate, dark).await
+    }
+
     /// Gracefully flushes queued agent steps, SQLite WAL, and runs `PRAGMA optimize` before process exit or update restart.
     pub fn shutdown(&self) {
         self.flush_steps_sync(Duration::from_secs(2));
@@ -2233,6 +2242,113 @@ impl Engine {
                     .await
                     .unwrap_or_else(|e| encode::<Browse>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
+            "artifacts.list" => {
+                let project = match given::<String>(params, "projectId") {
+                    Ok(project) => project,
+                    Err(error) => return encode::<Vec<crate::model::Artifact>>(id, Err(error)),
+                };
+                let data = self.data_dir.clone();
+                let items = match tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await {
+                    Ok(items) => items,
+                    Err(error) => return encode::<Vec<crate::model::Artifact>>(id, Err(error.to_string())),
+                };
+                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
+                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
+                return encode(id, Ok(items));
+            }
+            "artifacts.read" => {
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => path,
+                    Err(error) => return encode::<FileView>(id, Err(error)),
+                };
+                return encode(id, self.artifact_file(Path::new(&path)).await);
+            }
+            "artifacts.preview" => {
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => PathBuf::from(path),
+                    Err(error) => return encode::<Option<String>>(id, Err(error)),
+                };
+                let dark = params["dark"].as_bool().unwrap_or(false);
+                if !crate::artifacts::holds(&self.data_dir, &path) {
+                    return encode::<Option<String>>(id, Ok(None));
+                }
+                return encode(id, Ok(self.previews.render(&self.data_dir, &path, dark).await));
+            }
+            "files.read" => {
+                let channel = match given::<String>(params, "channelId") {
+                    Ok(channel) => channel,
+                    Err(error) => return encode::<FileView>(id, Err(error)),
+                };
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => path,
+                    Err(error) => return encode::<FileView>(id, Err(error)),
+                };
+                if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
+                    return encode(id, self.artifact_file(Path::new(&path)).await);
+                }
+                let file = match self.channel_file(&channel, &path).await {
+                    Ok(file) => file,
+                    Err(error) => return encode::<FileView>(id, Err(error)),
+                };
+                let Some(kind) = documents::kind(&file.path) else {
+                    let res = tokio::task::spawn_blocking(move || file.text())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Umbratic could not read that file: {e}.")));
+                    return encode(id, res);
+                };
+                let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
+                return encode(id, Ok(FileView { document: Some(shown), ..file.empty(true) }));
+            }
+            "files.page" => {
+                let channel = match given::<String>(params, "channelId") {
+                    Ok(channel) => channel,
+                    Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
+                };
+                let path = match given::<String>(params, "path") {
+                    Ok(path) => path,
+                    Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
+                };
+                let file = if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
+                    match find_file(&self.data_dir.join("artifacts"), &path) {
+                        Ok(file) => file,
+                        Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
+                    }
+                } else {
+                    match self.channel_file(&channel, &path).await {
+                        Ok(file) => file,
+                        Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
+                    }
+                };
+                let Some(kind) = documents::kind(&file.path) else {
+                    return encode::<crate::model::PageImage>(id, Err("This file has no pages to show.".to_owned()));
+                };
+                let page = params["page"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as usize;
+                let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
+                return encode(id, documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await);
+            }
+            "files.find" => {
+                let channel_id = match given::<String>(params, "channelId") {
+                    Ok(channel_id) => channel_id,
+                    Err(error) => return encode::<Vec<Found>>(id, Err(error)),
+                };
+                let stored = match self.store.channel(&channel_id) {
+                    Ok(stored) => stored,
+                    Err(error) => return encode::<Vec<Found>>(id, Err(error)),
+                };
+                let extra: Vec<PathBuf> = stored.extra_folders.iter().map(PathBuf::from).collect();
+                if stored.folder.is_none() && extra.is_empty() {
+                    return encode(id, Ok(Vec::<Found>::new()));
+                }
+                let query = params["query"].as_str().unwrap_or_default();
+                let kind = match params["kind"].as_str() {
+                    Some("file") => Some(finder::FindKind::File),
+                    Some("folder") => Some(finder::FindKind::Folder),
+                    _ => None,
+                };
+                let most = params["most"].as_u64().unwrap_or(20).min(100) as usize;
+                let paths = self.ready().await;
+                return encode(id, Ok(finder::find(paths, stored.folder.as_deref().map(Path::new), &extra, query, kind, most).await));
+            }
             "images.read" => {
                 let engine = self.clone();
                 let path = match given::<String>(params, "path") {
@@ -2436,6 +2552,28 @@ impl Engine {
             "snapshot" if params["fast"].as_bool() == Some(true) => return answer(self.snapshot()?),
             "automations.list" => return answer(self.store.automations()?),
             "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
+            "artifacts.list" => {
+                let (data, project) = (self.data_dir.clone(), given::<String>(params, "projectId")?);
+                let items = tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await.map_err(|error| error.to_string())?;
+                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
+                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
+                return answer(items);
+            }
+            "artifacts.read" => return answer(self.artifact_file(Path::new(&given::<String>(params, "path")?)).await?),
+            "artifacts.preview" => {
+                let path = PathBuf::from(given::<String>(params, "path")?);
+                let dark = params["dark"].as_bool().unwrap_or(false);
+                if !crate::artifacts::holds(&self.data_dir, &path) {
+                    return Ok(Value::Null);
+                }
+                return answer(self.previews.render(&self.data_dir, &path, dark).await);
+            }
+            "artifacts.remove" => {
+                let project: String = given(params, "projectId")?;
+                crate::artifacts::remove(&self.data_dir, &project, &given::<String>(params, "id")?)?;
+                self.emit("artifacts", &json!({"projectId": project}));
+                return Ok(Value::Null);
+            }
             "files.read" => {
                 let channel: String = given(params, "channelId")?;
                 let path: String = given(params, "path")?;
@@ -2443,7 +2581,12 @@ impl Engine {
                     return answer(self.artifact_file(Path::new(&path)).await?);
                 }
                 let file = self.channel_file(&channel, &path).await?;
-                let Some(kind) = documents::kind(&file.path) else { return answer(file.text()?) };
+                let Some(kind) = documents::kind(&file.path) else {
+                    let view = tokio::task::spawn_blocking(move || file.text())
+                        .await
+                        .map_err(|error| format!("Umbratic could not read that file: {error}."))??;
+                    return answer(view);
+                };
                 let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
                 return answer(FileView { document: Some(shown), ..file.empty(true) });
             }
@@ -2838,28 +2981,6 @@ impl Engine {
                 let pcm = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
                 let end = params["end"].as_bool().unwrap_or(false);
                 answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
-            }
-            "artifacts.list" => {
-                let (data, project) = (self.data_dir.clone(), given::<String>(params, "projectId")?);
-                let items = tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await.map_err(|error| error.to_string())?;
-                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
-                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
-                answer(items)
-            }
-            "artifacts.read" => answer(self.artifact_file(Path::new(&given::<String>(params, "path")?)).await?),
-            "artifacts.preview" => {
-                let path = PathBuf::from(given::<String>(params, "path")?);
-                let dark = params["dark"].as_bool().unwrap_or(false);
-                if !crate::artifacts::holds(&self.data_dir, &path) {
-                    return Ok(Value::Null);
-                }
-                answer(self.previews.render(&self.data_dir, &path, dark).await)
-            }
-            "artifacts.remove" => {
-                let project: String = given(params, "projectId")?;
-                crate::artifacts::remove(&self.data_dir, &project, &given::<String>(params, "id")?)?;
-                self.emit("artifacts", &json!({"projectId": project}));
-                Ok(Value::Null)
             }
             "artifacts.claude" => {
                 let refresh = params["refresh"] == true;
@@ -8509,9 +8630,17 @@ impl Engine {
             let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
             return Ok(FileView { document: Some(shown), ..file.empty(true) });
         }
-        let bytes = tokio::fs::read(&file.path).await.map_err(|error| format!("{} could not be read: {error}.", file.name))?;
-        let content = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(FileView { lines: content.lines().count(), content, ..file.empty(false) })
+        let file_path = file.path.clone();
+        let file_name = file.name.clone();
+        let (content, lines) = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&file_path).map_err(|error| format!("{file_name} could not be read: {error}."))?;
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            let lines = content.lines().count();
+            Ok::<_, String>((content, lines))
+        })
+        .await
+        .map_err(|error| format!("{} could not be read: {error}.", file.name))??;
+        Ok(FileView { lines, content, ..file.empty(false) })
     }
 
     /// Ends when the tool's side of a bridge connection has gone: it sends nothing while it waits for an answer, so

@@ -37,9 +37,78 @@ const TIME_LIMIT: Duration = Duration::from_secs(20);
 const CONVERT_LIMIT: Duration = Duration::from_secs(60);
 /// Converted PDFs kept.
 const MOST_KEPT: usize = 24;
+/// Parsed PDFs kept in memory.
+const PDF_CACHE_CAP: usize = 8;
+/// Rendered PDF page images kept in memory.
+const PAGE_CACHE_CAP: usize = 48;
+/// Reusable worker threads kept for untrusted document parsing/rendering.
+const WORKER_POOL_SIZE: usize = 2;
+
+type WorkerJob = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PdfKey {
+    path: PathBuf,
+    size: u64,
+    modified_nanos: u128,
+}
+
+impl PdfKey {
+    fn of(path: &Path) -> Option<Self> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let meta = std::fs::metadata(&canonical).ok()?;
+        let modified_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        Some(Self { path: canonical, size: meta.len(), modified_nanos })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PageKey {
+    pdf: PdfKey,
+    page: usize,
+    width: u32,
+}
+
+struct LruCache<K: Eq, V: Clone> {
+    cap: usize,
+    entries: Vec<(K, V)>,
+}
+
+impl<K: Eq, V: Clone> LruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { cap, entries: Vec::with_capacity(cap) }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let value = entry.1.clone();
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+}
 
 /// Pages drawn at once. A draw past its time limit cannot be stopped, so it keeps its place until it ends.
-static DRAWING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+static DRAWING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(WORKER_POOL_SIZE)));
+/// Idle reusable 16MB-stack worker threads.
+static WORKERS: LazyLock<std::sync::Mutex<Vec<std::sync::mpsc::SyncSender<WorkerJob>>>> = LazyLock::new(Default::default);
+/// Bounded LRU cache of parsed PDFs.
+static PDF_CACHE: LazyLock<std::sync::Mutex<LruCache<PdfKey, Arc<Pdf>>>> = LazyLock::new(|| std::sync::Mutex::new(LruCache::new(PDF_CACHE_CAP)));
+/// Bounded LRU cache of rendered PDF page images.
+static PAGE_CACHE: LazyLock<std::sync::Mutex<LruCache<PageKey, PageImage>>> = LazyLock::new(|| std::sync::Mutex::new(LruCache::new(PAGE_CACHE_CAP)));
 /// LibreOffice converts one file at a time: its profile folder is shared.
 static CONVERTING: Mutex<()> = Mutex::const_new(());
 /// Why the files LibreOffice could not convert failed, by the name their PDF would have had, so that opening one again
@@ -91,10 +160,18 @@ pub async fn view(kind: Kind, path: &Path, size: u64, cache: &Path) -> DocumentV
     }
     match kind {
         Kind::Pdf => pdf_view(path.to_path_buf()).await.unwrap_or_else(|error| message(&error)),
-        Kind::Picture(media) => match std::fs::read(path) {
-            Ok(bytes) => DocumentView { kind: "image".to_owned(), url: Some(data_url(media, &bytes)), ..DocumentView::default() },
-            Err(_) => message("This picture could not be read."),
-        },
+        Kind::Picture(media) => {
+            let path = path.to_path_buf();
+            match tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&path).ok()?;
+                Some(data_url(media, &bytes))
+            })
+            .await
+            {
+                Ok(Some(url)) => DocumentView { kind: "image".to_owned(), url: Some(url), ..DocumentView::default() },
+                _ => message("This picture could not be read."),
+            }
+        }
         Kind::Office(format) => {
             if let Some(program) = soffice() {
                 if let Ok(pdf) = converted(&program, path, cache, CONVERT_LIMIT).await {
@@ -133,33 +210,81 @@ pub async fn page(kind: Kind, path: &Path, size: u64, cache: &Path, page: usize,
         return Err("That page is past what is shown here.".to_owned());
     }
     let width = width.clamp(100, MOST_PAGE_WIDTH);
-    apart(move || draw(&pdf, page, width)).await?
+    let page_key = PdfKey::of(&pdf).map(|pdf_key| PageKey { pdf: pdf_key, page, width });
+    if let Some(key) = &page_key {
+        if let Some(cached) = PAGE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
+            return Ok(cached);
+        }
+    }
+    let image = apart(move || draw(&pdf, page, width)).await??;
+    if let Some(key) = page_key {
+        PAGE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).insert(key, image.clone());
+    }
+    Ok(image)
 }
 
 fn data_url(media: &str, bytes: &[u8]) -> String {
     format!("data:{media};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// Runs a parser over an untrusted file on a thread of its own, with a deep stack and a time limit. A panic ends that
-/// thread only.
-async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    const BROKEN: &str = "This file could not be opened.";
-    let permit = DRAWING.clone().acquire_owned().await.map_err(|_| BROKEN)?;
-    let (done, result) = tokio::sync::oneshot::channel();
+fn spawn_worker() -> Result<std::sync::mpsc::SyncSender<WorkerJob>, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
     std::thread::Builder::new()
         .name("document".to_owned())
         .stack_size(16 << 20)
         .spawn(move || {
-            let _permit = permit;
-            if let Ok(value) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-                let _ = done.send(value);
+            while let Ok(job) = rx.recv() {
+                job();
             }
         })
-        .map_err(|_| BROKEN)?;
+        .map_err(|_| "This file could not be opened.".to_owned())?;
+    Ok(tx)
+}
+
+/// Runs a parser over an untrusted file on a reusable 16MB-stack worker pool with a time limit.
+/// A panic ends only that job (and replaces the worker slot); a timeout abandons the hung worker slot.
+async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    const BROKEN: &str = "This file could not be opened.";
+    let permit = DRAWING.clone().acquire_owned().await.map_err(|_| BROKEN)?;
+    let tx = {
+        let mut pool = WORKERS.lock().unwrap_or_else(|p| p.into_inner());
+        pool.pop()
+    };
+    let tx = match tx {
+        Some(tx) => tx,
+        None => spawn_worker()?,
+    };
+    let (done, result) = tokio::sync::oneshot::channel();
+    let job: WorkerJob = Box::new(move || {
+        let _permit = permit;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        if let Ok(value) = outcome {
+            let _ = done.send(value);
+        }
+    });
+    let tx = match tx.send(job) {
+        Ok(()) => tx,
+        Err(std::sync::mpsc::SendError(job)) => {
+            // Worker died unexpectedly; spawn a fresh replacement once.
+            let fresh = spawn_worker()?;
+            fresh.send(job).map_err(|_| BROKEN)?;
+            fresh
+        }
+    };
     match tokio::time::timeout(TIME_LIMIT, result).await {
-        Ok(Ok(value)) => Ok(value),
+        Ok(Ok(value)) => {
+            let mut pool = WORKERS.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < WORKER_POOL_SIZE {
+                pool.push(tx);
+            }
+            Ok(value)
+        }
         Ok(Err(_)) => Err(BROKEN.to_owned()),
-        Err(_) => Err("This file took too long to open.".to_owned()),
+        Err(_) => {
+            // Abandon the hung worker thread so it can never deadlock the pool.
+            drop(tx);
+            Err("This file took too long to open.".to_owned())
+        }
     }
 }
 
@@ -174,9 +299,23 @@ fn load(path: &Path) -> Result<Pdf, String> {
     })
 }
 
+fn load_cached(path: &Path) -> Result<Arc<Pdf>, String> {
+    let key = PdfKey::of(path);
+    if let Some(key) = &key {
+        if let Some(cached) = PDF_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(key) {
+            return Ok(cached);
+        }
+    }
+    let pdf = Arc::new(load(path)?);
+    if let Some(key) = key {
+        PDF_CACHE.lock().unwrap_or_else(|p| p.into_inner()).insert(key, pdf.clone());
+    }
+    Ok(pdf)
+}
+
 async fn pdf_view(path: PathBuf) -> Result<DocumentView, String> {
     apart(move || {
-        let pdf = load(&path)?;
+        let pdf = load_cached(&path)?;
         let pages = pdf.pages();
         if pages.is_empty() {
             return Err("This PDF has no pages.".to_owned());
@@ -191,16 +330,16 @@ async fn pdf_view(path: PathBuf) -> Result<DocumentView, String> {
 }
 
 fn draw(path: &Path, index: usize, width: u32) -> Result<PageImage, String> {
-    let pdf = load(path)?;
+    let pdf = load_cached(path)?;
     let page = pdf.pages().get(index).ok_or("That page is not in the file.")?;
     let (points_wide, points_high) = page.render_dimensions();
     let mut scale = (width as f32 / points_wide.max(1.0)).min(MOST_PAGE_HEIGHT / points_high.max(1.0));
+    let cache = RenderCache::new();
     loop {
         let pixels = ((points_wide * scale) as u32, (points_high * scale) as u32);
         if pixels.0 < 1 || pixels.1 < 1 {
             return Err("That page cannot be drawn.".to_owned());
         }
-        let cache = RenderCache::new();
         let settings = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
         let pixmap = hayro::render(page, &cache, &InterpreterSettings::default(), &RenderSettings::default(), &settings);
         let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));

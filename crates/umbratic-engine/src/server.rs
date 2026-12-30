@@ -69,6 +69,7 @@ pub async fn serve(engine: Arc<Engine>, listener: TcpListener, key: Key, web: Op
     let mut router = Router::new()
         .route("/ws", get(open))
         .route("/media", get(media))
+        .route("/preview", get(preview))
         .with_state(Door { engine, key: Arc::new(key), media_token });
     if let Some(web) = web {
         router = router.fallback_service(ServeDir::new(web));
@@ -81,6 +82,15 @@ struct MediaQuery {
     p: String,
     t: String,
     w: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    p: String,
+    t: String,
+    d: Option<u8>,
+    #[allow(dead_code)]
+    v: Option<String>,
 }
 
 /// Serves a kept picture inside Umbratic's `images/` folder directly as raw bytes over loopback HTTP, authenticated by
@@ -105,6 +115,26 @@ async fn media(State(door): State<Door>, headers: HeaderMap, Query(query): Query
     resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
     (StatusCode::OK, resp_headers, axum::body::Bytes::copy_from_slice(&bytes)).into_response()
+}
+
+/// Serves an artifact preview thumbnail directly as raw bytes over loopback HTTP, authenticated by
+/// the HKDF-derived per-launch media token.
+async fn preview(State(door): State<Door>, headers: HeaderMap, Query(query): Query<PreviewQuery>) -> Response {
+    if !local(&headers) || !crate::link::same(query.t.as_bytes(), door.media_token.as_bytes()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let dark = query.d == Some(1);
+    let Some((bytes, media_type)) = door.engine.read_preview_bytes(&query.p, dark).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+    resp_headers.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
+    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    (StatusCode::OK, resp_headers, axum::body::Bytes::from(bytes)).into_response()
 }
 
 /// A page of some website, open in a browser on this computer, is turned away before it can say anything: the
@@ -574,6 +604,79 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
         assert_eq!(ok.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
+        assert!(ok.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("immutable")));
+        let body = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(body.as_ref(), png_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn preview_route_requires_valid_token_and_serves_artifact_previews() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let key = Key::new();
+        let token = key.media_token();
+        let door = Door { engine: Arc::clone(&engine), key: Arc::new(key), media_token: Arc::new(token.clone()) };
+
+        // Save a valid PNG preview fixture inside artifacts/p1/a1/.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&vec![99u8; 4 * 2 * 3]).unwrap();
+        }
+        let art_dir = data.path().join("artifacts/p1/a1");
+        std::fs::create_dir_all(&art_dir).unwrap();
+        let art_path = art_dir.join("page.html");
+        std::fs::write(&art_path, "<h1>Hi</h1>").unwrap();
+        let preview_path = art_dir.join(".preview-light.png");
+        std::fs::write(&preview_path, &png_bytes).unwrap();
+        let path_str = art_path.display().to_string();
+
+        // Wrong token -> 403.
+        let bad_token = preview(
+            State(door.clone()),
+            HeaderMap::new(),
+            Query(PreviewQuery { p: path_str.clone(), t: "00".repeat(32), d: Some(0), v: None }),
+        )
+        .await;
+        assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
+
+        // Cross-origin request even with valid token -> 403.
+        let cross_origin = HeaderMap::from_iter([(ORIGIN, "https://evil.example".parse().unwrap())]);
+        let bad_origin = preview(
+            State(door.clone()),
+            cross_origin,
+            Query(PreviewQuery { p: path_str.clone(), t: token.clone(), d: Some(0), v: None }),
+        )
+        .await;
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // Outside artifacts/ -> 404.
+        let outside = data.path().join("outside.html");
+        std::fs::write(&outside, "<h1>No</h1>").unwrap();
+        let escaped = preview(
+            State(door.clone()),
+            HeaderMap::new(),
+            Query(PreviewQuery { p: outside.display().to_string(), t: token.clone(), d: Some(0), v: None }),
+        )
+        .await;
+        assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
+
+        // Valid token + cached artifact preview -> 200 with raw bytes and security headers.
+        let ok = preview(
+            State(door),
+            HeaderMap::new(),
+            Query(PreviewQuery { p: path_str, t: token, d: Some(0), v: Some("1".to_owned()) }),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
+        assert_eq!(ok.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
+        assert_eq!(ok.headers().get(X_CONTENT_TYPE_OPTIONS).and_then(|v| v.to_str().ok()), Some("nosniff"));
+        assert_eq!(ok.headers().get(REFERRER_POLICY).and_then(|v| v.to_str().ok()), Some("no-referrer"));
+        assert_eq!(ok.headers().get(CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()), Some("default-src 'none'; sandbox"));
         assert!(ok.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("immutable")));
         let body = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
         assert_eq!(body.as_ref(), png_bytes.as_slice());

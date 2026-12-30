@@ -255,6 +255,42 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32, usize)> {
 fn box_downscale(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, ch: usize) -> Vec<u8> {
     let (sw, sh, dw, dh) = (src_w as usize, src_h as usize, dst_w as usize, dst_h as usize);
     let mut out = vec![0u8; dw * dh * ch];
+    let row_stride = sw * ch;
+
+    // Fast path for exact 2x downscale (e.g. 1280x800 -> 640x400): shift instead of divide.
+    if sw == dw * 2 && sh == dh * 2 {
+        if ch == 3 {
+            for dy in 0..dh {
+                let r0 = &src[(dy * 2) * row_stride..];
+                let r1 = &src[(dy * 2 + 1) * row_stride..];
+                let dst_row = &mut out[dy * dw * 3..(dy + 1) * dw * 3];
+                for dx in 0..dw {
+                    let s = dx * 6;
+                    let o = dx * 3;
+                    dst_row[o] = ((u32::from(r0[s]) + u32::from(r0[s + 3]) + u32::from(r1[s]) + u32::from(r1[s + 3]) + 2) >> 2) as u8;
+                    dst_row[o + 1] = ((u32::from(r0[s + 1]) + u32::from(r0[s + 4]) + u32::from(r1[s + 1]) + u32::from(r1[s + 4]) + 2) >> 2) as u8;
+                    dst_row[o + 2] = ((u32::from(r0[s + 2]) + u32::from(r0[s + 5]) + u32::from(r1[s + 2]) + u32::from(r1[s + 5]) + 2) >> 2) as u8;
+                }
+            }
+            return out;
+        } else if ch == 4 {
+            for dy in 0..dh {
+                let r0 = &src[(dy * 2) * row_stride..];
+                let r1 = &src[(dy * 2 + 1) * row_stride..];
+                let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+                for dx in 0..dw {
+                    let s = dx * 8;
+                    let o = dx * 4;
+                    dst_row[o] = ((u32::from(r0[s]) + u32::from(r0[s + 4]) + u32::from(r1[s]) + u32::from(r1[s + 4]) + 2) >> 2) as u8;
+                    dst_row[o + 1] = ((u32::from(r0[s + 1]) + u32::from(r0[s + 5]) + u32::from(r1[s + 1]) + u32::from(r1[s + 5]) + 2) >> 2) as u8;
+                    dst_row[o + 2] = ((u32::from(r0[s + 2]) + u32::from(r0[s + 6]) + u32::from(r1[s + 2]) + u32::from(r1[s + 6]) + 2) >> 2) as u8;
+                    dst_row[o + 3] = ((u32::from(r0[s + 3]) + u32::from(r0[s + 7]) + u32::from(r1[s + 3]) + u32::from(r1[s + 7]) + 2) >> 2) as u8;
+                }
+            }
+            return out;
+        }
+    }
+
     // Precompute source X spans per destination column so the inner pixel loop does zero divisions.
     let x_spans: Vec<(usize, usize)> = (0..dw)
         .map(|dx| {
@@ -263,7 +299,6 @@ fn box_downscale(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, ch:
             (x0, x1)
         })
         .collect();
-    let row_stride = sw * ch;
     for dy in 0..dh {
         let y0 = dy * sh / dh;
         let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);

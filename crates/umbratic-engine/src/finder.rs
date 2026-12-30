@@ -160,6 +160,16 @@ pub async fn find(paths: &Paths, folder: Option<&Path>, extra_folders: &[PathBuf
         listings.push((listing, prefix));
     }
 
+    let total_entries: usize = listings.iter().map(|(listing, _)| listing.entries.len()).sum();
+    if total_entries <= 5_000 {
+        return if query.is_empty() {
+            let Some(kind) = kind else { return Vec::new() };
+            default_entries(&listings, kind, most)
+        } else {
+            rank_listings(&listings, query, kind, most)
+        };
+    }
+
     let query = query.to_owned();
     tokio::task::spawn_blocking(move || {
         if query.is_empty() {
