@@ -906,9 +906,9 @@ impl ComputerSettings {
 #[serde(rename_all = "lowercase")]
 pub enum BigJobs {
     /// The lead asks the person before it builds one.
-    #[default]
     Ask,
     /// The lead designs it and its workers build the volume.
+    #[default]
     Workers,
     /// The lead makes all of it.
     Lead,
@@ -1106,7 +1106,7 @@ impl Default for Settings {
             computer: ComputerSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,
-            big_jobs: BigJobs::Ask,
+            big_jobs: BigJobs::Workers,
             efforts: BTreeMap::new(),
             last_chats: BTreeMap::new(),
             dm_models: Vec::new(),

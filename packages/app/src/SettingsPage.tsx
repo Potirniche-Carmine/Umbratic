@@ -34,7 +34,7 @@ const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
   working: 'Keeps the computer and its screen on while its agents work.',
   always: 'Keeps the computer and its screen on while Umbratic is open.',
 };
-const BIG_JOBS: {id: BigJobs; label: string}[] = [{id: 'ask', label: 'Ask me'}, {id: 'workers', label: 'Use workers'}, {id: 'lead', label: 'Lead alone'}];
+const BIG_JOBS: {id: BigJobs; label: string}[] = [{id: 'workers', label: 'Use workers'}, {id: 'ask', label: 'Ask me'}, {id: 'lead', label: 'Lead alone'}];
 const BIG_JOBS_CAPTIONS: Record<BigJobs, string> = {
   ask: 'Before a video, a site or another big job, the lead asks if workers should build it. Applies to new chats.',
   workers: "The lead designs and workers build. Can save the lead's tokens, uses more overall. Applies to new chats.",
