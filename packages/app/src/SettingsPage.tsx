@@ -37,8 +37,8 @@ const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
 const BIG_JOBS: {id: BigJobs; label: string}[] = [{id: 'ask', label: 'Ask me'}, {id: 'workers', label: 'Use workers'}, {id: 'lead', label: 'Lead alone'}];
 const BIG_JOBS_CAPTIONS: Record<BigJobs, string> = {
   ask: 'Before a video, a site or another big job, the lead asks if workers should build it. Applies to new chats.',
-  workers: "The lead designs and workers build. Saves the lead's tokens, may use more overall. Applies to new chats.",
-  lead: "The lead builds it all. Uses more of its tokens, usually fewer overall. Applies to new chats.",
+  workers: "The lead designs and workers build. Can save the lead's tokens, uses more overall. Applies to new chats.",
+  lead: "The lead builds it all. Uses only its tokens, usually fewer overall. Applies to new chats.",
 };
 /** The kinds of system notification, each with its switch in Settings › Notifications. */
 const NOTICES: {id: Exclude<keyof NotificationSettings, 'sound'>; label: string}[] = [

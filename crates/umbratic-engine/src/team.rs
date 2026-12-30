@@ -258,8 +258,8 @@ fn making(team: &[Agent], big_jobs: BigJobs, person: &str) -> String {
             let (first, second) = if spares { ("\"Use workers\"", "\"Lead alone\"") } else { ("\"Lead alone\"", "\"Use workers\"") };
             format!(
                 "Before you build one, ask {person} once who builds it, with your question tool, or in your reply when you have none, and wait for the answer. \
-                 Offer {first} first and as recommended, then {second}. Describe \"Use workers\" as \"Saves the lead's tokens. May use more tokens overall.\" \
-                 and \"Lead alone\" as \"Uses more of the lead's tokens. Usually fewer overall.\" \
+                 Offer {first} first and as recommended, then {second}. Describe \"Use workers\" as \"Can save the lead's tokens, mostly on larger jobs. Uses more overall.\" \
+                 and \"Lead alone\" as \"Uses only the lead's tokens. Usually fewer overall.\" \
                  Do not ask when {person} has already said who should build it, or again for changes to the same job. For an automation nobody is there to answer: go with {first}.\n\n{WITH_WORKERS}"
             )
         }
