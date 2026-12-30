@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
-import {patchById, removeByIds, reorderByIds, restoreById, restoreRemoved} from './optimistic';
+import {removeByIds, reorderByIds, restoreRemoved, withoutRefused, withWaiting, type Waiting} from './optimistic';
 import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts, keepDraft} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {saysUnreachable} from './unreachable';
@@ -145,6 +145,9 @@ function stepCacheKey(channelId: string, runId: string, handle: string): string 
 
 /** The chat to show when the one on screen is gone: another non-archived chat of its project first, else the engine's
  * non-archived `current`, else the first non-archived chat, else null. */
+/** What `atOnce` changes, by the list it is in. */
+type Listed = {projects: Project; channels: Channel; automations: Automation};
+
 function fallback(snapshot: Snapshot, wasOpen?: Channel | null): string | null {
   return fallbackChat(snapshot.channels, snapshot.current, wasOpen);
 }
@@ -522,9 +525,11 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const extensionsRef = useRef<Partial<Record<ProviderId, Extensions>>>({});
   const settingTicket = useRef(0);
   const teamTicket = useRef(0);
-  const optimisticTicket = useRef(0);
-  const tickets = useRef(new Map<string, number>());
-  const automationTickets = useRef(new Map<string, number>());
+  /** Changes to projects, chats and automations on screen that the engine has not answered yet, oldest first. */
+  const waitingRef = useRef<Waiting[]>([]);
+  /** Projects, chats and automations gone from the screen that the engine has not removed yet. */
+  const leavingRef = useRef(new Set<string>());
+  const automationsRef = useRef<Automation[]>([]);
   const openRef = useRef<string | null>(null);
   const homeRef = useRef(Boolean(remote && !active));
   const snapshotRef = useRef<Snapshot | null>(null);
@@ -776,9 +781,16 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     open(null);
   }, [open]);
 
+  /** A list as the engine says it is, with what the person did since still done. */
+  const settled = useCallback(<T extends {id: string}>(list: T[]): T[] => {
+    const waiting = waitingRef.current, leaving = leavingRef.current;
+    const stay = leaving.size ? list.filter(item => !leaving.has(item.id)) : list;
+    return waiting.length ? stay.map(item => withWaiting(waiting, item)) : stay;
+  }, []);
+
   const accept = useCallback((incoming: Snapshot) => {
     const prev = snapshotRef.current;
-    const next = stabilizeSnapshot(prev, incoming);
+    const next = stabilizeSnapshot(prev, {...incoming, projects: settled(incoming.projects), channels: settled(incoming.channels)});
     if (next === prev) {
       if (homeRef.current) return;
       const current = openRef.current;
@@ -827,7 +839,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     const target = fallback(next, wasOpen);
     if (!target) { goHome(); return; }
     if (target !== current) open(target);
-  }, [open, goHome]);
+  }, [open, goHome, settled]);
 
   const show = useCallback((change: (last: Snapshot) => Snapshot) => {
     if (!snapshotRef.current) return;
@@ -835,33 +847,42 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     setSnapshot(snapshotRef.current);
   }, []);
 
-  /** Shows `change` on projects or chats before the engine has answered `asked`. Refused, each is put back as it was,
-   * unless it was changed again since, and the person is told. */
-  const atOnce = useCallback(<K extends 'projects' | 'channels', R>(kind: K, ids: string[], change: Partial<Snapshot[K][number]>, asked: Promise<R>): Promise<R> => {
-    type Item = Snapshot[K][number];
-    const ticket = ++optimisticTicket.current;
-    const before: Item[] = [];
-    show(last => {
-      let list = last[kind] as Item[];
-      for (const id of ids) {
-        const {next, prev} = patchById<Item>(list, id, change);
-        if (prev) { list = next; before.push(prev); tickets.current.set(id, ticket); }
-      }
-      return {...last, [kind]: list};
-    });
-    const settle = () => { for (const {id} of before) if (tickets.current.get(id) === ticket) tickets.current.delete(id); };
+  const keepAutomations = useCallback((list: Automation[]) => {
+    if (sameAutomations(automationsRef.current, list)) return;
+    automationsRef.current = list;
+    setAutomations(list);
+  }, []);
+
+  /** Shows `change` on projects, chats or automations before the engine has answered `asked`, whatever it says of them
+   * meanwhile. Refused, the change is taken back and the person is told. */
+  const atOnce = useCallback(<K extends keyof Listed, R>(kind: K, ids: string[], change: Partial<Listed[K]>, asked: Promise<R>): Promise<R> => {
+    const redraw = (item: (one: {id: string}) => {id: string}) => {
+      if (kind === 'automations') keepAutomations(automationsRef.current.map(item) as Automation[]);
+      else show(last => ({...last, [kind]: last[kind as 'projects' | 'channels'].map(item)}));
+    };
+    const mine: Waiting[] = ids.map(id => ({id, change, under: {}}));
+    redraw(item => { const one = mine.find(own => own.id === item.id); return one ? withWaiting([one], item) : item; });
+    waitingRef.current.push(...mine);
+    const settle = () => { waitingRef.current = waitingRef.current.filter(one => !mine.includes(one)); };
     return asked.then(answer => { settle(); return answer; }, cause => {
-      show(last => ({...last, [kind]: before.reduce((list, item) => restoreById<Item>(list, item, tickets.current.get(item.id), ticket), last[kind] as Item[])}));
+      redraw(item => { const one = mine.find(own => own.id === item.id); return one ? withoutRefused(waitingRef.current, one, item) : item; });
       settle();
       fail(cause);
       throw cause;
     });
-  }, [show, fail]);
+  }, [show, keepAutomations, fail]);
+
+  /** Keeps what the person removed off the screen until `asked` is over, whatever the engine says meanwhile. */
+  const without = useCallback(<R,>(ids: string[], asked: Promise<R>): Promise<R> => {
+    for (const id of ids) leavingRef.current.add(id);
+    return asked.finally(() => { for (const id of ids) leavingRef.current.delete(id); });
+  }, []);
 
   /** One project as the engine says it is now: in its place in the list, or added at the end. */
-  const acceptProject = useCallback((updated: Project) => {
+  const acceptProject = useCallback((said: Project) => {
     const current = snapshotRef.current;
-    if (!current) return;
+    if (!current || leavingRef.current.has(said.id)) return;
+    const updated = withWaiting(waitingRef.current, said);
     const index = current.projects.findIndex(item => item.id === updated.id);
     if (index >= 0 && sameProject(current.projects[index], updated)) return;
     const projects = current.projects.slice();
@@ -873,9 +894,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   }, []);
 
   /** One channel as the engine says it is now: in its place in the list, or added at the end (a new DM). */
-  const acceptChannel = useCallback((updated: Channel) => {
+  const acceptChannel = useCallback((said: Channel) => {
     const current = snapshotRef.current;
-    if (!current) return;
+    if (!current || leavingRef.current.has(said.id)) return;
+    const updated = withWaiting(waitingRef.current, said);
     const index = current.channels.findIndex(item => item.id === updated.id);
     if (index >= 0 && sameChannel(current.channels[index], updated)) return;
     const channels = current.channels.slice();
@@ -1059,7 +1081,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         if (!alive) return;
         notices.seedTasks(board.tasks);
         setTasksById(prev => mergeTasks(prev, board.tasks));
-        setAutomations(prev => (sameAutomations(prev, autoList) ? prev : autoList));
+        keepAutomations(settled(autoList));
         setSkills(prev => (sameSkills(prev, skillList) ? prev : skillList));
         setBrowsers(prev => (prev.length === 0 && liveBrowsers.length === 0 ? prev : liveBrowsers));
         setComputers(prev => (prev.length === 0 && liveComputers.length === 0 ? prev : liveComputers));
@@ -1078,7 +1100,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       engine.on('channel', acceptChannel),
       engine.on('settings', acceptSettings),
       engine.on('extensions', keepExtensions),
-      engine.on('automations', list => setAutomations(prev => (sameAutomations(prev, list) ? prev : list))),
+      engine.on('automations', list => keepAutomations(settled(list))),
       engine.on('skills', list => setSkills(prev => (sameSkills(prev, list) ? prev : list))),
       engine.on('browsers', list => setBrowsers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
       engine.on('computers', list => setComputers(prev => (prev.length === 0 && list.length === 0 ? prev : list))),
@@ -1393,7 +1415,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       const projects = removeByIds(now?.projects ?? [], [id]);
       const channels = removeByIds(now?.channels ?? [], (now?.channels ?? []).filter(item => item.projectId === id).map(item => item.id));
       show(last => ({...last, projects: projects.next, channels: channels.next}));
-      call('projects.remove', {id}).then(refresh, cause => {
+      without([id, ...channels.removed.map(gone => gone.item.id)], call('projects.remove', {id})).then(refresh, cause => {
         show(last => ({...last, projects: restoreRemoved(last.projects, projects.removed), channels: restoreRemoved(last.channels, channels.removed)}));
         fail(cause);
       });
@@ -1403,12 +1425,13 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       show(last => ({...last, projects: reorderByIds(last.projects, ids)}));
       call('projects.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
     },
-    /** A new team chat in a project, opened at once. */
-    newChat(projectId: string, draft?: string): Promise<void> {
+    /** A new team chat in a project, opened at once: its id, or null when there is none. A chat still empty is used again. */
+    newChat(projectId: string, draft?: string): Promise<string | null> {
       return call('channels.create', {projectId}).then(chat => {
         if (draft) keepDraft(chat.id, draft);
         openChannel(chat);
-      }, fail);
+        return chat.id;
+      }, cause => { fail(cause); return null; });
     },
     /** A project's artifacts, and those of the Claude account: `refresh` asks claude.ai anew. */
     artifacts(projectId: string): Promise<Artifact[]> { return call('artifacts.list', {projectId}); },
@@ -1422,10 +1445,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     onArtifacts(heard: (projectId: string) => void): () => void {
       return engine ? engine.on('artifacts', changed => heard(changed.projectId)) : () => undefined;
     },
-    /** A new direct chat in a project, optionally on `seat`, opened at once. */
-    newDirectChat(projectId: string, seat?: Seat): Promise<void> {
+    /** A new direct chat in a project, optionally on `seat`, opened at once, as `newChat`. */
+    newDirectChat(projectId: string, seat?: Seat): Promise<string | null> {
       const params = seat ? {projectId, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast} : {projectId};
-      return call('dms.create', params).then(chat => { openChannel(chat); }, fail);
+      return call('dms.create', params).then(chat => { openChannel(chat); return chat.id; }, cause => { fail(cause); return null; });
     },
     /** Puts a direct chat on another model before its first message. */
     setModel(id: string, seat: Seat) {
@@ -1437,7 +1460,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     removeChats(ids: string[]): Promise<boolean> {
       const {removed} = removeByIds(snapshotRef.current?.channels ?? [], ids);
       show(last => ({...last, channels: removeByIds(last.channels, ids).next}));
-      return ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve())
+      return without(ids, ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve()))
         .then(() => refresh().then(() => true), cause => {
           show(last => ({...last, channels: restoreRemoved(last.channels, removed)}));
           fail(cause);
@@ -1638,36 +1661,13 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     runAutomation(id: string) { call('automations.run', {id}).catch(fail); },
     /** Pauses, resumes or edits an automation. Shows the change at once and restores it if refused. */
     setAutomation(id: string, change: {paused?: boolean; schedule?: Schedule; prompt?: string; title?: string; model?: Seat | null}) {
-      const ticket = ++optimisticTicket.current;
-      automationTickets.current.set(id, ticket);
-      let previous: Automation | null = null;
-      setAutomations(prev => {
-        const patched = patchById(prev, id, change);
-        previous = patched.prev;
-        return patched.prev ? patched.next : prev;
-      });
-      return call('automations.set', {id, ...change}).then(result => {
-        if (automationTickets.current.get(id) === ticket) automationTickets.current.delete(id);
-        return result;
-      }, cause => {
-        if (previous) {
-          const prevItem = previous;
-          setAutomations(list => restoreById(list, prevItem, automationTickets.current.get(id), ticket));
-        }
-        if (automationTickets.current.get(id) === ticket) automationTickets.current.delete(id);
-        fail(cause);
-        throw cause;
-      });
+      return atOnce('automations', [id], change, call('automations.set', {id, ...change}));
     },
     removeAutomation(id: string) {
-      let removed: {item: Automation; index: number}[] = [];
-      setAutomations(prev => {
-        const out = removeByIds(prev, [id]);
-        removed = out.removed;
-        return out.removed.length ? out.next : prev;
-      });
-      call('automations.remove', {id}).catch(cause => {
-        if (removed.length) setAutomations(prev => restoreRemoved(prev, removed));
+      const {next, removed} = removeByIds(automationsRef.current, [id]);
+      keepAutomations(next);
+      without([id], call('automations.remove', {id})).catch(cause => {
+        keepAutomations(restoreRemoved(automationsRef.current, removed));
         fail(cause);
       });
     },
@@ -1706,7 +1706,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, goHome, openChannel, call, fail, show, atOnce, accept, acceptProject, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
+  }), [engine, open, goHome, openChannel, call, fail, show, atOnce, without, keepAutomations, accept, acceptProject, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
 
   const settings = useMemo<Settings>(() => ({
     ...DEFAULT_SETTINGS,

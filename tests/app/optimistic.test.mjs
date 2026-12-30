@@ -1,28 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {patchById, removeByIds, reorderByIds, restoreById, restoreRemoved} from '../../packages/app/src/optimistic.ts';
+import {removeByIds, reorderByIds, restoreRemoved, withoutRefused, withWaiting} from '../../packages/app/src/optimistic.ts';
 
-test('patchById updates the target item and keeps its previous snapshot', () => {
-  const list = [{id: 'a', name: 'One'}, {id: 'b', name: 'Two'}];
-  const {next, prev} = patchById(list, 'b', {name: 'Renamed'});
-  assert.deepEqual(prev, {id: 'b', name: 'Two'});
-  assert.deepEqual(next, [{id: 'a', name: 'One'}, {id: 'b', name: 'Renamed'}]);
-  assert.equal(next[0], list[0]);
+const wait = (id, change) => ({id, change, under: {}});
+
+test('a change stays on screen over what the engine says meanwhile, and refused gives back only what it changed', () => {
+  const rename = wait('a', {name: 'New'}), waiting = [rename];
+  assert.deepEqual(withWaiting(waiting, {id: 'a', name: 'Old', unread: 0}), {id: 'a', name: 'New', unread: 0});
+  // The chat gets a message while the rename is on its way.
+  const shown = withWaiting(waiting, {id: 'a', name: 'Old', unread: 3});
+  assert.deepEqual(shown, {id: 'a', name: 'New', unread: 3});
+  assert.deepEqual(withoutRefused(waiting, rename, shown), {id: 'a', name: 'Old', unread: 3});
+  const other = {id: 'b', name: 'Two'};
+  assert.equal(withWaiting(waiting, other), other);
 });
 
-test('patchById returns the original list when the id is missing', () => {
-  const list = [{id: 'a', name: 'One'}];
-  const {next, prev} = patchById(list, 'missing', {name: 'Nope'});
-  assert.equal(prev, null);
-  assert.equal(next, list);
-});
-
-test('restoreById puts back the previous item only when its ticket is still active', () => {
-  const current = [{id: 'a', name: 'New'}];
-  const prev = {id: 'a', name: 'Old'};
-  assert.deepEqual(restoreById(current, prev, 3, 3), [{id: 'a', name: 'Old'}]);
-  assert.equal(restoreById(current, prev, 4, 3), current);
-  assert.equal(restoreById(current, prev, undefined, 3), current);
+test('a refused change leaves a later one of the same thing standing, which then gives back what was there first', () => {
+  const first = wait('a', {name: 'One'}), second = wait('a', {name: 'Two'});
+  const shown = withWaiting([first, second], {id: 'a', name: 'Old'});
+  assert.equal(withoutRefused([first, second], first, shown).name, 'Two');
+  assert.equal(withoutRefused([second], second, shown).name, 'Old');
 });
 
 test('removeByIds and restoreRemoved round-trip items in their original positions', () => {

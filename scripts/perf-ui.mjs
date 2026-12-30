@@ -226,6 +226,8 @@ async function main() {
   const titled = n => `() => { const items = [...document.querySelectorAll('div,span')].filter(item => !item.children.length && item.textContent.trim() === ${JSON.stringify(chat(n))}); return items.some(item => item.getBoundingClientRect().x > 260) && (${composerIs})(); }`;
   await measure('open a chat first time', round => chat(59 - round), 'mousedown', round => titled(59 - round), press);
   await measure('go back to a chat', round => chat(59 - (round % 2)), 'mousedown', round => titled(59 - (round % 2)), press);
+  await measure('open a new chat', () => 'New chat', 'mousedown', () => `() => [...document.querySelectorAll('[role="heading"],div,span')].some(item => !item.children.length && item.textContent.trim() === 'New chat' && item.getBoundingClientRect().x > 260 && item.getBoundingClientRect().y < 92)`, press, round => (round ? press2(page, chat(58)) : undefined));
+  await press2(page, chat(58));
   await measure('type a letter', () => null, 'keydown', round => `() => document.querySelector('textarea').value.length >= ${round + 1}`, async (_at, round) => {
     const key = 'speed'[round % 5];
     await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key, text: key});

@@ -1,31 +1,29 @@
-/** Pure helpers for optimistic list updates and rollback on failure. */
+/** Pure helpers for showing a change before the engine has answered, and for taking it back when it refuses. */
 
-export function patchById<T extends {id: string}>(
-  list: readonly T[],
-  id: string,
-  patch: Partial<T>,
-): {next: T[]; prev: T | null} {
-  const index = list.findIndex(item => item.id === id);
-  if (index < 0) return {next: list as T[], prev: null};
-  const prev = list[index];
-  const updated = {...prev, ...patch};
-  const next = list.slice();
-  next[index] = updated;
-  return {next, prev};
+/** A change on screen that the engine has not answered yet, and what it stands over: put back should it be refused. */
+export type Waiting = {id: string; change: Record<string, unknown>; under: Record<string, unknown>};
+
+/** What the engine says an item is now, with the changes it has not answered yet still over it. */
+export function withWaiting<T extends {id: string}>(waiting: readonly Waiting[], item: T): T {
+  let shown = item;
+  for (const one of waiting) {
+    if (one.id !== item.id) continue;
+    for (const key of Object.keys(one.change)) one.under[key] = shown[key as keyof T];
+    shown = {...shown, ...one.change};
+  }
+  return shown;
 }
 
-export function restoreById<T extends {id: string}>(
-  list: readonly T[],
-  prev: T,
-  activeTicket: number | undefined,
-  ticket: number,
-): T[] {
-  if (activeTicket !== ticket) return list as T[];
-  const index = list.findIndex(item => item.id === prev.id);
-  if (index < 0) return list as T[];
-  const next = list.slice();
-  next[index] = prev;
-  return next;
+/** An item without a change that was refused: only what it changed goes back, and not where a later change stands. */
+export function withoutRefused<T extends {id: string}>(waiting: readonly Waiting[], refused: Waiting, item: T): T {
+  const later = waiting.slice(waiting.indexOf(refused) + 1).filter(one => one.id === refused.id);
+  const back: Record<string, unknown> = {};
+  for (const key of Object.keys(refused.change)) {
+    const over = later.find(one => key in one.change);
+    if (over) over.under[key] = refused.under[key];
+    else back[key] = refused.under[key];
+  }
+  return {...item, ...back};
 }
 
 export type RemovedItem<T> = {item: T; index: number};

@@ -193,12 +193,12 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
   return <Dialog title={model.name} onClose={onClose} style={styles.dialog} actions={<Button label="Done" primary onPress={onClose} />}>
     <View style={styles.choice}>
       <Text style={styles.label}>Context length</Text>
-      <Segmented label={`Context length of ${model.name}`} value={model.context} options={model.contexts.map(id => ({id, label: contextLabel(id)}))}
+      <Segmented label={`Context length of ${model.name}`} value={model.contexts.find(id => id === chosen?.context) ?? model.context} options={model.contexts.map(id => ({id, label: contextLabel(id)}))}
         onChange={context => onChange({...chosen, context})} />
     </View>
     <View style={styles.choice}>
       <Text style={styles.label}>KV cache</Text>
-      <Segmented label={`KV cache of ${model.name}`} value={model.kv} options={model.kvs.map(id => ({id, label: kvLabel(id)}))}
+      <Segmented label={`KV cache of ${model.name}`} value={model.kvs.find(id => id === chosen?.kv) ?? model.kv} options={model.kvs.map(id => ({id, label: kvLabel(id)}))}
         onChange={kv => onChange({...chosen, kv})} />
     </View>
     <View style={styles.settingTop}>
@@ -206,7 +206,7 @@ function ModelSettings({model, support, chosen, onChange, onClose}: {
         <Text style={styles.label}>Allow subagents</Text>
         <Text style={styles.caption}>Let this model spawn subagents in direct messages.</Text>
       </View>
-      <Switch label={`Allow subagents for ${model.name}`} value={model.subagents}
+      <Switch label={`Allow subagents for ${model.name}`} value={chosen?.subagents ?? model.subagents}
         onChange={subagents => onChange({...chosen, subagents})} />
     </View>
     <View accessibilityLiveRegion="polite" style={styles.copy}>

@@ -287,7 +287,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
               ? <Button label={`Download, ${browser.megabytes} MB`} onPress={onDownloadBrowser} accessibilityLabel={`Download Chromium, ${browser.megabytes} MB`} />
               : pick.download !== null ? <Text accessibilityLiveRegion="polite" style={styles.fetching}>{`Downloading… ${pick.download}%`}</Text> : null}
             {pick.only !== null ? <Text selectable={false} numberOfLines={1} style={styles.browserOnly}>{pick.only}</Text>
-              : <Segmented label="Browser" value={browser.current} options={pick.choices} onChange={chosen => setBrowser({...settings.browser, chosen})}
+              : <Segmented label="Browser" value={pick.choices.find(item => item.id === settings.browser.chosen)?.id ?? browser.current} options={pick.choices} onChange={chosen => setBrowser({...settings.browser, chosen})}
                 style={[styles.browsers, {width: pick.choices.length * BROWSER_SEGMENT + 4}]} />}
           </View>
         </Row> : null}

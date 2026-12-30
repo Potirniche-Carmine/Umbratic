@@ -78,6 +78,11 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
     setRefused(cause instanceof Error ? cause.message : String(cause));
     return null;
   });
+  const turn = (on: boolean) => {
+    const show = (shown: boolean) => setRemote(last => last && {...last, on: shown});
+    show(on);
+    void run(() => actions.set(on)).then(state => { if (!state) show(!on); });
+  };
   if (!remote) return null;
   const error = refused ?? remote.error;
   const relay = remote.on ? remote.relay : null;
@@ -88,7 +93,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
   return <>
     <Group>
       <Row label="Remote control" caption={error ?? 'Use Umbratic on this computer from your iPhone or another computer.'} danger={!!error} last={!remote.on}>
-        <Switch label="Remote control" value={remote.on} onChange={on => { void run(() => actions.set(on)); }} />
+        <Switch label="Remote control" value={remote.on} onChange={turn} />
       </Row>
       {!remote.on ? null : chosen && relay ? <Row label={chosen.label} icon={<WayMark way={chosen.way} />} last
         caption={missing ? 'Not running on this computer' : statusWords(remote.status)}>

@@ -1491,7 +1491,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
         actions.open(next.id);
         void actions.archiveChats([item.id], true);
       } else if (can('channels.create')) {
-        void actions.archiveChats([item.id], true).then(ok => { if (ok) void actions.newChat(active.projectId); });
+        void actions.newChat(active.projectId).then(id => { if (id && id !== item.id) void actions.archiveChats([item.id], true); });
       } else {
         actions.goHome();
         void actions.archiveChats([item.id], true);
@@ -1507,7 +1507,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (!active || item.id !== active.id) { void remove(); return; }
     const next = chatAfter(channels ?? [], active, new Set([item.id]));
     if (next) { actions.open(next.id); void remove(); }
-    else if (can('channels.create')) void remove().then(ok => { if (ok) void actions.newChat(active.projectId); });
+    // The new one first, so that no other page shows between them. An empty chat is its own new one.
+    else if (can('channels.create')) void actions.newChat(active.projectId).then(id => { if (id && id !== item.id) void remove(); });
     else { actions.goHome(); void remove(); }
   }, [channels, actions, can]);
   const onSidebarWidth = useCallback((sidebarWidth: number) => setView({sidebarWidth}), [setView]);
@@ -1538,10 +1539,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   }, [dm, actions, keepEffort]);
   const onWorkspace = useCallback((worktree: boolean) => { if (channelId) actions.setWorkspace(channelId, worktree); }, [channelId, actions]);
   const onCompact = useCallback(() => { if (channelId) actions.compact(channelId); }, [channelId, actions]);
-  const onSameModelChat = useCallback(() => {
-    if (!dm) return;
+  const onSameModelChat = useCallback(async () => {
+    if (!dm) return null;
     const effort = effortsRef.current[effortKey(dm.model)] ?? dm.model.effort;
-    void actions.newDirectChat(dm.projectId, {...dm.model, effort});
+    return actions.newDirectChat(dm.projectId, {...dm.model, effort});
   }, [dm, actions]);
   const onArchiveDmChats = useCallback((ids: string[], archived: boolean) => {
     if (archived && dm && ids.includes(dm.id)) {
@@ -1550,7 +1551,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
         actions.open(next.id);
         void actions.archiveChats(ids, true);
       } else if (can('dms.create')) {
-        void actions.archiveChats(ids, true).then(ok => { if (ok) onSameModelChat(); });
+        void onSameModelChat().then(id => { const old = ids.filter(one => one !== id); if (id && old.length) void actions.archiveChats(old, true); });
       } else {
         actions.goHome();
         void actions.archiveChats(ids, true);
@@ -1560,11 +1561,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     void actions.archiveChats(ids, archived);
   }, [dm, channels, snapshot?.channels, actions, can, onSameModelChat]);
   const onDeleteDmChats = useCallback((ids: string[]) => {
-    const remove = () => actions.removeChats(ids);
+    const remove = (gone = ids) => actions.removeChats(gone);
     if (!dm || !ids.includes(dm.id)) { void remove(); return; }
     const next = nextModelChat(channels ?? snapshot?.channels ?? EMPTY_CHANNELS, dm, new Set(ids));
     if (next) { actions.open(next.id); void remove(); }
-    else if (can('dms.create')) void remove().then(ok => { if (ok) onSameModelChat(); });
+    else if (can('dms.create')) void onSameModelChat().then(id => { const old = ids.filter(one => one !== id); if (id && old.length) void remove(old); });
     else { actions.goHome(); void remove(); }
   }, [dm, channels, snapshot?.channels, actions, can, onSameModelChat]);
 
