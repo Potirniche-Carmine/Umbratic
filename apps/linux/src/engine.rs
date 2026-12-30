@@ -73,6 +73,11 @@ impl Engine {
         format!("http://127.0.0.1:{port}/#{}", self.key)
     }
 
+    /// Whether `key` is this launch's.
+    pub fn has_key(&self, key: &str) -> bool {
+        key == self.key
+    }
+
     /// Starts the engine on `port` (0: any free port) and waits for its address. Then keeps it running.
     pub fn start(self: &Arc<Self>, port: u16) -> Result<Answer, String> {
         let answer = self.spawn(port)?;

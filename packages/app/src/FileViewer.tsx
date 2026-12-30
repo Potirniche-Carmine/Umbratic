@@ -5,7 +5,7 @@ import {Button, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {previewKind, parseDelimited, svgDataUrl} from './documents';
 import {HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView} from './DocumentViews';
-import {canOpenDocument, copyText, noFocusRing, openDocument, web} from './host';
+import {canOpenDocument, copyText, noFocusRing, openDocument, openLink, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
 import {Appear, EASE_OUT, FadeBackdrop, NATIVE_DRIVER, SPRING} from './motion';
@@ -84,6 +84,8 @@ type FileViewerProps = {
   here: boolean;
   onOpenFile?: (path: string) => void;
   directFile?: FileView;
+  /** Where the file is on claude.ai, opened by a button in place of its path. */
+  link?: string;
   onClose: () => void;
 };
 
@@ -227,7 +229,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   </ScrollView>;
 }
 
-function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile, directFile, onClose}: FileViewerProps) {
+function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile, directFile, link, onClose}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
@@ -312,7 +314,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   }, []);
 
   const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
-  const tokenized = useMemo(() => (file && !file.binary ? tokenizeCode(file.content, lang) : []), [file, lang]);
+  const tokenized = useMemo(() => (file && isSource ? tokenizeCode(file.content, lang) : []), [file, lang, isSource]);
   const cells = useMemo(() => Int32Array.from(tokenized, lineCells), [tokenized]);
   const maxCells = useMemo(() => cells.reduce((max, value) => (value > max ? value : max), 0), [cells]);
   const virtualized = tokenized.length > VIRTUALIZE_AT;
@@ -425,8 +427,8 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
               style={({hovered, pressed}) => [styles.pillBtn, wrap && styles.pillBtnActive, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
               <Text selectable={false} style={[styles.pillBtnText, wrap && {color: colors.text}]}>Wrap</Text>
             </Hoverable> : null}
-            <Button label={copied === 'path' ? 'Path copied' : 'Copy path'} icon={copied === 'path' ? 'check' : 'copy'} quiet
-              onPress={() => flashCopied('path', relPath)} style={styles.actionBtn} />
+            {link ? <Button label="Open on claude.ai" icon="external" quiet onPress={() => openLink(link)} style={styles.actionBtn} /> : <Button label={copied === 'path' ? 'Path copied' : 'Copy path'} icon={copied === 'path' ? 'check' : 'copy'} quiet
+              onPress={() => flashCopied('path', relPath)} style={styles.actionBtn} />}
             {isText ? <Button label={copied === 'code' ? 'Copied' : 'Copy'} icon={copied === 'code' ? 'check' : 'copy'} quiet
               onPress={() => flashCopied('code', file!.content)} style={styles.actionBtn} /> : null}
             {canOpenDocument && here && file && (shown || kind || /\.zip$/i.test(file.name)) ? <Button label="Open" quiet onPress={() => openDocument(file.path)} style={styles.actionBtn} /> : null}

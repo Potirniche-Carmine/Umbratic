@@ -976,6 +976,13 @@ export type GitState = {
   remote: boolean;
 };
 
+/** A page, document or picture an agent kept for the person, in its project. */
+export type Artifact = {id: string; projectId: string; channelId: string; title: string; path: string; provider: ProviderId | null; createdAt: number; updatedAt: number};
+/** An artifact on the person's Claude account. `page` is a web page, which can be shown here. */
+export type ClaudeArtifact = {title: string; url: string; updatedAt: string; page: boolean};
+/** The Claude account's artifacts as last listed; `at` is null when they never were. */
+export type ClaudeArtifacts = {at: number | null; items: ClaudeArtifact[]};
+
 export type FileView = {
   path: string;
   relativePath: string;
@@ -1118,6 +1125,13 @@ export type Methods = {
   'channels.git': {params: {id: string}; result: GitState | null};
   /** Reads the markdown body of a single skill or command file of a CLI's own, on demand. */
   'skills.read': {params: {path: string}; result: string};
+  'artifacts.list': {params: {projectId: string}; result: Artifact[]};
+  'artifacts.read': {params: {path: string}; result: FileView};
+  'artifacts.remove': {params: {projectId: string; id: string}; result: null};
+  /** The Claude account's artifacts as last listed, or asked anew through Claude Code, which takes some seconds. */
+  'artifacts.claude': {params: {refresh: boolean}; result: ClaudeArtifacts};
+  /** A page of the Claude account; `version` is its `updatedAt`: each is fetched once. */
+  'artifacts.claudeRead': {params: {url: string; version: string}; result: FileView};
   'skills.list': {params: Record<string, never>; result: UmbraticSkill[]};
   'skills.get': {params: {name: string}; result: SkillText};
   'skills.save': {params: {name: string; description: string; body: string}; result: SkillText};
@@ -1311,6 +1325,8 @@ export type Events = {
   /** Every automation as it is now, after one was made, changed, ran or removed. */
   automations: Automation[];
   skills: UmbraticSkill[];
+  /** A project's artifacts changed. */
+  artifacts: {projectId: string};
   /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
   local: LocalModels;
   /** What the dictation that is going has written so far, as it grows; and with `done`, all of it as it ends. */

@@ -2293,6 +2293,9 @@ impl Engine {
             "files.read" => {
                 let channel: String = given(params, "channelId")?;
                 let path: String = given(params, "path")?;
+                if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
+                    return answer(self.artifact_file(Path::new(&path)).await?);
+                }
                 let file = self.channel_file(&channel, &path).await?;
                 let Some(kind) = documents::kind(&file.path) else { return answer(file.text()?) };
                 let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
@@ -2301,7 +2304,11 @@ impl Engine {
             "files.page" => {
                 let channel: String = given(params, "channelId")?;
                 let path: String = given(params, "path")?;
-                let file = self.channel_file(&channel, &path).await?;
+                let file = if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
+                    find_file(&self.data_dir.join("artifacts"), &path)?
+                } else {
+                    self.channel_file(&channel, &path).await?
+                };
                 let kind = documents::kind(&file.path).ok_or("This file has no pages to show.")?;
                 let page = params["page"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as usize;
                 let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
@@ -2685,6 +2692,20 @@ impl Engine {
                 let pcm = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
                 let end = params["end"].as_bool().unwrap_or(false);
                 answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
+            }
+            "artifacts.list" => answer(crate::artifacts::list(&self.data_dir, &given::<String>(params, "projectId")?)),
+            "artifacts.read" => answer(self.artifact_file(Path::new(&given::<String>(params, "path")?)).await?),
+            "artifacts.remove" => {
+                let project: String = given(params, "projectId")?;
+                crate::artifacts::remove(&self.data_dir, &project, &given::<String>(params, "id")?)?;
+                self.emit("artifacts", &json!({"projectId": project}));
+                Ok(Value::Null)
+            }
+            "artifacts.claude" => answer(crate::artifacts::claude(paths, &self.data_dir, params["refresh"] == true).await?),
+            "artifacts.claudeRead" => {
+                let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
+                let file = crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await?;
+                answer(self.artifact_file(&file).await?)
             }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
@@ -7847,6 +7868,8 @@ impl Engine {
                 | Asked::NameChat { .. }
                 | Asked::ReadNotes { .. }
                 | Asked::WriteNotes { .. }
+                | Asked::ListArtifacts { .. }
+                | Asked::SaveArtifact { .. }
         );
         let lead_tool = !shared_tool && !matches!(request, Asked::ListProviders { .. } | Asked::SpawnAgents { .. });
         if !shared_tool && lead_tool == context.direct {
@@ -7858,6 +7881,8 @@ impl Engine {
             Asked::NameChat { title, .. } => self.agent_names_chat(&context.channel_id, &title),
             Asked::ReadNotes { .. } => self.agent_reads_notes(&context.channel_id),
             Asked::WriteNotes { content, append, .. } => self.agent_writes_notes(&context.channel_id, &content, append),
+            Asked::ListArtifacts { .. } => self.agent_lists_artifacts(&context),
+            Asked::SaveArtifact { title, path, id, .. } => self.agent_saves_artifact(&context, &title, &path, id.as_deref()),
             Asked::ListPeers { .. } => self.bridge_list_peers(&context),
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
@@ -8250,6 +8275,43 @@ impl Engine {
         } else {
             Ok("Updated the project's Notes.".to_owned())
         }
+    }
+
+    fn agent_lists_artifacts(&self, context: &Context) -> Answer<String> {
+        let project = self.store.channel(&context.channel_id)?.project_id;
+        let listed = crate::artifacts::list(&self.data_dir, &project);
+        if listed.is_empty() {
+            return Ok("This project has no artifacts yet.".to_owned());
+        }
+        Ok(listed.iter().map(|item| format!("- {} (id {}): {}", item.title, item.id, item.path)).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn agent_saves_artifact(&self, context: &Context, title: &str, path: &str, id: Option<&str>) -> Answer<String> {
+        let project = self.store.channel(&context.channel_id)?.project_id;
+        let mut within = vec![context.folder.clone(), context.team_cwd.clone(), std::env::temp_dir(), worktrees::team_dir(&self.data_dir, &context.channel_id)];
+        within.extend(context.extra_folders.iter().map(PathBuf::from));
+        within.push(self.store.scratch(&context.channel_id));
+        within.push(self.data_dir.join("tmp"));
+        let provider = context.team.first().map(|agent| agent.provider);
+        let kept = crate::artifacts::save(&self.data_dir, &project, &context.channel_id, provider, title, &context.team_cwd.join(path), id, &within)?;
+        self.emit("artifacts", &json!({"projectId": project}));
+        Ok(format!("Kept as artifact {}, at {}", kept.id, kept.path))
+    }
+
+    /// An artifact's file as the viewer shows it: a page whole, however long.
+    async fn artifact_file(&self, path: &Path) -> Answer<FileView> {
+        if !crate::artifacts::holds(&self.data_dir, path) {
+            return Err("That artifact is no longer here.".to_owned());
+        }
+        let folder = path.parent().ok_or("That artifact is no longer here.")?;
+        let file = find_file(folder, &path.display().to_string())?;
+        if let Some(kind) = documents::kind(&file.path) {
+            let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
+            return Ok(FileView { document: Some(shown), ..file.empty(true) });
+        }
+        let bytes = tokio::fs::read(&file.path).await.map_err(|error| format!("{} could not be read: {error}.", file.name))?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(FileView { lines: content.lines().count(), content, ..file.empty(false) })
     }
 
     /// Ends when the tool's side of a bridge connection has gone: it sends nothing while it waits for an answer, so

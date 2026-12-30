@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
 import {pageLayout, pagePixels, pagesInView} from './documents';
-import {linux, noFocusRing} from './host';
+import {noFocusRing} from './host';
 import {Markdown} from './Markdown';
 import type {DocumentBlock, DocumentView, PageImage} from './protocol';
 import {themed} from './theme';
@@ -191,17 +191,16 @@ export function MarkdownPreview({body, onOpenFile}: {body: string; onOpenFile?: 
 
 /**
  * An HTML file as a page, on the web build only. The file is an agent's, so it gets no origin of its own: never
- * `allow-same-origin`, and no referrer. In a browser it is a `data:` address rather than `srcdoc`, because a `srcdoc`
- * frame takes this page's address, with the key in its fragment, as its base, where its script could read it. The Linux
- * app's web view lets a frame load `srcdoc` only, and its script could reach the app's message handler, so there no
- * script runs.
+ * `allow-same-origin`, and no referrer. It is a `data:` address rather than `srcdoc`, because a `srcdoc` frame takes this
+ * page's address, with the key in its fragment, as its base, where its script could read it. In the Linux app its script
+ * can reach the app's message handler, which takes nothing without that key (`apps/linux/src/window.rs`).
  */
 export function HtmlPreview({html, title}: {html: string; title: string}) {
   return React.createElement('iframe', {
     title,
-    sandbox: linux ? '' : 'allow-scripts',
+    sandbox: 'allow-scripts',
     referrerPolicy: 'no-referrer',
-    ...(linux ? {srcDoc: html} : {src: `data:text/html;charset=utf-8,${encodeURIComponent(html)}`}),
+    src: `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
     style: {flex: 1, width: '100%', height: '100%', border: 0, background: brandColors.paper},
   });
 }

@@ -44,6 +44,7 @@ import {__iconData as SlashIcon} from 'lucide-react-native/icons/square-slash';
 import {__iconData as TerminalIcon} from 'lucide-react-native/icons/square-terminal';
 import {__iconData as MinusIcon} from 'lucide-react-native/icons/minus';
 import {__iconData as PlusIcon} from 'lucide-react-native/icons/plus';
+import {__iconData as ShapesIcon} from 'lucide-react-native/icons/shapes';
 import {__iconData as TrashIcon} from 'lucide-react-native/icons/trash';
 import {__iconData as UsersIcon} from 'lucide-react-native/icons/users';
 import {__iconData as CloseIcon} from 'lucide-react-native/icons/x';
@@ -167,7 +168,7 @@ const drawings = {
   notes: NotesIcon, paperclip: PaperclipIcon, pause: PauseIcon, pencil: PencilIcon, play: PlayIcon,
   plug: PlugIcon, unplug: UnplugIcon, plus: PlusIcon, minus: MinusIcon, refresh: RefreshIcon, reset: ResetIcon,
   monitor: MonitorIcon, server: ServerIcon, shieldCheck: ShieldCheckIcon, slash: SlashIcon, terminal: TerminalIcon,
-  trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
+  shapes: ShapesIcon, trash: TrashIcon, users: UsersIcon, close: CloseIcon, branch: BranchIcon, zap: ZapIcon,
 };
 
 /** The glyphs drawn here: the microphone, settings cogwheel (un-snapped Lucide geometry), and pixel-snapped 16-unit toolbar icons. */

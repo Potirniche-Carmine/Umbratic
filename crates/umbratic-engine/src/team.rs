@@ -256,6 +256,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          Before calling `schedule`, call `schedule_models` and ask {person} which should run it using your question tool, offering \"Team\" first followed by the returned choices. Omit `model` when they choose Team.\n\n\
          {PEER_COMMS}\n\n\
          {NOTES_TOOL}\n\n\
+         {ARTIFACTS}\n\n\
          {NAME_CHAT}\n\n\
          {PICTURES}\n\n\
          {SUGGEST}\n\n\
@@ -452,6 +453,11 @@ pub const NOTES_TOOL: &str = "This project has shared Notes across its chats. Yo
      (`content`, optional `append: true`), ONLY when the person explicitly asks you to write, add to, edit, or clear Notes. \
      Never write to Notes on your own as a scratchpad.";
 
+/// How an agent that writes to the person is told about artifacts.
+pub const ARTIFACTS: &str = "When the person asks for an artifact, or for a page, report, dashboard or mockup to look at that is not part of the project's own files, \
+     write it as one file in a temporary folder (.html unless they ask for another kind) and keep it with `umbratic_save_artifact`: they find it under Artifacts in this project. \
+     Link it once in your reply as `[its title](<the path the tool gives>)`. To change one, save it again with its `id`.";
+
 /// How a chat's agent is told to name its chat.
 pub const NAME_CHAT: &str = "As soon as you have understood the first request, call `umbratic_name_chat` once with a title for this chat: \
      two to six words saying what it is about, as a person would label it, in the language of the request, \
@@ -497,6 +503,7 @@ pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connec
          {delegation}\n\n\
          {PEER_COMMS}\n\n\
          {NOTES_TOOL}\n\n\
+         {ARTIFACTS}\n\n\
          {PICTURES}\n\n\
          {SUGGEST}\n\n\
          {NAME_CHAT}",

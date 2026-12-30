@@ -167,6 +167,18 @@ pub enum BridgeRequest {
         #[serde(default)]
         append: bool,
     },
+    /// Lists the current project's artifacts.
+    ListArtifacts {
+        token: String,
+    },
+    /// Keeps a file as an artifact of the current project, or the next version of one.
+    SaveArtifact {
+        token: String,
+        title: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     /// Background computer-use tools (`--mcp-computer`, authorized only by a turn's computer token).
     ComputerListWindows {
         token: String,
@@ -301,10 +313,12 @@ impl BridgeRequest {
             | BridgeRequest::ScheduleModels { token }
             | BridgeRequest::ListPeers { token }
             | BridgeRequest::ReadNotes { token }
+            | BridgeRequest::ListArtifacts { token }
             | BridgeRequest::ComputerListWindows { token } => token,
             BridgeRequest::SpawnAgents { token, .. }
             | BridgeRequest::NameChat { token, .. }
             | BridgeRequest::WriteNotes { token, .. }
+            | BridgeRequest::SaveArtifact { token, .. }
             | BridgeRequest::StartTask { token, .. }
             | BridgeRequest::MessageTask { token, .. }
             | BridgeRequest::FinishTask { token, .. }
@@ -952,6 +966,29 @@ fn peer_tools() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "umbratic_save_artifact",
+            "description": "Keep a file you made as an artifact: the person sees it under Artifacts in this project, drawn as a page, document or picture. An .html file must hold everything it needs (styles, scripts, pictures as data: URLs), since nothing beside it is kept. Also .md, .svg, .png, .jpg, .gif, .webp, .pdf, .csv, .docx and .pptx, at most 16 MB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Its name as the person sees it, two to six words." },
+                    "path": { "type": "string", "description": "Full path of the file, in this chat's folders or a temporary folder. A copy is kept." },
+                    "id": { "type": "string", "description": "The artifact this is the next version of. Leave it out for a new one." }
+                },
+                "required": ["title", "path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "umbratic_list_artifacts",
+            "description": "List this project's artifacts, with the id and file of each.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -1258,6 +1295,16 @@ fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<Bri
             wait: arguments["wait"].as_bool(),
         }),
         "umbratic_read_notes" => Ok(BridgeRequest::ReadNotes { token }),
+        "umbratic_list_artifacts" => Ok(BridgeRequest::ListArtifacts { token }),
+        "umbratic_save_artifact" => match (arguments["title"].as_str(), arguments["path"].as_str()) {
+            (Some(title), Some(path)) => Ok(BridgeRequest::SaveArtifact {
+                token,
+                title: title.to_owned(),
+                path: path.to_owned(),
+                id: arguments["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
+            }),
+            _ => return Some(Err("`umbratic_save_artifact` needs `title` and `path`.".to_owned())),
+        },
         "umbratic_write_notes" => match arguments["content"].as_str() {
             Some(content) => Ok(BridgeRequest::WriteNotes {
                 token,
@@ -1823,6 +1870,8 @@ mod tests {
                 "umbratic_add_server",
                 "umbratic_read_notes",
                 "umbratic_write_notes",
+                "umbratic_save_artifact",
+                "umbratic_list_artifacts",
             ]
         );
         assert_eq!(replies[1]["result"]["isError"], false);

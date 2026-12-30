@@ -2394,6 +2394,7 @@ impl Store {
                 remove_own_folder(&automations, &self.automation_files(ch_id));
             }
             remove_own_folder(&self.images_dir, &self.images_dir.join(id));
+            crate::artifacts::remove_project(&self.data_dir, id);
         }
         Ok(deleted > 0)
     }
@@ -2548,7 +2549,7 @@ impl Store {
         self.packed.write().unwrap_or_else(|p| p.into_inner()).clear();
         *self.canonical_images_dir.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.image_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        for sub in ["backups", "images", "pictures", "scratch", "worktrees", "automations", "skills", "tmp"] {
+        for sub in ["artifacts", "backups", "images", "pictures", "scratch", "worktrees", "automations", "skills", "tmp"] {
             let folder = self.data_dir.join(sub);
             if folder.exists() {
                 remove_own_folder(&self.data_dir, &folder);

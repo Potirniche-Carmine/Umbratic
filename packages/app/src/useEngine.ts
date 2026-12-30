@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {mergeTasks} from './boardColumns';
-import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts} from './drafts';
+import {configureDraftImageStore, configureDraftSaver, flushDrafts, hydrateDraftImages, hydrateDrafts, keepDraft} from './drafts';
 import {Engine, type EngineLink, type EngineStatus} from './engine';
 import {saysUnreachable} from './unreachable';
 import {ios, notify, onOnline, onReturn, onWillTerminate, onWindowBlur, requestMicrophone} from './host';
@@ -8,7 +8,7 @@ import {createNotifier, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {fallbackChat} from './projects';
 import {prefetchKeptPictures, readKeptPicturesWith, retryKeptPictures} from './Thumb';
-import type {Activity, Agent, Automation, BrowserFrame, BrowserSession, Channel, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
+import type {Activity, Agent, Artifact, Automation, BrowserFrame, BrowserSession, Channel, ClaudeArtifacts, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, FileView, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -1351,8 +1351,21 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       call('projects.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
     },
     /** A new team chat in a project, opened at once. */
-    newChat(projectId: string): Promise<void> {
-      return call('channels.create', {projectId}).then(chat => { openChannel(chat); }, fail);
+    newChat(projectId: string, draft?: string): Promise<void> {
+      return call('channels.create', {projectId}).then(chat => {
+        if (draft) keepDraft(chat.id, draft);
+        openChannel(chat);
+      }, fail);
+    },
+    /** A project's artifacts, and those of the Claude account: `refresh` asks claude.ai anew. */
+    artifacts(projectId: string): Promise<Artifact[]> { return call('artifacts.list', {projectId}); },
+    readArtifact(path: string): Promise<FileView> { return call('artifacts.read', {path}); },
+    removeArtifact(projectId: string, id: string): Promise<null> { return call('artifacts.remove', {projectId, id}); },
+    claudeArtifacts(refresh: boolean): Promise<ClaudeArtifacts> { return call('artifacts.claude', {refresh}); },
+    readClaudeArtifact(url: string, version: string): Promise<FileView> { return call('artifacts.claudeRead', {url, version}); },
+    /** Calls `heard` with the project whose artifacts changed. Returns what stops it. */
+    onArtifacts(heard: (projectId: string) => void): () => void {
+      return engine ? engine.on('artifacts', changed => heard(changed.projectId)) : () => undefined;
     },
     /** A new direct chat in a project, optionally on `seat`, opened at once. */
     newDirectChat(projectId: string, seat?: Seat): Promise<void> {

@@ -111,6 +111,10 @@ pub fn run() {
                 if url.starts_with(&format!("http://127.0.0.1:{}/", port.load(Ordering::SeqCst))) || url.starts_with("about:") {
                     return true;
                 }
+                // A page in the file viewer's frame, which has no origin (`HtmlPreview` in DocumentViews.tsx).
+                if url.starts_with("data:text/html;charset=utf-8,") {
+                    return true;
+                }
                 open_outside(&url);
                 false
             }
@@ -120,8 +124,8 @@ pub fn run() {
             NewWindowResponse::Deny
         })
         .with_ipc_handler({
-            let (window, exe) = (event_loop.create_proxy(), exe.clone());
-            move |request| asked(request.body(), &window, &exe)
+            let (window, exe, engine, port) = (event_loop.create_proxy(), exe.clone(), engine.clone(), port.clone());
+            move |request| asked(request.body(), &window, &exe, |key| port.load(Ordering::SeqCst) == 0 || engine.has_key(key))
         });
     if dark {
         webview = webview.with_background_color((0x1c, 0x1c, 0x1e, 0xff));
@@ -283,8 +287,13 @@ fn keep_awake(awake: bool) {
 /// A request of the interface: `{"open": "<folder>"}`, `{"openDocument": "<file>"}`,
 /// `{"notify": {"title": …, "body": …, "sound": …}}` or `{"keepAwake": true}`; or one with an `id`, which is answered
 /// (`answer`): `{"id": 1, "openAtLogin": true | false | null}`, null only asking, or `{"id": 1, "update": true}`.
-fn asked(body: &str, window: &EventLoopProxy<Asked>, exe: &Path) {
+fn asked(body: &str, window: &EventLoopProxy<Asked>, exe: &Path, trusted: impl Fn(&str) -> bool) {
     let Ok(asked) = serde_json::from_str::<Value>(body) else { return };
+    // Every frame can send one, also an agent's page: only the interface has the key. Before there is an engine the
+    // window shows Umbratic's own page alone, which has none.
+    if !trusted(asked.get("key").and_then(Value::as_str).unwrap_or_default()) {
+        return;
+    }
     if let Some(id) = asked.get("id").and_then(Value::as_u64) {
         if let Some(wanted) = asked.get("openAtLogin") {
             let entry = install::login_entry();

@@ -48,8 +48,11 @@ export const web = Platform.OS === 'web';
  * `window.ipc` its web view adds. */
 const linuxHost = web ? (globalThis as {ipc?: {postMessage?(message: string): void}}).ipc : undefined;
 export const linux = typeof linuxHost?.postMessage === 'function';
+/** This launch's key, which the page has in its address: the Linux app takes a request only with it, so a page shown in a
+ * frame, an artifact for one, asks nothing of the app. */
+const linuxKey = linux ? decodeURIComponent((globalThis as {location?: {hash?: string}}).location?.hash?.slice(1) ?? '') : '';
 function askLinux(request: object) {
-  linuxHost?.postMessage?.(JSON.stringify(request));
+  linuxHost?.postMessage?.(JSON.stringify({...request, key: linuxKey}));
 }
 type LinuxAnswer = {id: number; result?: unknown; error?: string};
 let linuxAsked = 0;

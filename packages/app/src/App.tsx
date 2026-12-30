@@ -2,6 +2,8 @@ import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {ArchivedPage} from './ArchivedPage';
+import {NEW_ARTIFACT} from './artifacts';
+import {ArtifactsPage} from './ArtifactsPage';
 import {nextWaiting, readable, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
 import {Chat, type ChatLimit} from './Chat';
@@ -41,7 +43,7 @@ import {useLasting, useLinkState} from './remote/useLinkState';
 import {ProjectRail} from './ProjectRail';
 import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
-import type {Access, Activity, Agent, Automation, Browse, BrowserSession, Channel, ComputerSession, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Project, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
+import type {Access, Activity, Agent, Artifact, Automation, Browse, BrowserSession, Channel, ComputerSession, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Project, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
 import {Engine, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
@@ -70,6 +72,7 @@ type DialogState =
   | {kind: 'newProject'}
   | {kind: 'editProject' | 'removeProject'; project: Project}
   | {kind: 'renameChat' | 'deleteChat'; channel: Channel}
+  | {kind: 'deleteArtifact'; artifact: Artifact}
   | {kind: 'profile'}
   | {kind: 'jump'}
   | {kind: 'browse'; files?: boolean; start?: string; choose: (path: string) => void}
@@ -602,7 +605,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
   return null;
 }
 
-type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes'; id: string} | {kind: 'archived'};
+type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes' | 'artifacts'; id: string} | {kind: 'archived'};
 
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
@@ -665,6 +668,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [lastProjectId, setLastProjectId] = useState<string | null>(null);
   /** The project whose Notes are on screen: no chat is open meanwhile, as on the Board, so nothing is read behind them. */
   const [notesAt, setNotesAt] = useState<string | null>(null);
+  const [artifactsAt, setArtifactsAt] = useState<string | null>(null);
   const [archivedAt, setArchivedAt] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The automation opened from the line in a channel saying the lead made it.
@@ -688,7 +692,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [recording, setRecording] = useState<Recording | null>(null);
   const [composerHeld, setComposerHeld] = useState(false);
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
+  /** A file shown as it was handed over, a skill's or an artifact's, and where it is on claude.ai. */
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
+  const [fileLink, setFileLink] = useState<string | undefined>(undefined);
   const [openSkillName, setOpenSkillName] = useState<string | null>(null);
   const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
   const [openComputer, setOpenComputer] = useState<ComputerSession | null>(null);
@@ -710,6 +716,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setFreshSetup(false);
     setLastProjectId(null);
     setNotesAt(null);
+    setArtifactsAt(null);
     setArchivedAt(false);
   }, [envKey]);
   const composer = useRef<ComposerHandle>(null);
@@ -1018,15 +1025,17 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     setFileRef({channelId, path});
   }, [channelId]);
   const fileOpener = can('files.read') ? openFile : undefined;
-  const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setSkillFile(file); }, []);
+  const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setFileLink(undefined); setSkillFile(file); }, []);
+  const onOpenArtifact = useCallback((file: FileView, link?: string) => { setFileRef(null); setFileLink(link); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
   const noChat = !!snapshot && !connect && !noProjects && (homeChosen || !channel);
   const notesProject = noChat && notesAt ? projects.find(item => item.id === notesAt) ?? null : null;
-  const showArchived = noChat && !notesProject && archivedAt;
-  const atHome = noChat && !notesProject && !showArchived;
+  const artifactsProject = noChat && !notesProject && artifactsAt ? projects.find(item => item.id === artifactsAt) ?? null : null;
+  const showArchived = noChat && !notesProject && !artifactsProject && archivedAt;
+  const atHome = noChat && !notesProject && !artifactsProject && !showArchived;
   const inMain = !!snapshot && !connect && !noProjects && !noChat && !!channel;
-  useEffect(() => { if (!noChat) { setNotesAt(null); setArchivedAt(false); } }, [noChat]);
+  useEffect(() => { if (!noChat) { setNotesAt(null); setArtifactsAt(null); setArchivedAt(false); } }, [noChat]);
   const openProject = useMemo(() => {
     if (!projects.length) return null;
     if (notesProject) return notesProject;
@@ -1046,7 +1055,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       for (let i = 0; i < state.entries.length; i++) {
         const entry = state.entries[i];
         if (entry.kind === 'channel' && !liveIds.has(entry.id)) continue;
-        if (entry.kind === 'notes' && !liveProjects.has(entry.id)) continue;
+        if ((entry.kind === 'notes' || entry.kind === 'artifacts') && !liveProjects.has(entry.id)) continue;
         if (!sameNav(pruned[pruned.length - 1], entry)) {
           pruned.push(entry);
         }
@@ -1058,9 +1067,10 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   }, [channels, projects, connect]);
 
   const notesId = notesProject?.id ?? null;
+  const artifactsId = artifactsProject?.id ?? null;
   useEffect(() => {
     if (!hasSnapshot || connect) return;
-    const entry: NavEntry | null = notesId ? {kind: 'notes', id: notesId} : showArchived ? {kind: 'archived'} : atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
+    const entry: NavEntry | null = notesId ? {kind: 'notes', id: notesId} : artifactsId ? {kind: 'artifacts', id: artifactsId} : showArchived ? {kind: 'archived'} : atHome ? {kind: 'home'} : channelId ? {kind: 'channel', id: channelId} : null;
     if (!entry) return;
     if (navSkipRef.current) {
       navSkipRef.current = false;
@@ -1073,7 +1083,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       const trimmed = head.length > MAX_NAV_HISTORY ? head.slice(head.length - MAX_NAV_HISTORY) : head;
       return {entries: trimmed, index: trimmed.length - 1};
     });
-  }, [hasSnapshot, connect, notesId, showArchived, atHome, channelId]);
+  }, [hasSnapshot, connect, notesId, artifactsId, showArchived, atHome, channelId]);
 
   const navRef = useRef(nav);
   navRef.current = nav;
@@ -1089,6 +1099,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     onCloseSettings();
     if (target.kind === 'channel') { actions.open(target.id); return; }
     setNotesAt(target.kind === 'notes' ? target.id : null);
+    setArtifactsAt(target.kind === 'artifacts' ? target.id : null);
     setArchivedAt(target.kind === 'archived');
     actions.goHome();
   }, [onCloseSettings, actions]);
@@ -1103,13 +1114,24 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     onCloseSettings();
     setLastProjectId(project.id);
     setArchivedAt(false);
+    setArtifactsAt(null);
     setNotesAt(project.id);
+    actions.goHome();
+  }, [onCloseSettings, actions]);
+
+  const onArtifacts = useCallback((project: Project) => {
+    onCloseSettings();
+    setLastProjectId(project.id);
+    setArchivedAt(false);
+    setNotesAt(null);
+    setArtifactsAt(project.id);
     actions.goHome();
   }, [onCloseSettings, actions]);
 
   const onArchived = useCallback(() => {
     onCloseSettings();
     setNotesAt(null);
+    setArtifactsAt(null);
     setArchivedAt(true);
     actions.goHome();
   }, [onCloseSettings, actions]);
@@ -1379,7 +1401,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const atWorkKey = useMemo(() => atWork.map(item => `${item.handle} ${item.provider} ${item.name}`).join('\n'), [atWork]);
   const mentions = useMemo(() => atWork, [atWorkKey]);
   const anyWorking = useMemo(() => !!channels?.some(item => item.working), [channels]);
-  const onHome = useCallback(() => { onCloseSettings(); setNotesAt(null); setArchivedAt(false); actions.goHome(); }, [onCloseSettings, actions]);
+  const onHome = useCallback(() => { onCloseSettings(); setNotesAt(null); setArtifactsAt(null); setArchivedAt(false); actions.goHome(); }, [onCloseSettings, actions]);
   const onToggleSettings = useCallback(() => (settingsAt ? onCloseSettings() : openSettings('general')), [settingsAt, onCloseSettings, openSettings]);
   const onOpenBoardTask = useCallback((id: string, taskId: string) => {
     if (id === channelId) openTask(taskId);
@@ -1642,6 +1664,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     </View>;
   } else if (notesProject) {
     body = <ProjectNotes key={notesProject.id} project={notesProject} onSave={actions.saveNotes} error={error} onDismissError={actions.dismissError} />;
+  } else if (artifactsProject) {
+    body = <ArtifactsPage key={artifactsProject.id} project={artifactsProject} actions={actions} paused={settingsPaused}
+      claude={snapshot.providers.some(provider => provider.id === 'claude' && provider.signedIn)}
+      onOpen={onOpenArtifact} onNew={can('channels.create') ? () => { void actions.newChat(artifactsProject.id, NEW_ARTIFACT); } : undefined}
+      onDelete={artifact => setDialog({kind: 'deleteArtifact', artifact})} />;
   } else if (showArchived) {
     body = <ArchivedPage
       channels={channels ?? snapshot.channels}
@@ -1764,6 +1791,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
           currentId={noChat ? null : channelId}
           notesOpen={!!notesProject}
           onNotes={can('projects.update') ? onNotes : undefined}
+          artifactsOpen={!!artifactsProject}
+          onArtifacts={can('artifacts.list') ? onArtifacts : undefined}
           archivedOpen={showArchived || !!(channel?.archived && !noChat)}
           onArchived={onArchived}
           width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
@@ -1869,6 +1898,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
     {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} onAddServer={environments.addServer} resolveHost={environments.resolveHost} browse={environments.browse} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
+    {dialog?.kind === 'deleteArtifact' && <ConfirmDialog title={`Delete ${dialog.artifact.title}?`} confirm="Delete" onClose={close}
+      body="This cannot be undone." onConfirm={() => { actions.removeArtifact(dialog.artifact.projectId, dialog.artifact.id).catch(() => undefined); }} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}
       body={environments.list.find(item => item.id === dialog.environment.id)?.ssh
         ? 'This computer forgets it. Umbratic, its teams and messages stay on the server.'
@@ -1881,7 +1912,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
       onSave={canEditSkill ? actions.saveSkill : undefined}
       onRemove={canRemoveSkill ? actions.removeSkill : undefined}
       onClose={() => setOpenSkillName(null)} /> : null}
-    {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined}
+    {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined} link={skillFile ? fileLink : undefined}
       load={actions.readFile} loadPage={actions.readPage} here={!away} onOpenFile={fileOpener} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
       watch={actions.watchBrowser} listen={actions.onBrowserFrame} onShown={actions.shownBrowserFrame} onClose={closeBrowser} />}

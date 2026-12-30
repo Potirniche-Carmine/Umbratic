@@ -152,7 +152,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 }
 
 /**
- * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats (newest
+ * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes and Artifacts, Archived, Chats (newest
  * first, capped at 10 with Show all), Direct Messages (the models chosen in Settings › Direct Messages, drag to
  * reorder, scoped per project), folded Archived team chats; then, always in sight, Environments and the foot with any waiting update, CLI
  * limit rings, the person and Settings. Resizable between 200 and 400 points; double-clicking its right edge resets
@@ -161,7 +161,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 export const Sidebar = memo(function Sidebar({
   project, channels, dms, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
   onResizeEnd, onOpen, onOpenDm, onDmSettings, onReorderDms, onNewChat, onRename, onMarkRead, onArchive, onDelete,
-  notesOpen, onNotes, archivedOpen, onArchived, onEditProject, onMarkProjectRead, onRemoveProject,
+  notesOpen, onNotes, artifactsOpen, onArtifacts, archivedOpen, onArchived, onEditProject, onMarkProjectRead, onRemoveProject,
   onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
 }: {
   project: Project | null;
@@ -188,6 +188,8 @@ export const Sidebar = memo(function Sidebar({
   onDelete?: (channel: Channel) => void;
   /** The project's Notes are on screen, and what opens them. */
   notesOpen?: boolean; onNotes?: (project: Project) => void;
+  /** The project's artifacts are on screen, and what opens them. */
+  artifactsOpen?: boolean; onArtifacts?: (project: Project) => void;
   /** The Archived page (or an archived chat) is on screen, and what opens it. */
   archivedOpen?: boolean; onArchived?: () => void;
   onEditProject?: (project: Project) => void;
@@ -384,8 +386,9 @@ export const Sidebar = memo(function Sidebar({
         <View style={[styles.skeletonBar, {width: '48%'}]} />
       </View> : project ? <>
       {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={() => onNotes(project)} /> : null}
+      {onArtifacts ? <Row label="Artifacts" icon="shapes" state={null} bold={false} selected={!!artifactsOpen} onPress={() => onArtifacts(project)} /> : null}
       {onArchived ? <Row label="Archived" icon="archive" state={null} bold={false} selected={!!archivedOpen} onPress={onArchived} /> : null}
-      <SectionHeader title="Chats" first={!onNotes && !onArchived}>
+      <SectionHeader title="Chats" first={!onNotes && !onArtifacts && !onArchived}>
         {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}
       </SectionHeader>
       {shownChats.items.map(renderChat)}

@@ -1452,6 +1452,42 @@ pub struct Browse {
     pub entries: Vec<BrowseEntry>,
 }
 
+/// A page, document or picture an agent kept for the person (`artifacts.rs`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    pub id: String,
+    pub project_id: String,
+    /// The chat it was last kept from.
+    pub channel_id: String,
+    pub title: String,
+    pub path: String,
+    /// The CLI of the agent that last kept it.
+    pub provider: Option<ProviderId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// An artifact on the person's Claude account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeArtifact {
+    pub title: String,
+    pub url: String,
+    /// When it last changed, as claude.ai writes it (RFC 3339).
+    pub updated_at: String,
+    /// A web page, which can be shown here; anything else opens on claude.ai.
+    pub page: bool,
+}
+
+/// The person's Claude artifacts as they were last listed; `at` is none when they never were.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeArtifacts {
+    pub at: Option<i64>,
+    pub items: Vec<ClaudeArtifact>,
+}
+
 /// One file read from a workspace folder for the in-app file viewer.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
