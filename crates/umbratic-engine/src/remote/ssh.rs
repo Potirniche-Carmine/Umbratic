@@ -525,7 +525,19 @@ struct ServerInfo {
 /// `replace` is true only for an explicit Update after the person confirmed; connect and reconnect keep it false so
 /// working agents are never interrupted.
 async fn setup(asks: &Arc<Asks>, target: &Target, replace: bool) -> Result<ServerInfo, String> {
-    setup_with(asks, target, &asks.program, replace).await
+    reachable(setup_with(asks, target, &asks.program, replace).await?, &host_name(&target.destination))
+}
+
+/// The first version whose engine opens the socket as this one does (`link.rs`).
+const SAME_LINK_SINCE: &str = "0.5.4";
+
+/// An engine from before `SAME_LINK_SINCE` is left running only while its agents work, and cannot be talked to: said
+/// so, and asked again until it is idle and the setup replaces it (`serverMayAnswer`, `environments.ts`).
+fn reachable(info: ServerInfo, host: &str) -> Result<ServerInfo, String> {
+    match info.version.as_deref() {
+        Some(version) if !crate::providers::later(SAME_LINK_SINCE, version.trim_start_matches('v')) => Ok(info),
+        _ => Err(format!("{host} runs an older Umbratic whose agents are still at work. It updates once they finish.")),
+    }
 }
 
 async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str, replace: bool) -> Result<ServerInfo, String> {
@@ -738,6 +750,16 @@ mod tests {
         assert_eq!(got, ServerInfo { port: 41234, key, version: Some("0.3.10".into()) });
         let args = std::fs::read_to_string(folder.path().join("args")).unwrap();
         assert!(args.contains(&format!("--server {expected_version} --replace")), "got args: {args}");
+    }
+
+    #[test]
+    fn a_server_still_working_on_an_older_engine_is_waited_for() {
+        let info = |version: Option<&str>| ServerInfo { port: 1, key: "cd".repeat(32), version: version.map(str::to_owned) };
+        assert!(reachable(info(Some("0.5.4")), "box").is_ok());
+        assert!(reachable(info(Some("v0.6.0")), "box").is_ok());
+        for older in [Some("0.5.3"), None] {
+            assert_eq!(reachable(info(older), "box").unwrap_err(), "box runs an older Umbratic whose agents are still at work. It updates once they finish.");
+        }
     }
 
     #[cfg(unix)]

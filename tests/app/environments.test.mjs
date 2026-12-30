@@ -201,4 +201,5 @@ test('a server is tried again by itself only when nothing refused this computer'
   assert.equal(serverMayAnswer('Could not connect to box over SSH: ada@box: Permission denied (publickey).'), false);
   assert.equal(serverMayAnswer('Could not connect to box over SSH: Host key verification failed.'), false);
   assert.equal(serverMayAnswer('box could not start Umbratic.'), false);
+  assert.equal(serverMayAnswer('box runs an older Umbratic whose agents are still at work. It updates once they finish.'), true);
 });

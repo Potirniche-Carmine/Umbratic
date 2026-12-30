@@ -174,6 +174,7 @@ export function remoteWords(state: RemoteState, computer: string): string | null
 /** Whether a server that could not be reached may answer a later try as it is: nothing answered, or the network was
  * away, and it did not refuse this computer. The words are the engine's (`remote/ssh.rs`) and OpenSSH's. */
 export function serverMayAnswer(why: string): boolean {
+  if (why.endsWith('It updates once they finish.')) return true;
   return /^Could not connect to .+ over SSH: /.test(why) && !/permission denied|host key|authentication|identity file|bad configuration/i.test(why);
 }
 
