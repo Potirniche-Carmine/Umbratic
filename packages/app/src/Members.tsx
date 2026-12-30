@@ -15,6 +15,7 @@ import {Face, PanelHeaderButton, roleColor, RosterPerson, whoIs} from './Threads
 import {useNote} from './Work';
 
 const EMPTY_MESSAGES: Message[] = [];
+const EMPTY_ACTIVITY: Record<string, Activity> = {};
 
 /** A member's face, the row around it, and the ⇄ at the face's bottom-right corner, a little past its edge. */
 const FACE = 40;
@@ -138,14 +139,14 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const panelRef = useRef<View>(null);
   const [picking, setPicking] = useState<Picking | null>(null);
   const messages = latestRun?.messages ?? EMPTY_MESSAGES;
-  const live = working ? activity : {};
-  const leadWait = leadWaitNote(team.agents, live, working);
-  const lead = team.agents.find(agent => agent.role === 'lead');
-  const leadSeat = lead ? seatOf(lead) : null;
-  const workers = team.agents.filter(agent => agent.role === 'worker');
-  const reviewer = team.agents.find(agent => agent.role === 'reviewer');
+  const live = working ? activity : EMPTY_ACTIVITY;
+  const leadWait = useMemo(() => leadWaitNote(team.agents, live, working), [team.agents, live, working]);
+  const lead = useMemo(() => team.agents.find(agent => agent.role === 'lead'), [team.agents]);
+  const leadSeat = useMemo(() => (lead ? seatOf(lead) : null), [lead]);
+  const workers = useMemo(() => team.agents.filter(agent => agent.role === 'worker'), [team.agents]);
+  const reviewer = useMemo(() => team.agents.find(agent => agent.role === 'reviewer'), [team.agents]);
   if (reviewer) lastReviewer = seatOf(reviewer);
-  const setup = teamSetup(team, lastReviewer);
+  const setup = useMemo(() => teamSetup(team, lastReviewer), [team, reviewer]);
   const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
 
   const set = useCallback((change: Partial<TeamSetup>) => onSetTeam?.({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);

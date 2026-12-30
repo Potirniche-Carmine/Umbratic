@@ -205,6 +205,82 @@ async function main() {
   }, round => (round === 0 ? page.run("document.querySelector('textarea').focus()") : undefined));
   await measure('open the + menu', () => 'Add files, folder', 'mousedown', () => has('Add folder…'), press, round => (round ? escape(page) : undefined));
   await escape(page);
+  await measure('open the access menu', () => 'Access:', 'mousedown', () => `() => !!document.querySelector('[aria-label="Access"]')`, press, round => (round ? escape(page) : undefined));
+  await escape(page);
+  await measure('letter in 5000-char draft', () => null, 'keydown', round => `() => document.querySelector('textarea').value.length >= ${5000 + round + 1}`, async (_at, round) => {
+    const key = 'speed'[round % 5];
+    await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key, text: key});
+    await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key});
+  }, async round => {
+    if (round === 0) {
+      await page.run(`(() => {
+        const el = document.querySelector('textarea');
+        el.focus();
+        const filler = 'The quick brown fox jumps over the lazy dog. '.repeat(112).slice(0, 5000);
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+        setter.call(el, filler);
+        el.setSelectionRange(filler.length, filler.length);
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+      })()`);
+      await wait(120);
+    }
+  });
+  await page.run(`(() => {
+    const el = document.querySelector('textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(el, '');
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+  })()`);
+  await wait(100);
+  await measure('open @ lookup', () => null, 'keydown', () => `() => !!document.querySelector('[aria-label="Mention"]')`, async () => {
+    await page.send('Input.dispatchKeyEvent', {type: 'keyDown', key: '@', text: '@'});
+    await page.send('Input.dispatchKeyEvent', {type: 'keyUp', key: '@'});
+  }, async () => {
+    await page.run(`(() => {
+      const el = document.querySelector('textarea');
+      el.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(el, '');
+      el.dispatchEvent(new Event('input', {bubbles: true}));
+    })()`);
+    await wait(80);
+  });
+  await escape(page);
+  await measure('open / skills lookup', () => 'Add files, folder', 'mousedown', () => `() => !!document.querySelector('[aria-label="Filter skills"]') || document.body.innerText.includes('No enabled skills')`, async at => {
+    await press(at);
+    const skillsAt = await page.run(`new Promise(resolve => { const end = Date.now() + 2000; const look = () => { const p = perf.place('Skills'); if (p || Date.now() > end) resolve(p); else setTimeout(look, 20); }; look(); })`);
+    if (skillsAt) await press(skillsAt);
+  }, round => (round ? escape(page) : undefined));
+  await escape(page);
+  await measure('open Members panel', () => 'Members', 'mousedown', () => has('Hide members'), press, round => (round ? press2(page, 'Hide members') : undefined));
+  await measure('close Members panel', () => 'Hide members', 'mousedown', () => `() => !document.querySelector('[aria-label="Hide members"]')`, press, async round => {
+    if (round) await press2(page, 'Members');
+  });
+  await press2(page, 'Members');
+  await wait(150);
+  await measure('open model menu in Members', () => 'Change the model of', 'mousedown', () => `() => !!document.querySelector('[aria-label="Search models"]')`, press, round => (round ? escape(page) : undefined));
+  await measure('open effort submenu', () => null, 'mousedown', () => `() => [...document.querySelectorAll('[role="menuitem"]')].some(item => item.textContent.trim() === 'Default')`, async () => {
+    const pos = await page.run(`(() => {
+      const menu = document.querySelector('[aria-label$="model"]');
+      if (!menu) return null;
+      const items = [...menu.querySelectorAll('[role="menuitem"]')].filter(item => item.getAttribute('aria-expanded') !== null);
+      if (!items.length) return null;
+      const r = items[0].getBoundingClientRect();
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+    })()`);
+    if (pos) await click(page, pos);
+  }, async () => {
+    await escape(page);
+    await press2(page, 'Change the model of');
+  });
+  await escape(page);
+  await press2(page, 'Hide members').catch(() => undefined);
+  await measure('open run steps', () => 'Worked for', 'mousedown', () => `() => document.body.innerText.includes('Reading store.rs') || document.body.innerText.includes('Read ')`, press, async round => {
+    if (round) {
+      const at = await page.run(`perf.place('Worked for')`);
+      if (at) { await click(page, at); await wait(120); }
+    }
+  });
   await measure('open Settings', () => 'Settings', 'mousedown', () => has('Shortcuts'), press, round => (round ? press2(page, chat(59)) : undefined));
   await press2(page, chat(59)).catch(() => undefined);
   for (const {name, press: target, shown} of actions) await measure(name, target, 'mousedown', () => has(shown), press, () => press2(page, chat(58)));

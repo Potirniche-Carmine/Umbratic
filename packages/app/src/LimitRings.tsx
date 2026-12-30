@@ -1,4 +1,4 @@
-import React, {memo, useRef, useState, type RefObject} from 'react';
+import React, {memo, useMemo, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
 import {useNow} from './Chat';
@@ -113,8 +113,11 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
   const over = useRef<ProviderId | null>(null);
   const [hoverNow, setHoverNow] = useState(0);
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
-  const active = providers.filter(hasRing);
-  const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
+  const active = useMemo(() => providers.filter(hasRing), [providers]);
+  const hasTimedLimits = useMemo(
+    () => active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null)),
+    [active],
+  );
   const sharedNow = useNow(hasTimedLimits);
   const now = Math.max(sharedNow, hoverNow);
   if (!active.length) return null;
