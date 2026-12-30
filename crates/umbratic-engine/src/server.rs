@@ -1,5 +1,5 @@
-//! The engine's one door: a WebSocket on this computer only, on which everything is sealed with the key of this
-//! launch (`link.rs`). With `--web` it also hands out the browser preview of the interface.
+//! The engine's one door: a WebSocket on this computer only, opened only to who holds the key of this launch
+//! (`link.rs`). With `--web` it also hands out the browser preview of the interface.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,22 +83,11 @@ struct MediaQuery {
     w: Option<u32>,
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// Serves a kept picture inside Umbratic's `images/` folder directly as raw bytes over loopback HTTP, authenticated by
 /// the HKDF-derived per-launch media token. Avoids base64, JSON wrapping, and WebSocket head-of-line blocking on web,
 /// Linux, and SSH-tunneled windows while keeping cross-origin pages locked out.
 async fn media(State(door): State<Door>, headers: HeaderMap, Query(query): Query<MediaQuery>) -> Response {
-    if !local(&headers) || !constant_time_eq(query.t.as_bytes(), door.media_token.as_bytes()) {
+    if !local(&headers) || !crate::link::same(query.t.as_bytes(), door.media_token.as_bytes()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let engine = door.engine;
@@ -133,18 +122,22 @@ async fn open(State(door): State<Door>, headers: HeaderMap, upgrade: WebSocketUp
     upgrade.max_message_size(LONGEST_FRAME).max_frame_size(LONGEST_FRAME).on_upgrade(move |socket| talk(door, socket))
 }
 
-/// One window's conversation: the opening that agrees the seal (`link.rs`), then the session.
+/// One window's conversation: the opening in which both prove they hold the key (`link.rs`), then the session.
 async fn talk(door: Door, socket: WebSocket) {
     let (mut out, mut incoming) = socket.split();
     let Ok(Some(Ok(Message::Text(opening)))) = tokio::time::timeout(OPENING, incoming.next()).await else { return };
-    let Some((reply, sealer, opener, binary)) = door.key.accept_mode(opening.as_str()) else { return };
+    let Some((reply, expected)) = door.key.accept(opening.as_str()) else { return };
     if out.send(Message::Text(reply.into())).await.is_err() {
+        return;
+    }
+    let Ok(Some(Ok(Message::Text(proof)))) = tokio::time::timeout(OPENING, incoming.next()).await else { return };
+    if !expected.is(proof.as_str()) {
         return;
     }
     let event_filter: Option<Vec<String>> = serde_json::from_str::<Value>(opening.as_str())
         .ok()
         .and_then(|value| value.get("events")?.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()));
-    converse_filtered(door.engine, Role::Window, WindowIn { incoming, opener }, WindowOut { out, sealer, binary }, event_filter).await;
+    converse_filtered(door.engine, Role::Window, WindowIn(incoming), WindowOut(out), event_filter).await;
 }
 
 /// Who is at the other end of a session: a window on this computer, another paired desktop computer
@@ -174,18 +167,13 @@ pub trait Outbound: Send {
     fn send(&mut self, message: Outgoing<'_>) -> impl std::future::Future<Output = bool> + Send;
 }
 
-struct WindowIn {
-    incoming: futures_util::stream::SplitStream<WebSocket>,
-    opener: crate::link::Opener,
-}
+struct WindowIn(futures_util::stream::SplitStream<WebSocket>);
 
 impl Inbound for WindowIn {
     async fn receive(&mut self) -> Option<Vec<u8>> {
         loop {
-            // A frame that does not open was not sealed by the holder of the key: the conversation is over.
-            return match self.incoming.next().await {
-                Some(Ok(Message::Text(frame))) => self.opener.open(frame.as_str()),
-                Some(Ok(Message::Binary(frame))) => self.opener.open_bytes(&frame),
+            return match self.0.next().await {
+                Some(Ok(Message::Text(frame))) => Some(frame.as_bytes().to_vec()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 _ => None,
             };
@@ -193,19 +181,14 @@ impl Inbound for WindowIn {
     }
 }
 
-struct WindowOut {
-    out: futures_util::stream::SplitSink<WebSocket, Message>,
-    sealer: crate::link::Sealer,
-    binary: bool,
-}
+struct WindowOut(futures_util::stream::SplitSink<WebSocket, Message>);
 
 impl Outbound for WindowOut {
     async fn send(&mut self, message: Outgoing<'_>) -> bool {
         let line = match message {
             Outgoing::Answer(line) | Outgoing::Event { line, .. } => line,
         };
-        let sealed = if self.binary { Message::Binary(self.sealer.seal_bytes(line).into()) } else { Message::Text(self.sealer.seal(line).into()) };
-        self.out.send(sealed).await.is_ok()
+        self.0.send(Message::Text(line.into())).await.is_ok()
     }
 }
 

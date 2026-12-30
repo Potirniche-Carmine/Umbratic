@@ -1,4 +1,4 @@
-import {link, type Link} from './link';
+import {link, written} from './link';
 import type {Events, Methods, Response} from './protocol';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
@@ -22,8 +22,8 @@ export interface EngineLink {
 
 /**
  * The one socket to the engine: typed requests, the events it pushes, and a reconnect with backoff when it drops.
- * Everything on it is sealed (`link.ts`): each connection opens with its own exchange, and the status is `open` only
- * once the engine has answered it. A request made while the socket is down fails at once; the interface asks again
+ * Each connection opens with an exchange in which both ends prove they hold this launch's key (`link.ts`), and the
+ * status is `open` only once the engine has. A request made while the socket is down fails at once; the interface asks again
  * for what it needs on reconnect, and again when the engine says it fell behind.
  */
 export type EngineOptions = {
@@ -40,10 +40,8 @@ const ANSWER_WITHIN_MS = 10_000;
 
 export class Engine implements EngineLink {
   private socket: WebSocket | null = null;
-  private seal: Link | null = null;
+  private mediaToken = '';
   private ready = false;
-  private sendChain: Promise<void> = Promise.resolve();
-  private recvChain: Promise<void> = Promise.resolve();
   private next = 1;
   private pending = new Map<number, Pending>();
   private listeners = new Map<keyof Events, Set<(data: never) => void>>();
@@ -64,9 +62,9 @@ export class Engine implements EngineLink {
   }
 
   mediaUrl(path: string, maxPx?: number): string | null {
-    if (!this.ready || !this.seal?.hasMedia || !this.mediaBase) return null;
+    if (!this.ready || !this.mediaBase) return null;
     const size = maxPx && maxPx > 0 ? `&w=${Math.round(maxPx)}` : '';
-    return `${this.mediaBase}?p=${encodeURIComponent(path)}&t=${this.seal.mediaToken}${size}`;
+    return `${this.mediaBase}?p=${encodeURIComponent(path)}&t=${this.mediaToken}${size}`;
   }
 
   private setStatus(status: EngineStatus) {
@@ -76,16 +74,12 @@ export class Engine implements EngineLink {
   }
 
   private connect() {
-    let seal: Link;
-    try { seal = link(this.key, {binary: true, ...(this.options?.events ? {events: this.options.events} : null)}); } catch { this.drop(null); return; }
+    let opened: ReturnType<typeof link>;
+    try { opened = link(this.key, this.options?.events ? {events: this.options.events} : undefined); } catch { this.drop(null); return; }
     const socket = new WebSocket(this.url);
-    socket.binaryType = 'arraybuffer';
     this.socket = socket;
-    this.seal = seal;
+    this.mediaToken = opened.mediaToken;
     this.ready = false;
-    this.sendChain = Promise.resolve();
-    this.recvChain = Promise.resolve();
-    let handshook = false;
     this.stopWaiting();
     this.waiting = setTimeout(() => {
       this.waiting = null;
@@ -96,7 +90,7 @@ export class Engine implements EngineLink {
     socket.onopen = () => {
       if (this.socket !== socket) return;
       try {
-        socket.send(seal.opening);
+        socket.send(opened.opening);
       } catch {
         socket.close();
         this.drop(socket);
@@ -104,50 +98,20 @@ export class Engine implements EngineLink {
     };
     socket.onmessage = event => {
       if (this.socket !== socket) return;
-      if (!handshook) {
+      const text = String(event.data);
+      if (!this.ready) {
         // The engine's answer to the opening. Anything else: this socket is of no use, try again as after a drop.
-        const text = String(event.data);
-        if (!seal.begin(text)) { socket.close(); this.drop(socket); return; }
-        handshook = true;
-        if (seal.hasSubtle) {
-          this.recvChain = this.recvChain.then(() => seal.ready()).then(() => {
-            if (this.socket !== socket) return;
-            this.stopWaiting();
-            this.ready = true;
-            this.delay = 100;
-            this.setStatus('open');
-          });
-        } else {
-          this.stopWaiting();
-          this.ready = true;
-          this.delay = 100;
-          this.setStatus('open');
-        }
-        return;
-      }
-      const raw = event.data instanceof ArrayBuffer
-        ? new Uint8Array(event.data)
-        : ArrayBuffer.isView(event.data)
-          ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength)
-          : String(event.data);
-      if (seal.hasSubtle) {
-        const opened = seal.openAsync(raw);
-        this.recvChain = this.recvChain.then(async () => {
-          if (this.socket !== socket) return;
-          let frame: Frame;
-          try { frame = await opened as Frame; } catch { socket.close(); this.drop(socket); return; }
-          this.receive(frame);
-        });
+        const proof = opened.begin(text);
+        if (proof === null) { socket.close(); this.drop(socket); return; }
+        socket.send(proof);
+        this.stopWaiting();
+        this.ready = true;
+        this.delay = 100;
+        this.setStatus('open');
         return;
       }
       let frame: Frame;
-      try {
-        frame = (typeof raw === 'string' ? seal.open(raw) : seal.openBytes(raw)) as Frame;
-      } catch {
-        socket.close();
-        this.drop(socket);
-        return;
-      }
+      try { frame = JSON.parse(text) as Frame; } catch { socket.close(); this.drop(socket); return; }
       this.receive(frame);
     };
     socket.onclose = () => this.drop(socket);
@@ -176,7 +140,6 @@ export class Engine implements EngineLink {
   private drop(socket: WebSocket | null) {
     if (socket && this.socket !== socket) return;
     this.socket = null;
-    this.seal = null;
     this.ready = false;
     this.stopWaiting();
     this.flushEvents();
@@ -219,29 +182,16 @@ export class Engine implements EngineLink {
   }
 
   call<M extends keyof Methods>(method: M, params: Methods[M]['params']): Promise<Methods[M]['result']> {
-    const socket = this.socket, seal = this.seal;
-    if (!socket || !seal || !this.ready || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('The engine is not reachable.'));
+    const socket = this.socket;
+    if (!socket || !this.ready || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('The engine is not reachable.'));
     const id = this.next++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, {resolve: resolve as (value: unknown) => void, reject});
-      if (seal.hasSubtle) {
-        const sealed = seal.sealAsync({id, method, params});
-        this.sendChain = this.sendChain.then(async () => {
-          if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
-          try {
-            socket.send(await sealed);
-          } catch {
-            socket.close();
-            this.drop(socket);
-          }
-        });
-      } else {
-        try {
-          socket.send(seal.binary ? seal.sealBytes({id, method, params}) : seal.seal({id, method, params}));
-        } catch {
-          socket.close();
-          this.drop(socket);
-        }
+      try {
+        socket.send(written({id, method, params}));
+      } catch {
+        socket.close();
+        this.drop(socket);
       }
     });
   }

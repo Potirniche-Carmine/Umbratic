@@ -6,7 +6,6 @@
 //! - Parallel 4-worker step storm with concurrent UI reads
 //! - Handoff queries (`latest_main_seq_before`, `main_messages_between`)
 //! - Disk footprint after deleting channels (SQLite + WAL + SHM bytes)
-//! - App <-> Engine AES-256-GCM WebSocket link sealing/opening
 //! - End-to-end Engine <-> CLI stdout stream parsing + step persistence (mock CLI subprocess)
 
 use std::fs;
@@ -18,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::json;
-use umbratic_engine::link::Key;
 use umbratic_engine::model::{
     Access, Author, ChannelKind, MessageKind, ProviderId, Role, StepKind, LEAD, USER,
 };
@@ -755,83 +753,8 @@ fn bench_engine_rpc() {
     });
 }
 
-fn bench_link() {
-    println!("\n=== 2. COMMUNICATION LAYER: AES-256-GCM WEBSOCKET LINK ===");
-    let key = Key::new();
-    let salt_hex = "11".repeat(32);
-    let opening = json!({"umbratic": 1, "salt": salt_hex}).to_string();
-    let (_reply, mut sealer, _opener) = key.accept(&opening).unwrap();
-
-    let small_step = json!({
-        "event": "step",
-        "data": {
-            "id": 12345,
-            "channelId": "ws-001",
-            "runId": "run-001",
-            "handle": "worker-1",
-            "after": 400,
-            "kind": "tool",
-            "body": "Reading crates/umbratic-engine/src/store.rs",
-            "detail": "crates/umbratic-engine/src/store.rs",
-            "at": 1750000000000i64
-        }
-    })
-    .to_string();
-
-    let t0 = Instant::now();
-    let mut total_bytes = 0usize;
-    for _ in 0..2_000 {
-        let sealed = sealer.seal(&small_step);
-        total_bytes += sealed.len();
-    }
-    let d_small = t0.elapsed();
-    println!(
-        "  Seal 2,000 step frames (hex):        {:>10} ({:>8}/frame, {:.1} MiB wire)",
-        fmt_us(d_small),
-        fmt_us(d_small / 2_000),
-        total_bytes as f64 / (1024.0 * 1024.0)
-    );
-
-    let t0b = Instant::now();
-    let mut total_bin_bytes = 0usize;
-    for _ in 0..2_000 {
-        let sealed = sealer.seal_bytes(&small_step);
-        total_bin_bytes += sealed.len();
-    }
-    let d_small_bin = t0b.elapsed();
-    println!(
-        "  Seal 2,000 step frames (binary):     {:>10} ({:>8}/frame, {:.1} MiB wire)",
-        fmt_us(d_small_bin),
-        fmt_us(d_small_bin / 2_000),
-        total_bin_bytes as f64 / (1024.0 * 1024.0)
-    );
-
-    let large_payload = format!(r#"{{"id":1,"ok":true,"result":{{"messages":"{}"}}}}"#, "x".repeat(64 * 1024));
-    let t1 = Instant::now();
-    for _ in 0..100 {
-        let _ = sealer.seal(&large_payload);
-    }
-    let d_large = t1.elapsed();
-    println!(
-        "  Seal 100 × 64 KiB payloads (hex):    {:>10} ({:>8}/frame)",
-        fmt_us(d_large),
-        fmt_us(d_large / 100)
-    );
-
-    let t1b = Instant::now();
-    for _ in 0..100 {
-        let _ = sealer.seal_bytes(&large_payload);
-    }
-    let d_large_bin = t1b.elapsed();
-    println!(
-        "  Seal 100 × 64 KiB payloads (binary): {:>10} ({:>8}/frame)",
-        fmt_us(d_large_bin),
-        fmt_us(d_large_bin / 100)
-    );
-}
-
 fn bench_cli_stream() {
-    println!("\n=== 3. COMMUNICATION LAYER: ENGINE <-> CLI STREAM + STEP PERSISTENCE ===");
+    println!("\n=== 2. COMMUNICATION LAYER: ENGINE <-> CLI STREAM + STEP PERSISTENCE ===");
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -1050,7 +973,6 @@ fn main() {
     println!("Umbratic User-Experience Benchmark Suite\n");
     bench_database();
     bench_engine_rpc();
-    bench_link();
     bench_cli_stream();
     bench_images();
 }

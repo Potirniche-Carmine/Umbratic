@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {hkdfSync} from 'node:crypto';
 import {Engine} from '../../packages/app/src/engine.ts';
 
 /** A socket to a tunnel: it says nothing until the test makes it. */
@@ -9,12 +10,14 @@ class Socket {
   readyState = 0;
   closed = false;
   constructor() { Socket.made.push(this); }
-  send() {}
+  send(text) { this.said ??= JSON.parse(text); }
   close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
   answer() {
     this.readyState = 1;
     this.onopen();
-    this.onmessage({data: JSON.stringify({umbratic: 1, salt: '33'.repeat(32)})});
+    const salt = '33'.repeat(32);
+    const proof = Buffer.from(hkdfSync('sha256', Buffer.from('11'.repeat(32), 'hex'), Buffer.from(this.said.salt + salt, 'hex'), 'umbratic engine', 32)).toString('hex');
+    this.onmessage({data: JSON.stringify({umbratic: 2, salt, proof})});
   }
 }
 

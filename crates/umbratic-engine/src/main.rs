@@ -2,7 +2,7 @@
 //! `umbratic-engine [--port <n>] [--web <folder>] [--owned] [--server]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
 //!
 //! Prints one line when it is listening, `{"url": "ws://127.0.0.1:<port>/ws", "key": "<64 hex digits>"}`, which is
-//! how the app that started it finds it and gets the key everything on that socket is sealed with (`link.rs`).
+//! how the app that started it finds it and gets the key that opens that socket (`link.rs`).
 //! `--owned` is that app's: the engine ends when its stdin closes, so it never outlives the app. `--web` serves the
 //! browser preview of the interface from a folder and says which address to open.
 //!

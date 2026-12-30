@@ -3,18 +3,17 @@ import type {UpdateSnapshot} from './updateFlow';
  * The contract between the interface and the engine (`crates/umbratic-engine/src/model.rs` holds the same shapes).
  *
  * One WebSocket on this computer, `ws://127.0.0.1:<port>/ws`. The host starts the engine, reads its address and the
- * 256-bit key of this launch from the engine's first line, and hands both to the interface. Nothing readable crosses
- * the socket, and a program without the key can neither read it nor say anything on it (`link.ts`, `link.rs`):
+ * 256-bit key of this launch from the engine's first line, and hands both to the interface. A program without the key
+ * can neither open a conversation nor pass for the engine (`link.ts`, `link.rs`):
  *
- * 1. The interface opens with    {"umbratic": 1, "salt": "<32 random bytes, hex>"}
- * 2. The engine answers          {"umbratic": 1, "salt": "<32 random bytes, hex>"}
- * 3. Both derive two keys with HKDF-SHA256 from the launch's key, salted with the interface's bytes followed by the
- *    engine's: "umbratic interface" names the key for what the interface sends, "umbratic engine" the engine's.
- * 4. Every later frame is text: the hex of AES-256-GCM output (ciphertext, then the 16-byte tag) under that
- *    direction's key, with the 12-byte nonce 0x00000000 followed by the frame's number in that direction, from 0,
- *    as 8 bytes, highest first. A frame that does not open ends the connection.
+ * 1. The interface opens with    {"umbratic": 2, "salt": "<32 random bytes, hex>"}
+ * 2. The engine answers          {"umbratic": 2, "salt": "<32 random bytes, hex>", "proof": "<32 bytes, hex>"}
+ * 3. The interface checks it and sends   {"proof": "<32 bytes, hex>"}
  *
- * Inside the frames, JSON written in ASCII (other characters as \uXXXX):
+ * A proof is HKDF-SHA256 of the launch's key, salted with the interface's bytes followed by the engine's, under the name
+ * "umbratic engine" or "umbratic interface". The engine reads nothing more from a socket whose proof is wrong, and the
+ * interface sends nothing more. Every later frame is JSON as text. The socket is open to this computer only, so the frames
+ * are not sealed; what goes to a phone or another computer is (`remote/`).
  *
  * The interface asks:   {"id": 7, "method": "send", "params": {...}}
  * The engine answers:   {"id": 7, "ok": true, "result": ...}   or   {"id": 7, "ok": false, "error": "What went wrong."}
