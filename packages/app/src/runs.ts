@@ -5,8 +5,16 @@ import {SUBAGENT, agentModelName, authorModelName, roleLabel} from './team';
 /** Everything one request set off, in the order it was written. */
 export type Run = {id: string; messages: Message[]};
 
-/** The channel's messages grouped by run, runs in the order they started. */
+const grouped = new WeakMap<Message[], Run[]>();
+
+/** The channel's messages grouped by run, runs in the order they started: the same runs for the same list. */
 export function groupRuns(messages: Message[]): Run[] {
+  let runs = grouped.get(messages);
+  if (!runs) grouped.set(messages, runs = group(messages));
+  return runs;
+}
+
+function group(messages: Message[]): Run[] {
   const len = messages.length;
   if (!len) return [];
   let sorted = true;

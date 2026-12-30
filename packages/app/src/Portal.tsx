@@ -1,4 +1,4 @@
-import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useState, type ReactNode, type RefObject} from 'react';
+import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode, type RefObject} from 'react';
 import {StyleSheet, View, useWindowDimensions} from 'react-native';
 
 export type Viewport = {width: number; height: number};
@@ -30,9 +30,7 @@ export function useViewport(): Viewport {
 
 /** Renders open portal layers independently so opening/closing a menu never reconciles the app tree. */
 function PortalLayers({store}: {store: Layers}) {
-  const [, setTick] = useState(0);
-  useLayoutEffect(() => store.subscribe(() => setTick(t => t + 1)), [store]);
-  const layers = store.list();
+  const layers = useSyncExternalStore(store.subscribe, store.list, store.list);
   if (!layers.length) return null;
   return <>{layers.map(([key, node]) => <View key={key} style={StyleSheet.absoluteFill} pointerEvents="box-none">{node}</View>)}</>;
 }

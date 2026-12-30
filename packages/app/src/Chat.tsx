@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
 import {Animated, Easing, Pressable, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {themed, useTheme} from './theme';
@@ -36,9 +36,8 @@ const ROW = 16;
 const THREAD = 40;
 /** Long chats open with the newest threads mounted and reveal earlier ones on demand to keep DOM & RAM lean. */
 const INITIAL_THREADS = 10;
-/** Mount only enough newest threads to fill the window on the switch frame, then mount the rest on subsequent frames. */
+/** Enough of the newest threads to fill the window: what a chat's first frame draws. The rest follow on the next. */
 const FIRST_PAINT_THREADS = 3;
-const GROW_THREADS_STEP = 4;
 const OLDER_THREADS_STEP = 12;
 
 type AskedQuestion = ReturnType<typeof questionsOf>;
@@ -716,7 +715,7 @@ const ThreadSlot = memo(function ThreadSlot({id, gap, onMeasure, children}: {
  * the lead answered, on one line down the page, with a row under a lead message for each task it started. It follows
  * new messages while the person is at the bottom, and leaves them where they are when they have scrolled up to read.
  */
-export const Chat = memo(function Chat({channelId, working, limit, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, onOpenSkill, queued, sent, read, onSendNow}: {
+export const Chat = memo(function Chat({channelId, working, limit, agents, messages, runs: precomputedRuns, tasks = NO_TASKS, landing, providers, activity, userName, direct, paused, loading, hasMoreEarlier, loadingEarlier, onLoadEarlier, steps, onSend, onLand, onOpenAgent, onOpenTask, onOpenFile, onOpenChat, automations, onOpenAutomation, onOpenSkill, queued, sent, read, onSendNow, open = true}: {
   channelId: string | null; working: boolean; agents: Agent[]; messages: Message[]; runs?: Run[]; tasks?: Task[];
   /** The foot line of a channel whose lead is paused at usage limits ("Paused until 3:40 PM · Codex limit"). */
   /** What a usage limit holds in this chat. */
@@ -745,6 +744,8 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   queued?: string[]; sent?: string[]; read?: string[];
   /** Interrupts the lead's turn so what it has not read yet goes in now: offered under a steered message in place of Sent. */
   onSendNow?: () => void;
+  /** It is the one on screen, and not kept drawn behind it (`KeptChats.tsx`). */
+  open?: boolean;
 }) {
   const styles = useStyles();
   const scroll = useRef<ScrollView>(null);
@@ -938,7 +939,6 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     }
   }, []);
 
-  // After the switch frame paints FIRST_PAINT_THREADS, mount the rest up to INITIAL_THREADS on following frames.
   useEffect(() => {
     const target = Math.min(INITIAL_THREADS, threads.length);
     if (activeShownThreads >= target || !follow.current.following) return;
@@ -947,7 +947,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
       setShownState(prev => {
         const base = prev.channelId === channelId ? prev.count : FIRST_PAINT_THREADS;
         if (base >= target) return prev;
-        return {channelId, count: Math.min(target, base + GROW_THREADS_STEP)};
+        return {channelId, count: target};
       });
     });
     return () => cancelAnimationFrame(raf);
@@ -993,6 +993,12 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   useEffect(() => {
     if (hasThreads && follow.current.following) scroll.current?.scrollToEnd({animated: false});
   }, [channelId, hasThreads]);
+  // A chat opens at its end, also one that was kept.
+  const wasOpen = useRef(open);
+  useLayoutEffect(() => {
+    if (open && !wasOpen.current) { resetFollow(follow.current); scroll.current?.scrollToEnd({animated: false}); }
+    wasOpen.current = open;
+  }, [open]);
 
   const showEarlier = useCallback(() => {
     pauseFollow(follow.current);
@@ -1035,6 +1041,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     updateWindow(y, layoutMeasurement.height);
   }, [updateWindow]);
   const onContentSizeChange = useCallback((_: number, nextHeight: number) => {
+    if (!nextHeight) return;
     if (followOnContentSize(follow.current, nextHeight)) {
       scroll.current?.scrollToEnd({animated: false});
       return;
@@ -1052,6 +1059,7 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   // it is sent: at the end, the chat stays at the end rather than leaving its last lines behind the box.
   const onLayout = useCallback((event: LayoutChangeEvent) => {
     const next = event.nativeEvent.layout.height;
+    if (!next) return;
     const {changed, scrollToEnd} = followOnLayout(follow.current, next);
     if (!changed) return;
     if (scrollToEnd) scroll.current?.scrollToEnd({animated: false});

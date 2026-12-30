@@ -2324,17 +2324,6 @@ impl Engine {
                 .await
                 .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list local models: {e}."))));
             }
-            "artifacts.list" => {
-                let project_id = match given::<String>(params, "projectId") {
-                    Ok(project_id) => project_id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let data_dir = self.data_dir.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, Ok(crate::artifacts::list(&data_dir, &project_id))))
-                    .await
-                    .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list artifacts: {e}."))));
-            }
             "channels.read" => {
                 let ch_id = match given::<String>(params, "id") {
                     Ok(id) => id,
@@ -2847,7 +2836,8 @@ impl Engine {
                 answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
             }
             "artifacts.list" => {
-                let items = crate::artifacts::list(&self.data_dir, &given::<String>(params, "projectId")?);
+                let (data, project) = (self.data_dir.clone(), given::<String>(params, "projectId")?);
+                let items = tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await.map_err(|error| error.to_string())?;
                 let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
                 crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
                 answer(items)
@@ -2888,6 +2878,13 @@ impl Engine {
             "artifacts.claudePreview" => {
                 let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
                 let dark = params["dark"].as_bool().unwrap_or(false);
+                // Reading a page takes a little of the person's Claude plan: only the newest are read for their picture.
+                if !crate::artifacts::claude_has_version(&self.data_dir, &url, &version) {
+                    let listed = crate::artifacts::claude(paths, &self.data_dir, false).await?;
+                    if !crate::previews::newest_pages(listed.items).iter().any(|item| item.url == url) {
+                        return Ok(Value::Null);
+                    }
+                }
                 match crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await {
                     Ok(file) => answer(self.previews.render(&self.data_dir, &file, dark).await),
                     Err(error) => {

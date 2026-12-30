@@ -6,6 +6,7 @@ import {NEW_ARTIFACT} from './artifacts';
 import {ArtifactsPage} from './ArtifactsPage';
 import {nextWaiting, readable, sidebarOrder, staysAwake} from './attention';
 import {BrowserViewer} from './BrowserViewer';
+
 import {Chat, type ChatLimit} from './Chat';
 import {Composer, type ComposerHandle, type PendingMessageItem} from './Composer';
 import {ComputerViewer} from './ComputerViewer';
@@ -31,7 +32,8 @@ import {Jump} from './Jump';
 import {appleKeys, configureShortcuts, listenShortcuts} from './keys';
 import {loadedIn, loadedLocal, type LoadedLocal} from './localModels';
 import {Members} from './Members';
-import {ShellRunnerContext, type ShellRunner} from './Markdown';
+import {KeptChats} from './KeptChats';
+import type {ShellRunner} from './Markdown';
 import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motion';
 import {addedFolders, withFolder} from './folders';
 import {FreshStart} from './FreshStart';
@@ -623,6 +625,14 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
 
 type NavEntry = {kind: 'home'} | {kind: 'channel'; id: string} | {kind: 'notes' | 'artifacts'; id: string} | {kind: 'archived'};
 
+/** What `make` made for a chat, the same each time the chat is open until `deps` change: what is drawn from it stays. */
+function usePerChat<T>(id: string | undefined, make: (id: string | undefined) => T, deps: React.DependencyList): T {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const made = useMemo(() => new Map<string | undefined, T>(), deps);
+  if (!made.has(id)) made.set(id, make(id));
+  return made.get(id)!;
+}
+
 /** Where the steps of one channel's agents come from. */
 function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
   return {
@@ -665,10 +675,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const away = !!elsewhere;
   const fullControl = !!elsewhere?.fullControl;
   const can = useCallback((method: keyof Methods) => canCall(away, method, fullControl), [away, fullControl]);
-  const shellRunner = useMemo<ShellRunner | null>(() => {
-    if (!channel || !can('shell.run')) return null;
-    return {channelId: channel.id, run: actions.shellRun, write: actions.shellWrite, stop: actions.shellStop, onShell: actions.onShell};
-  }, [channel, can, actions]);
+  const shellRunner = usePerChat<ShellRunner | null>(channel?.id, id => (id && can('shell.run')
+    ? {channelId: id, run: actions.shellRun, write: actions.shellWrite, stop: actions.shellStop, onShell: actions.onShell} : null), [can, actions]);
   // On another computer, the window's look and layout stay this computer's; what is changed of them lasts while it is open.
   const [viewed, setViewed] = useState<Partial<Settings>>({});
   const here = elsewhere?.here;
@@ -987,7 +995,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
 
   // The open channel's steps, for the panel beside it. A new source each time the channel or reconnect generation
   // changes: an open log asks for its steps again.
-  const stepsSource = useMemo(() => stepsOf(actions, channelId ?? undefined), [actions, reloads, channelId]);
+  const stepsSource = usePerChat(channelId ?? undefined, id => stepsOf(actions, id), [actions, reloads]);
 
   // Another computer's link while it is not up, said once: over its last snapshot in the title bar, in the window before one.
   const disconnectedNow = elsewhere ? elsewhere.state.kind !== 'ready' : status === 'reconnecting';
@@ -1472,6 +1480,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const onRenameChat = useCallback((item: Channel) => setDialog({kind: 'renameChat', channel: item}), []);
   const onDeleteChatPrompt = useCallback((item: Channel) => setDialog({kind: 'deleteChat', channel: item}), []);
   const onMarkRead = useCallback((item: Channel) => actions.markRead(item.id), [actions]);
+  const liveChats = useMemo(() => new Set((channels ?? []).map(item => item.id)), [channels]);
   const channelRef = useRef(channel);
   channelRef.current = channel;
   const onArchiveChat = useCallback((item: Channel, archived: boolean) => {
@@ -1732,15 +1741,13 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
             loaded={loadedHere} onUnload={actions.unloadLocalNow}
             onTogglePanel={onTogglePanel} />}
         <View style={styles.chatArea}>
-          <ShellRunnerContext.Provider value={shellRunner}>
-          <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
+          <KeptChats live={liveChats} shell={shellRunner} channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
             landing={channel.landing} providers={snapshot.providers} activity={activity} userName={settings.userName} direct={!!dm} paused={settingsPaused} loading={loading}
             hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
             steps={stepsSource} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
             automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
             onOpenSkill={canOpenSkill ? onOpenSkill : undefined}
             queued={channel.queued} sent={channel.sent} read={channel.read} onSendNow={channel.sendNow ? sendNow : undefined} />
-          </ShellRunnerContext.Provider>
           <RunningCard channelId={channel.id} direct={!!dm} working={channel.working} paused={settingsPaused} runId={latestRun?.id ?? null} activity={activity}
             tasks={tasks} agents={agents} providers={snapshot.providers} steps={stepsSource} browsers={channelBrowsers} computers={channelComputers}
             onOpenBrowser={onOpenBrowser} onOpenComputer={onOpenComputer} onOpenAgent={openAgent} onOpenTask={openTask} />

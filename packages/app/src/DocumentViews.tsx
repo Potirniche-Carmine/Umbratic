@@ -2,8 +2,9 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
 import {pageLayout, pagePixels, pagesInView} from './documents';
-import {noFocusRing} from './host';
+import {noFocusRing, web} from './host';
 import {Markdown} from './Markdown';
+import {NativePage} from './NativePage';
 import type {DocumentBlock, DocumentView, PageImage} from './protocol';
 import {themed} from './theme';
 import {Picture} from './Thumb';
@@ -189,18 +190,27 @@ export function MarkdownPreview({body, onOpenFile}: {body: string; onOpenFile?: 
   </ScrollView>;
 }
 
+/** Whether this host can draw an HTML file as a page: a browser, the Linux app and the Mac app. */
+export const canShowPage = web || NativePage !== null;
+
 /**
- * An HTML file as a page, on the web build only. The file is an agent's, so it gets no origin of its own: never
- * `allow-same-origin`, and no referrer. It is a `data:` address rather than `srcdoc`, because a `srcdoc` frame takes this
- * page's address, with the key in its fragment, as its base, where its script could read it. In the Linux app its script
- * can reach the app's message handler, which takes nothing without that key (`apps/linux/src/window.rs`).
+ * An HTML file as a page, with its scripts. The file is an agent's, so it gets no origin of its own.
+ *
+ * On the Mac it is WebKit's. In a browser it is a frame: never `allow-same-origin`, and no referrer. It is a `data:`
+ * address rather than `srcdoc`, because a `srcdoc` frame takes this page's address, with the key in its fragment, as its
+ * base, where its script could read it. In the Linux app its script can reach the app's message handler, which takes
+ * nothing without that key (`apps/linux/src/window.rs`).
  */
 export function HtmlPreview({html, title}: {html: string; title: string}) {
+  const styles = useStyles();
+  // Encoding a long page takes a moment: once for each page, and not each time the sheet around it is drawn.
+  const src = useMemo(() => (web ? `data:text/html;charset=utf-8,${encodeURIComponent(html)}` : ''), [html]);
+  if (NativePage) return <NativePage html={html} accessibilityLabel={title} style={styles.fill} />;
   return React.createElement('iframe', {
     title,
     sandbox: 'allow-scripts',
     referrerPolicy: 'no-referrer',
-    src: `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+    src,
     style: {flex: 1, width: '100%', height: '100%', border: 0, background: brandColors.paper},
   });
 }

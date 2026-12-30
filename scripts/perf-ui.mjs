@@ -78,7 +78,17 @@ function seed(home) {
   }
   db.exec("delete from settings where key = 'first_channel'; commit");
   db.close();
+  PAGES.forEach(([title, color, body], n) => {
+    const folder = join(home, 'artifacts/p1', `page-${n}`);
+    mkdirSync(folder, {recursive: true});
+    writeFileSync(join(folder, 'artifact.json'), JSON.stringify({title, file: 'Page.html', channelId: 'chat-59', provider: null, createdAt: at + n, updatedAt: at + n}));
+    writeFileSync(join(folder, 'Page.html'), `<!doctype html><meta charset="utf-8"><style>:root{color-scheme:light dark}body{font:18px system-ui;margin:0;padding:56px 72px}h1{font-size:52px;margin:0 0 20px;color:${color}}i{display:block;height:26px;margin:14px 0;border-radius:6px;background:${color}}</style><h1>${title}</h1>${body}`);
+  });
 }
+
+const BARS = [90, 64, 78, 40, 55].map(width => `<i style="width:${width}%"></i>`).join('');
+const PAGES = [['Release plan', '#2f6fde', BARS], ['Launch page', '#d9532c', '<p>One chat for every coding agent.</p>'], ['Usage report', '#1f8a5b', BARS],
+  ['Pricing table', '#7a4bd1', '<p>Three plans, side by side.</p>'], ['Team dashboard', '#b8860b', BARS]];
 
 async function connect(port) {
   let target;
@@ -88,9 +98,10 @@ async function connect(port) {
   }
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise(resolve => { socket.onopen = resolve; });
-  let next = 1; const waiting = new Map();
+  let next = 1; const waiting = new Map(), heard = new Map();
   socket.onmessage = event => {
     const said = JSON.parse(event.data), item = waiting.get(said.id);
+    if (said.method) heard.get(said.method)?.(said.params);
     if (!item) return;
     waiting.delete(said.id);
     if (said.error) item.reject(new Error(said.error.message)); else item.resolve(said.result);
@@ -101,7 +112,7 @@ async function connect(port) {
     if (said.exceptionDetails) throw new Error(said.exceptionDetails.exception?.description ?? said.exceptionDetails.text);
     return said.result.value;
   };
-  return {send, run};
+  return {send, run, on: (method, listener) => heard.set(method, listener)};
 }
 
 // In the page: finds what is pressed by its label or its words, and times until `shown` holds and is painted.
@@ -166,9 +177,9 @@ async function main() {
   // Whatever a new install asks first.
   for (const name of ['Continue', 'Skip', 'Start']) { const at = await page.run(`perf.place(${JSON.stringify(name)})`); if (at) { await click(page, at); await wait(400); } }
 
-  const actions = [
-    ...['Board', 'Artifacts', 'Notes', 'Archived'].map(name => ({name: `open ${name}`, press: () => name, shown: name === 'Board' ? 'Speed task' : name})),
-  ];
+  // Where the page's own work went, by kind, from the press to the frame.
+  const traced = [];
+  page.on('Tracing.dataCollected', ({value}) => traced.push(...value));
   const measure = async (name, places, kind, shownOf, act, before) => {
     if (only && !name.includes(only)) return;
     const times = [];
@@ -180,10 +191,22 @@ async function main() {
         const at = target === null ? null : await page.run(`perf.place(${JSON.stringify(target)})`);
         if (target !== null && !at) throw new Error(`"${target}" is not on screen`);
         await page.run(`perf.arm(${JSON.stringify(kind)}, ${shownOf(round)})`);
-        if (profiling && round === 1) { await page.send('Profiler.enable'); await page.send('Profiler.start'); }
+        if (profiling && round === 1) {
+          await page.send('Profiler.enable'); await page.send('Profiler.start');
+          traced.length = 0;
+          await page.send('Tracing.start', {categories: 'devtools.timeline', transferMode: 'ReportEvents'});
+        }
         await act(at, round);
         times.push(await page.run('perf.done'));
-        if (profiling && round === 1) summary = hottest((await page.send('Profiler.stop')).profile);
+        if (profiling && round === 1) {
+          summary = hottest((await page.send('Profiler.stop')).profile);
+          const over = new Promise(resolve => page.on('Tracing.tracingComplete', resolve));
+          await page.send('Tracing.end');
+          await over;
+          const kinds = new Map();
+          for (const {name: kind, dur} of traced) if (dur) { const at = kinds.get(kind) ?? {count: 0, ms: 0}; at.count++; at.ms += dur / 1000; kinds.set(kind, at); }
+          console.table([...kinds].sort((a, b) => b[1].ms - a[1].ms).slice(0, 14).map(([kind, {count, ms}]) => ({kind, count, ms: Math.round(ms)})));
+        }
         await wait(120);
       }
       record(name, times);
@@ -193,6 +216,9 @@ async function main() {
   };
   const press = at => click(page, at);
   const has = text => `() => document.body.innerText.includes(${JSON.stringify(text)})`;
+  const actions = [
+    ...['Board', 'Artifacts', 'Notes', 'Archived'].map(name => ({name: `open ${name}`, press: () => name, shown: name === 'Board' ? has('Speed task') : `() => [...document.querySelectorAll('[role="heading"]')].some(item => item.textContent.trim() === '${name}')`})),
+  ];
   const chat = n => `Speed chat ${n}`;
   const composerIs = `() => document.querySelector('textarea') && document.body.innerText.includes('make it faster')`;
   const titled = n => `() => { const items = [...document.querySelectorAll('div,span')].filter(item => !item.children.length && item.textContent.trim() === ${JSON.stringify(chat(n))}); return items.some(item => item.getBoundingClientRect().x > 260) && (${composerIs})(); }`;
@@ -246,44 +272,21 @@ async function main() {
     await wait(80);
   });
   await escape(page);
-  await measure('open / skills lookup', () => 'Add files, folder', 'mousedown', () => `() => !!document.querySelector('[aria-label="Filter skills"]') || document.body.innerText.includes('No enabled skills')`, async at => {
-    await press(at);
-    const skillsAt = await page.run(`new Promise(resolve => { const end = Date.now() + 2000; const look = () => { const p = perf.place('Skills'); if (p || Date.now() > end) resolve(p); else setTimeout(look, 20); }; look(); })`);
-    if (skillsAt) await press(skillsAt);
-  }, round => (round ? escape(page) : undefined));
-  await escape(page);
-  await measure('open Members panel', () => 'Members', 'mousedown', () => has('Hide members'), press, round => (round ? press2(page, 'Hide members') : undefined));
-  await measure('close Members panel', () => 'Hide members', 'mousedown', () => `() => !document.querySelector('[aria-label="Hide members"]')`, press, async round => {
-    if (round) await press2(page, 'Members');
-  });
-  await press2(page, 'Members');
-  await wait(150);
+  await page.run(`(() => {
+    const el = document.querySelector('textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '');
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+  })()`);
+  const membersShown = `() => !!document.querySelector('[aria-label="Hide members"]')`;
+  if (await page.run(`(${membersShown})()`)) await press2(page, 'Hide members');
+  await measure('open Members', () => 'Show members', 'mousedown', () => membersShown, press, round => (round ? press2(page, 'Hide members') : undefined));
+  if (!await page.run(`(${membersShown})()`)) await press2(page, 'Show members');
   await measure('open model menu in Members', () => 'Change the model of', 'mousedown', () => `() => !!document.querySelector('[aria-label="Search models"]')`, press, round => (round ? escape(page) : undefined));
-  await measure('open effort submenu', () => null, 'mousedown', () => `() => [...document.querySelectorAll('[role="menuitem"]')].some(item => item.textContent.trim() === 'Default')`, async () => {
-    const pos = await page.run(`(() => {
-      const menu = document.querySelector('[aria-label$="model"]');
-      if (!menu) return null;
-      const items = [...menu.querySelectorAll('[role="menuitem"]')].filter(item => item.getAttribute('aria-expanded') !== null);
-      if (!items.length) return null;
-      const r = items[0].getBoundingClientRect();
-      return {x: r.x + r.width / 2, y: r.y + r.height / 2};
-    })()`);
-    if (pos) await click(page, pos);
-  }, async () => {
-    await escape(page);
-    await press2(page, 'Change the model of');
-  });
   await escape(page);
-  await press2(page, 'Hide members').catch(() => undefined);
-  await measure('open run steps', () => 'Worked for', 'mousedown', () => `() => document.body.innerText.includes('Reading store.rs') || document.body.innerText.includes('Read ')`, press, async round => {
-    if (round) {
-      const at = await page.run(`perf.place('Worked for')`);
-      if (at) { await click(page, at); await wait(120); }
-    }
-  });
-  await measure('open Settings', () => 'Settings', 'mousedown', () => has('Shortcuts'), press, round => (round ? press2(page, chat(59)) : undefined));
-  await press2(page, chat(59)).catch(() => undefined);
-  for (const {name, press: target, shown} of actions) await measure(name, target, 'mousedown', () => has(shown), press, () => press2(page, chat(58)));
+  await press2(page, 'Hide members');
+  await measure('open Settings', () => 'Settings', 'mousedown', () => has('Shortcuts'), press, round => (round ? press2(page, 'Close Settings') : undefined));
+  await press2(page, 'Close Settings');
+  for (const {name, press: target, shown} of actions) await measure(name, target, 'mousedown', () => shown, press, () => press2(page, chat(58)));
   console.table(results);
 }
 
@@ -310,6 +313,7 @@ function hottest(profile) {
   return [...spent].filter(([name]) => !name.startsWith('(idle)')).sort((a, b) => b[1] - a[1]).slice(0, 25).map(([name, ms]) => ({function: name, 'self ms': Math.round(ms)}));
 }
 
+process.on('SIGTERM', () => void stop().then(() => process.exit(1)));
 const limit = setTimeout(() => { console.error('Took longer than two minutes.'); process.exitCode = 1; void stop(); }, 120_000);
 async function stop() {
   clearTimeout(limit);

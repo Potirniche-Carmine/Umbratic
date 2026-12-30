@@ -23,6 +23,7 @@ const WINDOW_HEIGHT: u32 = 800;
 const OUT_WIDTH: u32 = 640;
 const OUT_HEIGHT: u32 = 400;
 const MAX_CONCURRENT: usize = 2;
+/// How many pages of the Claude account are read ahead of being opened.
 const MAX_CLAUDE_WARM: usize = 12;
 const RENDER_LIMIT: Duration = Duration::from_secs(15);
 const PREVIEW_EXTS: [(&str, &str); 4] = [
@@ -230,8 +231,16 @@ pub fn warm_project(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<Artif
     });
 }
 
+/// The web pages of the Claude account that are read ahead: the newest few, as each read takes a little of the plan.
+pub fn newest_pages(items: Vec<ClaudeArtifact>) -> Vec<ClaudeArtifact> {
+    let mut pages: Vec<ClaudeArtifact> = items.into_iter().filter(|item| item.page).collect();
+    pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    pages.truncate(MAX_CLAUDE_WARM);
+    pages
+}
+
 /// Queues background fetches and preview renders for Claude account web-page artifacts after a refresh.
-/// Reads at most 12 uncached pages, newest first, two at a time, stopping at the first unreachable error.
+/// Reads those of the newest pages not kept yet, two at a time, stopping at the first unreachable error.
 pub fn warm_claude<F, Fut>(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<ClaudeArtifact>, themes: Vec<bool>, read: F)
 where
     F: Fn(String, String) -> Fut + Send + Sync + 'static,
@@ -239,12 +248,8 @@ where
 {
     let read = Arc::new(read);
     tokio::spawn(async move {
-        let mut todo: Vec<ClaudeArtifact> = items
-            .into_iter()
-            .filter(|item| item.page && !crate::artifacts::claude_has_version(&data_dir, &item.url, &item.updated_at))
-            .collect();
-        todo.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        todo.truncate(MAX_CLAUDE_WARM);
+        let mut todo = newest_pages(items);
+        todo.retain(|item| !crate::artifacts::claude_has_version(&data_dir, &item.url, &item.updated_at));
         if todo.is_empty() {
             return;
         }
@@ -655,6 +660,14 @@ mod tests {
         assert!(r1.is_some());
         assert_eq!(r1, r2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_the_newest_pages_of_the_claude_account_are_read_ahead() {
+        let item = |day: usize, page| ClaudeArtifact { title: String::new(), url: format!("u{day}"), updated_at: format!("2026-12-{day:02}T00:00:00Z"), page };
+        let newest = newest_pages((1..=20).map(|day| item(day, day != 20)).collect());
+        assert_eq!(newest.len(), MAX_CLAUDE_WARM);
+        assert_eq!((newest[0].url.as_str(), newest[11].url.as_str()), ("u19", "u8"));
     }
 
     #[tokio::test]

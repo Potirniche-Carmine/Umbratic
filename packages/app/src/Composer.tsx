@@ -1526,46 +1526,30 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   }, [sendWithEnter, offering, onListLine, hasSuggestion, canBackToKinds]);
 
   const closePlus = useCallback(() => { plusMeasureRef.current++; setPlusAnchor(null); }, []);
+  const anchorsRef = useRef({plus: plusAnchor, access: accessAnchor, dictation: dictationAnchor});
+  anchorsRef.current = {plus: plusAnchor, access: accessAnchor, dictation: dictationAnchor};
   const openPlus = useCallback(() => {
-    setPlusAnchor(prev => {
-      if (prev) { plusMeasureRef.current++; return null; }
-      onEnsureLeadActionsRef.current?.();
-      const token = ++plusMeasureRef.current;
-      measure(plus).then(rect => {
-        if (plusMeasureRef.current === token) setPlusAnchor(rect);
-      });
-      return prev;
-    });
-  }, []);
+    if (anchorsRef.current.plus) { closePlus(); return; }
+    onEnsureLeadActionsRef.current?.();
+    const token = ++plusMeasureRef.current;
+    measure(plus).then(rect => { if (plusMeasureRef.current === token) setPlusAnchor(rect); });
+  }, [closePlus]);
   const accessMeasureRef = useRef(0);
   const closeAccess = useCallback(() => { accessMeasureRef.current++; setAccessAnchor(null); }, []);
   const openAccess = useCallback(() => {
-    setAccessAnchor(prev => {
-      if (prev) { accessMeasureRef.current++; return null; }
-      const token = ++accessMeasureRef.current;
-      measure(accessRef).then(rect => {
-        if (accessMeasureRef.current === token) setAccessAnchor(rect);
-      });
-      return prev;
-    });
-  }, []);
+    if (anchorsRef.current.access) { closeAccess(); return; }
+    const token = ++accessMeasureRef.current;
+    measure(accessRef).then(rect => { if (accessMeasureRef.current === token) setAccessAnchor(rect); });
+  }, [closeAccess]);
   const closeDictationMenu = useCallback(() => { dictationMeasureRef.current++; setDictationAnchor(null); }, []);
   const dictationRef = useRef(dictation);
   dictationRef.current = dictation;
   const openDictationMenu = useCallback(() => {
-    setDictationAnchor(prev => {
-      if (prev) { dictationMeasureRef.current++; return null; }
-      const currentDictation = dictationRef.current;
-      if (currentDictation) {
-        currentDictation.loadDevices().then(setDictationDevices, () => setDictationDevices([]));
-      }
-      const token = ++dictationMeasureRef.current;
-      measure(micMenuRef).then(rect => {
-        if (dictationMeasureRef.current === token) setDictationAnchor(rect);
-      });
-      return prev;
-    });
-  }, []);
+    if (anchorsRef.current.dictation) { closeDictationMenu(); return; }
+    dictationRef.current?.loadDevices().then(setDictationDevices, () => setDictationDevices([]));
+    const token = ++dictationMeasureRef.current;
+    measure(micMenuRef).then(rect => { if (dictationMeasureRef.current === token) setDictationAnchor(rect); });
+  }, [closeDictationMenu]);
   const pickFiles = useCallback(() => onPickFile(insertPath), [onPickFile, insertPath]);
   const pickFolder = useMemo(
     () => (onAddFolder ?? (onPickFolder ? () => onPickFolder(insertPath) : undefined)),

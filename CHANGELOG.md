@@ -2,6 +2,13 @@
 
 ## [0.5.4](docs/releases/0.5.4.md)
 
+- **Artifacts open as real pages on the Mac.** Click an artifact and the page itself opens in Umbratic, with its styles, buttons and charts, where the Mac app used to show its code. HTML files opened from a chat do the same. **Source** at the top still shows the code.
+- **See an artifact before you open it.** **Artifacts** is now a grid of pictures of your pages, made ahead of time in light and dark. The pictures are made with Chrome, Edge or Chromium when your computer has one; a Mac without them uses Quick Look. Under **Claude**, the 12 newest web pages get pictures. Each is read once through Claude Code for every version, which uses a little of your Claude plan.
+- **Artifacts, Archived and Notes sit in the middle.** On the Mac, these pages no longer lean to one side of the window.
+- **Chats open faster, and going back is faster still.** The chats you opened last stay ready, so going back to one takes about half the time it did. A chat you open for the first time shows sooner too.
+- **Buttons answer when you press them.** Buttons and rows react as soon as you press, menus move less, and small buttons are easier to hit. Renaming, archiving, moving a chat to a folder, and changing a model, its effort or an automation show at once instead of waiting for the engine.
+- **Less waiting on big chats and busy teams.** The app no longer encrypts what it sends to its own engine on the same computer: each proves itself to the other once, and then they talk directly. On the Mac, unlocking a large chat could hold up every press. Phones and other computers stay encrypted from end to end. The engine also looks up chats, tasks and the **Board** with less work, and long replies redraw less while they are written.
+- **Servers on an older version finish first.** When a server under **Environments** is still working on an older engine, Umbratic says so and connects once it has finished and updated.
 - **Chats open again on the iPhone.** In 0.5.3, tapping a chat in the iPhone app asked your computer for it and then went straight back to the list. Every chat now opens, and so does one you reach from a notification or the **Board**.
 - **File names agents link to are links.** Some models write a link to a file inside code marks, and a reply then showed the whole address, such as `[App.tsx](file:///Users/…)`. It now shows just the file's name. Click it to open the file.
 

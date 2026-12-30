@@ -523,8 +523,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   const settingTicket = useRef(0);
   const teamTicket = useRef(0);
   const optimisticTicket = useRef(0);
-  const projectTickets = useRef(new Map<string, number>());
-  const channelTickets = useRef(new Map<string, number>());
+  const tickets = useRef(new Map<string, number>());
   const automationTickets = useRef(new Map<string, number>());
   const openRef = useRef<string | null>(null);
   const homeRef = useRef(Boolean(remote && !active));
@@ -829,6 +828,35 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     if (!target) { goHome(); return; }
     if (target !== current) open(target);
   }, [open, goHome]);
+
+  const show = useCallback((change: (last: Snapshot) => Snapshot) => {
+    if (!snapshotRef.current) return;
+    snapshotRef.current = change(snapshotRef.current);
+    setSnapshot(snapshotRef.current);
+  }, []);
+
+  /** Shows `change` on projects or chats before the engine has answered `asked`. Refused, each is put back as it was,
+   * unless it was changed again since, and the person is told. */
+  const atOnce = useCallback(<K extends 'projects' | 'channels', R>(kind: K, ids: string[], change: Partial<Snapshot[K][number]>, asked: Promise<R>): Promise<R> => {
+    type Item = Snapshot[K][number];
+    const ticket = ++optimisticTicket.current;
+    const before: Item[] = [];
+    show(last => {
+      let list = last[kind] as Item[];
+      for (const id of ids) {
+        const {next, prev} = patchById<Item>(list, id, change);
+        if (prev) { list = next; before.push(prev); tickets.current.set(id, ticket); }
+      }
+      return {...last, [kind]: list};
+    });
+    const settle = () => { for (const {id} of before) if (tickets.current.get(id) === ticket) tickets.current.delete(id); };
+    return asked.then(answer => { settle(); return answer; }, cause => {
+      show(last => ({...last, [kind]: before.reduce((list, item) => restoreById<Item>(list, item, tickets.current.get(item.id), ticket), last[kind] as Item[])}));
+      settle();
+      fail(cause);
+      throw cause;
+    });
+  }, [show, fail]);
 
   /** One project as the engine says it is now: in its place in the list, or added at the end. */
   const acceptProject = useCallback((updated: Project) => {
@@ -1354,85 +1382,26 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       return project;
     },
     updateProject(id: string, change: {name?: string; folder?: string | null; extraFolders?: string[]; seed?: string; picture?: string | null}) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Project | null = null;
-      if (current) {
-        const patched = patchById(current.projects, id, change);
-        if (patched.prev) {
-          previous = patched.prev;
-          projectTickets.current.set(id, ticket);
-          const next = {...current, projects: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('projects.update', {id, ...change}).then(updated => {
-        if (projectTickets.current.get(id) === ticket) projectTickets.current.delete(id);
-        acceptProject(updated);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.projects, previous, projectTickets.current.get(id), ticket);
-            if (restored !== latest.projects) {
-              const next = {...latest, projects: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (projectTickets.current.get(id) === ticket) projectTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      atOnce('projects', [id], change, call('projects.update', {id, ...change})).then(acceptProject, () => undefined);
     },
     /** Keeps a project's notes; fails when the engine would not take them. */
     saveNotes(id: string, notes: string): Promise<void> {
       return call('projects.update', {id, notes}).then(acceptProject, cause => { fail(cause); throw cause; });
     },
     removeProject(id: string) {
-      const current = snapshotRef.current;
-      const removedProjects = current ? removeByIds(current.projects, [id]) : {next: [], removed: []};
-      const removedChannels = current ? removeByIds(current.channels, current.channels.filter(item => item.projectId === id).map(item => item.id)) : {next: [], removed: []};
-      if (current && removedProjects.removed.length) {
-        const next = {...current, projects: removedProjects.next, channels: removedChannels.next};
-        snapshotRef.current = next;
-        setSnapshot(next);
-      }
+      const now = snapshotRef.current;
+      const projects = removeByIds(now?.projects ?? [], [id]);
+      const channels = removeByIds(now?.channels ?? [], (now?.channels ?? []).filter(item => item.projectId === id).map(item => item.id));
+      show(last => ({...last, projects: projects.next, channels: channels.next}));
       call('projects.remove', {id}).then(refresh, cause => {
-        const latest = snapshotRef.current;
-        if (latest && removedProjects.removed.length) {
-          const next = {
-            ...latest,
-            projects: restoreRemoved(latest.projects, removedProjects.removed),
-            channels: restoreRemoved(latest.channels, removedChannels.removed),
-          };
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
+        show(last => ({...last, projects: restoreRemoved(last.projects, projects.removed), channels: restoreRemoved(last.channels, channels.removed)}));
         fail(cause);
-        refresh();
       });
     },
     /** Puts the projects in this order, on screen at once, taken back if refused. */
     reorderProjects(ids: string[]) {
-      const current = snapshotRef.current;
-      const previousProjects = current ? current.projects : null;
-      if (current) {
-        const next = {...current, projects: reorderByIds(current.projects, ids)};
-        snapshotRef.current = next;
-        setSnapshot(next);
-      }
-      call('projects.reorder', {ids}).catch(cause => {
-        const latest = snapshotRef.current;
-        if (latest && previousProjects) {
-          const next = {...latest, projects: previousProjects};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-        fail(cause);
-        refresh();
-      });
+      show(last => ({...last, projects: reorderByIds(last.projects, ids)}));
+      call('projects.reorder', {ids}).catch(cause => { fail(cause); refresh(); });
     },
     /** A new team chat in a project, opened at once. */
     newChat(projectId: string, draft?: string): Promise<void> {
@@ -1460,203 +1429,37 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     },
     /** Puts a direct chat on another model before its first message. */
     setModel(id: string, seat: Seat) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const patched = patchById(current.channels, id, {model: seat});
-        if (patched.prev) {
-          previous = patched.prev;
-          channelTickets.current.set(id, ticket);
-          const next = {...current, channels: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('dms.setModel', {id, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast}).then(updated => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        acceptChannel(updated);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      atOnce('channels', [id], {model: seat}, call('dms.setModel', {id, provider: seat.provider, model: seat.model, effort: seat.effort, fast: seat.fast}))
+        .then(acceptChannel, () => undefined);
     },
-    renameChannel(id: string, name: string) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const patched = patchById(current.channels, id, {name});
-        if (patched.prev) {
-          previous = patched.prev;
-          channelTickets.current.set(id, ticket);
-          const next = {...current, channels: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('channels.rename', {id, name}).then(() => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
-    },
+    renameChannel(id: string, name: string) { atOnce('channels', [id], {name}, call('channels.rename', {id, name})).catch(() => undefined); },
     /** Removes chats one after another, each with everything kept for it, then asks for the snapshot once. Says whether every removal went through. */
     removeChats(ids: string[]): Promise<boolean> {
-      const current = snapshotRef.current;
-      const {next: remaining, removed} = current ? removeByIds(current.channels, ids) : {next: [], removed: []};
-      if (current && removed.length) {
-        const next = {...current, channels: remaining};
-        snapshotRef.current = next;
-        setSnapshot(next);
-      }
+      const {removed} = removeByIds(snapshotRef.current?.channels ?? [], ids);
+      show(last => ({...last, channels: removeByIds(last.channels, ids).next}));
       return ids.reduce<Promise<unknown>>((before, id) => before.then(() => call('channels.remove', {id})), Promise.resolve())
         .then(() => refresh().then(() => true), cause => {
-          const latest = snapshotRef.current;
-          if (latest && removed.length) {
-            const next = {...latest, channels: restoreRemoved(latest.channels, removed)};
-            snapshotRef.current = next;
-            setSnapshot(next);
-          }
+          show(last => ({...last, channels: restoreRemoved(last.channels, removed)}));
           fail(cause);
+          refresh();
           return false;
         });
     },
     /** Archives chats, or with `archived` false brings them back. Says whether it went through. */
     archiveChats(ids: string[], archived: boolean): Promise<boolean> {
-      const current = snapshotRef.current;
-      const ticket = ++optimisticTicket.current;
-      const prevs: Channel[] = [];
-      if (current && ids.length) {
-        const archivedAt = archived ? Date.now() : null;
-        let channels = current.channels;
-        for (const id of ids) {
-          const patched = patchById(channels, id, {archived, archivedAt});
-          if (patched.prev) {
-            prevs.push(patched.prev);
-            channelTickets.current.set(id, ticket);
-            channels = patched.next;
-          }
-        }
-        if (prevs.length) {
-          const next = {...current, channels};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      return call(archived ? 'dms.archive' : 'dms.unarchive', {ids}).then(() => {
-        for (const prev of prevs) if (channelTickets.current.get(prev.id) === ticket) channelTickets.current.delete(prev.id);
-        return true;
-      }, cause => {
-        if (prevs.length) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            let channels = latest.channels;
-            for (const prev of prevs) channels = restoreById(channels, prev, channelTickets.current.get(prev.id), ticket);
-            if (channels !== latest.channels) {
-              const next = {...latest, channels};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          for (const prev of prevs) if (channelTickets.current.get(prev.id) === ticket) channelTickets.current.delete(prev.id);
-        }
-        fail(cause);
-        return false;
-      });
+      return atOnce('channels', ids, {archived, archivedAt: archived ? Date.now() : null}, call(archived ? 'dms.archive' : 'dms.unarchive', {ids}))
+        .then(() => true, () => false);
     },
     /** Whether what a usage limit pauses in a chat goes on by itself. */
     setAutoContinue(id: string, on: boolean) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const patched = patchById(current.channels, id, {autoContinue: on});
-        if (patched.prev) {
-          previous = patched.prev;
-          channelTickets.current.set(id, ticket);
-          const next = {...current, channels: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('channels.autoContinue', {id, on}).then(() => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      atOnce('channels', [id], {autoContinue: on}, call('channels.autoContinue', {id, on})).catch(() => undefined);
     },
     /** Has what a usage limit paused in a chat go on now. */
     continueChat(id: string) { call('channels.continue', {id}).catch(fail); },
     /** Moves a channel to a folder; with `extraFolders`, they replace the ones it had. */
     setFolder(id: string, folder: string | null, extraFolders?: string[]) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const patch: Partial<Channel> = extraFolders !== undefined ? {folder, extraFolders} : {folder};
-        const patched = patchById(current.channels, id, patch);
-        if (patched.prev) {
-          previous = patched.prev;
-          channelTickets.current.set(id, ticket);
-          const next = {...current, channels: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('channels.setFolder', {id, folder, extraFolders}).then(updated => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        acceptChannel(updated);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      atOnce('channels', [id], extraFolders ? {folder, extraFolders} : {folder}, call('channels.setFolder', {id, folder, extraFolders}))
+        .then(acceptChannel, () => undefined);
     },
     /** Keeps the team for one channel (when `channelId` is given) or the global default, shown at once and taken back if refused. */
     setTeam(setup: TeamSetup, channelId?: string) {
@@ -1674,78 +1477,11 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     },
     compact(id: string) { call('channels.compact', {id}).catch(fail); },
     setWorkspace(id: string, worktree: boolean) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const patched = patchById(current.channels, id, {worktree});
-        if (patched.prev) {
-          previous = patched.prev;
-          channelTickets.current.set(id, ticket);
-          const next = {...current, channels: patched.next};
-          snapshotRef.current = next;
-          setSnapshot(next);
-        }
-      }
-      call('dms.setWorkspace', {id, worktree}).then(updated => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        acceptChannel(updated);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      atOnce('channels', [id], {worktree}, call('dms.setWorkspace', {id, worktree})).then(acceptChannel, () => undefined);
     },
     setEffort(id: string, change: {effort?: string; fast?: boolean}) {
-      const ticket = ++optimisticTicket.current;
-      const current = snapshotRef.current;
-      let previous: Channel | null = null;
-      if (current) {
-        const existing = current.channels.find(item => item.id === id);
-        if (existing?.model) {
-          const nextModel: Seat = {
-            ...existing.model,
-            ...(change.effort !== undefined ? {effort: change.effort} : null),
-            ...(change.fast !== undefined ? {fast: change.fast} : null),
-          };
-          const patched = patchById(current.channels, id, {model: nextModel});
-          if (patched.prev) {
-            previous = patched.prev;
-            channelTickets.current.set(id, ticket);
-            const next = {...current, channels: patched.next};
-            snapshotRef.current = next;
-            setSnapshot(next);
-          }
-        }
-      }
-      call('dms.setEffort', {id, ...change}).then(updated => {
-        if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        acceptChannel(updated);
-      }, cause => {
-        if (previous) {
-          const latest = snapshotRef.current;
-          if (latest) {
-            const restored = restoreById(latest.channels, previous, channelTickets.current.get(id), ticket);
-            if (restored !== latest.channels) {
-              const next = {...latest, channels: restored};
-              snapshotRef.current = next;
-              setSnapshot(next);
-            }
-          }
-          if (channelTickets.current.get(id) === ticket) channelTickets.current.delete(id);
-        }
-        fail(cause);
-      });
+      const model = snapshotRef.current?.channels.find(item => item.id === id)?.model;
+      atOnce('channels', [id], model ? {model: {...model, ...change}} : {}, call('dms.setEffort', {id, ...change})).then(acceptChannel, () => undefined);
     },
     land(id: string, action: LandingAction) {
       return call('channels.land', {id, action}).then(updated => { acceptChannel(updated); return updated; }, cause => { fail(cause); throw cause; });
@@ -1970,7 +1706,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         setSettingsError(cause instanceof Error ? cause.message : String(cause));
       });
     },
-  }), [engine, open, goHome, openChannel, call, fail, accept, acceptProject, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
+  }), [engine, open, goHome, openChannel, call, fail, show, atOnce, accept, acceptProject, acceptChannel, acceptSettings, acceptTeam, refresh, keepExtensions, rememberMessages, cachedSteps, cacheSteps, loadEarlierMessages]);
 
   const settings = useMemo<Settings>(() => ({
     ...DEFAULT_SETTINGS,

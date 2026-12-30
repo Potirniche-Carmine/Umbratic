@@ -4,7 +4,7 @@ import {mono} from './colors';
 import {Button, Hoverable} from './controls';
 import {useEscape} from './escape';
 import {previewKind, parseDelimited, svgDataUrl} from './documents';
-import {HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView} from './DocumentViews';
+import {canShowPage, HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView} from './DocumentViews';
 import {canOpenDocument, copyText, noFocusRing, openDocument, openLink, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
@@ -271,8 +271,8 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
 
   const shown = file?.document;
   const kind = file && !file.binary ? previewKind(file.name) : null;
-  // Only the web build can show a page or a drawing of SVG; a cut-off drawing shows nothing.
-  const hasPreview = !!kind && ((kind !== 'html' && kind !== 'svg') || (web && !(kind === 'svg' && file?.truncated)));
+  // A cut-off drawing shows nothing, and a native Image draws no SVG: on the Mac a drawing is shown as a page.
+  const hasPreview = !!kind && (kind === 'html' || kind === 'svg' ? canShowPage && !(kind === 'svg' && file?.truncated) : true);
   const showSource = chosen?.reference === reference ? chosen.source : !!parsed.line;
   const preview = hasPreview && !showSource ? kind : null;
   const isText = !!file && !file.binary && !shown;
@@ -351,8 +351,10 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   const digits = Math.max(3, String(tokenized.length || 1).length);
   const gutterWidth = Math.round(digits * 8.2 + 22);
 
-  const cardWidth = Math.min(1080, Math.max(360, viewport.width - 56));
-  const cardHeight = Math.min(780, Math.max(320, viewport.height - 72));
+  // A page was made to be looked at in a window, and gets most of this one; what is read stays narrow.
+  const page = hasPreview && kind === 'html';
+  const cardWidth = Math.min(page ? 1440 : 1080, Math.max(360, viewport.width - 56));
+  const cardHeight = Math.min(page ? 1080 : 780, Math.max(320, viewport.height - (page ? 56 : 72)));
   const bodyHeight = bodySize.height || Math.max(240, cardHeight - 54);
   const bodyWidth = bodySize.width || cardWidth;
 
@@ -404,7 +406,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
               <View style={styles.titleLine}>
                 <Text selectable={false} numberOfLines={1} style={styles.fileName}>{titleName}</Text>
                 {lineBadge ? <View style={styles.lineTag}><Text selectable={false} style={styles.lineTagText}>{lineBadge}</Text></View> : null}
-                {file?.binary || shown ? null : <View style={styles.langTag}><Text selectable={false} style={styles.langTagText}>{LANGUAGE_LABELS[lang]}</Text></View>}
+                {file?.binary || shown || preview ? null : <View style={styles.langTag}><Text selectable={false} style={styles.langTagText}>{LANGUAGE_LABELS[lang]}</Text></View>}
               </View>
               {showSubPath ? <Text selectable numberOfLines={1} {...noFocusRing} style={styles.filePath}>{relPath}</Text> : null}
             </View>
@@ -462,6 +464,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
         </View> : preview ? <View key="preview" style={styles.body} onLayout={onBodyLayout}>
           {preview === 'markdown' ? <MarkdownPreview body={file!.content} onOpenFile={onOpenFile} />
             : preview === 'html' ? <HtmlPreview key={file!.path} html={file!.content} title={titleName} />
+            : preview === 'svg' && !web ? <HtmlPreview key={file!.path} html={file!.content} title={titleName} />
             : preview === 'svg' ? (bodySize.width ? <PictureView uri={svgDataUrl(file!.content)} size={bodySize} /> : null)
             : <TableView rows={table!.rows} width={bodyWidth} />}
         </View> : file?.binary ? <View style={styles.stateBox}>
