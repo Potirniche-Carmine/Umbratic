@@ -1,5 +1,5 @@
 import React, {useRef, useState} from 'react';
-import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {StyleSheet, Text, TextInput, View} from 'react-native';
 import {Button, Hoverable, Segmented} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
 import {noFocusRing, windows} from './host';
@@ -73,10 +73,10 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
           {form.kind === 'weekly' ? <View style={styles.days}>
             {DAYS.map((day, index) => {
               const on = form.days.includes(day);
-              return <Pressable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => toggle(day)}
-                style={({pressed}) => [styles.day, on && {backgroundColor: colors.ink, borderColor: colors.ink}, pressed && {opacity: 0.8}]}>
+              return <Hoverable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => toggle(day)}
+                style={({hovered, pressed}) => [styles.day, on ? {backgroundColor: colors.ink, borderColor: colors.ink} : hovered && {backgroundColor: colors.fill, borderColor: colors.muted}, pressed && {opacity: 0.78}]}>
                 <Text selectable={false} style={[styles.dayText, on && {color: colors.onInk}]}>{DAY_LETTERS[index]}</Text>
-              </Pressable>;
+              </Hoverable>;
             })}
           </View> : null}
           {form.kind === 'every' ? <>

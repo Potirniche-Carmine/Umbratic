@@ -12,6 +12,9 @@ import {Portal} from './Portal';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
+/** Clears the 50ms press-start wait in react-native-web and React Native so pressed feedback shows on the next frame. */
+export const INSTANT_PRESS = (web ? {delayPressIn: 0, delayPressOut: 0} : {unstable_pressDelay: 0}) as PressableProps;
+
 export type HoverableProps = Omit<PressableProps, 'style' | 'children'> & {
   style: (state: {hovered: boolean; pressed: boolean}) => StyleProp<ViewStyle>;
   press?: number;
@@ -23,7 +26,7 @@ const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable(
   const hovered = (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
-  return <Pressable ref={ref} {...noFocusRing} {...props}
+  return <Pressable ref={ref} {...noFocusRing} {...INSTANT_PRESS} {...props}
     {...pressableHover((over, event) => {
       if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
       (over ? onHoverIn : onHoverOut)?.(event as MouseEvent);
@@ -42,7 +45,7 @@ const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(funct
   useHoverCursor('pointer', hovered && !props.disabled);
   const active = pressed && !props.disabled;
   const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
-  return <AnimatedPressable ref={ref} {...noFocusRing} {...props}
+  return <AnimatedPressable ref={ref} {...noFocusRing} {...INSTANT_PRESS} {...props}
     {...pressableHover((over, event) => {
       if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
       (over ? onHoverIn : onHoverOut)?.(event as MouseEvent);
@@ -69,7 +72,7 @@ function AnimatedChevronActive({hovered, color, activeColor, size, stroke}: {
   hovered: boolean; color: string; activeColor?: string; size: number; stroke: number;
 }) {
   const reduced = useReducedMotion();
-  const shift = useSpring(hovered && !reduced ? 2 : 0, 0.2, NATIVE_DRIVER);
+  const shift = useSpring(hovered && !reduced ? 2 : 0, SPRING.pressOut, NATIVE_DRIVER);
   return <Animated.View style={reduced ? undefined : {transform: [{translateX: shift}]}}>
     <Icon name="chevronRight" color={hovered && activeColor ? activeColor : color} size={size} stroke={stroke} />
   </Animated.View>;
@@ -158,7 +161,7 @@ export function Checkbox({label, value, onChange, disabled, accessibilityLabel, 
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="checkbox" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{checked: value, disabled: !!disabled}}
-    disabled={disabled} onPress={() => { if (!disabled) onChange(!value); }}
+    disabled={disabled} hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => { if (!disabled) onChange(!value); }}
     style={({hovered, pressed}) => [styles.checkRow, hovered && !disabled && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, disabled && styles.disabled, style]}>
     {({hovered}) => <>
       <View style={[styles.checkBox, value
@@ -325,6 +328,7 @@ export function Segmented<T extends string | number>({label, value, options, onC
       const selected = item.id === value;
       return <Hoverable key={String(item.id)} accessibilityRole="radio" accessibilityLabel={item.label}
         accessibilityState={{checked: selected, disabled: !!disabled}} disabled={disabled}
+        hitSlop={{top: 1, bottom: 1, left: 0, right: 0}}
         onPress={() => { if (!disabled && !selected) onChange(item.id); }}
         style={({hovered, pressed}) => [styles.segment, !selected && !disabled && hovered && {backgroundColor: colors.menuSelected}, pressed && !disabled && {opacity: 0.72}]}>
         <Text selectable={false} numberOfLines={1} style={[styles.segmentText, selected && styles.segmentTextOn]}>{item.label}</Text>
@@ -370,7 +374,7 @@ export function Tip({text, right, children, style}: {text: string; right?: boole
       return;
     }
     let cancelled = false;
-    const warm = Date.now() - lastTipClosedAt <= 350;
+    const warm = Date.now() - lastTipClosedAt < 300;
     const show = () => {
       measure(ref).then(rect => {
         if (cancelled) return;
@@ -385,7 +389,7 @@ export function Tip({text, right, children, style}: {text: string; right?: boole
         if (openRef.current) { openRef.current = false; lastTipClosedAt = Date.now(); }
       };
     }
-    const timer = setTimeout(show, 600);
+    const timer = setTimeout(show, 400);
     return () => {
       cancelled = true;
       clearTimeout(timer);

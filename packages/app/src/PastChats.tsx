@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 're
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from './attention';
 import {useNow} from './Chat';
-import {Button} from './controls';
+import {Button, INSTANT_PRESS} from './controls';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {pastModelChats} from './dms';
 import {FadingScroll} from './FadingScroll';
@@ -112,7 +112,7 @@ function MoreButton({label, shown, open, onPress}: {label: string; shown: boolea
   const [over, setOver] = useState(false);
   useHoverCursor('pointer', over);
   return <View style={[styles.more, !shown && styles.hidden]} pointerEvents={shown ? 'auto' : 'none'}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: open}}
+    <Pressable {...noFocusRing} {...INSTANT_PRESS} hitSlop={{top: 3, bottom: 3, left: 2, right: 2}} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: open}}
       onPress={onPress} {...pressableHover(setOver)}
       style={({pressed}) => [styles.moreButton, (over || open) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       <Icon name="more" color={over || open ? colors.text : colors.secondary} size={16} />
@@ -134,7 +134,7 @@ const ChatRow = memo(function ChatRow({item, current, now, paused, menuOpen, onO
   const shown = !!onMenu && (hovered || menuOpen);
   const state = item.archived ? null : dot(item);
   return <View ref={ref} collapsable={false} {...hover}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={item.name} accessibilityState={{selected: current}}
+    <Pressable {...noFocusRing} {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel={item.name} accessibilityState={{selected: current}}
       onPress={event => { if (menuAt && isControlClick(event)) menuAt(pressedAt(event)); else if (!current) onOpen(item.id); }} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.row, cursorStyle('pointer'), current ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill},
         pressed && {opacity: 0.75}]}>

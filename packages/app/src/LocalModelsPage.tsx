@@ -159,7 +159,7 @@ const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownloa
   const meta = [model.detail, sizeLabel(model.size)].filter(Boolean).join(' · ');
   const mark = verdict(model, support);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${model.name}, its settings`} onPress={() => onOpen(model)}
-    style={({hovered}) => [styles.row, busy && action === 'delete' && styles.leaving, hovered && {backgroundColor: colors.fill}]}>
+    style={({hovered, pressed}) => [styles.row, busy && action === 'delete' && styles.leaving, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.78}]}>
     <View style={styles.copy}>
       <View style={styles.nameRow}>
         <Text numberOfLines={1} style={styles.name}>{model.name}</Text>

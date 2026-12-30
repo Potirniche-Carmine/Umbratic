@@ -356,6 +356,7 @@ const MIGRATIONS: &[Migration] = &[
         Ok(())
     },
     migrate_v40,
+    migrate_v41,
 ];
 
 /// v40: auto-archive timestamps (`archived_at`, `unarchived_at`) and compressed archive storage (`channel_archives`).
@@ -376,6 +377,15 @@ fn migrate_v40(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
         [now()],
     )?;
     Ok(())
+}
+
+/// v41: covering partial index for `tasks_by_status` so `paused_task_channels`, `open_task_channel_ids`, and
+/// `has_working_tasks` avoid full-table scans on `tasks`.
+fn migrate_v41(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "drop index if exists tasks_by_status;
+         create index tasks_by_status on tasks (status, channel_id, resumes_at) where status in (0, 5, 6, 7);",
+    )
 }
 
 /// Format code stored in `channel_archives.format` for zlib-compressed JSON of raw `messages` and `steps` rows.
@@ -1073,6 +1083,8 @@ pub struct SnapshotData {
     pub channels: Vec<Arc<StoredChannel>>,
     /// `channel_id -> set of provider strings` for channels holding saved lead CLI sessions.
     pub lead_sessions: Arc<HashMap<String, HashSet<String>>>,
+    /// `channel_id -> earliest resumes_at` for channels with at least one paused task (`status = 5`).
+    pub paused_tasks: Arc<HashMap<String, i64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1750,7 +1762,8 @@ impl Store {
             Self::upgrade(&db, file, version, migrations)?;
         }
         // No worker survives a restart: only take the write lock if a task was left `working`.
-        let has_working: bool = db.query_row("select exists(select 1 from tasks where status = 0)", [], |row| row.get(0))?;
+        // Literal `status in (0, 5, 6, 7)` lets SQLite prove the `tasks_by_status` partial index covers the query.
+        let has_working: bool = db.query_row("select exists(select 1 from tasks where status = 0 and status in (0, 5, 6, 7))", [], |row| row.get(0))?;
         if has_working {
             db.execute("update tasks set status = 4 where status = 0", [])?;
         }
@@ -2050,6 +2063,7 @@ impl Store {
                     lead_sessions.entry(channel_id).or_default().insert(provider);
                 }
             }
+            let paused_tasks = Self::paused_task_channels_in(&db)?;
             Arc::new(SnapshotData {
                 settings: Arc::new(settings),
                 team_setup: Arc::new(team_setup),
@@ -2058,6 +2072,7 @@ impl Store {
                 projects,
                 channels,
                 lead_sessions: Arc::new(lead_sessions),
+                paused_tasks: Arc::new(paused_tasks),
             })
         };
         let mut guard = self.snapshot_write();
@@ -2375,6 +2390,9 @@ impl Store {
                         for ch_id in &gone_channels {
                             if snap.lead_sessions.contains_key(ch_id) {
                                 Arc::make_mut(&mut snap.lead_sessions).remove(ch_id);
+                            }
+                            if snap.paused_tasks.contains_key(ch_id) {
+                                Arc::make_mut(&mut snap.paused_tasks).remove(ch_id);
                             }
                             if snap.current.as_deref() == Some(ch_id.as_str()) {
                                 snap.current = None;
@@ -3119,19 +3137,27 @@ impl Store {
     }
 
     /// Returns `channel_id -> max(messages.at)` for all non-archived channels that have at least one message.
+    /// Uses one point lookup per active channel via `messages_by_channel (channel_id, seq)` instead of scanning all messages.
     pub fn latest_message_times(&self) -> Result<HashMap<String, i64>> {
         let db = self.read_lock();
         let mut stmt = db
             .prepare_cached(
-                "select m.channel_id, max(m.at)
-                 from messages m
-                 join channels c on c.id = m.channel_id
-                 where c.archived = 0
-                 group by m.channel_id",
+                "select c.id, (select m.at from messages m where m.channel_id = c.id order by m.seq desc limit 1)
+                 from channels c
+                 where c.archived = 0",
             )
             .map_err(failed)?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
+            .map_err(failed)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, at) = row.map_err(failed)?;
+            if let Some(at) = at {
+                out.insert(id, at);
+            }
+        }
+        Ok(out)
     }
 
     /// Channel ids that have any task currently working (0), paused (5), queued (6), or reviewing (7).
@@ -3185,6 +3211,9 @@ impl Store {
                         snap.channels.retain(|channel| channel.id != id);
                         if snap.lead_sessions.contains_key(id) {
                             Arc::make_mut(&mut snap.lead_sessions).remove(id);
+                        }
+                        if snap.paused_tasks.contains_key(id) {
+                            Arc::make_mut(&mut snap.paused_tasks).remove(id);
                         }
                         if snap.current.as_deref() == Some(id) {
                             snap.current = None;
@@ -3573,6 +3602,7 @@ impl Store {
         .execute(params![channel_id, task_id, handle, author_id, author.speed, at])
         .map_err(failed)?;
         tx.commit().map_err(failed)?;
+        self.sync_paused_task_in(&db, channel_id);
         self.cache_author(new_author);
         Ok(())
     }
@@ -3589,9 +3619,15 @@ impl Store {
     const BOARD_TASKS_DONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where status in (2, 3, 4) and updated_at >= ?2 order by updated_at desc limit ?1";
+    const BOARD_VIEW_OPEN: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+           channel_id, landing, resumes_at from tasks
+           where status in (0, 1, 5, 6, 7) order by updated_at desc limit ?1";
+    const BOARD_VIEW_DONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+           channel_id, landing, resumes_at from tasks
+           where status in (2, 3, 4) and updated_at >= ?2 order by updated_at desc limit ?1";
     const TASKS_PAUSED: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
-           where status = 5";
+           where status = 5 and status in (0, 5, 6, 7)";
 
     fn task_row(authors: &AuthorRegistry, db: &Connection, row: &Row) -> rusqlite::Result<StoredTask> {
         let id_num: i64 = row.get(0)?;
@@ -3647,23 +3683,56 @@ impl Store {
         self.tasks_in(&self.read_lock(), channel_id)
     }
 
-    /// When the first of a channel's tasks paused at a usage limit may go on; `None` when it has none.
-    pub fn channel_paused_task(&self, channel_id: &str) -> Result<Option<i64>> {
-        let db = self.read_lock();
+    fn paused_task_channels_in(db: &Connection) -> Result<HashMap<String, i64>> {
+        // Literal `status in (0, 5, 6, 7)` lets SQLite satisfy this with a covering seek on `tasks_by_status` and no temp B-tree.
+        let mut query = db
+            .prepare_cached("select channel_id, min(coalesce(resumes_at, 0)) from tasks where status = 5 and status in (0, 5, 6, 7) group by channel_id")
+            .map_err(failed)?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+    }
+
+    fn channel_paused_task_in(db: &Connection, channel_id: &str) -> Result<Option<i64>> {
         let mut query = db
             .prepare_cached("select min(coalesce(resumes_at, 0)) from tasks where channel_id = ?1 and status = 5")
             .map_err(failed)?;
         query.query_row([channel_id], |row| row.get(0)).map_err(failed)
     }
 
+    /// Refreshes one channel's entry in the cached snapshot's `paused_tasks` map. Must be called while holding `self.inner`.
+    fn sync_paused_task_in(&self, db: &Connection, channel_id: &str) {
+        if self.snapshot_read().is_none() {
+            return;
+        }
+        let next = Self::channel_paused_task_in(db, channel_id).unwrap_or_default();
+        self.mutate_snapshot(|slot| {
+            if let Some(cached) = slot.as_mut() {
+                let current = cached.paused_tasks.get(channel_id).copied();
+                if current == next {
+                    return;
+                }
+                let snap = Arc::make_mut(cached);
+                let map = Arc::make_mut(&mut snap.paused_tasks);
+                match next {
+                    Some(at) => {
+                        map.insert(channel_id.to_owned(), at);
+                    }
+                    None => {
+                        map.remove(channel_id);
+                    }
+                }
+            }
+        });
+    }
+
+    /// When the first of a channel's tasks paused at a usage limit may go on; `None` when it has none.
+    pub fn channel_paused_task(&self, channel_id: &str) -> Result<Option<i64>> {
+        Self::channel_paused_task_in(&self.read_lock(), channel_id)
+    }
+
     /// Every channel that has a task paused at a usage limit, with when the first of them may go on.
     pub fn paused_task_channels(&self) -> Result<HashMap<String, i64>> {
-        let db = self.read_lock();
-        let mut query = db
-            .prepare_cached("select channel_id, min(coalesce(resumes_at, 0)) from tasks where status = 5 group by channel_id")
-            .map_err(failed)?;
-        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        Self::paused_task_channels_in(&self.read_lock())
     }
 
     pub fn task(&self, channel_id: &str, id: &str) -> Result<Option<StoredTask>> {
@@ -3688,11 +3757,12 @@ impl Store {
         } else {
             "update tasks set status = ?3, resumes_at = null, landing = case when json_extract(landing, '$.status') = 'blocked' then null else landing end, updated_at = ?4 where channel_id = ?1 and id = ?2"
         };
-        self.lock()
-            .prepare_cached(sql)
+        let db = self.lock();
+        db.prepare_cached(sql)
             .map_err(failed)?
             .execute(params![channel_id, task_id, task_status_code(status), now()])
             .map_err(failed)?;
+        self.sync_paused_task_in(&db, channel_id);
         Ok(())
     }
 
@@ -3701,12 +3771,62 @@ impl Store {
         let Some(task_id) = parse_task_id(id) else {
             return Ok(());
         };
-        self.lock()
-            .prepare_cached("update tasks set status = 5, resumes_at = ?3, updated_at = ?4 where channel_id = ?1 and id = ?2")
+        let db = self.lock();
+        db.prepare_cached("update tasks set status = 5, resumes_at = ?3, updated_at = ?4 where channel_id = ?1 and id = ?2")
             .map_err(failed)?
             .execute(params![channel_id, task_id, resumes_at, now()])
             .map_err(failed)?;
+        self.sync_paused_task_in(&db, channel_id);
         Ok(())
+    }
+
+    fn board_task_row(authors: &AuthorRegistry, db: &Connection, row: &Row) -> rusqlite::Result<Task> {
+        let id_num: i64 = row.get(0)?;
+        let status: i64 = row.get(3)?;
+        let author_id: i64 = row.get(6)?;
+        let author_speed: Option<f64> = row.get(7)?;
+        let author = Self::author_from_registry(authors, db, author_id, author_speed)?;
+        let landing = col_opt_str(row, 13)?;
+        Ok(Task {
+            id: id_num.to_string(),
+            channel_id: row.get(12)?,
+            handle: row.get(1)?,
+            title: row.get(2)?,
+            status: task_status_from_code(status),
+            writes: row.get(4)?,
+            request: row.get(5)?,
+            author,
+            replies: row.get(8)?,
+            root_seq: row.get(9)?,
+            landing: landing.and_then(|raw| serde_json::from_str(raw).ok()),
+            resumes_at: row.get(14)?,
+            created_at: row.get(10)?,
+            updated_at: row.get(11)?,
+        })
+    }
+
+    /// Slim variant of `board_tasks` returning only the fields sent to the Board UI, avoiding selecting and parsing
+    /// internal columns (`session`, `worktree`, `base`, `reviews`, `land_from`, `land_to`, `seat`, `skills`).
+    pub fn board_tasks_view(&self, since: i64, most: usize) -> Result<Vec<Task>> {
+        let db = self.read_lock();
+        self.ensure_authors_loaded_in(&db)?;
+        let authors = self.authors.read().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(most.min(64));
+        {
+            let mut query = db.prepare_cached(Self::BOARD_VIEW_OPEN).map_err(failed)?;
+            let mut rows = query.query([most as i64]).map_err(failed)?;
+            while let Some(row) = rows.next().map_err(failed)? {
+                out.push(Self::board_task_row(&authors, &db, row).map_err(failed)?);
+            }
+        }
+        {
+            let mut query = db.prepare_cached(Self::BOARD_VIEW_DONE).map_err(failed)?;
+            let mut rows = query.query(params![most as i64, since]).map_err(failed)?;
+            while let Some(row) = rows.next().map_err(failed)? {
+                out.push(Self::board_task_row(&authors, &db, row).map_err(failed)?);
+            }
+        }
+        Ok(out)
     }
 
     /// What the Board shows, in every channel, newest change first: every task that is not over, and those over since
@@ -3761,6 +3881,7 @@ impl Store {
             .execute(params![channel_id, task_id, seat, author_id, author.speed, now()])
             .map_err(failed)?;
         tx.commit().map_err(failed)?;
+        self.sync_paused_task_in(&db, channel_id);
         self.cache_author(new_author);
         Ok(())
     }
@@ -3874,14 +3995,17 @@ impl Store {
         Ok(())
     }
 
-    pub fn mark_read(&self, id: &str) -> Result<()> {
+    pub fn mark_read(&self, id: &str) -> Result<bool> {
         let db = self.lock();
-        db.prepare_cached("update channels set read_seq = last_seq, unread_count = 0 where id = ?1")
+        let changed = db
+            .prepare_cached("update channels set read_seq = last_seq, unread_count = 0 where id = ?1 and (read_seq < last_seq or unread_count > 0)")
             .map_err(failed)?
             .execute([id])
             .map_err(failed)?;
-        self.patch_channel(id, |ws| ws.unread = 0);
-        Ok(())
+        if changed > 0 {
+            self.patch_channel(id, |ws| ws.unread = 0);
+        }
+        Ok(changed > 0)
     }
 
     pub fn post(&self, draft: Draft) -> Result<Message> {
@@ -4670,12 +4794,13 @@ impl Store {
             .prepare_cached(
                 "select step_id, run_id, handle, after_seq, 1, body, detail, at, call_id, within_call, act, images
                  from agent_last_steps
-                 where channel_id = ?1
-                 order by step_id",
+                 where channel_id = ?1",
             )
             .map_err(failed)?;
         let rows = query.query_map([channel_id], |row| map_step_row(channel_id, row)).map_err(failed)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(failed)
+        let mut out: Vec<Step> = rows.collect::<rusqlite::Result<_>>().map_err(failed)?;
+        out.sort_unstable_by_key(|step| step.id);
+        Ok(out)
     }
 
     /// The last tool each agent of a channel used, in any run.

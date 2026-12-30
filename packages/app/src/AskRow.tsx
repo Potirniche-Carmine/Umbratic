@@ -51,7 +51,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
   const expandable = askIsClipped(asking, chipWidth, maxChipWidth);
 
   const button = (label: string, allow: boolean) => <View style={[styles.chip, allow && {backgroundColor: colors.ink, borderColor: colors.ink}]}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${line}`} onPress={() => onAnswer(asking.id, allow)}
+    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${line}`} hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => onAnswer(asking.id, allow)}
       style={({hovered, pressed}) => [styles.press, hovered && (allow ? {opacity: 0.88} : {backgroundColor: colors.fill}), pressed && {opacity: 0.72}]}>
       <Text selectable={false} numberOfLines={1} style={[styles.label, {color: allow ? colors.onInk : colors.text}]}>{label}</Text>
     </Hoverable>
@@ -117,7 +117,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
       <Tip text={expandable ? 'Click to see full command' : line}>
         {expandable ? (
           <Hoverable accessibilityRole="button" accessibilityLabel={`Show full command: ${line}`}
-            accessibilityState={{expanded: false}} onPress={() => setExpanded(true)}
+            accessibilityState={{expanded: false}} hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => setExpanded(true)}
             style={({hovered, pressed}) => [styles.chip, styles.question, styles.questionButton,
               hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
             <Text selectable={false} numberOfLines={1} ellipsizeMode="tail" style={styles.asks}>{line}</Text>

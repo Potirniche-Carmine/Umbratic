@@ -84,7 +84,7 @@ export const QuestionCard = memo(function QuestionCard({asking, questions, speec
           const on = index === current;
           const label = item.header || `Question ${index + 1}`;
           return <Hoverable key={index} accessibilityRole="tab" accessibilityLabel={`${label}: ${item.question}`} accessibilityState={{selected: on}}
-            onPress={() => show(index)}
+            hitSlop={{top: 3, bottom: 3, left: 2, right: 2}} onPress={() => show(index)}
             style={({hovered, pressed}) => [styles.pill, on ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
             {item.question in answers ? <Icon name="check" color={on ? colors.text : colors.secondary} size={11} stroke={2.2} /> : null}
             <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: on ? colors.text : colors.muted}]}>{label}</Text>
@@ -283,7 +283,7 @@ export const InlineQuestionCard = memo(function InlineQuestionCard({questions, a
         {questions.map((item, index) => {
           const on = index === current;
           return <Hoverable key={index} accessibilityRole="tab" accessibilityLabel={`Question ${index + 1}: ${item.ask}`} accessibilityState={{selected: on}}
-            onPress={() => setCurrent(index)}
+            hitSlop={{top: 3, bottom: 3, left: 2, right: 2}} onPress={() => setCurrent(index)}
             style={({hovered, pressed}) => [styles.pill, on ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.8}]}>
             {merged[index] ? <Icon name="check" color={on ? colors.text : colors.secondary} size={11} stroke={2.2} /> : null}
             <Text selectable={false} numberOfLines={1} style={[styles.pillText, {color: on ? colors.text : colors.muted}]}>{`Question ${index + 1}`}</Text>

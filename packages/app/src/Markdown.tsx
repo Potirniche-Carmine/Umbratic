@@ -534,6 +534,7 @@ const CodeBlock = memo(function CodeBlock({text, lang, marginTop, streaming = fa
 type Section = MarkdownSection;
 /** The size, height and colour of the text a caller asks for, which a table's cells take as prose does. */
 type Metrics = {fontSize?: number; lineHeight?: number; color?: TextStyle['color']};
+const EMPTY_METRICS: Metrics = {};
 type Press = {person: string; onMentionPress?: (handle: string) => void; onFilePress?: (path: string) => void};
 
 /**
@@ -723,11 +724,13 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
   const person = userHandle(userName);
   const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
   const metrics = useMemo<Metrics>(() => {
+    if (!style) return EMPTY_METRICS;
     const flat = StyleSheet.flatten(style) as TextStyle | undefined;
+    if (!flat) return EMPTY_METRICS;
     const picked: Metrics = {};
-    if (flat?.fontSize !== undefined) picked.fontSize = flat.fontSize;
-    if (flat?.lineHeight !== undefined) picked.lineHeight = flat.lineHeight;
-    if (flat?.color !== undefined) picked.color = flat.color;
+    if (flat.fontSize !== undefined) picked.fontSize = flat.fontSize;
+    if (flat.lineHeight !== undefined) picked.lineHeight = flat.lineHeight;
+    if (flat.color !== undefined) picked.color = flat.color;
     return picked;
   }, [style]);
   if (sections.length === 1 && sections[0].type === 'prose') {

@@ -1,4 +1,4 @@
-import React, {memo, useMemo, useRef, useState} from 'react';
+import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
 import {AutomationDialog} from './AutomationDialog';
 import {Avatar, CircleDot} from './Avatar';
@@ -24,6 +24,8 @@ const STACK_BELOW = 720;
 /** The widest a lane grows on a wide window, and the room between lanes. */
 const LANE_MOST = 380;
 const LANE_GAP = 16;
+/** Cards mounted on the first frame per lane; any remaining cards follow on the next animation frame. */
+const FIRST_FRAME_CARDS = 20;
 
 function cardWhere(channel: Channel, project?: Project): string {
   return project ? `${channel.name} · ${project.name}` : channel.name;
@@ -141,8 +143,8 @@ const AutomationCard = memo(function AutomationCard({automation, channel, projec
       </View>
     </Hoverable>
     {onMenu ? <View style={[styles.more, !hovered && styles.hidden]} pointerEvents={hovered ? 'auto' : 'none'}>
-      <Hoverable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${automation.title}`} onPress={menu}
-        style={({hovered: over}) => [styles.moreButton, cursorStyle('pointer'), over && {backgroundColor: colors.fill}]}>
+      <Hoverable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${automation.title}`} hitSlop={2} onPress={menu}
+        style={({hovered: over, pressed}) => [styles.moreButton, cursorStyle('pointer'), over && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Icon name="more" color={colors.secondary} size={15} />
       </Hoverable>
     </View> : null}
@@ -167,6 +169,13 @@ const Lane = memo(function Lane({column, channels, byId, projectById, lead, agen
 }) {
   const styles = useStyles();
   const count = column.cards.length;
+  const [expanded, setExpanded] = useState(() => count <= FIRST_FRAME_CARDS);
+  useEffect(() => {
+    if (count <= FIRST_FRAME_CARDS || expanded) return;
+    const frame = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(frame);
+  }, [count, expanded]);
+  const shown = expanded || count <= FIRST_FRAME_CARDS ? column.cards : column.cards.slice(0, FIRST_FRAME_CARDS);
   return <View style={[styles.lane, stacked && styles.laneStacked]}>
     <View accessible accessibilityRole="header" accessibilityLabel={columnHeader(column)} style={styles.laneHead}>
       <LaneDot id={column.id} busy={count > 0} paused={paused} />
@@ -174,7 +183,7 @@ const Lane = memo(function Lane({column, channels, byId, projectById, lead, agen
       <View style={styles.count}><Text selectable={false} style={styles.countText}>{count}</Text></View>
     </View>
     <View style={styles.laneBody}>
-      {count ? column.cards.map(card => {
+      {count ? shown.map(card => {
         const channel = byId.get(card.kind === 'task' ? card.task.channelId : card.kind === 'automation' ? card.automation.channelId : card.channel.id);
         if (!channel) return null;
         const project = projectById.get(channel.projectId);

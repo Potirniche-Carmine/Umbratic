@@ -8,8 +8,8 @@ import {macos} from './host';
 export const NATIVE_DRIVER = macos;
 export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
-export const DURATION = {press: 120, tip: 125, menu: 160, modal: 200, exit: 140, settings: 180, environment: 280} as const;
-export const SPRING = {pressIn: 0.12, pressOut: 0.2, segment: 0.2, toggle: 0.2, popover: 0.18, modal: 0.22} as const;
+export const DURATION = {press: 80, tip: 100, menu: 110, modal: 140, exit: 90, settings: 0, environment: 160} as const;
+export const SPRING = {pressIn: 0.08, pressOut: 0.16, segment: 0.16, toggle: 0.16, popover: 0.13, modal: 0.16} as const;
 
 // Whether the person asked their computer for less motion: asked once, and heard of when it changes.
 let reduced = false;
@@ -92,7 +92,7 @@ export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popo
       return;
     }
     const opening = reduce
-      ? Animated.timing(shown, {toValue: 1, duration: 120, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER})
+      ? Animated.timing(shown, {toValue: 1, duration: DURATION.menu, easing: EASE_OUT, useNativeDriver: NATIVE_DRIVER})
       : spring(shown, 1, response, NATIVE_DRIVER);
     opening.start();
     return () => opening.stop();
@@ -108,7 +108,7 @@ export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popo
   ];
   // The opacity is there well before the size is: what opened can be read at once.
   const opacity = shown.interpolate({inputRange: [0, 0.6], outputRange: [0, 1], extrapolate: 'clamp'});
-  return <Animated.View {...rest} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
+  return <Animated.View {...rest} pointerEvents={exiting ? 'none' : rest.pointerEvents} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
 }
 
 function ArriveAnimated({children}: {children: ReactNode}) {
@@ -116,11 +116,11 @@ function ArriveAnimated({children}: {children: ReactNode}) {
   const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
     // Drive arrival in JS so a ScrollView child can never be stranded at native opacity 0 if a native driver batch drops.
-    const arriving = Animated.timing(shown, {toValue: 1, duration: 160, easing: EASE_OUT, useNativeDriver: false});
+    const arriving = Animated.timing(shown, {toValue: 1, duration: DURATION.menu, easing: EASE_OUT, useNativeDriver: false});
     arriving.start(({finished}) => { if (!finished) shown.setValue(1); });
     return () => arriving.stop();
   }, [shown]);
-  const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [5, 0]});
+  const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [3, 0]});
   return <Animated.View style={reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
 }
 
@@ -130,7 +130,7 @@ export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode})
   return moves ? <ArriveAnimated>{children}</ArriveAnimated> : <>{children}</>;
 }
 
-/** Opacity-only fade for modal backdrops: enters in 160ms and exits in 130ms on the compositor. */
+/** Opacity-only fade for modal backdrops: enters in 110ms and exits in 80ms on the compositor. */
 export function FadeBackdrop({exiting, style, children, ...rest}: {
   exiting?: boolean; style?: StyleProp<ViewStyle>; children: ReactNode;
 } & Omit<React.ComponentProps<typeof Animated.View>, 'style'>) {
@@ -138,14 +138,14 @@ export function FadeBackdrop({exiting, style, children, ...rest}: {
   useEffect(() => {
     const fade = Animated.timing(opacity, {
       toValue: exiting ? 0 : 1,
-      duration: exiting ? 130 : 160,
+      duration: exiting ? 80 : 110,
       easing: EASE_OUT,
       useNativeDriver: NATIVE_DRIVER,
     });
     fade.start();
     return () => fade.stop();
   }, [opacity, exiting]);
-  return <Animated.View {...rest} style={[style, {opacity}]}>{children}</Animated.View>;
+  return <Animated.View {...rest} pointerEvents={exiting ? 'none' : rest.pointerEvents} style={[style, {opacity}]}>{children}</Animated.View>;
 }
 
 /** Continuous 360° compositor rotation while `active`, settling cleanly to rest when stopped. */

@@ -1,6 +1,6 @@
 import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
-import {Button} from './controls';
+import {Button, Hoverable, INSTANT_PRESS} from './controls';
 import {FadingScroll} from './FadingScroll';
 import {HEADER_HEIGHT} from './Header';
 import {desktop, keyProps, noFocusRing, pressedKey, windows, type KeyInfo} from './host';
@@ -86,12 +86,18 @@ export const ProjectNotes = memo(function ProjectNotes({project, onSave, error, 
         placeholder={NOTES_HINT} placeholderTextColor={colors.placeholder} accessibilityLabel="Notes"
         selectionColor={windows ? undefined : colors.selection} onBlur={save} {...keys} style={styles.input} />
       {count ? <Text selectable={false} style={styles.count}>{count}</Text> : null}
-    </View> : !text.trim() ? <Pressable accessibilityRole="button" accessibilityLabel="Write notes" onPress={edit} style={[styles.column, styles.empty]}>
+    </View> : !text.trim() ? <Pressable {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel="Write notes" onPress={edit}
+      style={({pressed}) => [styles.column, styles.empty, pressed && {opacity: 0.72}]}>
       <Text selectable={false} style={styles.hint}>{NOTES_HINT}</Text>
-    </Pressable> : <FadingScroll surface={colors.bg} onward="page" label="Scroll down" contentContainerStyle={[styles.column, styles.reading]}>
-      <Markdown body={text} />
+    </Pressable> : <FadingScroll surface={colors.bg} onward="page" label="Scroll down" contentContainerStyle={styles.reading}>
+      <View style={styles.column}>
+        <Markdown body={text} />
+      </View>
     </FadingScroll>}
-    {error ? <Text accessibilityRole="alert" onPress={onDismissError} style={styles.error}>{error}</Text> : null}
+    {error ? <Hoverable accessibilityRole="alert" accessibilityLabel={error} onPress={onDismissError}
+      style={({hovered, pressed}) => [styles.errorWrap, (hovered || pressed) && {opacity: 0.72}]}>
+      <Text style={styles.error}>{error}</Text>
+    </Hoverable> : null}
   </View>;
 });
 
@@ -107,5 +113,6 @@ const useStyles = themed(colors => StyleSheet.create({
   editor: {flex: 1, minHeight: 0, paddingTop: 24, paddingBottom: 20, gap: 6},
   input: {flex: 1, padding: 0, fontSize: 15, lineHeight: 22, color: colors.text, outlineWidth: 0},
   count: {fontSize: 11.5, color: colors.muted, textAlign: 'right', fontVariant: ['tabular-nums']},
-  error: {alignSelf: 'center', maxWidth: 800, paddingHorizontal: 28, paddingVertical: 10, fontSize: 13, color: colors.danger},
+  errorWrap: {alignSelf: 'center', maxWidth: 800, paddingHorizontal: 28, paddingVertical: 10},
+  error: {fontSize: 13, color: colors.danger},
 }));

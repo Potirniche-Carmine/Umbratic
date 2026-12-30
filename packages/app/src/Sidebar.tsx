@@ -3,7 +3,7 @@ import {Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View, t
 import {Avatar, CircleDot} from './Avatar';
 import {dot, outstanding, readable, since, type Dot} from './attention';
 import {Pulse, useNow} from './Chat';
-import {Hoverable, Tip} from './controls';
+import {Hoverable, INSTANT_PRESS, Tip} from './controls';
 import {chatsWith, modelDots} from './dms';
 import {DragList} from './DragList';
 import {draftsVersion, hasDraft, subscribeDrafts} from './drafts';
@@ -106,9 +106,9 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
   }, [menuAt, onPress, seat, onOpenDm, channelId, onOpenChannel]);
   const menuShown = hasMenu && (hovered || !!open);
   return <View ref={ref} collapsable={false} {...hover}>
-    <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${outdated ? ', update available' : ''}${draft ? ', draft' : ''}`}
+    <Pressable {...noFocusRing} {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel={`${label}${state ? `, ${WORDS[state]}` : ''}${presence ? `, ${presence}` : ''}${outdated ? ', update available' : ''}${draft ? ', draft' : ''}`}
       accessibilityState={{selected}} onPress={handlePress} {...secondaryProps(menuAt)}
-      style={[styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}]}>
+      style={({pressed}) => [styles.row, cursorStyle('pointer'), hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.78}]}>
       <View style={styles.icon}>
         {provider ? <Avatar provider={provider} size={20} />
           : <Icon name={icon ?? 'chatDots'} color={selected || bold || hovered ? colors.text : colors.secondary} size={16} />}
@@ -122,7 +122,7 @@ const Row = memo(function Row({label, icon, provider, state, presence, outdated,
       </View>
     </Pressable>
     {menu ? <View style={[styles.more, !menuShown && styles.hidden]} pointerEvents={menuShown ? 'auto' : 'none'}>
-      <Pressable {...noFocusRing} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: !!open}}
+      <Pressable {...noFocusRing} {...INSTANT_PRESS} hitSlop={{top: 3, bottom: 3, left: 2, right: 2}} accessibilityRole="button" accessibilityLabel={`Options for ${label}`} accessibilityState={{expanded: !!open}}
         onPress={menu} {...pressableHover(setOverMore)}
         style={({pressed}) => [styles.moreButton, (overMore || open) && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
         <Icon name="more" color={overMore || open ? colors.text : colors.secondary} size={16} />
@@ -420,7 +420,7 @@ export const Sidebar = memo(function Sidebar({
       </ScrollView>
     </View> : null}
     <View style={styles.foot}>
-      {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
+      {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} hitSlop={{top: 2, bottom: 2, left: 0, right: 0}} onPress={onUpdate}
         style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
         <CircleDot size={7} color={colors.unread} />
         <Text selectable={false} numberOfLines={1} style={styles.updateText}>{UPDATE[update]}</Text>

@@ -1497,27 +1497,88 @@ fn may_show(name: &str, path: Option<&str>, read: bool) -> bool {
 /// manually-configured `playwright` connector.
 pub const BROWSER_MCP_NAME: &str = "umbratic_browser";
 
+/// The possible executable paths for `browser` on `os`, checked in order.
+fn browser_paths_on(browser: Browser, os: &str, env: &impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut paths = Vec::new();
+    match os {
+        "macos" => {
+            let suffix = match browser {
+                Browser::Chrome => "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                Browser::Edge => "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                Browser::Chromium => return paths,
+            };
+            paths.push(suffix.to_owned());
+            if let Some(home) = env("HOME").filter(|home| !home.is_empty()) {
+                paths.push(format!("{home}{suffix}"));
+            }
+        }
+        "windows" => {
+            let suffix = match browser {
+                Browser::Chrome => "\\Google\\Chrome\\Application\\chrome.exe",
+                Browser::Edge => "\\Microsoft\\Edge\\Application\\msedge.exe",
+                Browser::Chromium => return paths,
+            };
+            let drive = env("HOMEDRIVE");
+            for prefix in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]
+                .into_iter()
+                .filter_map(env)
+                .chain(drive.iter().flat_map(|drive| [format!("{drive}\\Program Files"), format!("{drive}\\Program Files (x86)")]))
+            {
+                paths.push(format!("{prefix}{suffix}"));
+            }
+        }
+        _ => {
+            let (fixed, names): (&str, &[&str]) = match browser {
+                Browser::Chrome => ("/opt/google/chrome/chrome", &["google-chrome", "google-chrome-stable"]),
+                Browser::Edge => ("/opt/microsoft/msedge/msedge", &["microsoft-edge", "microsoft-edge-stable"]),
+                Browser::Chromium => return paths,
+            };
+            paths.push(fixed.to_owned());
+            if let Some(path) = env("PATH") {
+                for dir in path.split(':').filter(|dir| !dir.is_empty()) {
+                    for name in names {
+                        paths.push(format!("{dir}/{name}"));
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
 /// Which of Google Chrome and Microsoft Edge there are, looked for where Playwright looks (`_createChromiumChannel` in
 /// playwright-core's `coreBundle.js`): `os` is `std::env::consts::OS`, `env` reads a variable and `exists` says whether
 /// a file is there.
 fn browsers_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&str) -> bool) -> Vec<Browser> {
-    let (chrome, edge) = match os {
-        "macos" => ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        "windows" => ("\\Google\\Chrome\\Application\\chrome.exe", "\\Microsoft\\Edge\\Application\\msedge.exe"),
-        _ => ("/opt/google/chrome/chrome", "/opt/microsoft/msedge/msedge"),
-    };
-    let prefixes: Vec<String> = if os == "windows" {
-        let drive = env("HOMEDRIVE");
-        ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"]
-            .into_iter()
-            .filter_map(&env)
-            .chain(drive.iter().flat_map(|drive| [format!("{drive}\\Program Files"), format!("{drive}\\Program Files (x86)")]))
-            .collect()
-    } else {
-        vec![String::new()]
-    };
-    let found = |suffix: &str| prefixes.iter().any(|prefix| exists(&format!("{prefix}{suffix}")));
-    [(Browser::Chrome, chrome), (Browser::Edge, edge)].into_iter().filter(|(_, suffix)| found(suffix)).map(|(browser, _)| browser).collect()
+    [Browser::Chrome, Browser::Edge]
+        .into_iter()
+        .filter(|browser| {
+            let mut candidates = browser_paths_on(*browser, os, &env);
+            if os != "windows" {
+                candidates.truncate(1);
+            }
+            candidates.iter().any(|path| exists(path))
+        })
+        .collect()
+}
+
+/// The program file for `browser` on this computer, checking standard install locations and `PATH` on Linux.
+pub fn browser_program(browser: Browser) -> Option<PathBuf> {
+    browser_paths_on(browser, std::env::consts::OS, &|name| std::env::var(name).ok())
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+/// Builds a quiet headless subprocess command for helper programs outside CLI `Paths`.
+pub(crate) fn plain_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
 }
 
 /// Google Chrome and Microsoft Edge, those this computer has.
