@@ -329,7 +329,7 @@ fn asked(body: &str, window: &EventLoopProxy<Asked>, exe: &Path, trusted: impl F
     }
     if let Some(notice) = asked.get("notify") {
         let text = |name: &str| notice.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
-        // Settings › General › Notification sound off asks the daemon to keep it quiet.
+        // Settings › Notifications › Notification sound off asks the daemon to keep it quiet.
         let quiet = notice.get("sound").and_then(Value::as_bool) == Some(false);
         let mut args = vec!["--app-name=Umbratic".to_owned(), "--icon=umbratic".to_owned()];
         if quiet {

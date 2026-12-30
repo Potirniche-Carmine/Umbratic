@@ -13,7 +13,7 @@ import type {Remote, RemotePairing, RemotePhone, RemoteRelay} from './protocol';
 import {Group, Row} from './SettingsPage';
 import {themed, useTheme} from './theme';
 
-/** What Settings › Remote asks of the engine: each answers with the whole state. */
+/** What Settings › Phone & remote asks of the engine: each answers with the whole state. */
 export type RemoteActions = {
   get: () => Promise<Remote>;
   /** The state whenever it changes. Returns what stops it. */
@@ -31,7 +31,7 @@ const QUIET = 4;
 /** How wide the QR is drawn, quiet zone included. */
 const QR_SIZE = 200;
 
-/** The three ways a phone reaches this computer, as Settings › Remote names them. */
+/** The three ways a phone reaches this computer, as Settings › Phone & remote names them. */
 type Way = 'tailscale' | 'cloudflare' | 'server';
 
 const WAYS: {way: Way; label: string; caption: string; button: string}[] = [
@@ -49,7 +49,7 @@ const GUIDES: Record<Way | 'overview', string> = {
 };
 
 /**
- * Settings › Remote: the switch; with no way chosen, the three ways, each with its mark: Tailscale with Use (this
+ * Settings › Phone & remote: the switch; with no way chosen, the three ways, each with its mark: Tailscale with Use (this
  * computer serves as the relay on its Tailscale address), and Cloudflare and Your own server with Add (this computer's
  * key for a relay they run, and its address); once one is chosen, that way alone, with how it is doing and Remove; then
  * the paired phones (here now, or when last seen) with Remove, and Pair a device, which shows the QR and its link until
@@ -87,7 +87,7 @@ export function RemoteSettings({actions}: {actions: RemoteActions}) {
 
   return <>
     <Group>
-      <Row label="Remote control" caption={error ?? undefined} danger={!!error} last={!remote.on}>
+      <Row label="Remote control" caption={error ?? 'Use Umbratic on this computer from your iPhone or another computer.'} danger={!!error} last={!remote.on}>
         <Switch label="Remote control" value={remote.on} onChange={on => { void run(() => actions.set(on)); }} />
       </Row>
       {!remote.on ? null : chosen && relay ? <Row label={chosen.label} icon={<WayMark way={chosen.way} />} last

@@ -851,7 +851,7 @@ pub enum Browser {
 }
 
 /// Browser access through Playwright MCP, a switch for each CLI, and the browser they all use. Every CLI starts
-/// without it; the switch in Settings › General turns it on or off for all of them at once.
+/// without it; the switch in Settings › Browser & computer turns it on or off for all of them at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserSettings {
@@ -878,7 +878,7 @@ impl BrowserSettings {
 }
 
 /// Computer use in isolated background windows, a switch for each CLI. Every CLI starts without it; the switch in
-/// Settings › General turns it on or off for all of them at once.
+/// Settings › Browser & computer turns it on or off for all of them at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ComputerSettings {
@@ -901,7 +901,20 @@ impl ComputerSettings {
     }
 }
 
-/// Which system notifications the desktop shows, set in Settings › General › Notifications.
+/// Who makes a big job, such as a video of several scenes or a site of several pages: set in Settings › Team.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BigJobs {
+    /// The lead asks the person before it builds one.
+    #[default]
+    Ask,
+    /// The lead designs it and its workers build the volume.
+    Workers,
+    /// The lead makes all of it.
+    Lead,
+}
+
+/// Which system notifications the desktop shows, set in Settings › Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NotificationSettings {
@@ -955,6 +968,8 @@ pub struct Settings {
     pub copy_ignored: Vec<String>,
     /// What is written while the team works waits for the run's answer, instead of steering it.
     pub queue_messages: bool,
+    /// Who makes a big job in a chat with a team.
+    pub big_jobs: BigJobs,
     /// The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at.
     pub efforts: BTreeMap<String, String>,
     /// The chat last open in a project or with a model in a project: the one its icon or row opens.
@@ -1091,6 +1106,7 @@ impl Default for Settings {
             computer: ComputerSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
             queue_messages: false,
+            big_jobs: BigJobs::Ask,
             efforts: BTreeMap::new(),
             last_chats: BTreeMap::new(),
             dm_models: Vec::new(),

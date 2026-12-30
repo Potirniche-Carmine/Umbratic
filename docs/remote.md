@@ -8,7 +8,7 @@ that can read none of it. Three programs follow this page: the relay (`relay/`),
 
 - Remote is off until the person turns it on. With it off the engine makes no connection, and Umbratic needs no account.
 - There is no relay of Umbratic's, and Umbratic has no account, no sign-in and no server. A phone reaches a computer
-  one of two ways, chosen in Settings › Remote: over the person's own Tailscale network, where the engine is its own
+  one of two ways, chosen in Settings › Phone & remote: over the person's own Tailscale network, where the engine is its own
   relay and nothing stands between the two; or through a relay the person runs, which no one else's computer can use.
   Settings offers the relay as two of its three ways, **Cloudflare** and **Your own server**, which differ only in
   where the person runs it and the guide they are pointed to; an address on `workers.dev` is shown as Cloudflare.
@@ -406,7 +406,7 @@ when the relay cannot be reached; the relay is told again later.
 ## Another computer as the device
 
 A desktop reaches another computer running Umbratic over the same Noise-encrypted tunnel (`packages/app/src/remote/client.ts`):
-it pairs with the 16-word pairing phrase (or link) that computer shows under Settings › Remote. When pairing from another
+it pairs with the 16-word pairing phrase (or link) that computer shows under Settings › Phone & remote. When pairing from another
 desktop window, the initiator sends `"kind": "computer"` in message 1 (for both `IKpsk2` and `XXpsk0`); the host records
 that role at pairing time (`Phone.computer`) and runs its sessions as `Role::Computer`, which grants full desktop control
 (managing coding agent CLIs, installing/updating/signing in to runners, creating projects and chats, browsing folders, changing
@@ -502,7 +502,7 @@ keeps the server (the same one again if it is there), sets it up as `environment
 ready or why it is not.
 
 To reach an SSH server from an iPhone, open the server under **Environments** on the desktop, go to its
-**Settings › Remote**, turn on **Remote control**, choose Tailscale or a relay on the server, and pair the iPhone as
+**Settings › Phone & remote**, turn on **Remote control**, choose Tailscale or a relay on the server, and pair the iPhone as
 with any computer. Because the desktop connects over SSH as `Role::Window`, it can configure Remote and create pairings
 for the server, while paired phones remain limited to `Role::Phone` and can never call `remote.*`. Once paired, the
 phone connects directly to the server over Tailscale or the relay (even when the desktop is off) and lists it by the

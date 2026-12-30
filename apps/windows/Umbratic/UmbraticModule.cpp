@@ -465,7 +465,7 @@ static std::string Field(JSValueObject const& object, char const* name) {
 
 void UmbraticWindowModule::Notify(JSValueObject notice) noexcept {
   auto title = Field(notice, "title"), body = Field(notice, "body"), channelId = Field(notice, "channelId"), taskId = Field(notice, "taskId");
-  // Silent only when Settings › General › Notification sound is off.
+  // Silent only when Settings › Notifications › Notification sound is off.
   auto sound = notice.find("sound");
   bool silent = sound != notice.end() && sound->second.Type() == JSValueType::Boolean && !sound->second.AsBoolean();
   context.UIDispatcher().Post([title = std::move(title), body = std::move(body), channelId = std::move(channelId), taskId = std::move(taskId), silent]() {

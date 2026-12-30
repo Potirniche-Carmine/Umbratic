@@ -14,7 +14,7 @@ Talk in a project's chat: the lead answers, hands the work to workers, a reviewe
 - **Skills.** Instructions any CLI can read, saved by the lead.
 - **Board and automations.** The **Board** (`⌘⇧H`) shows every task across projects under **Needs you**, **Working**, **Scheduled**, and **Done**. Ask a lead something like "every Friday at 9, write the weekly update", and it runs on schedule.
 - **Always on.** Closing the window keeps Umbratic running in the menu bar on macOS or the notification area on Windows, with system notifications when something needs you and **Launch at login** in **Settings › General**: made for a Mac or a mini PC that runs all day.
-- **Your CLIs, managed.** Each CLI's page in **Settings › Connections** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
+- **Your CLIs, managed.** Each CLI's page in **Settings › Coding agents** handles install, sign-in, updates, **Plugins**, **Connectors** (MCP servers), **Skills**, and **Browser access** (Playwright MCP) with the CLI's own commands. Footer rings show each CLI's usage limits.
 - **Local-first, private, no telemetry.** Umbratic has no account and collects no telemetry. **Send feedback** sends only what you write, when you click **Send**, encrypted on your computer so only Umbratic's maintainer can read it ([`feedback/`](feedback/README.md)). Remote control from an iPhone, off until you turn it on, goes over your own Tailscale network, or through a relay of your own on Cloudflare or a server of yours ([`relay/`](relay/README.md)), and what it sends is encrypted end to end with AES-256-GCM, so nothing in between can read it. Everything is stored locally in one folder (`~/Library/Application Support/Umbratic` on macOS, `%APPDATA%\Umbratic` on Windows, `~/.local/share/umbratic` on Linux) in a WAL-mode SQLite database that is copied to `backups/` before every schema upgrade (a file that cannot be read is moved there too, and Umbratic starts afresh), with automatic disk-space reclamation. Local app-to-engine WebSocket traffic is encrypted with AES-256-GCM.
 
 The Docs, at [umbratic.ai/docs](https://umbratic.ai/docs/), cover every part of it, page by page.
@@ -29,7 +29,7 @@ On Linux (x86_64 / aarch64), made for Omarchy and Arch, install it with:
 curl -fsSL https://umbratic.ai/install.sh | bash
 ```
 
-**Settings › Updates** updates it, as does the same command again; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
+**Settings › Updates & about** updates it, as does the same command again; `… | bash -s -- --uninstall` removes it. It needs WebKitGTK 4.1.
 
 You need at least one of the five CLIs installed and signed in. Umbratic detects what is installed, installs missing CLIs using their official installers, handles sign-in, and notifies you of CLI updates:
 
@@ -88,7 +88,7 @@ The [Release run](https://github.com/Potirniche-Carmine/Umbratic/actions/workflo
 
 ### Logs
 
-The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two files of at most 2 MiB each) and sends nothing anywhere on its own. **Settings › About › Logs** copies them or opens the folder. For more detail when troubleshooting:
+The engine writes warnings, errors and panics to `<data>/logs/engine.log` (two files of at most 2 MiB each) and sends nothing anywhere on its own. **Logs** in **Settings › Updates & about** copies them or opens the folder. For more detail when troubleshooting:
 
 - CLI flags: `--verbose` (`-v`), `--log-level <off|error|warn|info|debug|trace>`, `--log-file <path>`
 - Environment variables: `UMBRATIC_LOG=debug`, `UMBRATIC_LOG_FILE=<path>`, or `UMBRATIC_LOG_FILE=off` for no file

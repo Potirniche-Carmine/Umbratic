@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
   sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, autoArchiveHours: 48, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
   computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
+  copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, bigJobs: 'ask', efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
   dictationEngine: 'local', dictationDevice: null, notifications: {questions: true, tasks: true, automations: true, sound: true},
 };
 
@@ -253,7 +253,7 @@ function sameSettings(a: Settings, b: Settings): boolean {
   if (a === b) return true;
   if (a.theme !== b.theme || a.sendWithEnter !== b.sendWithEnter || a.checkUpdates !== b.checkUpdates
     || a.userName !== b.userName || a.composerWidth !== b.composerWidth || a.panelWidth !== b.panelWidth
-    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.suggestReplies !== b.suggestReplies || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.autoArchiveHours !== b.autoArchiveHours || a.queueMessages !== b.queueMessages
+    || a.sidebarWidth !== b.sidebarWidth || a.keepAwake !== b.keepAwake || a.suggestReplies !== b.suggestReplies || a.boardWorkers !== b.boardWorkers || a.boardHours !== b.boardHours || a.autoArchiveHours !== b.autoArchiveHours || a.queueMessages !== b.queueMessages || a.bigJobs !== b.bigJobs
     || a.localInternet !== b.localInternet || a.dictationEngine !== b.dictationEngine || a.dictationDevice !== b.dictationDevice
     || !sameNotifications(a.notifications, b.notifications)) {
     return false;
@@ -1302,7 +1302,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     reportUpdate(state: UpdateSnapshot | null) { call('updates.report', {state}).catch(() => undefined); },
     /** Calls `heard` with each update step a paired computer asks for. Returns what stops it. */
     onUpdateAsked(heard: (step: UpdateStep) => void): () => void { return engine ? engine.on('updateasked', asked => heard(asked.do)) : () => undefined; },
-    /** The logs folder and the end of its logs, for Copy in Settings › About. */
+    /** The logs folder and the end of its logs, for Copy in Settings › Updates & about. */
     readLogs(): Promise<{path: string; text: string}> { return call('logs.read', {}); },
     /** Sends a report from Send feedback, sealed on this computer. */
     sendFeedback(kind: FeedbackKind, message: string, logs: boolean): Promise<null> { return call('feedback.send', {kind, message, logs}); },

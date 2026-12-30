@@ -16,7 +16,7 @@
   // Nothing is logged.
   "observability": { "enabled": false },
   "vars": {
-    // The Ed25519 public keys of the computers it answers to, as Settings › Remote shows them, separated by spaces or
+    // The Ed25519 public keys of the computers it answers to, as Settings › Phone & remote shows them, separated by spaces or
     // commas. Empty, the relay answers 503 to everything.
     "OWNER": ""
   }

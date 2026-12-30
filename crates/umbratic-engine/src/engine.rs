@@ -5085,6 +5085,7 @@ impl Engine {
             skills: &skills::list(&self.skills_folder()),
             offline: &offline(&context.team, context.access, context.internet),
             notes: &self.notes_for(id),
+            big_jobs: self.settings().map(|settings| settings.big_jobs).unwrap_or_default(),
         })
     }
 

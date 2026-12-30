@@ -1,7 +1,7 @@
 //! Production-ready local diagnostics for the Umbratic engine.
 //!
 //! Warnings, errors and panics go to `<data>/logs/engine.log` (two files of at most 2 MiB each), so a problem can be
-//! looked into later: Settings › About copies them, and Send feedback can include them. Nothing is sent anywhere on
+//! looked into later: Settings › Updates & about copies them, and Send feedback can include them. Nothing is sent anywhere on
 //! its own. More detail is opt-in via CLI flags (`--verbose`, `--log-level <level>`, `--log-file <path>`) or
 //! environment variables (`UMBRATIC_LOG`, `UMBRATIC_LOG_FILE`, which `off` turns the file off).
 //! Never logs keys, auth codes, bearer tokens, prompts, or message contents.

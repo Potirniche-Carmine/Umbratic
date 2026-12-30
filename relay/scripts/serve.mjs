@@ -3,7 +3,7 @@
 //
 //   npm start -- --owner <key>[,<key>] [--port 8787] [--state ./state]
 //
-// It serves src/relay.js, the same file Cloudflare would run, on 127.0.0.1 only. `--owner` is the key Settings › Remote
+// It serves src/relay.js, the same file Cloudflare would run, on 127.0.0.1 only. `--owner` is the key Settings › Phone & remote
 // shows; `--state` is the folder its pairings are kept in, ./state unless another is named.
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -20,7 +20,7 @@ function arg(name) {
 const owner = arg("owner") ?? "";
 const keys = owner.split(/[\s,]+/).filter(Boolean);
 if (keys.length === 0 || !keys.every((key) => /^[A-Za-z0-9_-]{43}$/.test(key))) {
-  console.error("--owner must be the key Settings › Remote shows (43 letters and digits), or several separated by commas.");
+  console.error("--owner must be the key Settings › Phone & remote shows (43 letters and digits), or several separated by commas.");
   process.exit(2);
 }
 const port = Number(arg("port") ?? process.env.PORT ?? 8787);

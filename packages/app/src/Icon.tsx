@@ -6,6 +6,13 @@ import {__iconData as ArrowUpIcon} from 'lucide-react-native/icons/arrow-up';
 import {__iconData as ArchiveIcon} from 'lucide-react-native/icons/archive';
 import {__iconData as UnarchiveIcon} from 'lucide-react-native/icons/archive-arrow-up';
 import {__iconData as SwapIcon} from 'lucide-react-native/icons/arrow-left-right';
+import {__iconData as AtIcon} from 'lucide-react-native/icons/at-sign';
+import {__iconData as BellIcon} from 'lucide-react-native/icons/bell';
+import {__iconData as CpuIcon} from 'lucide-react-native/icons/cpu';
+import {__iconData as InfoIcon} from 'lucide-react-native/icons/info';
+import {__iconData as KeyboardIcon} from 'lucide-react-native/icons/keyboard';
+import {__iconData as MessageIcon} from 'lucide-react-native/icons/message-square';
+import {__iconData as PhoneIcon} from 'lucide-react-native/icons/smartphone';
 import {__iconData as BookOpenIcon} from 'lucide-react-native/icons/book-open';
 import {__iconData as BotIcon} from 'lucide-react-native/icons/bot';
 import {__iconData as CheckIcon} from 'lucide-react-native/icons/check';
@@ -161,6 +168,7 @@ function BoardGlyph({size = 16, color = 'currentColor', strokeWidth, accessible 
 
 // One import per icon keeps the rest of Lucide out of the bundle. Each is the icon's drawing, on Lucide's 24-unit grid.
 const drawings = {
+  at: AtIcon, bell: BellIcon, cpu: CpuIcon, info: InfoIcon, keyboard: KeyboardIcon, message: MessageIcon, phone: PhoneIcon,
   archive: ArchiveIcon, unarchive: UnarchiveIcon, arrowUp: ArrowUpIcon, bookOpen: BookOpenIcon, bot: BotIcon, check: CheckIcon,
   chevronDown: ChevronDownIcon, chevronLeft: ChevronLeftIcon, chevronRight: ChevronRightIcon, circleAlert: CircleAlertIcon, circleCheck: CircleCheckIcon, clock: ClockIcon,
   copy: CopyIcon, download: DownloadIcon, up: UpIcon, eraser: EraserIcon, external: ExternalIcon, file: FileIcon, folder: FolderIcon, globe: GlobeIcon, goal: GoalIcon,

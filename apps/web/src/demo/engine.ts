@@ -103,7 +103,7 @@ export class Engine {
   private settings: Settings = {theme: 'system', sendWithEnter: true, checkUpdates: false, shortcuts: {}, userName: '', composerWidth: null,
     panelWidth: null, sidebarWidth: null, keepAwake: 'off', suggestReplies: true, boardWorkers: true, boardHours: 24, autoArchiveHours: 48, browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
     computer: {claude: false, codex: false, antigravity: false, grok: false, opencode: false},
-    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
+    copyIgnored: ['.env', '.env.local', '.env.development'], queueMessages: false, bigJobs: 'ask', efforts: {}, lastChats: {}, dmModels: [], localInternet: false, localModels: {},
     dictationEngine: 'local', dictationDevice: null,
     notifications: {questions: true, tasks: true, automations: true, sound: true}, ...shown};
   /** The sample computer has Google Chrome, and Chromium yet to be downloaded. */

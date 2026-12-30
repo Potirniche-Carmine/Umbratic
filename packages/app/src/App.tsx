@@ -687,7 +687,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere}: {
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const onFeedback = useCallback(() => setFeedbackOpen(true), []);
   const feedbackLink = useMemo(() => (hasSettings && !away ? <FeedbackLink onPress={onFeedback} /> : null), [hasSettings, away, onFeedback]);
-  /** The CLI whose page is open in Settings › Connections. */
+  /** The CLI whose page is open in Settings › Coding agents. */
   const [providerAt, setProviderAt] = useState<ProviderId | null>(null);
   const [recording, setRecording] = useState<Recording | null>(null);
   const [composerHeld, setComposerHeld] = useState(false);

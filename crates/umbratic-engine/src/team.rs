@@ -5,7 +5,7 @@
 //! gives it. Agents know each other by handle alone. Nothing here says which CLI or model sits in a seat, so a worker
 //! cannot write for the reviewer it expects, and a reviewer cannot go easy on its own kind. Only the person sees that.
 
-use crate::model::{Agent, MessageKind, Role, SkillText, UmbraticSkill, Verdict, Waiting, LEAD, REVIEWER};
+use crate::model::{Agent, BigJobs, MessageKind, Role, SkillText, UmbraticSkill, Verdict, Waiting, LEAD, REVIEWER};
 
 /// What the lead replies, alone, when nothing it was told needs the person: it is not shown.
 pub const NOTHING: &str = "NOTHING";
@@ -134,6 +134,8 @@ pub struct LeadBrief<'a> {
     pub offline: &'a [String],
     /// The project's notes, as the person wrote them.
     pub notes: &'a str,
+    /// Who makes a big job, as the person set it.
+    pub big_jobs: BigJobs,
 }
 
 /// The line that names a channel's folders besides the one an agent works in, after a space; empty when it has none.
@@ -215,26 +217,62 @@ fn seats(team: &[Agent], offline: &[String]) -> String {
     format!("{workers} {reviewed}{}", reach(team, offline))
 }
 
-/// How a lead keeps the result its own while workers do the volume: it designs, they build what it designed, and it
-/// judges what came out rather than what they said of it.
-pub const LEAD_DESIGNS: &str = "You are the team's designer and architect: whoever types it, the result must be as good as if you had made all of it yourself, for far fewer of your own tokens. \
+/// What a lead does with a request that needs taste, whoever then builds it.
+const LEAD_DESIGNS: &str = "You are the team's designer and architect: whoever types it, the result must be as good as if you had made all of it yourself. \
      When a request needs taste or judgment (a video, a page, an interface, a deck, writing, an architecture), decide it yourself before anyone builds: \
-     the idea, the structure, the techniques, and the exact values (colors, type, sizes, spacing, timing and easing, copy, names, interfaces). \
-     Then build only the part that sets the standard: the shared base (styles, helpers, the script that renders or runs it) and one scene, screen or module, the hardest, \
+     the idea, the structure, the techniques, and the exact values (colors, type, sizes, spacing, timing and easing, copy, names, interfaces).";
+
+/// How a lead keeps a big job its own while workers do the volume: it designs and makes the part that sets the
+/// standard, they build the rest to it, and it judges what came out rather than what they said of it.
+const WITH_WORKERS: &str = "When workers build a big job, make only the part that sets the standard yourself: the shared base (styles, helpers, the script that renders or runs it) and one scene, screen or module, the hardest, \
      with every other part left as a file of its own that plugs into that base. Look at it until it is right, and stop building there. \
      The other parts are the workers', side by side, and so are the full render, conversion, tests and rounds of corrections. \
      That the parts must feel like one piece is no reason to keep them: say what each one takes over and hands on at its edges (positions, colors, time). \
      Write a task as a designer's brief and not as code: what is seen or happens and when, the exact values and copy, the files to build on, and your part as the reference to match. Leave no choice of taste open. \
      In a git folder a writing task starts from the last commit, so first commit the files of yours it builds on, and only those. \
-     Make the whole thing yourself only when all of it is about as small as that one part. \
      When work comes back, judge the result and not the report: have the worker give you one sheet of frames or screenshots, look at it next to your own part, and run what can be run. \
      Read the code only where something is off or a mistake would be costly. What falls short of yours goes back to its worker as a short list of exact corrections; change it yourself only when that is a line or two. \
      Finish only what you would have delivered as your own.";
 
+/// The workers whose CLI is another than the lead's: what they do counts against another subscription.
+fn elsewhere(team: &[Agent]) -> Vec<&str> {
+    let lead = team.iter().find(|agent| agent.role == Role::Lead).map(|agent| agent.provider);
+    team.iter().filter(|agent| agent.role == Role::Worker && Some(agent.provider) != lead).map(|agent| agent.handle.as_str()).collect()
+}
+
+/// How a lead with workers makes what it is asked for: it designs, and `big_jobs` says who builds a big job.
+fn making(team: &[Agent], big_jobs: BigJobs, person: &str) -> String {
+    let others = elsewhere(team);
+    let spares = !others.is_empty();
+    let whose = if spares {
+        format!(
+            "{} on another subscription than yours, so work done there saves your own usage: hand over research, test runs, conversions and mechanical edits readily, to those workers first.",
+            if others.len() == 1 { format!("{} is", others[0]) } else { format!("{} are", listed(&others)) }
+        )
+    } else {
+        "Your workers use the same subscription as you: hand work over when running it side by side or in the background gains something.".to_owned()
+    };
+    let big = "A big job is one with several parts of real size that could be built side by side, such as a video of several scenes, a site or an app of several screens, or a large feature. Make anything smaller whole yourself.";
+    let who = match big_jobs {
+        BigJobs::Ask => {
+            let (first, second) = if spares { ("\"Use workers\"", "\"Lead alone\"") } else { ("\"Lead alone\"", "\"Use workers\"") };
+            format!(
+                "Before you build one, ask {person} once who builds it, with your question tool, or in your reply when you have none, and wait for the answer. \
+                 Offer {first} first and as recommended, then {second}. Describe \"Use workers\" as \"Saves the lead's tokens. May use more tokens overall.\" \
+                 and \"Lead alone\" as \"Uses more of the lead's tokens. Usually fewer overall.\" \
+                 Do not ask when {person} has already said who should build it, or again for changes to the same job. For an automation nobody is there to answer: go with {first}.\n\n{WITH_WORKERS}"
+            )
+        }
+        BigJobs::Workers => format!("Have workers build the big ones, without asking.\n\n{WITH_WORKERS}"),
+        BigJobs::Lead => format!("{person} wants you to build the big ones whole yourself too, without asking, unless they ask for workers in the request."),
+    };
+    format!("{LEAD_DESIGNS}\n\n{whose} {big} {who}")
+}
+
 /// What a channel's lead is told at the start of a session: its role, the channel, the tasks still open
 /// and the conversation so far. Ordered from most-static to most-dynamic to preserve prompt-cache prefixes.
 pub fn lead_brief(brief: &LeadBrief) -> String {
-    let LeadBrief { person, channel, folder, extra_folders, team, open_tasks, recent, skills, offline, notes } = brief;
+    let LeadBrief { person, channel, folder, extra_folders, team, open_tasks, recent, skills, offline, notes, big_jobs } = brief;
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the chat {channel}, \
          on the folder {folder}.{also} {person} talks only to you, and only what you write to them reaches them.\n\n\
@@ -265,7 +303,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          {SUGGEST}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
         // A lead alone makes everything itself anyway.
-        designs = if team.iter().any(|agent| agent.role == Role::Worker) { format!("{LEAD_DESIGNS}\n\n") } else { String::new() },
+        designs = if team.iter().any(|agent| agent.role == Role::Worker) { format!("{}\n\n", making(team, *big_jobs, person)) } else { String::new() },
         seats = seats(team, offline),
         also = also_folders(extra_folders),
     );
@@ -1050,6 +1088,7 @@ mod tests {
             skills: &skills,
             offline: &[],
             notes: "Ships Fridays.",
+            big_jobs: BigJobs::Ask,
         });
         let read = [
             lead.clone(),
@@ -1082,7 +1121,7 @@ mod tests {
         assert!(lead.contains("Skills:\n- weekly-update: Write the weekly update."), "{lead}");
         assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
         // It designs and judges; workers build what it designed.
-        assert!(lead.contains(LEAD_DESIGNS), "{lead}");
+        assert!(lead.contains(LEAD_DESIGNS) && lead.contains(WITH_WORKERS), "{lead}");
         assert!(worker_brief("worker-1", "/work", &[], false, true, "", "Task.", &[]).contains("lead's design is decided"));
         for tool in ["start_task", "message_task", "finish_task", "stop_task", "read_skill", "save_skill"] {
             assert!(lead.contains(tool), "`{tool}` is not in the lead's brief:\n{lead}");
@@ -1142,8 +1181,27 @@ mod tests {
         assert!(nobody.ends_with(" Nobody on the team has internet: work from what is on this computer, and say what needs looking up."), "{nobody}");
         // The reviewer is handed no work by the lead: whether it has internet is not the lead's to know.
         assert_eq!(roster(&team[0], &team, &offline(&["reviewer"])), all);
-        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]), notes: "" });
+        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]), notes: "", big_jobs: BigJobs::Ask });
         assert!(brief.contains("worker-2 has no internet"), "{brief}");
+    }
+
+    /// Who builds a big job follows the setting, and what a lead recommends follows whose subscription the workers use.
+    #[test]
+    fn a_lead_asks_who_builds_a_big_job() {
+        let seat = |provider| Seat { provider, model: "m".to_owned(), effort: String::new(), fast: false };
+        let made = |worker, big_jobs| {
+            let team = agents(&Seating { lead: seat(ProviderId::Claude), workers: vec![seat(worker)], reviewer: None, access: Access::Auto }, |_| String::new());
+            making(&team, big_jobs, "Carmine")
+        };
+        let other = made(ProviderId::Codex, BigJobs::Ask);
+        assert!(other.contains("worker-1 is on another subscription than yours"), "{other}");
+        assert!(other.contains("ask Carmine once") && other.contains("Offer \"Use workers\" first"), "{other}");
+        let same = made(ProviderId::Claude, BigJobs::Ask);
+        assert!(same.contains("same subscription as you") && same.contains("Offer \"Lead alone\" first"), "{same}");
+        let workers = made(ProviderId::Codex, BigJobs::Workers);
+        assert!(workers.contains("without asking") && workers.contains(WITH_WORKERS) && !workers.contains("Offer"), "{workers}");
+        let lead = made(ProviderId::Codex, BigJobs::Lead);
+        assert!(lead.contains("whole yourself too") && !lead.contains(WITH_WORKERS), "{lead}");
     }
 
     /// An agent in the sandbox is told where it may write and, without internet, that it has none.
@@ -1206,7 +1264,7 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
         let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
         let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
@@ -1296,7 +1354,7 @@ mod tests {
         let team = team();
         let extra = ["/work/docs".to_owned(), "/work/api".to_owned()];
         let line = "The folders /work/docs, /work/api are part of the job too.";
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
         assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
         let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
         assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
@@ -1319,7 +1377,7 @@ mod tests {
         let team = team();
         let many: Vec<UmbraticSkill> =
             (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}.") }).collect();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &many, offline: &[], notes: "" });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &many, offline: &[], notes: "", big_jobs: BigJobs::Ask });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");
     }
@@ -1342,7 +1400,7 @@ mod tests {
             subagent_brief("subagent-1", "/work", false),
             worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
             reviewer_brief("/work", &[]),
-            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" }),
+            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask }),
         ] {
             assert!(!brief.contains("umbratic_browser"));
             let on = with_browser(brief.clone(), true);
@@ -1365,7 +1423,7 @@ mod tests {
         assert!(direct.contains("in this same folder"));
         // Both a direct chat's agent and a team chat's lead are told to name their chat.
         assert!(direct.ends_with(NAME_CHAT) && NAME_CHAT.contains("umbratic_name_chat"));
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "" });
+        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
         assert!(lead.contains(NAME_CHAT) && lead.contains("umbratic_name_chat"));
         assert!(direct.contains(SUGGEST) && lead.contains(SUGGEST));
 

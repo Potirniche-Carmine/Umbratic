@@ -67,7 +67,7 @@ export type RemoteUpdater = {
   askUpdate(step: UpdateStep): Promise<unknown>;
 };
 
-/** State and action for Settings › Updates on an SSH server, which has no app updater of its own. */
+/** State and action for Settings › Updates & about on an SSH server, which has no app updater of its own. */
 export type ServerUpdater = {
   version: string;
   localVersion: string;
@@ -76,7 +76,7 @@ export type ServerUpdater = {
   onUpdate: () => void;
 };
 
-/** Settings › Updates for a server over SSH: shows its version against this computer's and updates it over SSH. */
+/** Settings › Updates & about for a server over SSH: shows its version against this computer's and updates it over SSH. */
 export function ServerUpdateSettings({name, working, server}: {name: string; working: boolean; server: ServerUpdater}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [asking, setAsking] = useState(false);
@@ -110,7 +110,7 @@ export function ServerUpdateSettings({name, working, server}: {name: string; wor
   </View>;
 }
 
-/** Settings › Updates for another computer: its version and the same one button, which its own window acts on. */
+/** Settings › Updates & about for another computer: its version and the same one button, which its own window acts on. */
 export function RemoteUpdateSettings({name, working, updater}: {name: string; working: boolean; updater: RemoteUpdater}) {
   const styles = useStyles();
   const [state, setState] = useState<UpdateSnapshot | null | undefined>(undefined);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {anyBrowser, anyComputer, browserChoices, browserRow, everyBrowser, everyComputer, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections} from '../../packages/app/src/settings.ts';
+import {anyBrowser, anyComputer, browserChoices, browserRow, everyBrowser, everyComputer, findSettings, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections} from '../../packages/app/src/settings.ts';
 
 test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and deduplicate cleanly', () => {
   assert.deepEqual(parseCopyIgnored('.env, .env.local , , .env.development\n.env, config/local.json'), [
@@ -14,7 +14,7 @@ test('parseCopyIgnored and formatCopyIgnored trim, split commas or lines, and de
   assert.equal(formatCopyIgnored([]), '');
 });
 
-test('the Browser access switch in General turns every CLI on or off, and is on while any CLI has it', () => {
+test('the Browser access switch turns every CLI on or off, and is on while any CLI has it', () => {
   assert.deepEqual(everyBrowser(true), {claude: true, codex: true, antigravity: true, grok: true, opencode: true});
   assert.equal(anyBrowser(everyBrowser(false)), false);
   assert.equal(anyBrowser({...everyBrowser(false), grok: true}), true);
@@ -34,7 +34,7 @@ test('the browser chosen is not a CLI with browser access', () => {
   assert.equal(anyBrowser({...everyBrowser(false), chosen: 'chromium'}), false);
 });
 
-test('the Computer use switch in General turns installed CLIs on or off and reflects only them', () => {
+test('the Computer use switch turns installed CLIs on or off and reflects only them', () => {
   assert.deepEqual(everyComputer(true), {claude: true, codex: true, antigravity: true, grok: true, opencode: true});
   assert.equal(anyComputer(everyComputer(false)), false);
   assert.equal(anyComputer({...everyComputer(false), grok: true}), true);
@@ -90,24 +90,30 @@ test('Browser access asks to download Chromium only when it turns on or picks Ch
   assert.equal(needsDownload(on, {...on, chosen: 'chromium'}, state('chrome', ['chrome'], true)), false);
 });
 
-test('settingsSections shows Remote for this computer and SSH servers, but not for paired computers', () => {
-  assert.deepEqual(
-    settingsSections({hasLocal: true, hasRemote: true, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'keyboard', 'updates', 'about'],
-  );
-  // SSH server: remote is wired, so Remote appears.
-  assert.deepEqual(
-    settingsSections({awayName: 'prod', hasLocal: true, hasRemote: true, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'remote', 'updates'],
-  );
-  // Paired computer over Tailscale or relay: remote is not wired, so Remote is hidden.
-  assert.deepEqual(
-    settingsSections({awayName: 'Mini PC', hasLocal: true, hasRemote: false, hasUpdates: true}),
-    ['general', 'dms', 'skills', 'connections', 'local', 'updates'],
-  );
-  // Without optional local/updates props.
-  assert.deepEqual(
-    settingsSections({awayName: 'Mini PC', hasLocal: false, hasRemote: false, hasUpdates: false}),
-    ['general', 'dms', 'skills', 'connections'],
-  );
+const MINE = ['general', 'chats', 'notifications', 'keyboard', 'connections', 'team', 'dms', 'tools', 'skills', 'local', 'remote', 'updates'];
+
+test('Settings shows every page for this computer, and for another only what is its own', () => {
+  const all = {hasLocal: true, hasRemote: true, hasUpdates: true, hasNotices: true};
+  assert.deepEqual(settingsSections(all), MINE);
+  // The browser preview shows no notifications.
+  assert.ok(!settingsSections({...all, hasNotices: false}).includes('notifications'));
+  // SSH server: remote is wired, so Phone & remote appears. Shortcuts are this window's.
+  assert.deepEqual(settingsSections({...all, awayName: 'prod'}), MINE.filter(id => id !== 'keyboard'));
+  // Paired computer over Tailscale or relay: remote is not wired.
+  assert.deepEqual(settingsSections({...all, awayName: 'Mini PC', hasRemote: false}), MINE.filter(id => id !== 'keyboard' && id !== 'remote'));
+  assert.deepEqual(settingsSections({awayName: 'Mini PC', hasLocal: false, hasRemote: false, hasUpdates: false, hasNotices: false}),
+    ['general', 'chats', 'connections', 'team', 'dms', 'tools', 'skills']);
+});
+
+test('a search in Settings finds a setting by its name first, by other words for it, and only on pages that show', () => {
+  const first = (query, sections = MINE) => findSettings(query, sections)[0];
+  assert.deepEqual(first('dark'), {label: 'Theme', section: 'general'});
+  assert.deepEqual(first('microphone'), {label: 'Dictate with Cohere Transcribe', section: 'chats'});
+  assert.deepEqual(first('Enter'), {label: 'Send with Enter', section: 'chats'});
+  assert.deepEqual(first('iphone').section, 'remote');
+  assert.deepEqual(first('login'), {label: 'Launch at login', section: 'general'});
+  assert.deepEqual(first('lead tokens'), {label: 'Big jobs', section: 'team'});
+  assert.deepEqual(findSettings('iphone', ['general']).filter(item => item.section === 'remote'), []);
+  assert.deepEqual(findSettings('  ', MINE), []);
+  assert.deepEqual(findSettings('zebra', MINE), []);
 });

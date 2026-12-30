@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useRef, useState, type ReactNode} f
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption} from './archive';
 import {Avatar} from './Avatar';
-import {Logo, ProviderList, RefreshButton, type ProviderActions} from './Connect';
+import {ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, CommandBox, Hoverable, IconButton, Segmented, Switch} from './controls';
 import {ConfirmDialog, SingleLineInput} from './Dialog';
 import {dmModels} from './dms';
@@ -13,23 +13,18 @@ import {Icon} from './Icon';
 import {appleKeys} from './keys';
 import {measure, type Rect} from './Menu';
 import {ModelPicker} from './ModelPicker';
-import type {Automation, BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, KeepAwake, Seat, Settings, Theme, UmbraticSkill} from './protocol';
+import type {Automation, BigJobs, BrowserSettings, BrowserState, DictationModel, Extensions, FileView, NotificationSettings, Provider, ProviderId, KeepAwake, Seat, Settings, Theme, UmbraticSkill} from './protocol';
 import {agentModelName} from './team';
 import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {RemoteSettings, type RemoteActions} from './RemoteSettings';
-import {anyBrowser, anyComputer, browserRow, everyBrowser, everyComputer, formatCopyIgnored, needsDownload, parseCopyIgnored, settingsSections, type SettingsSection} from './settings';
+import {anyBrowser, anyComputer, browserRow, everyBrowser, everyComputer, formatCopyIgnored, findSettings, needsDownload, parseCopyIgnored, sectionLabel, SETTINGS_GROUPS, settingsSections, type SettingsSection} from './settings';
 export type {SettingsSection};
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
 import {SkillsPage} from './SkillsPage';
 import {themed, useTheme} from './theme';
 import {RemoteUpdateSettings, ServerUpdateSettings, UpdateSettings, type RemoteUpdater, type ServerUpdater} from './UpdateSettings';
-
-const SECTION_LABELS: {id: SettingsSection; label: string}[] = [
-  {id: 'general', label: 'General'}, {id: 'dms', label: 'Direct Messages'}, {id: 'skills', label: 'Skills'}, {id: 'connections', label: 'Connections'},
-  {id: 'local', label: 'Local models'}, {id: 'remote', label: 'Remote'}, {id: 'keyboard', label: 'Keyboard'}, {id: 'updates', label: 'Updates'}, {id: 'about', label: 'About'},
-];
 
 const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {id: 'light', label: 'Light'}, {id: 'dark', label: 'Dark'}];
 const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
@@ -39,9 +34,15 @@ const KEEP_AWAKE_CAPTIONS: Record<KeepAwake, string> = {
   working: 'Keeps the computer and its screen on while its agents work.',
   always: 'Keeps the computer and its screen on while Umbratic is open.',
 };
-/** The kinds of system notification, each with its switch in Settings › General. */
+const BIG_JOBS: {id: BigJobs; label: string}[] = [{id: 'ask', label: 'Ask me'}, {id: 'workers', label: 'Use workers'}, {id: 'lead', label: 'Lead alone'}];
+const BIG_JOBS_CAPTIONS: Record<BigJobs, string> = {
+  ask: 'Before a video, a site or another big job, the lead asks if workers should build it. Applies to new chats.',
+  workers: "The lead designs and workers build. Saves the lead's tokens, may use more overall. Applies to new chats.",
+  lead: "The lead builds it all. Uses more of its tokens, usually fewer overall. Applies to new chats.",
+};
+/** The kinds of system notification, each with its switch in Settings › Notifications. */
 const NOTICES: {id: Exclude<keyof NotificationSettings, 'sound'>; label: string}[] = [
-  {id: 'questions', label: 'Notify me of questions'}, {id: 'tasks', label: 'Notify me of tasks'}, {id: 'automations', label: 'Notify me of automations'},
+  {id: 'questions', label: 'Questions'}, {id: 'tasks', label: 'Tasks'}, {id: 'automations', label: 'Automations'},
 ];
 /** Each browser's part of the Browser choice: room for the longest name, Microsoft Edge. */
 const BROWSER_SEGMENT = 108;
@@ -50,13 +51,13 @@ const BROWSER_SEGMENT = 108;
 export type Recording = {id: string; refusal: string | null};
 
 /**
- * Settings, over the whole window under the title bar: the sections at the left, their rows at the right. Every
- * control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
- * Connections a CLI's row opens its page, which Escape or the section's name leaves again.
+ * Settings, over the whole window under the title bar: its pages at the left under a search, their rows at the right.
+ * Every control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
+ * Coding agents a CLI's row opens its page, which Escape or the section's name leaves again.
  */
 export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, serverUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
-  /** The CLI whose page is open in Connections. */
+  /** The CLI whose page is open in Coding agents. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
   settings: Settings; error: string | null;
   providerList: Provider[]; version: string; dataPath: string; readLogs?: () => Promise<{path: string; text: string}>;
@@ -66,7 +67,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   onSet: (change: Partial<Settings>) => void;
   /** The browser agents use with Browser access, and Chromium's download, which `onDownloadBrowser` starts. */
   browser: BrowserState; onDownloadBrowser: () => void;
-  /** What Connections does with the CLIs. Its refresh ends when the engine has looked. */
+  /** What Coding agents does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   extensions: ExtensionActions;
   /** The models that run on this computer, in Local models. */
@@ -94,12 +95,15 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   const {colors} = useTheme(); const styles = useStyles();
   const scrollRef = useRef<ScrollView>(null);
   useEscape(onClose, active);
+  const [query, setQuery] = useState('');
+  useEscape(() => setQuery(''), active && !!query);
   const opened = section === 'connections' ? providerList.find(item => item.id === provider) ?? null : null;
   useEscape(() => onProvider(null), active && !!opened);
   const pageKey = opened ? opened.id : section;
   useEffect(() => { scrollRef.current?.scrollTo({y: 0, animated: false}); }, [pageKey]);
   /** Why a change on a CLI's page did not take. */
   const [refused, setRefused] = useState<string | null>(null);
+  /** Why a change on a page of switches did not take. */
   const [generalError, setGeneralError] = useState<string | null>(null);
   const [lidAwake, setLidAwake] = useState(false);
   const [logsCopied, setLogsCopied] = useState(false);
@@ -150,17 +154,13 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     if (needsDownload(settings.browser, next, browser)) setDownloading(next);
     else onSet({browser: next});
   };
-  const title = SECTION_LABELS.find(item => item.id === section)!.label;
-  const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); onSection(next); };
+  const title = sectionLabel(section);
+  const choose = (next: SettingsSection) => { onRecord(null); onProvider(null); setGeneralError(null); onSection(next); };
+  const installedList = providerList.filter(item => item.installed);
 
   let body: ReactNode = null;
   if (section === 'general') {
     const displayName = settings.userName.trim();
-    const installedList = providerList.filter(item => item.installed);
-    const installed = installedList.map(item => item.id);
-    const browserOn = anyBrowser(settings.browser, installed);
-    const computerOn = anyComputer(settings.computer, installed);
-    const pick = browserRow(browser);
     body = <>
       <Group>
         <Row label="Your name" caption="Shown on your messages and at the foot of the sidebar.">
@@ -170,17 +170,22 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             {onEditProfile ? <Button label={displayName ? 'Change' : 'Set name'} onPress={onEditProfile} /> : null}
           </View>
         </Row>
-        <Row label="Theme" caption="System follows the appearance of your computer.">
+        <Row label="Theme" last>
           <Segmented label="Theme" value={settings.theme} options={THEMES} onChange={theme => onSet({theme})} style={styles.theme} />
         </Row>
-        <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
-          <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
-        </Row>
-        <Row label="Suggest replies" caption={`Tab edits a suggestion · ${settings.sendWithEnter ? 'Enter' : appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends it`}>
-          <Switch label="Suggest replies" value={settings.suggestReplies} onChange={suggestReplies => onSet({suggestReplies})} />
-        </Row>
-        {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
-        {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]}>
+      </Group>
+      {loginLaunch !== null || desktop || linux ? <Group>
+        {loginLaunch !== null ? <Row label="Launch at login" last={!(desktop || linux)}>
+          <Switch label="Launch at login" value={loginLaunch} onChange={next => {
+            setLoginLaunch(next);
+            setGeneralError(null);
+            setLaunchAtLogin(next).then(setLoginLaunch, cause => {
+              setLoginLaunch(!next);
+              setGeneralError(cause instanceof Error ? cause.message : String(cause));
+            });
+          }} />
+        </Row> : null}
+        {desktop || linux ? <Row label="Keep computer awake" caption={KEEP_AWAKE_CAPTIONS[settings.keepAwake]} last={!macos || settings.keepAwake === 'off'}>
           <Segmented label="Keep computer awake" value={settings.keepAwake} options={KEEP_AWAKE} style={styles.keepAwake} onChange={keepAwake => {
             onSet({keepAwake});
             if (keepAwake === 'off' && lidAwake) {
@@ -189,7 +194,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             }
           }} />
         </Row> : null}
-        {macos && settings.keepAwake !== 'off' ? <Row label="Also when lid is closed"
+        {macos && settings.keepAwake !== 'off' ? <Row label="Also when lid is closed" last
           caption="Asks for administrator permission for this session. Restores sleep automatically if Umbratic quits, crashes, or battery drops to 15%. Keep your Mac ventilated.">
           <Switch label="Also when lid is closed" value={lidAwake} disabled={lidBusy} onChange={next => {
             if (lidBusy) return;
@@ -205,17 +210,63 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             );
           }} />
         </Row> : null}
-        {loginLaunch !== null ? <Row label="Launch at login">
-          <Switch label="Launch at login" value={loginLaunch} onChange={next => {
-            setLoginLaunch(next);
-            setGeneralError(null);
-            setLaunchAtLogin(next).then(setLoginLaunch, cause => {
-              setLoginLaunch(!next);
-              setGeneralError(cause instanceof Error ? cause.message : String(cause));
-            });
-          }} />
+      </Group> : null}
+    </>;
+  } else if (section === 'chats') {
+    body = <>
+      <Group>
+        <Row label="Send with Enter" caption={settings.sendWithEnter ? 'Enter sends · Shift+Enter starts a new line' : `Enter starts a new line · ${appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends`}>
+          <Switch label="Send with Enter" value={settings.sendWithEnter} onChange={sendWithEnter => onSet({sendWithEnter})} />
+        </Row>
+        {local ? <DictationRow actions={local} onError={setGeneralError} /> : null}
+        <Row label="Suggest replies" last caption={`Tab edits a suggestion · ${settings.sendWithEnter ? 'Enter' : appleKeys() ? '⌘Enter' : 'Ctrl+Enter'} sends it`}>
+          <Switch label="Suggest replies" value={settings.suggestReplies} onChange={suggestReplies => onSet({suggestReplies})} />
+        </Row>
+      </Group>
+      <Group>
+        <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
+          <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
+        </Row>
+        {settings.autoArchiveHours !== undefined ? <Row label="Archive chats after" caption={autoArchiveCaption(settings.autoArchiveHours)} last>
+          <Segmented label="Archive chats after" value={settings.autoArchiveHours} options={AUTO_ARCHIVE}
+            onChange={autoArchiveHours => onSet({autoArchiveHours})} style={styles.autoArchive} />
         </Row> : null}
-        <Row label="Browser access" caption="Let coding agents browse web pages with Playwright."
+      </Group>
+    </>;
+  } else if (section === 'notifications') {
+    body = <Group>
+        {NOTICES.map(({id, label}) => <Row key={id} label={label}>
+          <Switch label={label} value={settings.notifications[id]} onChange={on => onSet({notifications: {...settings.notifications, [id]: on}})} />
+        </Row>)}
+        <Row label="Notification sound" last>
+          <Switch label="Notification sound" value={settings.notifications.sound}
+            disabled={!NOTICES.some(({id}) => settings.notifications[id])}
+            onChange={sound => onSet({notifications: {...settings.notifications, sound}})} />
+        </Row>
+    </Group>;
+  } else if (section === 'team') {
+    body = <>
+      <Group>
+        <Row label="Big jobs" caption={BIG_JOBS_CAPTIONS[settings.bigJobs]} lines={2} last>
+          <Segmented label="Big jobs" value={settings.bigJobs} options={BIG_JOBS} onChange={bigJobs => onSet({bigJobs})} style={styles.bigJobs} />
+        </Row>
+      </Group>
+      <Group>
+        <Row label="Files to copy for workers" caption="Workers get their own copy of the project, without files git ignores. List the ones they need, separated by commas." last
+            below={<View style={styles.data}>
+              <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
+                placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Files to copy for workers" />
+            </View>} />
+      </Group>
+    </>;
+  } else if (section === 'tools') {
+    const installed = installedList.map(item => item.id);
+    const browserOn = anyBrowser(settings.browser, installed);
+    const computerOn = anyComputer(settings.computer, installed);
+    const pick = browserRow(browser);
+    body = <>
+      <Group>
+        <Row label="Browser access" last={!browserOn} caption="Let coding agents browse web pages with Playwright."
           below={browserOn ? <View style={styles.browserList}>
             {installedList.map((item, index) => (
               <View key={item.id} style={[styles.browserRow, index === installedList.length - 1 && styles.rowLast]}>
@@ -228,7 +279,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           </View> : undefined}>
           <Switch label="Browser access" value={browserOn} disabled={!installed.length} onChange={on => setBrowser({...settings.browser, ...everyBrowser(on, installed)})} />
         </Row>
-        {browserOn ? <Row label="Browser" below={browser.download.error
+        {browserOn ? <Row label="Browser" last below={browser.download.error
           ? <Text accessibilityRole="alert" style={[styles.caption, styles.captionDanger, styles.browserError]}>{browser.download.error}</Text> : undefined}>
           {/* At most four fifths of the row, so its label keeps its place; what does not fit on one line goes on a second. */}
           <View style={styles.browserPick}>
@@ -240,7 +291,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 style={[styles.browsers, {width: pick.choices.length * BROWSER_SEGMENT + 4}]} />}
           </View>
         </Row> : null}
-        <Row label="Computer use" caption="Let coding agents control app windows in the background."
+      </Group>
+      <Group>
+        <Row label="Computer use" last caption="Let coding agents control app windows in the background."
           below={computerOn ? <View style={styles.browserList}>
             {installedList.map((item, index) => (
               <View key={item.id} style={[styles.browserRow, index === installedList.length - 1 && styles.rowLast]}>
@@ -253,29 +306,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           </View> : undefined}>
           <Switch label="Computer use" value={computerOn} disabled={!installed.length} onChange={on => onSet({computer: {...settings.computer, ...everyComputer(on, installed)}})} />
         </Row>
-        <Row label="Queue messages while the team works" caption="What you send during a run waits for its answer instead of steering it.">
-          <Switch label="Queue messages while the team works" value={settings.queueMessages} onChange={queueMessages => onSet({queueMessages})} />
-        </Row>
-        {settings.autoArchiveHours !== undefined ? <Row label="Archive chats after" caption={autoArchiveCaption(settings.autoArchiveHours)}>
-          <Segmented label="Archive chats after" value={settings.autoArchiveHours} options={AUTO_ARCHIVE}
-            onChange={autoArchiveHours => onSet({autoArchiveHours})} style={styles.autoArchive} />
-        </Row> : null}
-        <Row label="Local files to copy" caption="Relative paths copied into fresh worktrees, separated by commas." last
-            below={<View style={styles.data}>
-              <SingleLineInput value={ignoredText} onChangeText={setIgnoredText} onBlur={commitIgnored} onSubmitEditing={commitIgnored}
-                placeholder=".env, .env.local" autoCapitalize="none" autoCorrect={false} accessibilityLabel="Local files to copy" />
-            </View>} />
       </Group>
-      {desktop || linux ? <Group>
-        {NOTICES.map(({id, label}) => <Row key={id} label={label}>
-          <Switch label={label} value={settings.notifications[id]} onChange={on => onSet({notifications: {...settings.notifications, [id]: on}})} />
-        </Row>)}
-        <Row label="Notification sound" last>
-          <Switch label="Notification sound" value={settings.notifications.sound}
-            disabled={!NOTICES.some(({id}) => settings.notifications[id])}
-            onChange={sound => onSet({notifications: {...settings.notifications, sound}})} />
-        </Row>
-      </Group> : null}
     </>;
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
@@ -315,14 +346,6 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
           <Switch label="Check for updates automatically" value={settings.checkUpdates} onChange={checkUpdates => onSet({checkUpdates})} />
         </Row>
       </Group>
-    </>;
-  } else {
-    body = <>
-      <View style={styles.about}>
-        <Logo style={styles.logo} />
-        <Text style={styles.appName}>Umbratic</Text>
-        <Text selectable {...noFocusRing} style={styles.version}>Version {version}</Text>
-      </View>
       <Group>
         <Row label="Data" last={!readLogs}
           below={<View style={styles.data}><CommandBox command={dataPath} onCopy={() => copyText(dataPath)} label="the data folder's path" /></View>}>
@@ -336,8 +359,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   }
 
-  const visibleIds = settingsSections({awayName, hasLocal: !!local, hasRemote: !!remote, hasUpdates: !!awayUpdates || !!serverUpdates});
-  const visibleSections = SECTION_LABELS.filter(item => visibleIds.includes(item.id));
+  const visible = settingsSections({awayName, hasLocal: !!local, hasRemote: !!remote, hasUpdates: !!awayUpdates || !!serverUpdates, hasNotices: desktop || linux});
+  const found = findSettings(query, visible);
+  const goTo = (next: SettingsSection) => { setQuery(''); choose(next); };
   return <View style={styles.page}>
     <View style={styles.nav}>
       <Hoverable accessibilityRole="button" accessibilityLabel="Close Settings" onPress={onClose}
@@ -346,11 +370,34 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         <Text selectable={false} style={styles.backText}>Back</Text>
       </Hoverable>
       <Text selectable={false} numberOfLines={1} accessibilityRole="header" style={styles.navTitle}>{awayName ? `${awayName}` : 'Settings'}</Text>
-      {visibleSections.map(item => <Hoverable key={item.id} accessibilityRole="tab" accessibilityLabel={item.label} accessibilityState={{selected: item.id === section}}
-        onPress={() => choose(item.id)}
-        style={({hovered}) => [styles.navRow, (item.id === section || hovered) && {backgroundColor: item.id === section ? colors.menuSelected : colors.fill}]}>
-        <Text selectable={false} style={styles.navText}>{item.label}</Text>
-      </Hoverable>)}
+      <SingleLineInput value={query} onChangeText={setQuery} placeholder="Search" accessibilityLabel="Search settings" autoCapitalize="none" autoCorrect={false}
+        onSubmitEditing={() => { if (found[0]) goTo(found[0].section); }} style={styles.search} />
+      <ScrollView {...noFocusRing} style={styles.navList} contentContainerStyle={styles.navContent} keyboardShouldPersistTaps="handled">
+        {query.trim() ? <>
+          {found.map(item => {
+            const page = sectionLabel(item.section);
+            return <Hoverable key={`${item.section}/${item.label}`} accessibilityRole="button" accessibilityLabel={item.label === page ? page : `${item.label}, in ${page}`}
+              onPress={() => goTo(item.section)} style={({hovered}) => [styles.foundRow, hovered && {backgroundColor: colors.fill}]}>
+              <Text selectable={false} numberOfLines={1} style={styles.navText}>{item.label}</Text>
+              {item.label === page ? null : <Text selectable={false} numberOfLines={1} style={styles.foundIn}>{page}</Text>}
+            </Hoverable>;
+          })}
+          {!found.length ? <Text selectable={false} style={styles.foundNone}>No settings found.</Text> : null}
+        </> : SETTINGS_GROUPS.map(group => {
+          const pages = group.pages.filter(page => visible.includes(page.id));
+          return pages.length ? <View key={group.name ?? ''}>
+            {group.name ? <Text selectable={false} style={styles.navGroup}>{group.name}</Text> : null}
+            {pages.map(page => {
+              const here = page.id === section;
+              return <Hoverable key={page.id} accessibilityRole="tab" accessibilityLabel={page.label} accessibilityState={{selected: here}} onPress={() => choose(page.id)}
+                style={({hovered}) => [styles.navRow, (here || hovered) && {backgroundColor: here ? colors.menuSelected : colors.fill}]}>
+                <Icon name={page.icon} size={16} color={here ? colors.text : colors.secondary} />
+                <Text selectable={false} numberOfLines={1} style={styles.navText}>{page.label}</Text>
+              </Hoverable>;
+            })}
+          </View> : null;
+        })}
+      </ScrollView>
     </View>
     <ScrollView ref={scrollRef} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">
       <View style={styles.column}>
@@ -363,9 +410,9 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             <Icon name="chevronRight" color={colors.muted} size={18} stroke={2} />
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.title, styles.here]}>{opened.name}</Text>
           </View> : <Text accessibilityRole="header" style={styles.title}>{title}</Text>}
-          {!!(error ?? (section === 'general' && generalError) ?? ((opened || section === 'local') && refused)) && (
+          {!!(error ?? generalError ?? ((opened || section === 'local') && refused)) && (
             <Text accessibilityRole="alert" numberOfLines={2} style={styles.error}>
-              {error ?? (section === 'general' ? generalError : null) ?? refused}
+              {error ?? generalError ?? refused}
             </Text>
           )}
         </View>
@@ -440,7 +487,7 @@ export function Row({label, caption, lines, children, last, below, danger, icon}
   </View>;
 }
 
-/** General › Dictate with Cohere Transcribe: on, the model that takes dictation is downloaded and the mic of the message
+/** Chats › Dictate with Cohere Transcribe: on, the model that takes dictation is downloaded and the mic of the message
  * box writes with it; off, it leaves this computer. Not shown where the model does not run. */
 function DictationRow({actions, onError}: {actions: LocalActions; onError: (why: string | null) => void}) {
   const [model, setModel] = useState<DictationModel | null>(null);
@@ -548,12 +595,19 @@ function Keyboard({settings, recording, onRecord, onSet}: {
 
 const useStyles = themed(colors => StyleSheet.create({
   page: {flex: 1, flexDirection: 'row'},
-  nav: {width: 210, paddingHorizontal: 10, paddingTop: 14, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  nav: {width: 220, paddingHorizontal: 10, paddingTop: 14, borderRightWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
   back: {flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', height: 28, paddingLeft: 4, paddingRight: 10, borderRadius: 7},
   backText: {fontSize: 13, color: colors.secondary},
-  navTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 10, marginTop: 18, marginBottom: 6},
-  navRow: {height: 32, borderRadius: 7, justifyContent: 'center', paddingHorizontal: 10, marginBottom: 1},
-  navText: {fontSize: 14, color: colors.text},
+  navTitle: {fontSize: 12, fontWeight: '500', letterSpacing: 0.6, color: colors.muted, marginLeft: 10, marginTop: 14, marginBottom: 8},
+  search: {marginBottom: 10},
+  navList: {flex: 1},
+  navContent: {paddingBottom: 14},
+  navGroup: {fontSize: 12, fontWeight: '500', letterSpacing: 0.4, color: colors.muted, marginLeft: 10, marginTop: 16, marginBottom: 6},
+  navRow: {height: 32, borderRadius: 7, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 10, marginBottom: 1},
+  navText: {fontSize: 14, color: colors.text, flexShrink: 1},
+  foundRow: {borderRadius: 7, paddingHorizontal: 10, paddingVertical: 6, gap: 1, marginBottom: 1},
+  foundIn: {fontSize: 12, color: colors.muted},
+  foundNone: {fontSize: 13, color: colors.muted, marginLeft: 10, marginTop: 6},
   main: {flex: 1},
   mainContent: {paddingHorizontal: 40, paddingTop: 28, paddingBottom: 48},
   column: {width: '100%', maxWidth: 640},
@@ -584,13 +638,10 @@ const useStyles = themed(colors => StyleSheet.create({
   theme: {width: 230},
   keepAwake: {width: 330},
   autoArchive: {width: 320},
+  bigJobs: {width: 300},
   footer: {flexDirection: 'row', justifyContent: 'flex-end', marginTop: -4, marginBottom: 18},
   afterList: {marginTop: 12},
   look: {minWidth: 104},
-  about: {alignItems: 'center', paddingVertical: 10, marginBottom: 18},
-  logo: {width: 32, height: 40},
-  appName: {fontSize: 20, fontWeight: '600', color: colors.text, marginTop: 12},
-  version: {fontSize: 13, color: colors.muted, marginTop: 3},
   data: {marginTop: 10},
   profileRow: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: 260},
   profileValue: {fontSize: 13.5, color: colors.secondary, flexShrink: 1},

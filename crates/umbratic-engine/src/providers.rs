@@ -2250,7 +2250,7 @@ fn check_antigravity_version_str(raw: Option<&str>) -> Result<(), String> {
     if let Some(version) = raw.and_then(version_in) {
         if later(ANTIGRAVITY_MIN_ACP_VERSION, &version) {
             return Err(format!(
-                "Antigravity {version} is too old for Umbratic ({ANTIGRAVITY_MIN_ACP_VERSION} or newer is needed). Update Antigravity in Settings › Connections."
+                "Antigravity {version} is too old for Umbratic ({ANTIGRAVITY_MIN_ACP_VERSION} or newer is needed). Update Antigravity in Settings › Coding agents."
             ));
         }
     }

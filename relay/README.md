@@ -34,7 +34,7 @@ computer, and keeps the address only if it does.
 
 You only need this if you are not using Tailscale: with Tailscale, Umbratic is its own relay and there is nothing to
 run. Here are three places a relay can live, easiest first. Each ends with an `https://` address, which you give
-Umbratic in **Settings › Remote**: click **Add** beside **Cloudflare** for the first, and beside **Your own server** for
+Umbratic in **Settings › Phone & remote**: click **Add** beside **Cloudflare** for the first, and beside **Your own server** for
 the other two. The **Relay address** dialog that opens shows **This computer's key** with **Copy**: that is the
 `OWNER` every way below asks for. Paste the address under **Address** and click **Use**.
 
@@ -84,7 +84,7 @@ Whichever you choose, a relay with no key in `OWNER` answers 503 to everything.
 
 ## A second computer
 
-`OWNER` takes several keys, separated by spaces or commas: the key of each computer, from Settings › Remote on that
+`OWNER` takes several keys, separated by spaces or commas: the key of each computer, from Settings › Phone & remote on that
 computer. On Cloudflare, change it under Workers › the relay › Settings › Variables, or deploy again with all of them:
 a `wrangler deploy` sets `OWNER` to what it is given, and to nothing without `--var`. On your own server, give
 `npm start` all of them, separated by commas. Each
@@ -95,7 +95,7 @@ Taking a key out of `OWNER` cuts that computer off, and its phones with it, unti
 ## Removing it
 
 On Cloudflare, delete the Worker (Workers › the relay › Settings › Delete). On your own server, stop it and delete
-`relay/state`. Either removes its storage and every pairing with it. Removing the relay in Settings › Remote does not
+`relay/state`. Either removes its storage and every pairing with it. Removing the relay in Settings › Phone & remote does not
 delete it.
 
 ## Limits

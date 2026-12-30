@@ -643,6 +643,9 @@ export type ComputerFrame = {
   title: string;
 };
 
+/** Who makes a big job, such as a video of several scenes: the lead asks first, its workers do, or the lead alone. */
+export type BigJobs = 'ask' | 'workers' | 'lead';
+
 /** What the person set in Settings. The engine keeps it with everything else. */
 export type Settings = {
   theme: Theme;
@@ -678,6 +681,8 @@ export type Settings = {
   copyIgnored: string[];
   /** What is written while the team works waits for the run's answer, instead of steering it. */
   queueMessages: boolean;
+  /** Who makes a big job in a chat with a team: Settings › Team. */
+  bigJobs: BigJobs;
   /** The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at. */
   efforts: Record<string, string>;
   /** The chat last open in each project (keyed by project id) or with a model in a project (`projectId/provider/model`). */
@@ -692,7 +697,7 @@ export type Settings = {
   dictationEngine: DictationEngine;
   /** Preferred microphone input device name for local dictation, or null for system default. */
   dictationDevice: string | null;
-  /** Which system notifications this computer's window shows: set in Settings › General › Notifications. */
+  /** Which system notifications this computer's window shows: set in Settings › Notifications. */
   notifications: NotificationSettings;
 };
 
@@ -1356,7 +1361,7 @@ export type Events = {
   updateasked: {do: UpdateStep};
 };
 
-/** A step of updating Umbratic, as Settings › Updates takes it. */
+/** A step of updating Umbratic, as Settings › Updates & about takes it. */
 export type UpdateStep = 'check' | 'prepare' | 'restart' | 'open';
 
 export type ShellEvent = {id: string; output?: string; exit?: number | null};

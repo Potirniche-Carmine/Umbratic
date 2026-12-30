@@ -9,7 +9,7 @@ export type NoticeKind = 'questions' | 'tasks' | 'replies' | 'automations';
 /** A system notification: what it says, what it is about, and the channel or task a click on it opens. */
 export type Notice = {kind: NoticeKind; title: string; body: string; channelId: string; taskId?: string};
 
-/** Which notices are shown, and with the system's sound: the desktop's Settings › General › Notifications, or the
+/** Which notices are shown, and with the system's sound: the desktop's Settings › Notifications, or the
  * phone's own. A kind not named is not shown. */
 export type NoticeChoice = Partial<Record<NoticeKind, boolean>> & {sound?: boolean};
 

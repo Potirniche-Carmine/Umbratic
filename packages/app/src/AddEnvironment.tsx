@@ -26,7 +26,7 @@ type Props = {
   onClose: () => void;
 };
 
-/** Adds another computer using the 16-word pairing phrase shown in Settings › Remote (or a pasted pairing link), or a
+/** Adds another computer using the 16-word pairing phrase shown in Settings › Phone & remote (or a pasted pairing link), or a
  * server over SSH, where Umbratic installs and starts itself. */
 export function AddEnvironmentDialog(props: Props) {
   return <Portal><AddEnvironmentBody {...props} /></Portal>;

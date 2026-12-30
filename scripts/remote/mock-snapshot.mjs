@@ -109,7 +109,7 @@ export function mockState(now = Date.now()) {
     theme: 'system', sendWithEnter: true, checkUpdates: true, shortcuts: {}, userName: '', composerWidth: null, panelWidth: null,
     sidebarWidth: null, keepAwake: false, suggestReplies: true, boardWorkers: true,
     browser: {claude: false, codex: false, antigravity: false, grok: false, opencode: false, chosen: null},
-    copyIgnored: ['.env'], queueMessages: false, efforts: {}, localInternet: false, localModels: {},
+    copyIgnored: ['.env'], queueMessages: false, bigJobs: 'ask', efforts: {}, localInternet: false, localModels: {},
   };
 
   const automations = [{
