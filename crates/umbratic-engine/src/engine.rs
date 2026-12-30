@@ -1742,7 +1742,7 @@ impl Engine {
         let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
         let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
         let working = self.busy(id);
-        let tasks_paused = self.store.channel_paused_task(id).unwrap_or_default();
+        let tasks_paused = data.paused_tasks.get(id).copied();
         let pending = self.pending_for(id);
         let providers = held(&self.providers);
         let handoffs = held(&self.handoffs);
@@ -1778,7 +1778,7 @@ impl Engine {
         let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
         active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
         active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
-        let paused_tasks = self.store.paused_task_channels().unwrap_or_default();
+        let paused_tasks = &data.paused_tasks;
         let mut pending = self.pending();
         let providers = held(&self.providers).clone();
         let connected_list = connected(&providers);
@@ -2099,7 +2099,7 @@ impl Engine {
     }
 
     fn board_result(&self) -> Answer<BoardResult> {
-        let tasks: Vec<Task> = self.store.board_tasks(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?.into_iter().map(|kept| kept.task).collect();
+        let tasks = self.store.board_tasks_view(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?;
         Ok(BoardResult { tasks })
     }
 
@@ -2135,13 +2135,16 @@ impl Engine {
                     self.flush_steps().await;
                 }
                 let engine = self.clone();
+                let id_wire = id.clone();
                 let params = params.clone();
-                let res = tokio::task::spawn_blocking(move || engine.open_channel_deferred(&params))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return match res {
-                    Ok((result, pending)) => {
-                        let wire = encode(id, Ok(result));
+                let encoded = tokio::task::spawn_blocking(move || match engine.open_channel_deferred(&params) {
+                    Ok((result, pending)) => Ok((encode(&id_wire, Ok(result)), pending)),
+                    Err(err) => Err(encode::<OpenChannelResult>(&id_wire, Err(err))),
+                })
+                .await
+                .unwrap_or_else(|e| Err(encode::<OpenChannelResult>(id, Err(format!("Umbratic could not read its data: {e}.")))));
+                return match encoded {
+                    Ok((wire, pending)) => {
                         if let Some(write) = pending {
                             let seq = write.need_current.then(|| self.open_write_seq.fetch_add(1, Ordering::AcqRel) + 1);
                             let engine = self.clone();
@@ -2162,67 +2165,70 @@ impl Engine {
                         }
                         wire
                     }
-                    Err(err) => encode::<OpenChannelResult>(id, Err(err)),
+                    Err(wire) => wire,
                 };
             }
             "channels.earlier" => {
                 let engine = self.clone();
+                let id_wire = id.clone();
                 let params = params.clone();
-                let res = tokio::task::spawn_blocking(move || engine.earlier_messages_result(&params))
+                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.earlier_messages_result(&params)))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                    .unwrap_or_else(|e| encode::<EarlierMessagesResult>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "board" => {
                 let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || engine.board_result())
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.board_result()))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                    .unwrap_or_else(|e| encode::<BoardResult>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "steps" => {
                 self.flush_steps().await;
                 let engine = self.clone();
+                let id_wire = id.clone();
                 let params = params.clone();
-                let res = tokio::task::spawn_blocking(move || -> Answer<Vec<crate::model::Step>> {
-                    let limit = params["limit"].as_u64().map(|n| n as usize);
-                    let before_id = params["beforeId"].as_i64();
-                    engine.store.steps_page(
-                        &given::<String>(&params, "channelId")?,
-                        &given::<String>(&params, "runId")?,
-                        &given::<String>(&params, "handle")?,
-                        limit,
-                        before_id,
-                    )
+                return tokio::task::spawn_blocking(move || {
+                    let res: Answer<Vec<crate::model::Step>> = (|| {
+                        let limit = params["limit"].as_u64().map(|n| n as usize);
+                        let before_id = params["beforeId"].as_i64();
+                        engine.store.steps_page(
+                            &given::<String>(&params, "channelId")?,
+                            &given::<String>(&params, "runId")?,
+                            &given::<String>(&params, "handle")?,
+                            limit,
+                            before_id,
+                        )
+                    })();
+                    encode(&id_wire, res)
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                .unwrap_or_else(|e| encode::<Vec<crate::model::Step>>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "snapshot" => {
                 if params["fast"].as_bool() != Some(true) {
                     let _ = self.ready().await;
                 }
                 let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || engine.snapshot())
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.snapshot()))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                    .unwrap_or_else(|e| encode::<Snapshot>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "automations.list" => {
                 let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || engine.store.automations())
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.store.automations()))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                    .unwrap_or_else(|e| encode::<Vec<Automation>>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "browse" => {
                 let path = params["path"].as_str().map(str::to_owned);
                 let files = params["files"].as_bool() == Some(true);
-                let res = tokio::task::spawn_blocking(move || browse(path.as_deref(), files))
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, browse(path.as_deref(), files)))
                     .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
+                    .unwrap_or_else(|e| encode::<Browse>(id, Err(format!("Umbratic could not read its data: {e}."))));
             }
             "images.read" => {
                 let engine = self.clone();
@@ -2291,13 +2297,135 @@ impl Engine {
             }
             "logs.read" => {
                 let folder = crate::logging::folder(&self.data_dir);
-                let res = tokio::task::spawn_blocking(move || {
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || {
                     let text = crate::logging::tail(&folder, 512 * 1024);
-                    Ok(json!({"path": folder.to_string_lossy(), "text": text}))
+                    encode(&id_wire, Ok(json!({"path": folder.to_string_lossy(), "text": text})))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
+                .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not read its data: {e}."))));
+            }
+            "dictation.devices" => {
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, Ok(crate::dictation::devices())))
+                    .await
+                    .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list microphones: {e}."))));
+            }
+            "local.list" => {
+                let engine = self.clone();
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || {
+                    engine.local.rescan();
+                    encode(&id_wire, Ok(engine.local.list()))
+                })
+                .await
+                .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list local models: {e}."))));
+            }
+            "artifacts.list" => {
+                let project_id = match given::<String>(params, "projectId") {
+                    Ok(project_id) => project_id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let data_dir = self.data_dir.clone();
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, Ok(crate::artifacts::list(&data_dir, &project_id))))
+                    .await
+                    .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list artifacts: {e}."))));
+            }
+            "channels.read" => {
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    if engine.store.mark_read(&ch_id)? {
+                        engine.changed_channel(&ch_id);
+                    }
+                    Ok(Value::Null)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
                 return encode(id, res);
+            }
+            "channels.rename" => {
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let name = match named(params, "chat") {
+                    Ok(name) => name,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    engine.store.rename_channel(&ch_id, &name)?;
+                    engine.changed_channel(&ch_id);
+                    Ok(Value::Null)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
+                return encode(id, res);
+            }
+            "channels.autoContinue" => {
+                let ch_id = match given::<String>(params, "id") {
+                    Ok(id) => id,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let on = match given::<bool>(params, "on") {
+                    Ok(on) => on,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    engine.store.set_auto_continue(&ch_id, on)?;
+                    if on {
+                        engine.go_on(engine.store.channel(&ch_id)?, crate::store::now());
+                    }
+                    engine.changed_channel(&ch_id);
+                    Ok(Value::Null)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
+                return encode(id, res);
+            }
+            "projects.reorder" => {
+                let ids = match given::<Vec<String>>(params, "ids") {
+                    Ok(ids) => ids,
+                    Err(error) => return encode::<Value>(id, Err(error)),
+                };
+                let engine = self.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    engine.store.reorder_projects(&ids)?;
+                    engine.changed();
+                    Ok(Value::Null)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
+                return encode(id, res);
+            }
+            "settings.set" => {
+                let engine = self.clone();
+                let params = params.clone();
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.set_settings(&params)))
+                    .await
+                    .unwrap_or_else(|e| encode::<Settings>(id, Err(format!("Umbratic could not write its data: {e}."))));
+            }
+            "team.set" => {
+                let engine = self.clone();
+                let params = params.clone();
+                let id_wire = id.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let channel_id = params["channelId"].as_str();
+                    let setup: TeamSetup = match serde_json::from_value(params.clone()) {
+                        Ok(setup) => setup,
+                        Err(_) => return encode::<Team>(&id_wire, Err("That team cannot be kept.".to_owned())),
+                    };
+                    encode(&id_wire, engine.set_team(channel_id, &setup))
+                })
+                .await
+                .unwrap_or_else(|e| encode::<Team>(id, Err(format!("Umbratic could not write its data: {e}."))));
             }
             _ => {}
         }
@@ -2861,8 +2989,9 @@ impl Engine {
             }
             "channels.read" => {
                 let id: String = given(params, "id")?;
-                self.store.mark_read(&id)?;
-                self.changed_channel(&id);
+                if self.store.mark_read(&id)? {
+                    self.changed_channel(&id);
+                }
                 Ok(Value::Null)
             }
             "channels.git" => answer(self.git_state(&given::<String>(params, "id")?, paths).await?),
