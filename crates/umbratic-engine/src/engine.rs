@@ -264,6 +264,8 @@ pub struct Engine {
     workers: Mutex<HashMap<TaskKey, Worker>>,
     /// Background reviewer turns running after a worker seat was released.
     reviews: Mutex<HashMap<TaskKey, ActiveReview>>,
+    /// Told whenever a team changes, so a review under way stops once its reviewer is turned off or changed.
+    team_changed: Notify,
     /// What the agents' CLIs ask the person before they go on, by channel, oldest first: who asks, by handle and by
     /// name, and the question.
     asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
@@ -886,6 +888,7 @@ impl Engine {
             runs: Mutex::default(),
             workers: Mutex::default(),
             reviews: Mutex::default(),
+            team_changed: Notify::new(),
             asks: Mutex::default(),
             later: Mutex::default(),
             asked_since: Mutex::default(),
@@ -1985,7 +1988,7 @@ impl Engine {
     }
 
     /// Keeps the team for one channel (when `channel_id` is given) or the global default team (when omitted).
-    /// A run already under way takes the new seats for its next turn, task or review.
+    /// A run already under way takes the new seats for its next turn or task; a review under way follows at once.
     fn set_team(&self, channel_id: Option<&str>, setup: &TeamSetup) -> Answer<Team> {
         setup.check()?;
         if let Some(id) = channel_id {
@@ -1997,11 +2000,13 @@ impl Engine {
             let mut kept = setup.clone();
             kept.access = global_access;
             self.store.set_channel_team(id, &kept)?;
+            self.team_changed.notify_waiters();
             self.changed_channel(id);
             return Ok(Self::global_team(&kept, &connected(&held(&self.providers))));
         }
         let raw = serde_json::to_string(setup).map_err(|error| error.to_string())?;
         self.store.set_setting(TEAM, &raw)?;
+        self.team_changed.notify_waiters();
         self.changed();
         Ok(Self::global_team(setup, &connected(&held(&self.providers))))
     }
@@ -2013,6 +2018,23 @@ impl Engine {
             .ok()
             .map(|stored| self.team_now(&stored).agents)
             .unwrap_or_else(|| context.team.clone())
+    }
+
+    /// The channel's reviewer now, if it has one.
+    fn reviewer_now(&self, context: &Context) -> Option<Agent> {
+        self.fresh_team(context).into_iter().find(|agent| agent.role == Role::Reviewer)
+    }
+
+    /// Returns once the channel's reviewer is turned off or runs on another model than `reviewer`.
+    async fn reviewer_replaced(&self, context: &Context, reviewer: &Agent) {
+        loop {
+            let mut changed = std::pin::pin!(self.team_changed.notified());
+            changed.as_mut().enable();
+            if !self.reviewer_now(context).is_some_and(|now| now.provider == reviewer.provider && now.model == reviewer.model) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Tells every window what there is now.
@@ -6488,8 +6510,7 @@ impl Engine {
             diff = None;
         }
 
-        let team = self.fresh_team(context);
-        if let (Some(reviewer), Some(diff)) = (team.iter().find(|agent| agent.role == Role::Reviewer).cloned(), diff) {
+        if let (Some(_), Some(diff)) = (self.reviewer_now(context), diff) {
             let round = kept.reviews + 1;
             let _ = self.store.set_task_reviews(channel_id, &kept.task.id, round);
             let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Reviewing);
@@ -6500,7 +6521,6 @@ impl Engine {
             let review_task = tokio::spawn(self.clone().run_review(
                 context.clone(),
                 kept.clone(),
-                reviewer,
                 cwd,
                 diff,
                 direct,
@@ -6541,13 +6561,13 @@ impl Engine {
     }
 
     /// Runs a task's review in the background while its worker seat is already free for queued work. Lands the task
-    /// on PASS (or final check) and wakes the lead with a concise verdict.
+    /// on PASS (or final check) and wakes the lead with a concise verdict. A reviewer changed meanwhile starts the
+    /// check over; one turned off ends it, and the task lands unchecked.
     #[allow(clippy::too_many_arguments)]
     async fn run_review(
         self: Arc<Self>,
         context: Arc<Context>,
         kept: StoredTask,
-        reviewer: Agent,
         cwd: PathBuf,
         diff: worktrees::DiffReport,
         direct: Option<worktrees::DiffReport>,
@@ -6587,14 +6607,19 @@ impl Engine {
             team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders) + &team::project_notes(&self.notes_for(&context.channel_id)),
             team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
         );
-        let reviewed = tokio::select! {
-            biased;
-            _ = cancel.notified() => return,
-            turned = self.task_turn(&context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]) => turned,
+        let reviewed = loop {
+            let Some(reviewer) = self.reviewer_now(&context) else { break None };
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => return,
+                _ = self.reviewer_replaced(&context, &reviewer) => {}
+                turned = self.task_turn(&context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]) => break Some((reviewer, turned)),
+            }
         };
 
         let mut said = match reviewed {
-            Ok(review) => {
+            None => format!("{named} is done; {REVIEWER} was turned off before it had checked it."),
+            Some((reviewer, Ok(review))) => {
                 let verdict = team::verdict(&review.text);
                 self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(&reviewer).at(review.speed)));
                 if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
@@ -6610,7 +6635,7 @@ impl Engine {
                     Verdict::Fail => format!("{named} is done after {round} checks, with what {REVIEWER} still found open:\n\n{}", review.text),
                 }
             }
-            Err(error) => {
+            Some((reviewer, Err(error))) => {
                 self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Error, &error, None, Some(Author::from(&reviewer)));
                 format!("{named} is done; {REVIEWER} could not check it.")
             }

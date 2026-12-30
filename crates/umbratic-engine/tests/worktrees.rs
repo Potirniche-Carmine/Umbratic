@@ -28,6 +28,7 @@ case "$prompt" in
   *'Verify a finished task against its request.'*)
     case "$prompt" in
       *'DRAFT_WITH_BUG'*|*'ALWAYS_BAD'*) reply='Missing the verification note.\nVERDICT: FAIL' ;;
+      *'SLOW_TO_CHECK'*) echo $$ >> "$UMBRATIC_STAND_IN/slow-reviews"; sleep 8; reply='Checked at last.\nVERDICT: PASS' ;;
       *) reply='Looks good across all modified files.\nVERDICT: PASS' ;;
     esac ;;
   *'): Direct edit on stream one'*) start 'Stream one' 'Write stream one.' true; start 'Look around' 'Look around.' false; reply='@You Started.' ;;
@@ -36,6 +37,7 @@ case "$prompt" in
   *'): Fail then pass'*) start Draft 'Write the app draft.' true; reply='@You Started.' ;;
   *'): Never good'*) start Stubborn 'Write the stubborn part.' true; reply='@You Started.' ;;
   *'): Review off edit'*) start Off 'Write the review-off part.' true; reply='@You Started.' ;;
+  *'): Switch off mid-check'*) start Slow 'Write the slow part.' true; reply='@You Started.' ;;
   *'): Conflict test'*) start 'Conflict one' 'Write conflict one.' true; start 'Conflict two' 'Write conflict two.' true; reply='@You Starting conflicting workers.' ;;
   *'): Build on mine'*)
     printf '%s\n' 'the standard' > reference.txt; git add reference.txt; git commit -q --no-verify -m 'The reference part' -- reference.txt
@@ -82,6 +84,7 @@ case "$prompt" in
   *'Task:'*'Write the app draft.'*) printf '%s\n' 'initial DRAFT_WITH_BUG' > app.txt; reply='Drafted app.txt.' ;;
   *'Task:'*'Write the stubborn part.'*) printf '%s\n' 'ALWAYS_BAD' > stubborn.txt; reply='Wrote stubborn.txt.' ;;
   *'Task:'*'Write the review-off part.'*) printf '%s\n' 'review off edit' > off.txt; reply='Wrote off.txt.' ;;
+  *'Task:'*'Write the slow part.'*) printf '%s\n' 'SLOW_TO_CHECK' > slow.txt; reply='Wrote slow.txt.' ;;
   *'Task:'*'Write conflict one.'*) printf '%s\n' 'from worker one' > conflict.txt; reply='Wrote conflict.txt.' ;;
   *'Task:'*'Write conflict two.'*) printf '%s\n' 'from worker two' > conflict.txt; reply='Wrote conflict.txt.' ;;
   *'Task:'*'Follow the reference.'*) sed 's/^/follows /' reference.txt > follow.txt; reply='Followed it.' ;;
@@ -344,6 +347,32 @@ async fn worktree_isolation_end_to_end() {
     assert_eq!(std::fs::read_to_string(repo.join("off.txt")).unwrap(), "review off edit\n");
     ask(&engine, "team.set", team(true)).await;
 
+    // A reviewer changed during a check stops at once and the new one checks instead; turned off, it stops too and
+    // the task lands unchecked.
+    ask(&engine, "send", json!({"channelId": ws1, "body": "Switch off mid-check"})).await;
+    let first = slow_review(&state, 1).await;
+    let mut other = team(true);
+    other["reviewer"]["model"] = json!("sonnet");
+    ask(&engine, "team.set", other).await;
+    let second = slow_review(&state, 2).await;
+    stopped(&first).await;
+    let mut own = team(false);
+    own["channelId"] = json!(ws1);
+    ask(&engine, "team.set", own.clone()).await;
+    stopped(&second).await;
+    wait_idle(&engine, &ws1).await;
+    let msgs = ask(&engine, "channels.open", json!({"id": ws1})).await["messages"].as_array().cloned().unwrap();
+    let listed = tasks(ws1.clone()).await;
+    let slow = task_id(&listed, "Slow");
+    assert!(!msgs.iter().any(|m| m["thread"] == slow.as_str() && m["from"] == "reviewer"), "{msgs:?}");
+    assert!(listed.as_array().unwrap().iter().all(|task| task["status"] == "done"), "{listed}");
+    assert_eq!(std::fs::read_to_string(repo.join("slow.txt")).unwrap(), "SLOW_TO_CHECK\n");
+    assert_eq!(msgs.last().unwrap()["body"], "@You Slow is in.");
+    assert_eq!(std::fs::read_to_string(state.join("slow-reviews")).unwrap().lines().count(), 2);
+    own["review"] = json!(true);
+    ask(&engine, "team.set", own).await;
+    ask(&engine, "team.set", team(true)).await;
+
     // 4. Two tasks that change the same file: the second to finish hits a merge conflict and waits, its worker
     // resolves it in its worktree, and it merges cleanly.
     let msgs = request(&engine, &ws1, "Conflict test").await;
@@ -384,6 +413,29 @@ async fn worktree_isolation_end_to_end() {
     ask(&engine, "channels.remove", json!({"id": ws2})).await;
     assert!(!data.join("worktrees").join(&ws2).exists());
     assert!(!git_ok(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{ws2_branch}")]));
+}
+
+/// The process of the `nth` slow review, once it runs.
+async fn slow_review(state: &Path, nth: usize) -> String {
+    for _ in 0..200 {
+        let kept = std::fs::read_to_string(state.join("slow-reviews")).unwrap_or_default();
+        if let Some(pid) = kept.lines().nth(nth - 1) {
+            return pid.to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    panic!("slow review {nth} never started");
+}
+
+/// Waits until a process is gone, for less time than a slow review takes.
+async fn stopped(pid: &str) {
+    for _ in 0..75 {
+        if !Command::new("kill").args(["-0", pid]).output().unwrap().status.success() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    panic!("review {pid} still runs");
 }
 
 fn finished_with(state: &Path, text: &str) -> bool {

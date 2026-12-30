@@ -14,6 +14,7 @@
 - **Your Claude artifacts, too.** With Claude Code signed in, choose **Claude** at the top of **Artifacts** to see the artifacts on your Claude account. Web pages open right in Umbratic; docs and designs open on claude.ai. The list is asked through Claude Code, which uses a little of your Claude plan each time.
 - **Pages run in the Linux app.** An HTML file opened in the file viewer now works as a page there, with its buttons and charts, as it did in a browser.
 - **Environments stay in sight.** **Environments** now stays at the bottom of the sidebar while your chats scroll above it.
+- **Turning the reviewer off stops it at once.** Turn off the reviewer in **Members** while it is checking a task, and the check now ends right there and uses no more of its limit. The task is finished without it. Choose another model for the reviewer, and that one does the check instead. Before, a check already under way ran to its end.
 - **Highlights no longer get stuck.** Pointing at a worker in **Members**, or at any other row or button, no longer leaves it lit, or its **×** showing, after the pointer has moved away.
 
 ## [0.5.2](docs/releases/0.5.2.md)
