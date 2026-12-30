@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.4](docs/releases/0.5.4.md)
+
+- **File names agents link to are links.** Some models write a link to a file inside code marks, and a reply then showed the whole address, such as `[App.tsx](file:///Users/…)`. It now shows just the file's name. Click it to open the file.
+
 ## [0.5.3](docs/releases/0.5.3.md)
 
 - **See what the lead is doing in the chat.** A chat now shows the lead's work live under your message, as direct chats do: what it writes on the way, the files it reads, the commands it runs, and its answer as it writes it. When it answers, the work folds into one line, such as **Worked for 2m 14s**. Click it to see the steps again. The iPhone app does the same.

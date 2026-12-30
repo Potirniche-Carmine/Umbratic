@@ -7,7 +7,7 @@ import {codeRuns, groupMarkdownSections, isRunnableLang, opaqueOver, parseBlocks
   type ListItem, type MarkdownSection, type ProseBlock} from './markdownBlocks';
 import {holdsPress, proseRuns} from './pressable';
 import type {MessageImage, ShellEvent} from './protocol';
-import {detectLanguage, linkAddress, namesFile, tokenizeCode, type Token, type TokenKind} from './syntax';
+import {detectLanguage, linkAddress, namesFile, codedFileLink, tokenizeCode, type Token, type TokenKind} from './syntax';
 import {themed, useTheme} from './theme';
 import {ReplyPictures, type ImagePreview} from './Thumb';
 
@@ -104,8 +104,8 @@ function usePressLook() {
   return {hovered, pressed, props};
 }
 
-const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}: {
-  code: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
+const FileLinkInner = memo(function FileLinkInner({code, label, onPress, style, styles}: {
+  code: string; label?: string; onPress: (path: string) => void; style?: StyleProp<TextStyle>; styles: InlineStyles;
 }) {
   const {hovered, pressed, props} = usePressLook();
   const textStyle = !hovered && !pressed
@@ -114,7 +114,7 @@ const FileLinkInner = memo(function FileLinkInner({code, onPress, style, styles}
   return <Text {...props} onPress={() => { if (!hasWebSelection()) onPress(code); }}
     accessibilityRole="link" accessibilityLabel={`Open ${code}`}
     style={textStyle}>
-    {code}
+    {label ?? code}
   </Text>;
 });
 
@@ -245,10 +245,11 @@ export function inline(
     } else if (match[2]) {
       let code = token.charCodeAt(1) === 96 ? token.slice(2, -2) : token.slice(1, -1);
       if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ') code = code.slice(1, -1);
-      out.push(namesFile(code)
+      const link = codedFileLink(code);
+      out.push(link || namesFile(code)
         ? (onFilePress
-          ? <FileLinkInner key={id} code={code} onPress={onFilePress} styles={styles} />
-          : <Text key={id} style={styles.file}>{code}</Text>)
+          ? <FileLinkInner key={id} code={link?.path ?? code} label={link?.label} onPress={onFilePress} styles={styles} />
+          : <Text key={id} style={styles.file}>{link?.label ?? code}</Text>)
         : codeSpan(id, code, styles));
     } else if (match[3]) {
       out.push(<Text key={id} style={styles.boldItalic}>{nested(token.slice(3, -3), id, next)}</Text>);

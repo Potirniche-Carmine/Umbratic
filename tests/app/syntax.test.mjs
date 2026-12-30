@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {detectLanguage, linkAddress, namesFile, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
+import {codedFileLink, detectLanguage, linkAddress, namesFile, parseFileRef, tokenizeCode} from '../../packages/app/src/syntax.ts';
 
 test('parseFileRef extracts path, line, and line range while keeping Windows drive letters', () => {
   assert.deepEqual(parseFileRef('src/engine.rs:120'), {path: 'src/engine.rs', line: 120});
@@ -137,4 +137,11 @@ test('linkAddress takes a document path whole and leaves titles and web addresse
   assert.equal(linkAddress('src/a.rs "The engine"'), 'src/a.rs');
   assert.equal(linkAddress('docs/a.md "Read me.md"'), 'docs/a.md');
   assert.equal(linkAddress('https://example.com/a%20b.pdf'), 'https://example.com/a%20b.pdf');
+});
+
+test('a link to a file that was put in backticks whole is a file, and other code is not', () => {
+  assert.deepEqual(codedFileLink('[useEngine.ts](file:///Users/me/Projects/App/src/useEngine.ts)'), {label: 'useEngine.ts', path: '/Users/me/Projects/App/src/useEngine.ts'});
+  assert.deepEqual(codedFileLink('[notes](docs/my%20notes.md)'), {label: 'notes', path: 'docs/my notes.md'});
+  assert.deepEqual(codedFileLink('[store.rs](file:///a/store.rs#L12)'), {label: 'store.rs', path: '/a/store.rs#L12'});
+  for (const code of ['[link](https://example.com/a.md)', '[a](b)', 'items[0](run)', '[x]', 'f(a.ts)', '[label](javascript:a.js)']) assert.equal(codedFileLink(code), null, code);
 });

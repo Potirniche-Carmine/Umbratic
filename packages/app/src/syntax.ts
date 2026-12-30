@@ -171,6 +171,18 @@ export function linkAddress(inside: string): string {
   return address;
 }
 
+const CODED_LINK = /^!?\[([^\]\n]+)\]\(([^\n]+)\)$/;
+
+/** A Markdown link that a model put in backticks whole, as `[notes.md](file:///Users/me/notes.md)`, when it leads to a
+ * file: what it says, and the path. Any other code stays code. */
+export function codedFileLink(code: string): {label: string; path: string} | null {
+  if (code.charCodeAt(code.length - 1) !== 41) return null;
+  const link = CODED_LINK.exec(code);
+  if (!link) return null;
+  const path = linkAddress(link[2]);
+  return !/^[a-z]{2,}:/i.test(path) && namesFile(path) ? {label: link[1], path} : null;
+}
+
 function computeNamesFile(code: string): boolean {
   if (namesDocument(parseFileRef(code).path)) return true;
   if (code.charCodeAt(0) === 45 || code.indexOf(' ') >= 0 || code.indexOf('*') >= 0) return false;
