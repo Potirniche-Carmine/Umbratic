@@ -154,7 +154,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 /**
  * Beside the project rail: a 52-point header naming the open project with its menu, then its Notes, Chats (newest
  * first, capped at 10 with Show all), Direct Messages (the models chosen in Settings › Direct Messages, drag to
- * reorder, scoped per project), folded Archived team chats, Environments, and the foot with any waiting update, CLI
+ * reorder, scoped per project), folded Archived team chats; then, always in sight, Environments and the foot with any waiting update, CLI
  * limit rings, the person and Settings. Resizable between 200 and 400 points; double-clicking its right edge resets
  * it to 240.
  */
@@ -404,16 +404,18 @@ export const Sidebar = memo(function Sidebar({
       }}</DragList>
       </> : null}
       </Animated.View>
-      {environments ? <View style={styles.places}>
-        <SectionHeader title="Environments">
-          <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
-        </SectionHeader>
+    </ScrollView>
+    {environments ? <View style={styles.places}>
+      <SectionHeader title="Environments" first>
+        <Tip text="Add environment"><SideButton icon="plus" label="Add environment" size={16} box={26} onPress={environments.onAdd} /></Tip>
+      </SectionHeader>
+      <ScrollView {...noFocusRing} style={styles.placesList} contentContainerStyle={styles.lists}>
         <Row label={environments.here} icon="monitor" state={null} bold={false} selected={!environments.open} onPress={() => environments.onOpen(null)} />
         {environments.list.map(item => <Row key={item.id} channelId={item.id} label={item.name} icon="monitor" state={null} presence={item.status} outdated={item.outdated} bold={false}
           selected={environments.open === item.id} open={environmentMenuOpen && environmentMenu?.id === item.id} paused={settingsOpen}
           onPress={() => environments.onOpen(item.id)} onOpenMenu={openEnvironmentMenu} />)}
-      </View> : null}
-    </ScrollView>
+      </ScrollView>
+    </View> : null}
     <View style={styles.foot}>
       {update && onUpdate ? <Hoverable accessibilityRole="button" accessibilityLabel={`${UPDATE[update]}. Open the update in Settings`} onPress={onUpdate}
         style={({hovered, pressed}) => [styles.update, hovered && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.75}]}>
@@ -477,7 +479,9 @@ const useStyles = themed(colors => StyleSheet.create({
   skeleton: {gap: 14, paddingHorizontal: 10, paddingTop: 10, paddingBottom: 6},
   skeletonBar: {height: 12, borderRadius: 6, backgroundColor: colors.fill},
   skeletonGap: {height: 10},
-  places: {gap: 1},
+  // Under the list of chats, which scrolls by itself: about five computers show, then these scroll too.
+  places: {paddingHorizontal: 8, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  placesList: {flexGrow: 0, maxHeight: 180},
   section: {height: 30, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 10, paddingRight: 3, marginTop: 14},
   sectionFirst: {marginTop: 2},
   sectionTitle: {fontSize: 12.5, fontWeight: '600', color: colors.secondary, flexShrink: 1},

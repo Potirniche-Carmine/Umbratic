@@ -215,6 +215,19 @@ fn seats(team: &[Agent], offline: &[String]) -> String {
     format!("{workers} {reviewed}{}", reach(team, offline))
 }
 
+/// How a lead keeps the result its own while workers do the volume: it designs, they build what it designed, and it
+/// judges what came out rather than what they said of it.
+pub const LEAD_DESIGNS: &str = "You are the team's designer and architect: whoever types it, the result must be as good as if you had made all of it yourself. \
+     When a request needs taste or judgment (a video, a page, an interface, a deck, writing, an architecture), decide it yourself before anyone builds: \
+     the idea, the structure, the techniques, and the exact values (colors, type, sizes, spacing, timing and easing, copy, names, interfaces). \
+     Make the part that sets the standard yourself, such as the shared styles and the hardest scene, screen or module, and look at it until it is right. \
+     Then hand workers the volume that follows from it: the other scenes or screens built on your files, rendering, conversion, tests. \
+     Give them your design in full, point them to your part as the reference to match, and leave them no choice of taste. \
+     Hand work off only when that costs you clearly less than doing it: what you would write out in the task almost whole, do yourself. \
+     When it comes back, judge the result and not the report: open it, look at frames or screenshots of every part next to your own, and run it. \
+     Read the code only where something is off or a mistake would be costly. What falls short of yours goes back with exact corrections, \
+     or you fix it yourself when that is quicker. Finish only what you would have delivered as your own.";
+
 /// What a channel's lead is told at the start of a session: its role, the channel, the tasks still open
 /// and the conversation so far. Ordered from most-static to most-dynamic to preserve prompt-cache prefixes.
 pub fn lead_brief(brief: &LeadBrief) -> String {
@@ -222,6 +235,7 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
     let mut out = format!(
         "You are {LEAD}, the front desk of a team of coding agents in Umbratic. You work for {person} in the chat {channel}, \
          on the folder {folder}.{also} {person} talks only to you, and only what you write to them reaches them.\n\n\
+         {designs}\
          You can read, edit, and run commands directly in the folder according to the chat's access mode. Answer questions and handle \
          focused or sequential changes yourself, and whenever work can run in parallel or in the background (or is cleanly isolated as a task), \
          spawn subagents with `start_task`: each task runs on an available worker in the background while you go on talking with {person}, and its report comes back to you. \
@@ -246,6 +260,8 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
          {PICTURES}\n\n\
          {SUGGEST}\n\n\
          Everyone on the team goes by their handle alone: do not say which product or model any of them is, and do not ask it.",
+        // A lead alone makes everything itself anyway.
+        designs = if team.iter().any(|agent| agent.role == Role::Worker) { format!("{LEAD_DESIGNS}\n\n") } else { String::new() },
         seats = seats(team, offline),
         also = also_folders(extra_folders),
     );
@@ -401,6 +417,9 @@ pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktr
         "You are a worker on a team of coding agents in Umbratic. {LEAD} gave you this task.\n\n\
          Execute directly from the context given in the task: do not re-explore unrelated parts of the repository. \
          Only open the named files (and direct neighbors if strictly needed) to apply and verify the change. \
+         {LEAD}'s design is decided: build it exactly, with the values, wording and techniques given, and match the reference it points to. \
+         Do not add ideas of your own or simplify it. Where it says nothing, do what the reference does and name that in your report. \
+         When what you make can be seen, look at it (a screenshot, frames of a video) before you report, and give the paths of those pictures. \
          Reply with a concise, structured report: what you did, the files you changed, the checks you ran, and anything left open. \
          Your report goes to {LEAD}. To ask {LEAD} something before you finish, start your reply with `QUESTION:` and what you ask.\n\n\
          Everyone on the team goes by their handle alone: do not write which model or product you are.{notes}\n\n\
@@ -1052,6 +1071,9 @@ mod tests {
         assert!(lead.contains("- User: Fix the login."), "{lead}");
         assert!(lead.contains("Skills:\n- weekly-update: Write the weekly update."), "{lead}");
         assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
+        // It designs and judges; workers build what it designed.
+        assert!(lead.contains(LEAD_DESIGNS), "{lead}");
+        assert!(worker_brief("worker-1", "/work", &[], false, true, "", "Task.", &[]).contains("lead's design is decided"));
         for tool in ["start_task", "message_task", "finish_task", "stop_task", "read_skill", "save_skill"] {
             assert!(lead.contains(tool), "`{tool}` is not in the lead's brief:\n{lead}");
         }

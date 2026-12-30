@@ -183,12 +183,15 @@ pub fn splash_release() -> Release {
 }
 
 /// llama.cpp b13361 for a system and a chip: Vulkan on Windows x64, the CPU build on Windows on Arm. CUDA is not
-/// used. The macOS build is here only so the llama.cpp path can be tried on a Mac; a Mac is offered Splash.
+/// used. The macOS build is for dictation, and so the llama.cpp path can be tried on a Mac; a Mac is offered Splash.
+/// The Linux builds, for the CPU, are for dictation only.
 pub fn llama_release(os: &str, arch: &str) -> Option<Release> {
     let (size, sha256) = match (os, arch) {
         ("windows", "x86_64") => (30_597_316, "987b5fc2058fdbefac6cd17eeafb3cc64304ecb3a9a829ea9f1f3b88ed7467e4"),
         ("windows", "aarch64") => (15_280_674, "b554f8a766b709bc2887a29148a84ed99f1c683adbf06aed0edf50153168586f"),
         ("macos", "aarch64") => (17_622_670, "37b5ee4943c0beba867aa256c050c895eaf85ba7c238afbe09a3bf4e75568dc9"),
+        ("linux", "x86_64") => (24_399_106, "873e899923e62c25cf0619b2ce06af144f1442c0ebc6d80501e91a9e1f6066bb"),
+        ("linux", "aarch64") => (19_857_970, "4968070211299844f27eace7a427f02d1dbd67fa1e1eac0d94360c41f1efb01d"),
         _ => return None,
     };
     Some(Release {
@@ -205,6 +208,8 @@ fn llama_asset(build: &str, os: &str, arch: &str) -> Option<String> {
         ("windows", "x86_64") => "win-vulkan-x64.zip",
         ("windows", "aarch64") => "win-cpu-arm64.zip",
         ("macos", "aarch64") => "macos-arm64.tar.gz",
+        ("linux", "x86_64") => "ubuntu-x64.tar.gz",
+        ("linux", "aarch64") => "ubuntu-arm64.tar.gz",
         _ => return None,
     };
     Some(format!("llama-{build}-bin-{made}"))
@@ -3732,7 +3737,10 @@ mod tests {
         }
         assert!(llama_release("windows", "x86_64").unwrap().url.ends_with("win-vulkan-x64.zip"));
         assert!(llama_release("windows", "aarch64").unwrap().url.ends_with("win-cpu-arm64.zip"));
-        assert!(llama_release("linux", "x86_64").is_none());
+        // Linux has no local models, but dictation's model runs there, in the CPU build.
+        assert!(llama_release("linux", "x86_64").unwrap().url.ends_with("ubuntu-x64.tar.gz"));
+        assert!(llama_release("linux", "aarch64").unwrap().url.ends_with("ubuntu-arm64.tar.gz"));
+        assert!(llama_release("macos", "x86_64").is_none());
         assert_eq!(named("umbratic/qwen4-35b-a3b"), Some("qwen4-35b-a3b"));
         assert_eq!(named("umbratic/"), None);
         assert_eq!(named("ollama/qwen"), None);
@@ -4089,7 +4097,8 @@ mod tests {
         assert!(later(version(&Release { name: "strata-0.1.85".into(), ..strata_release() }), version(&strata_release())));
         assert_eq!(llama_asset("b9", "windows", "x86_64").as_deref(), Some("llama-b9-bin-win-vulkan-x64.zip"));
         assert_eq!(llama_asset("b9", "windows", "aarch64").as_deref(), Some("llama-b9-bin-win-cpu-arm64.zip"));
-        assert_eq!(llama_asset("b9", "linux", "x86_64"), None);
+        assert_eq!(llama_asset("b9", "linux", "x86_64").as_deref(), Some("llama-b9-bin-ubuntu-x64.tar.gz"));
+        assert_eq!(llama_asset("b9", "macos", "x86_64"), None);
         assert!(later("b13368", "b13361") && !later("b13361", "b13361") && later("1.10.0", "1.8.2") && !later("1.8.2", "1.8.2"));
         assert!(is_build("b13368") && !is_build("v1.2.0") && !is_build("b") && !is_build("b1x"));
 
