@@ -21,6 +21,7 @@ pub mod local;
 pub mod logging;
 pub mod mcp;
 pub mod model;
+pub mod previews;
 pub mod providers;
 pub mod remote;
 pub mod sandbox;

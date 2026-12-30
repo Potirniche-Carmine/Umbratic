@@ -328,6 +328,8 @@ pub struct Engine {
     fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
+    /// Ahead-of-time preview thumbnails for artifacts and Claude pages (`previews.rs`).
+    previews: Arc<crate::previews::Previews>,
     /// Live background and attached desktop app sessions tracked while agents run (`computer.rs`).
     computers: crate::computer::Computers,
     /// Shell commands started from code blocks in chat (`shell.rs`).
@@ -919,6 +921,7 @@ impl Engine {
             dictation: crate::dictation::Dictation::default(),
             fed: crate::dictation::Fed::default(),
             browsers: crate::browser::Browsers::default(),
+            previews: Arc::new(crate::previews::Previews::new()),
             computers: crate::computer::Computers::default(),
             shells: crate::shell::Shells::default(),
             remote: crate::remote::Remote::new(data),
@@ -2715,19 +2718,55 @@ impl Engine {
                 let end = params["end"].as_bool().unwrap_or(false);
                 answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
             }
-            "artifacts.list" => answer(crate::artifacts::list(&self.data_dir, &given::<String>(params, "projectId")?)),
+            "artifacts.list" => {
+                let items = crate::artifacts::list(&self.data_dir, &given::<String>(params, "projectId")?);
+                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
+                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
+                answer(items)
+            }
             "artifacts.read" => answer(self.artifact_file(Path::new(&given::<String>(params, "path")?)).await?),
+            "artifacts.preview" => {
+                let path = PathBuf::from(given::<String>(params, "path")?);
+                let dark = params["dark"].as_bool().unwrap_or(false);
+                if !crate::artifacts::holds(&self.data_dir, &path) {
+                    return Ok(Value::Null);
+                }
+                answer(self.previews.render(&self.data_dir, &path, dark).await)
+            }
             "artifacts.remove" => {
                 let project: String = given(params, "projectId")?;
                 crate::artifacts::remove(&self.data_dir, &project, &given::<String>(params, "id")?)?;
                 self.emit("artifacts", &json!({"projectId": project}));
                 Ok(Value::Null)
             }
-            "artifacts.claude" => answer(crate::artifacts::claude(paths, &self.data_dir, params["refresh"] == true).await?),
+            "artifacts.claude" => {
+                let refresh = params["refresh"] == true;
+                let listed = crate::artifacts::claude(paths, &self.data_dir, refresh).await?;
+                if refresh {
+                    let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
+                    let engine = self.clone();
+                    crate::previews::warm_claude(self.previews.clone(), self.data_dir.clone(), listed.items.clone(), themes, move |url, version| {
+                        let engine = engine.clone();
+                        async move { crate::artifacts::claude_read(engine.paths(), &engine.data_dir, &url, &version).await }
+                    });
+                }
+                answer(listed)
+            }
             "artifacts.claudeRead" => {
                 let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
                 let file = crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await?;
                 answer(self.artifact_file(&file).await?)
+            }
+            "artifacts.claudePreview" => {
+                let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
+                let dark = params["dark"].as_bool().unwrap_or(false);
+                match crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await {
+                    Ok(file) => answer(self.previews.render(&self.data_dir, &file, dark).await),
+                    Err(error) => {
+                        crate::log_debug!("previews", "claude artifact preview failed for {url}: {error}");
+                        Ok(Value::Null)
+                    }
+                }
             }
             "automations.list" => answer(self.store.automations()?),
             "automations.set" => answer(self.set_automation(params)?),
@@ -8324,6 +8363,7 @@ impl Engine {
         within.push(self.data_dir.join("tmp"));
         let provider = context.team.first().map(|agent| agent.provider);
         let kept = crate::artifacts::save(&self.data_dir, &project, &context.channel_id, provider, title, &context.team_cwd.join(path), id, &within)?;
+        crate::previews::warm_file(self.previews.clone(), self.data_dir.clone(), PathBuf::from(&kept.path), vec![false, true]);
         self.emit("artifacts", &json!({"projectId": project}));
         Ok(format!("Kept as artifact {}, at {}", kept.id, kept.path))
     }

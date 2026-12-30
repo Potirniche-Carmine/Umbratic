@@ -1377,6 +1377,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     removeArtifact(projectId: string, id: string): Promise<null> { return call('artifacts.remove', {projectId, id}); },
     claudeArtifacts(refresh: boolean): Promise<ClaudeArtifacts> { return call('artifacts.claude', {refresh}); },
     readClaudeArtifact(url: string, version: string): Promise<FileView> { return call('artifacts.claudeRead', {url, version}); },
+    artifactPreview(path: string, dark: boolean): Promise<string | null> { return call('artifacts.preview', {path, dark}); },
+    claudeArtifactPreview(url: string, version: string, dark: boolean): Promise<string | null> { return call('artifacts.claudePreview', {url, version, dark}); },
     /** Calls `heard` with the project whose artifacts changed. Returns what stops it. */
     onArtifacts(heard: (projectId: string) => void): () => void {
       return engine ? engine.on('artifacts', changed => heard(changed.projectId)) : () => undefined;

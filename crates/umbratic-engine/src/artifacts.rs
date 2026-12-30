@@ -11,13 +11,16 @@
 //! no command for it, so a session with that one tool makes the one call, and is ended as soon as the tool has answered.
 //! What a page says never reaches a model that could act on it.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
 
 use crate::model::{Artifact, ClaudeArtifact, ClaudeArtifacts, ProviderId};
 use crate::providers::Paths;
@@ -143,8 +146,11 @@ pub fn save(data: &Path, project: &str, channel: &str, provider: Option<Provider
     let coming = folder.join(".coming");
     std::fs::copy(&file, &coming).and_then(|_| std::fs::rename(&coming, folder.join(&kept.file))).map_err(cannot)?;
     std::fs::write(&coming, serde_json::to_vec(&kept).map_err(|error| error.to_string())?).and_then(|()| std::fs::rename(&coming, folder.join(ABOUT))).map_err(cannot)?;
-    if let Some(old) = before.filter(|before| before.file != kept.file) {
-        let _ = std::fs::remove_file(folder.join(old.file));
+    if let Some(old) = before.as_ref().filter(|before| before.file != kept.file) {
+        let _ = std::fs::remove_file(folder.join(&old.file));
+    }
+    if before.is_some() {
+        crate::previews::clear(&folder);
     }
     Ok(told(project, &id, &folder, kept))
 }
@@ -165,7 +171,12 @@ pub fn remove_project(data: &Path, project: &str) {
 /// Whether `path` is an artifact's file, or a page read from the person's Claude account.
 pub fn holds(data: &Path, path: &Path) -> bool {
     let (Ok(root), Ok(path)) = (std::fs::canonicalize(root(data)), std::fs::canonicalize(path)) else { return false };
-    path.starts_with(root) && path.is_file() && path.file_name().is_some_and(|name| name != ABOUT && name != "list.json")
+    path.starts_with(root)
+        && path.is_file()
+        && path.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            name != ABOUT && name != "list.json" && !name.starts_with(".preview-")
+        })
 }
 
 /// An artifact of the person's Claude account by its address, or None for an address that is not one: it goes into
@@ -279,20 +290,103 @@ fn claude_page(text: &str) -> Option<String> {
     Some(text[start..end].trim_end().to_owned())
 }
 
+type ReadWaiter = watch::Receiver<Option<Result<PathBuf, String>>>;
+static CLAUDE_READS: LazyLock<Mutex<HashMap<(String, String), ReadWaiter>>> = LazyLock::new(Default::default);
+
+struct ReadGuard {
+    key: (String, String),
+    tx: Option<watch::Sender<Option<Result<PathBuf, String>>>>,
+}
+
+impl ReadGuard {
+    fn finish(mut self, result: &Result<PathBuf, String>) {
+        CLAUDE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result.clone()));
+        }
+    }
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            CLAUDE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
+            let _ = tx.send(Some(Err("Claude Code read was stopped.".to_owned())));
+        }
+    }
+}
+
+fn claude_version(version: &str) -> String {
+    version.chars().filter(char::is_ascii_alphanumeric).take(32).collect()
+}
+
+/// Where a version of a Claude artifact's page is kept, if its address is valid.
+pub fn claude_page_path(data: &Path, url: &str, version: &str) -> Option<PathBuf> {
+    let id = claude_address(url)?;
+    Some(root(data).join(CLAUDE).join(id).join(format!("{}.html", claude_version(version))))
+}
+
+/// Whether this version of a Claude artifact's page is already saved on disk.
+pub fn claude_has_version(data: &Path, url: &str, version: &str) -> bool {
+    claude_page_path(data, url, version).is_some_and(|file| file.is_file())
+}
+
+/// Whether an error from `claude_read` means Claude Code cannot reach the person's Claude artifacts.
+pub fn is_claude_unreachable(error: &str) -> bool {
+    error.contains("cannot reach your Claude artifacts") || error.contains("not installed")
+}
+
 /// Reads a page of the person's Claude account, once for each version of it, and gives the file it is kept in.
+/// Concurrent callers for the same address and version share the one read.
 pub async fn claude_read(paths: &Paths, data: &Path, url: &str, version: &str) -> Result<PathBuf, String> {
     let id = claude_address(url).ok_or("That is not an artifact on claude.ai.")?;
-    let version: String = version.chars().filter(char::is_ascii_alphanumeric).take(32).collect();
+    let version = claude_version(version);
     let folder = root(data).join(CLAUDE).join(id);
     let file = folder.join(format!("{version}.html"));
     if file.is_file() {
         return Ok(file);
     }
-    let (text, _) = ask_claude(paths, data, &json!({"action": "read", "url": url})).await?;
-    let page = claude_page(&text).ok_or("This artifact has no page to show here. Open it on claude.ai.")?;
-    remove_own_folder(&root(data).join(CLAUDE), &folder);
-    std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, page)).map_err(|error| format!("The page could not be kept: {error}."))?;
-    Ok(file)
+    let key = (id.to_owned(), version);
+    let (mut waiting, guard) = {
+        let mut inflight = CLAUDE_READS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rx) = inflight.get(&key) {
+            (Some(rx.clone()), None)
+        } else {
+            let (tx, rx) = watch::channel(None);
+            inflight.insert(key.clone(), rx);
+            (None, Some(ReadGuard { key, tx: Some(tx) }))
+        }
+    };
+    if let Some(rx) = waiting.as_mut() {
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return Err("Claude Code read was stopped.".to_owned());
+            }
+        }
+    }
+    let guard = guard.expect("guard set when not waiting");
+    let result = if file.is_file() {
+        Ok(file)
+    } else {
+        match ask_claude(paths, data, &json!({"action": "read", "url": url})).await {
+            Ok((text, _)) => match claude_page(&text) {
+                Some(page) => {
+                    remove_own_folder(&root(data).join(CLAUDE), &folder);
+                    std::fs::create_dir_all(&folder)
+                        .and_then(|()| std::fs::write(&file, page))
+                        .map(|()| file)
+                        .map_err(|error| format!("The page could not be kept: {error}."))
+                }
+                None => Err("This artifact has no page to show here. Open it on claude.ai.".to_owned()),
+            },
+            Err(error) => Err(error),
+        }
+    };
+    guard.finish(&result);
+    result
 }
 
 #[cfg(test)]

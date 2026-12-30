@@ -146,6 +146,41 @@ pub fn thumbnail(bytes: &[u8], media_type: &str, max_px: u32) -> Option<(Vec<u8>
     Some((encoded, "image/png"))
 }
 
+/// Decodes a PNG, optionally crops from the top to match `dst_w:dst_h` aspect ratio, box-downscales to `(dst_w, dst_h)`,
+/// and encodes as a fast PNG.
+pub fn scale_png(bytes: &[u8], dst_w: u32, dst_h: u32, crop_top_to_aspect: bool) -> Option<Vec<u8>> {
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let (mut pixels, mut w, mut h, ch) = decode_png(bytes)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if crop_top_to_aspect {
+        let target_h = (u64::from(w) * u64::from(dst_h) / u64::from(dst_w)).max(1) as u32;
+        if target_h < h {
+            h = target_h;
+            pixels.truncate((w as usize) * (h as usize) * ch);
+        } else {
+            let target_w = (u64::from(h) * u64::from(dst_w) / u64::from(dst_h)).max(1) as u32;
+            if target_w < w {
+                let row_in = (w as usize) * ch;
+                let row_out = (target_w as usize) * ch;
+                let x_off = ((w - target_w) as usize / 2) * ch;
+                let mut cropped = Vec::with_capacity(row_out * (h as usize));
+                for y in 0..h as usize {
+                    let start = y * row_in + x_off;
+                    cropped.extend_from_slice(&pixels[start..start + row_out]);
+                }
+                pixels = cropped;
+                w = target_w;
+            }
+        }
+    }
+    let resized = if w == dst_w && h == dst_h { pixels } else { box_downscale(&pixels, w, h, dst_w, dst_h, ch) };
+    encode_fast_png(&resized, dst_w, dst_h, ch)
+}
+
 fn target_size(w: u32, h: u32, max_px: u32) -> (u32, u32) {
     if w >= h {
         let dst_w = max_px.min(w).max(1);
