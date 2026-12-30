@@ -1,4 +1,4 @@
-import React, {createContext, useContext, useId, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode, type RefObject} from 'react';
+import React, {createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode, type RefObject} from 'react';
 import {StyleSheet, View, useWindowDimensions} from 'react-native';
 
 export type Viewport = {width: number; height: number};
@@ -17,6 +17,7 @@ const PortalContext = createContext<Layers>({set: () => undefined, subscribe: ()
 const ViewportContext = createContext<Viewport>({width: 1028, height: 636});
 
 function setLayerNode(node: View | null) {
+  if (layer !== node) layerOrigin = null;
   layer = node;
 }
 
@@ -76,11 +77,24 @@ export function PortalHost({children}: {children: ReactNode}) {
     height: measured.height > 0 ? measured.height : (win.height > 0 ? win.height : 636),
   }), [measured.width, measured.height, win.width, win.height]);
 
+  const updateOrigin = useCallback(() => {
+    if (!layer) { layerOrigin = null; return; }
+    inWindow(layer).then(rect => {
+      layerOrigin = {x: rect.x, y: rect.y};
+    });
+  }, []);
+
+  useEffect(() => {
+    updateOrigin();
+    return () => { layerOrigin = null; };
+  }, [win.width, win.height, updateOrigin]);
+
   const onLayout = (event: {nativeEvent: {layout: {width: number; height: number}}}) => {
     const {width, height} = event.nativeEvent.layout;
     if (width > 0 && height > 0) {
       setMeasured(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
     }
+    updateOrigin();
   };
 
   return <ViewportContext.Provider value={viewport}>
@@ -95,6 +109,7 @@ export function PortalHost({children}: {children: ReactNode}) {
 
 /** The top layer, which the one PortalHost of the app draws, for `measure` to place an anchor in. */
 let layer: View | null = null;
+let layerOrigin: {x: number; y: number} | null = null;
 
 function inWindow(node: View | null): Promise<Rect> {
   return new Promise(resolve => {
@@ -110,18 +125,32 @@ function inWindow(node: View | null): Promise<Rect> {
 }
 
 /**
- * Where a view is in the top layer, for a popover to open beside it. Both are measured now, so the answer holds
- * wherever the layer sits: below Windows' top resize band, or on a web page scrolled since the app was laid out.
+ * Where a view is in the top layer, for a popover to open beside it. Uses the cached layer origin when available so
+ * only the anchor view is measured; falls back to measuring both if the origin has not been cached yet.
  */
 export function measure(ref: RefObject<View | null>): Promise<Rect> {
-  return Promise.all([inWindow(ref.current), inWindow(layer)]).then(([rect, origin]) => (
-    {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height}));
+  const cached = layerOrigin;
+  if (cached) {
+    return inWindow(ref.current).then(rect => (
+      {x: rect.x - cached.x, y: rect.y - cached.y, width: rect.width, height: rect.height}));
+  }
+  return Promise.all([inWindow(ref.current), inWindow(layer)]).then(([rect, origin]) => {
+    if (layer) layerOrigin = {x: origin.x, y: origin.y};
+    return {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height};
+  });
 }
 
 /** A place in the window (`pressedAt`) as an anchor in the top layer: where the pointer was at a secondary click, for
  * a menu to open right there. */
 export function pointed(at: {x: number; y: number}): Promise<Rect> {
-  return inWindow(layer).then(origin => ({x: at.x - origin.x, y: at.y - origin.y, width: 0, height: 0, pointed: true}));
+  const cached = layerOrigin;
+  if (cached) {
+    return Promise.resolve({x: at.x - cached.x, y: at.y - cached.y, width: 0, height: 0, pointed: true});
+  }
+  return inWindow(layer).then(origin => {
+    if (layer) layerOrigin = {x: origin.x, y: origin.y};
+    return {x: at.x - origin.x, y: at.y - origin.y, width: 0, height: 0, pointed: true};
+  });
 }
 
 /** The anchor of a row's menu, `width` wide: under the row with its right edge at the row's, or where the pointer was

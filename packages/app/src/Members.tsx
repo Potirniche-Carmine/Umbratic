@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Pulse} from './Chat';
 import {Hoverable, Tip} from './controls';
@@ -55,9 +55,9 @@ function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | 
  * One agent of the team: its face, which changes its model, and beside it its model's name over what it is doing, or
  * else its seat in words (which worker, its effort, Fast, At limit), which opens what it is doing.
  */
-const Member = memo(function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap, onRemove}: {
+const Member = memo(function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap, removeIndex, onRemoveWorker}: {
   channelId: string; agent: Agent; providers: Provider[]; active: boolean; status: string; paused?: boolean;
-  onSelect: (handle: string) => void; onSwap?: (handle: string, anchor: Rect) => void; onRemove?: () => void;
+  onSelect: (handle: string) => void; onSwap?: (handle: string, anchor: Rect) => void; removeIndex?: number; onRemoveWorker?: (index: number) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [rowHovered, setRowHovered] = useState(false);
@@ -66,6 +66,7 @@ const Member = memo(function Member({channelId, agent, providers, active, status
   const role = roleLabel(agent.handle);
   const name = agentModelName(agent, providers);
   const line = active ? (note || status) : memberSeatLine(agent, providers, atLimit(providers.find(provider => provider.id === agent.provider)));
+  const canRemove = removeIndex !== undefined && !!onRemoveWorker;
   return <View {...rowHover} style={styles.member}>
     {onSwap ? <FaceButton provider={agent.provider} label={`Change the model of ${role}`} onOpen={anchor => onSwap(agent.handle, anchor)} />
       : <View style={styles.face}><Face provider={agent.provider} size={FACE} /></View>}
@@ -78,8 +79,8 @@ const Member = memo(function Member({channelId, agent, providers, active, status
       </View>
       {line ? <Text selectable={false} numberOfLines={1} style={active ? styles.lineActive : styles.line}>{line}</Text> : null}
     </Hoverable>
-    {onRemove && rowHovered ? <Tip text={`Remove ${role}`}>
-      <Hoverable accessibilityRole="button" accessibilityLabel={`Remove ${role}`} hitSlop={4} onPress={onRemove}
+    {canRemove && rowHovered ? <Tip text={`Remove ${role}`}>
+      <Hoverable accessibilityRole="button" accessibilityLabel={`Remove ${role}`} hitSlop={4} onPress={() => onRemoveWorker(removeIndex)}
         style={({hovered, pressed}) => [styles.removeButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
         {({hovered}) => <Icon name="close" color={hovered ? colors.text : colors.muted} size={14} />}
       </Hoverable>
@@ -137,6 +138,16 @@ export const Members = memo(function Members({channelId, team, userName, provide
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const panelRef = useRef<View>(null);
+  const panelRectRef = useRef<Rect | null>(null);
+  const measurePanel = useCallback(() => {
+    measure(panelRef).then(panel => {
+      if (panel.width > 0) panelRectRef.current = panel;
+    });
+  }, []);
+  useEffect(() => {
+    measurePanel();
+    return () => { panelRectRef.current = null; };
+  }, [measurePanel]);
   const [picking, setPicking] = useState<Picking | null>(null);
   const messages = latestRun?.messages ?? EMPTY_MESSAGES;
   const live = working ? activity : EMPTY_ACTIVITY;
@@ -151,13 +162,19 @@ export const Members = memo(function Members({channelId, team, userName, provide
 
   const set = useCallback((change: Partial<TeamSetup>) => onSetTeam?.({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);
   const openPicker = useCallback((anchor: Rect, seat: Picking['seat']) => {
-    measure(panelRef).then(panel => {
+    const apply = (panel: Rect) => {
       if (panel.width > 0) {
         const width = Math.min(MODEL_PICKER_WIDTH, Math.max(180, panel.width - FACE_LEFT - CONTENT_RIGHT));
         setPicking({anchor: {...anchor, x: panel.x + FACE_LEFT}, width, seat});
       } else {
         setPicking({anchor, seat});
       }
+    };
+    const cached = panelRectRef.current;
+    if (cached) { apply(cached); return; }
+    measure(panelRef).then(panel => {
+      if (panel.width > 0) panelRectRef.current = panel;
+      apply(panel);
     });
   }, []);
   const swap = useCallback((handle: string, anchor: Rect) => {
@@ -165,10 +182,15 @@ export const Members = memo(function Members({channelId, team, userName, provide
     openPicker(anchor, worker ? Number(worker[1]) - 1 : handle === 'lead' ? 'lead' : 'reviewer');
   }, [openPicker]);
 
-  const renderAgent = (agent: Agent, onRemove?: () => void) => {
+  const removeWorkerAt = useCallback((index: number) => {
+    set({workers: setup.workers.filter((_, at) => at !== index)});
+  }, [set, setup.workers]);
+
+  const renderAgent = (agent: Agent, removeIndex?: number) => {
     const status = agentStatus(agent, messages, live, working, leadWait);
     return <Member key={agent.handle} channelId={channelId} agent={agent} providers={providers} active={status.active} status={status.text}
-      paused={paused} onSelect={onSelectAgent} onSwap={onSetTeam ? swap : undefined} onRemove={onSetTeam ? onRemove : undefined} />;
+      paused={paused} onSelect={onSelectAgent} onSwap={onSetTeam ? swap : undefined}
+      removeIndex={onSetTeam ? removeIndex : undefined} onRemoveWorker={onSetTeam && workers.length > 1 ? removeWorkerAt : undefined} />;
   };
   const renderSubagent = (handle: string) => {
     const who = whoIs(handle, latestRun, team.agents, providers, activity);
@@ -216,7 +238,6 @@ export const Members = memo(function Members({channelId, team, userName, provide
 
   const addWorker = () => set({workers: [...setup.workers, setup.workers[setup.workers.length - 1] ?? leadSeat]});
   const removeLastWorker = () => { if (setup.workers.length > 1) set({workers: setup.workers.slice(0, -1)}); };
-  const removeWorkerAt = (index: number) => { if (setup.workers.length > 1) set({workers: setup.workers.filter((_, at) => at !== index)}); };
   const workersRight = onSetTeam && <View style={styles.sectionActions}>
     <View style={styles.action}>
       <SwapBadge label="Change every worker’s model" ring={colors.panel} size={SECTION_SWAP} onOpen={anchor => openPicker(anchor, 'workers')} />
@@ -229,7 +250,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
       : <SectionButton icon="plus" label="Add a reviewer" onPress={() => set({reviewer: lastReviewer ?? leadSeat, review: true})} />}
   </View>;
 
-  return <View ref={panelRef} collapsable={false} style={styles.panel}>
+  return <View ref={panelRef} collapsable={false} onLayout={measurePanel} style={styles.panel}>
     <View style={styles.top}>
       <Text selectable={false} numberOfLines={1} style={styles.title}>Members</Text>
       <PanelHeaderButton icon="close" label="Hide members" onPress={onClose} />
@@ -238,7 +259,7 @@ export const Members = memo(function Members({channelId, team, userName, provide
       <RosterPerson userName={userName} size={FACE} />
       {lead ? <Section title="Lead" color={roleColor('lead', colors)}>{renderAgent(lead)}</Section> : null}
       <Section title={`Workers — ${workers.length}`} color={roleColor('worker', colors)} right={workersRight}>
-        {workers.map((worker, index) => renderAgent(worker, workers.length > 1 ? () => removeWorkerAt(index) : undefined))}
+        {workers.map((worker, index) => renderAgent(worker, workers.length > 1 ? index : undefined))}
       </Section>
       <Section title="Reviewer" color={roleColor('reviewer', colors)} right={reviewerRight}>
         {reviewer ? renderAgent(reviewer) : <ReviewerOff providers={providers} fallback={leadSeat} onSwap={onSetTeam ? anchor => openPicker(anchor, 'reviewer') : undefined} />}

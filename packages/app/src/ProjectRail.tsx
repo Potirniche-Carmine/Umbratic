@@ -86,6 +86,33 @@ const RailTile = memo(function RailTile({
   </View>;
 });
 
+const ProjectRailTile = memo(function ProjectRailTile({
+  project, selected, state, paused, canMenu, onSelect, onOpenMenu,
+}: {
+  project: Project;
+  selected: boolean;
+  state: Dot | null;
+  paused?: boolean;
+  canMenu: boolean;
+  onSelect: (project: Project) => void;
+  onOpenMenu: (projectId: string, anchor: Rect) => void;
+}) {
+  const handlePress = useCallback(() => onSelect(project), [onSelect, project]);
+  const handleMenu = useCallback((anchor: Rect) => onOpenMenu(project.id, anchor), [onOpenMenu, project.id]);
+  const renderIcon = useCallback(() => <ProjectIcon project={project} size={TILE} radius={0} />, [project]);
+  return <RailTile
+    label={project.name}
+    tip={project.name}
+    selected={selected}
+    state={state}
+    paused={paused}
+    onPress={handlePress}
+    onContextMenu={canMenu ? handleMenu : undefined}
+  >
+    {renderIcon}
+  </RailTile>;
+});
+
 /**
  * Far-left 68-point project rail: the Board tile, a short hairline, each project as a 44-point ProjectIcon (draggable to
  * reorder, right-click for Edit / Mark as read / Remove), and a + tile for a new project.
@@ -111,6 +138,7 @@ export const ProjectRail = memo(function ProjectRail({
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [menu, setMenu] = useState<{projectId: string; anchor: Rect} | null>(null);
+  const openProjectMenu = useCallback((projectId: string, anchor: Rect) => setMenu({projectId, anchor}), []);
 
   const homeDot = useMemo(() => summary(channels), [channels]);
   const projectIds = useMemo(() => projects.map(item => item.id), [projects]);
@@ -152,17 +180,15 @@ export const ProjectRail = memo(function ProjectRail({
         const state = dots.get(project.id) ?? null;
         const selected = !homeOpen && project.id === openProjectId;
         const canMenu = !!(onEdit || onRemove || (onMarkRead && readableProjects.has(project.id)));
-        return <RailTile
-          label={project.name}
-          tip={project.name}
+        return <ProjectRailTile
+          project={project}
           selected={selected}
           state={state}
           paused={paused}
-          onPress={() => onSelect(project)}
-          onContextMenu={canMenu ? anchor => setMenu({projectId: project.id, anchor}) : undefined}
-        >
-          {() => <ProjectIcon project={project} size={TILE} radius={0} />}
-        </RailTile>;
+          canMenu={canMenu}
+          onSelect={onSelect}
+          onOpenMenu={openProjectMenu}
+        />;
       }}</DragList> : null}
       {onCreate ? <View style={projects.length > 0 ? styles.addGap : undefined}>
         <RailTile

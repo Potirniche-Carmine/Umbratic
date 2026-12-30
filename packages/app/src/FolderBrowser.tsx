@@ -1,5 +1,5 @@
 import React, {memo, useCallback, useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
 import {DialogSheet, SingleLineInput} from './Dialog';
@@ -7,6 +7,9 @@ import {noFocusRing} from './host';
 import {Icon} from './Icon';
 import {Portal} from './Portal';
 import type {Browse, BrowseEntry} from './protocol';
+
+const INITIAL_ENTRIES = 30;
+const LOAD_MORE_ENTRIES = 40;
 
 /** A path inside `root`, written from `root`. */
 export function relativePath(root: string, path: string): string {
@@ -34,10 +37,11 @@ const EntryRow = memo(function EntryRow({entry, onChoose}: {entry: BrowseEntry; 
 function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrowserProps) {
   const styles = useStyles();
   const [listing, setListing] = useState<Browse | null>(null);
+  const [shownCount, setShownCount] = useState(INITIAL_ENTRIES);
   const [field, setField] = useState(start ?? '');
   const [error, setError] = useState<string | null>(null);
   const go = useCallback((path?: string) => {
-    browse(path, files).then(result => { setListing(result); setField(result.path); setError(null); },
+    browse(path, files).then(result => { setListing(result); setShownCount(INITIAL_ENTRIES); setField(result.path); setError(null); },
       cause => setError(cause instanceof Error ? cause.message : String(cause)));
   }, [browse, files]);
   useEffect(() => { go(start); }, []);
@@ -45,6 +49,14 @@ function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrow
     if (entry.folder) go(entry.path);
     else { onClose(); onChoose(entry.path); }
   }, [go, onClose, onChoose]);
+  const total = listing?.entries.length ?? 0;
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const {contentOffset, contentSize, layoutMeasurement} = event.nativeEvent;
+    if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 140) {
+      setShownCount(prev => (prev < total ? Math.min(total, prev + LOAD_MORE_ENTRIES) : prev));
+    }
+  }, [total]);
+  const entries = listing ? (total <= shownCount ? listing.entries : listing.entries.slice(0, shownCount)) : null;
   return <DialogSheet title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
     <Text accessibilityRole={error ? 'alert' : undefined} numberOfLines={2} style={styles.error}>{error ?? ''}</Text>
     <Button label="Cancel" onPress={onClose} />
@@ -55,8 +67,9 @@ function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrow
       <SingleLineInput value={field} onChangeText={setField} onSubmitEditing={() => go(field)} accessibilityLabel="Path"
         autoCorrect={false} autoCapitalize="none" spellCheck={false} style={styles.path} />
     </View>
-    <ScrollView {...noFocusRing} style={styles.list} contentContainerStyle={styles.listContent} keyboardShouldPersistTaps="handled">
-      {listing?.entries.map(entry => <EntryRow key={entry.path} entry={entry} onChoose={choose} />)}
+    <ScrollView {...noFocusRing} style={styles.list} contentContainerStyle={styles.listContent} keyboardShouldPersistTaps="handled"
+      scrollEventThrottle={16} onScroll={onScroll}>
+      {entries?.map(entry => <EntryRow key={entry.path} entry={entry} onChoose={choose} />)}
       {listing && !listing.entries.length && <Text style={styles.nothing}>{files ? 'Nothing here.' : 'No folders here.'}</Text>}
     </ScrollView>
   </DialogSheet>;

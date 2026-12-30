@@ -1,7 +1,7 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {ScrollView, StyleSheet, Text, TextInput, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {Avatar} from './Avatar';
-import {dot, jumpList, outstanding} from './attention';
+import {dot, jumpList, outstanding, type Dot} from './attention';
 import {Hoverable} from './controls';
 import {hasDraft} from './drafts';
 import {pressEscape, useEscape} from './escape';
@@ -18,23 +18,55 @@ import {themed, useTheme} from './theme';
 const ROW = 38;
 const GAP = 2;
 const LIST = 340;
+const INITIAL_ROWS = 18;
+const LOAD_MORE_ROWS = 24;
 const JUMP_KEYS = ['ArrowDown', 'ArrowUp', 'Enter', 'Escape'] as const;
 
 type JumpProps = {channels: Channel[]; projects: Project[]; providers: Provider[]; onOpen: (id: string) => void; onClose: () => void};
+
+const JumpRow = memo(function JumpRow({item, place, state, selected, onPick}: {
+  item: Channel; place: string; state: Dot | null; selected: boolean; onPick: (id: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const handlePress = useCallback(() => onPick(item.id), [onPick, item.id]);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}${place ? `, ${place}` : ''}`}
+    onPress={handlePress}
+    style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, selected && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
+    {item.model ? <Avatar provider={item.model.provider} size={22} />
+      : <View style={styles.tile}><Icon name="chatDots" color={colors.secondary} size={13} /></View>}
+    <View style={styles.nameWrap}>
+      <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
+    </View>
+    <Text selectable={false} numberOfLines={1} style={styles.folder}>{place}</Text>
+    <View style={styles.dot}>{state ? <StatusDot state={state} /> : null}</View>
+  </Hoverable>;
+});
 
 function JumpBody({channels, projects, providers, onOpen, onClose}: JumpProps) {
   const {colors} = useTheme(); const styles = useStyles();
   useEscape(onClose);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
-  const shown = useMemo(() => {
+  const [shownCount, setShownCount] = useState(INITIAL_ROWS);
+  const lookup = useMemo(() => {
     const projectName = new Map(projects.map(project => [project.id, project.name]));
-    const model = (channel: Channel) => chatModelName(channel, providers);
+    const modelNames = new Map(channels.map(channel => [channel.id, chatModelName(channel, providers)]));
+    return {projectName, modelNames};
+  }, [channels, projects, providers]);
+  const shown = useMemo(() => {
+    const model = (channel: Channel) => lookup.modelNames.get(channel.id) ?? '';
     return jumpList(channels, projects, query, model).map(item => ({
-      item, place: projectName.get(item.projectId) ?? '', state: dot(item),
+      item, place: lookup.projectName.get(item.projectId) ?? '', state: dot(item),
     }));
-  }, [channels, projects, query, providers]);
+  }, [channels, projects, query, lookup]);
   const at = Math.min(index, Math.max(0, shown.length - 1));
+  useEffect(() => { setShownCount(INITIAL_ROWS); }, [query]);
+  useEffect(() => {
+    if (at >= shownCount - 2 && shownCount < shown.length) {
+      setShownCount(prev => Math.min(shown.length, Math.max(prev + LOAD_MORE_ROWS, at + LOAD_MORE_ROWS)));
+    }
+  }, [at, shownCount, shown.length]);
+  const visible = useMemo(() => (shown.length <= shownCount ? shown : shown.slice(0, shownCount)), [shown, shownCount]);
   const list = useRef<ScrollView>(null);
   const offset = useRef(0);
   // The row the arrows reach stays in sight.
@@ -43,6 +75,13 @@ function JumpBody({channels, projects, providers, onOpen, onClose}: JumpProps) {
     if (top < offset.current) list.current?.scrollTo({y: top, animated: false});
     else if (top + ROW > offset.current + LIST) list.current?.scrollTo({y: top + ROW - LIST, animated: false});
   }, [at]);
+  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const {contentOffset, contentSize, layoutMeasurement} = event.nativeEvent;
+    offset.current = contentOffset.y;
+    if (contentOffset.y + layoutMeasurement.height >= contentSize.height - ROW * 4) {
+      setShownCount(prev => (prev < shown.length ? Math.min(shown.length, prev + LOAD_MORE_ROWS) : prev));
+    }
+  }, [shown.length]);
   const pick = useCallback((id: string) => { onClose(); onOpen(id); }, [onClose, onOpen]);
   const onKey = ({key}: KeyInfo): boolean => {
     if (key === 'Escape') return pressEscape();
@@ -75,19 +114,9 @@ function JumpBody({channels, projects, providers, onOpen, onClose}: JumpProps) {
             onKeyPress={event => { if (!desktop && onKeyRef.current(pressedKey(event))) event.preventDefault(); }} {...desktopKeys} />
         </View>
         <ScrollView ref={list} {...noFocusRing} style={styles.list} contentContainerStyle={styles.rows} keyboardShouldPersistTaps="handled"
-          scrollEventThrottle={16} onScroll={event => { offset.current = event.nativeEvent.contentOffset.y; }}>
-          {shown.map(({item, place, state}, row) => (
-            <Hoverable key={item.id} accessibilityRole="button" accessibilityLabel={`${describe(item, hasDraft(item.id))}${place ? `, ${place}` : ''}`}
-              onPress={() => pick(item.id)}
-              style={({hovered, pressed}) => [styles.row, hovered && {backgroundColor: colors.fill}, row === at && {backgroundColor: colors.menuSelected}, pressed && {opacity: 0.85}]}>
-              {item.model ? <Avatar provider={item.model.provider} size={22} />
-                : <View style={styles.tile}><Icon name="chatDots" color={colors.secondary} size={13} /></View>}
-              <View style={styles.nameWrap}>
-                <Text selectable={false} numberOfLines={1} style={[styles.name, outstanding(item) && styles.bold]}>{item.name}</Text>
-              </View>
-              <Text selectable={false} numberOfLines={1} style={styles.folder}>{place}</Text>
-              <View style={styles.dot}>{state ? <StatusDot state={state} /> : null}</View>
-            </Hoverable>
+          scrollEventThrottle={16} onScroll={onScroll}>
+          {visible.map(({item, place, state}, row) => (
+            <JumpRow key={item.id} item={item} place={place} state={state} selected={row === at} onPick={pick} />
           ))}
           {!shown.length ? <Text selectable={false} style={styles.none}>Nothing matches.</Text> : null}
         </ScrollView>

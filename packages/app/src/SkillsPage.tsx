@@ -1,4 +1,4 @@
-import React, {memo, useEffect, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Button, Hoverable, IconButton} from './controls';
 import {ConfirmDialog, DialogSheet, SingleLineInput} from './Dialog';
@@ -122,6 +122,33 @@ export function SkillDialog(props: SkillDialogProps) {
   return <Portal><SkillDialogBody {...props} /></Portal>;
 }
 
+const INITIAL_SKILLS = 24;
+const SKILL_CHUNK = 30;
+
+const SkillRow = memo(function SkillRow({skill, usedBy, last, onOpen, onAskRemove}: {
+  skill: UmbraticSkill; usedBy: string | undefined; last: boolean;
+  onOpen: (name: string) => void; onAskRemove?: (name: string) => void;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const handleOpen = useCallback(() => onOpen(skill.name), [onOpen, skill.name]);
+  const handleRemove = useCallback(() => onAskRemove?.(skill.name), [onAskRemove, skill.name]);
+  return <Hoverable accessibilityRole="button" accessibilityLabel={skill.name}
+    onPress={handleOpen}
+    style={({hovered, pressed}) => [
+      styles.row,
+      last && styles.rowLast,
+      hovered && {backgroundColor: colors.fill},
+      pressed && {opacity: 0.78},
+    ]}>
+    <View style={styles.copy}>
+      <Text numberOfLines={1} style={styles.name}>{skill.name}</Text>
+      {skill.description ? <Text numberOfLines={2} style={styles.caption}>{skill.description}</Text> : null}
+      {usedBy ? <Text numberOfLines={1} style={styles.usedBy}>{usedBy}</Text> : null}
+    </View>
+    {onAskRemove ? <IconButton icon="trash" label={`Delete ${skill.name}`} size={14} onPress={handleRemove} /> : null}
+  </Hoverable>;
+});
+
 /** Lists saved Umbratic skills in Settings › Skills. */
 export const SkillsPage = memo(function SkillsPage({skills, automations, onOpen, onRemove}: {
   skills: UmbraticSkill[];
@@ -129,8 +156,28 @@ export const SkillsPage = memo(function SkillsPage({skills, automations, onOpen,
   onOpen: (name: string) => void;
   onRemove?: (name: string) => Promise<unknown>;
 }) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const styles = useStyles();
   const [removing, setRemoving] = useState<string | null>(null);
+  const [mountedCount, setMountedCount] = useState(() => Math.min(skills.length, INITIAL_SKILLS));
+  const usedByMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const item of automations) {
+      for (const name of item.skills) {
+        const list = map.get(name);
+        if (list) list.push(item.title);
+        else map.set(name, [item.title]);
+      }
+    }
+    return map;
+  }, [automations]);
+  const askRemove = useCallback((name: string) => setRemoving(name), []);
+  useEffect(() => {
+    if (mountedCount >= skills.length) return;
+    const frame = requestAnimationFrame(() => {
+      setMountedCount(prev => Math.min(skills.length, prev + SKILL_CHUNK));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [mountedCount, skills.length]);
 
   if (!skills.length) {
     return <View style={styles.group}>
@@ -140,25 +187,13 @@ export const SkillsPage = memo(function SkillsPage({skills, automations, onOpen,
     </View>;
   }
 
+  const visible = mountedCount < skills.length ? skills.slice(0, mountedCount) : skills;
   return <>
     <View style={styles.group}>
-      {skills.map((skill, index) => {
-        const usedBy = automations.filter(item => item.skills.includes(skill.name)).map(item => item.title);
-        return <Hoverable key={skill.name} accessibilityRole="button" accessibilityLabel={skill.name}
-          onPress={() => onOpen(skill.name)}
-          style={({hovered, pressed}) => [
-            styles.row,
-            index === skills.length - 1 && styles.rowLast,
-            hovered && {backgroundColor: colors.fill},
-            pressed && {opacity: 0.78},
-          ]}>
-          <View style={styles.copy}>
-            <Text numberOfLines={1} style={styles.name}>{skill.name}</Text>
-            {skill.description ? <Text numberOfLines={2} style={styles.caption}>{skill.description}</Text> : null}
-            {usedBy.length ? <Text numberOfLines={1} style={styles.usedBy}>{usedBy.join(' · ')}</Text> : null}
-          </View>
-          {onRemove ? <IconButton icon="trash" label={`Delete ${skill.name}`} size={14} onPress={() => setRemoving(skill.name)} /> : null}
-        </Hoverable>;
+      {visible.map((skill, index) => {
+        const usedBy = usedByMap.get(skill.name);
+        return <SkillRow key={skill.name} skill={skill} usedBy={usedBy?.length ? usedBy.join(' · ') : undefined}
+          last={index === skills.length - 1} onOpen={onOpen} onAskRemove={onRemove ? askRemove : undefined} />;
       })}
     </View>
     {removing && onRemove ? <ConfirmDialog title={`Delete ${removing}?`} body="Saved instructions will be removed." confirm="Delete"

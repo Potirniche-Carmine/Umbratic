@@ -336,6 +336,9 @@ export const Sidebar = memo(function Sidebar({
   const shownEnvironment = environmentMenu && environments?.list.find(item => item.id === environmentMenu.id);
   const runEnvironment = (action: () => void) => () => { setEnvironmentMenu(null); action(); };
 
+  const handleOpenNotes = useCallback(() => { if (project && onNotes) onNotes(project); }, [project, onNotes]);
+  const handleOpenArtifacts = useCallback(() => { if (project && onArtifacts) onArtifacts(project); }, [project, onArtifacts]);
+
   const projectMenuOpen = !!(project && !loading && projectMenu && hasProjectMenu);
   const chatMenuOpen = !!(shown && menu && (shown.archived ? (onArchive || onDelete) : (editable || readable(shown))));
   const environmentMenuOpen = !!(environments && shownEnvironment && environmentMenu);
@@ -385,8 +388,8 @@ export const Sidebar = memo(function Sidebar({
         <View style={[styles.skeletonBar, {width: '60%'}]} />
         <View style={[styles.skeletonBar, {width: '48%'}]} />
       </View> : project ? <>
-      {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={() => onNotes(project)} /> : null}
-      {onArtifacts ? <Row label="Artifacts" icon="shapes" state={null} bold={false} selected={!!artifactsOpen} onPress={() => onArtifacts(project)} /> : null}
+      {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={handleOpenNotes} /> : null}
+      {onArtifacts ? <Row label="Artifacts" icon="shapes" state={null} bold={false} selected={!!artifactsOpen} onPress={handleOpenArtifacts} /> : null}
       {onArchived ? <Row label="Archived" icon="archive" state={null} bold={false} selected={!!archivedOpen} onPress={onArchived} /> : null}
       <SectionHeader title="Chats" first={!onNotes && !onArtifacts && !onArchived}>
         {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}

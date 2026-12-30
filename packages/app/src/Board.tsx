@@ -24,8 +24,9 @@ const STACK_BELOW = 720;
 /** The widest a lane grows on a wide window, and the room between lanes. */
 const LANE_MOST = 380;
 const LANE_GAP = 16;
-/** Cards mounted on the first frame per lane; any remaining cards follow on the next animation frame. */
-const FIRST_FRAME_CARDS = 20;
+/** Cards mounted on the first frame per lane; remaining cards mount in chunks per animation frame. */
+const FIRST_FRAME_CARDS = 8;
+const CARD_CHUNK = 12;
 
 function cardWhere(channel: Channel, project?: Project): string {
   return project ? `${channel.name} · ${project.name}` : channel.name;
@@ -169,13 +170,13 @@ const Lane = memo(function Lane({column, channels, byId, projectById, lead, agen
 }) {
   const styles = useStyles();
   const count = column.cards.length;
-  const [expanded, setExpanded] = useState(() => count <= FIRST_FRAME_CARDS);
+  const [mountedCount, setMountedCount] = useState(() => Math.min(count, FIRST_FRAME_CARDS));
   useEffect(() => {
-    if (count <= FIRST_FRAME_CARDS || expanded) return;
-    const frame = requestAnimationFrame(() => setExpanded(true));
+    if (mountedCount >= count) return;
+    const frame = requestAnimationFrame(() => setMountedCount(prev => Math.min(count, prev + CARD_CHUNK)));
     return () => cancelAnimationFrame(frame);
-  }, [count, expanded]);
-  const shown = expanded || count <= FIRST_FRAME_CARDS ? column.cards : column.cards.slice(0, FIRST_FRAME_CARDS);
+  }, [count, mountedCount]);
+  const shown = mountedCount < count ? column.cards.slice(0, mountedCount) : column.cards;
   return <View style={[styles.lane, stacked && styles.laneStacked]}>
     <View accessible accessibilityRole="header" accessibilityLabel={columnHeader(column)} style={styles.laneHead}>
       <LaneDot id={column.id} busy={count > 0} paused={paused} />

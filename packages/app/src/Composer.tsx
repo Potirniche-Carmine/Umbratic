@@ -829,8 +829,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         return;
       }
     }
-    // Fast path: already clamped at MAX_HEIGHT and text added at the end with same width — height cannot change, skip reflow.
-    if (!widthChanged && pendingWebCursorRef.current === null && heightRef.current === MAX_HEIGHT && measuredDraft !== null && draft.startsWith(measuredDraft)) {
+    // Fast path: already clamped at MAX_HEIGHT with same width — height cannot shrink when growing or far above the max cap, skip reflow.
+    if (
+      !widthChanged &&
+      pendingWebCursorRef.current === null &&
+      heightRef.current === MAX_HEIGHT &&
+      measuredDraft !== null &&
+      (draft.startsWith(measuredDraft) ||
+        draft.length >= measuredDraft.length ||
+        draft.length > Math.max(800, Math.ceil((MAX_HEIGHT / LINE) * Math.max(40, (widthKey - 32) / 7) * 1.5)))
+    ) {
       if (node.style.height !== `${MAX_HEIGHT}px`) node.style.height = `${MAX_HEIGHT}px`;
       if (node.style.overflowY !== 'auto') node.style.overflowY = 'auto';
       return;
@@ -1573,6 +1581,39 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   const sendRef = useRef(send);
   sendRef.current = send;
   const stableSend = useCallback(() => sendRef.current(), []);
+  const leftGripHover = useMemo(
+    () => hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current))),
+    [],
+  );
+  const rightGripHover = useMemo(
+    () => hoverProps(over => setSideHovered(over ? 'right' : current => (current === 'right' ? null : current))),
+    [],
+  );
+  const onFocusRef = useRef(onFocus);
+  onFocusRef.current = onFocus;
+  const systemOnRef = useRef(systemOn);
+  systemOnRef.current = systemOn;
+  const stopSystemRef = useRef(stopSystem);
+  stopSystemRef.current = stopSystem;
+  const handleInputFocus = useCallback(() => {
+    setFocused(true);
+    onFocusRef.current?.();
+  }, []);
+  const handleInputBlur = useCallback(() => {
+    setFocused(false);
+    if (desktop && systemOnRef.current) stopSystemRef.current(false);
+  }, []);
+  const handleSelectionChange = useCallback((event: NativeSyntheticEvent<{selection: {start: number; end: number}}>) => {
+    const nextSel = event.nativeEvent.selection;
+    selectionRef.current = nextSel;
+    caretRef.current = nextSel.end;
+    setOnListLine(isMarkdownListLine(draftRef.current, nextSel.end));
+    if (draftRef.current.includes('@')) {
+      const nextCaret = nextSel.start === nextSel.end ? nextSel.end : -1;
+      setCaretSeen(prev => (prev === nextCaret ? prev : nextCaret));
+    }
+    setSelection(prev => (prev ? undefined : prev));
+  }, []);
   const queuedCount = queuedItems?.length ?? 0;
   const barItems = queuedCount > 0 ? queuedItems! : null;
 
@@ -1587,11 +1628,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     {barItems ? <ComposerQueueBar items={barItems} preferredWidth={preferredWidth}
       onSendNow={onSendNow} onEditQueued={onEditQueued} onCancelQueued={onCancelQueued} /> : null}
     <View ref={box} onLayout={onBoxLayout} style={[styles.box, {width: '100%', maxWidth: preferredWidth}, (focused || !!resizingX) && {borderColor: colors.muted}]} collapsable={false}>
-      {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...hoverProps(over => setSideHovered(over ? 'left' : current => (current === 'left' ? null : current)))}
+      {wideEnoughToResizeX && <View {...panLeft.panHandlers} {...leftGripHover}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideLeft, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'left' || resizingX === 'left'} />
       </View>}
-      {wideEnoughToResizeX && <View {...panRight.panHandlers} {...hoverProps(over => setSideHovered(over ? 'right' : current => (current === 'right' ? null : current)))}
+      {wideEnoughToResizeX && <View {...panRight.panHandlers} {...rightGripHover}
         accessibilityLabel="Resize message box width" style={[styles.sideStrip, styles.sideRight, cursorStyle('col-resize')]}>
         <SideGrip active={sideHovered === 'right' || resizingX === 'right'} />
       </View>}
@@ -1607,24 +1648,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
           placeholderTextColor={colors.placeholder} selectionColor={windows ? undefined : colors.selection}
           accessibilityLabel={isDirect ? `Message ${leadName}` : 'Message to the lead'}
           selection={selection}
-          onSelectionChange={event => {
-            const nextSel = event.nativeEvent.selection;
-            selectionRef.current = nextSel;
-            caretRef.current = nextSel.end;
-            setOnListLine(isMarkdownListLine(draftRef.current, nextSel.end));
-            if (draftRef.current.includes('@')) {
-              const nextCaret = nextSel.start === nextSel.end ? nextSel.end : -1;
-              setCaretSeen(prev => (prev === nextCaret ? prev : nextCaret));
-            }
-            if (selection) setSelection(undefined);
-          }}
-          onFocus={() => { setFocused(true); onFocus?.(); }}
+          onSelectionChange={handleSelectionChange}
+          onFocus={handleInputFocus}
           // System dictation stops when the field loses focus; only clear its button state.
           // Local model dictation stays on until explicitly stopped (even if focus leaves for Settings or another app).
-          onBlur={() => {
-            setFocused(false);
-            if (desktop && systemOn) stopSystem(false);
-          }}
+          onBlur={handleInputBlur}
           onKeyPress={onKeyPress} {...desktopKeys}
           {...(macos ? {pastedTypes: MACOS_PASTED_TYPES, onPaste: handleNativePaste, hideVerticalScrollIndicator: true} : {})}
           scrollEnabled={desktop || shownHeight >= MAX_HEIGHT}

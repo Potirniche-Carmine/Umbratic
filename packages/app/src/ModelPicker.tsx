@@ -1,4 +1,4 @@
-import React, {memo, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useCallback, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle} from 'react-native';
 import {CircleFill} from './Avatar';
 import {Hoverable} from './controls';
@@ -60,9 +60,9 @@ function submenuSize(model: Model): Size {
 
 /** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. A model that runs on
  * this computer says Local, quietly, among its CLI's hosted ones. */
-const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, more, open, pointer, press, onPick}: {
+const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, more, open, pointer, press, onPickId}: {
   id: string; label: string; providerMark?: Provider['id']; local?: boolean; on: boolean; more: boolean;
-  open: boolean; pointer: SubmenuAim['pointer']; press: SubmenuAim['press']; onPick: () => void;
+  open: boolean; pointer: SubmenuAim['pointer']; press: SubmenuAim['press']; onPickId: (id: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
@@ -75,7 +75,7 @@ const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, mor
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
-      onPress={() => (more ? press(id, ref) : onPick())} style={styles.rowPress}>
+      onPress={() => (more ? press(id, ref) : onPickId(id))} style={styles.rowPress}>
       <View style={styles.rowIcon}>{providerMark ? <ProviderMark provider={providerMark} size={13} /> : null}</View>
       <Text numberOfLines={1} selectable={false} style={styles.rowText}>{label}</Text>
       {local || on || more ? <View style={styles.rowTail}>
@@ -89,7 +89,10 @@ const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, mor
 
 /** A row with no submenu of its own: pointing at it closes the one open, as `useSubmenuAim` allows. */
 function Plain({id, aim, children}: {id: string; aim: SubmenuAim; children: ReactNode}) {
-  return <View {...hoverProps(aim.pointer(id, null))}>{children}</View>;
+  const pointerRef = useRef(aim.pointer);
+  pointerRef.current = aim.pointer;
+  const hover = useMemo(() => hoverProps((over, event) => pointerRef.current(id, null)(over, event)), [id]);
+  return <View {...hover}>{children}</View>;
 }
 
 /**
@@ -192,6 +195,24 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
     () => new Map<string, {provider: Provider['id']; model: Model}>(found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const))),
     [found],
   );
+  const byIdRef = useRef(byId);
+  byIdRef.current = byId;
+  const isOnRef = useRef(isOn);
+  isOnRef.current = isOn;
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const onPickRef = useRef(onPick);
+  onPickRef.current = onPick;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onPickId = useCallback((id: string) => {
+    const entry = byIdRef.current.get(id);
+    if (!entry) return;
+    onCloseRef.current();
+    if (!isOnRef.current(entry.provider, entry.model)) {
+      onPickRef.current(pickModel(valueRef.current, entry.provider, entry.model));
+    }
+  }, []);
   const aim = useSubmenuAim(id => {
     const entry = byId.get(id);
     return entry ? submenuSize(entry.model) : {width: SUBMENU_WIDTH, height: 0};
@@ -234,7 +255,7 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
             providerMark={pinned.provider.id} label={modelLabel(pinned.model)} local={pinned.model.local}
             on={isOn(pinned.provider.id, pinned.model)} more={hasSubmenu(pinned.model)}
             open={aim.open?.id === `${pinned.provider.id}/${pinned.model.id}`} pointer={aim.pointer} press={aim.press}
-            onPick={close(() => { if (!isOn(pinned.provider.id, pinned.model)) onPick(pickModel(value, pinned.provider.id, pinned.model)); })} />
+            onPickId={onPickId} />
         </> : null}
         {groups.map(({provider, models}, index) => <View key={provider.id}>
           {showTeam || pinned || index > 0 ? <MenuRule /> : null}
@@ -247,7 +268,7 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
             const rowId = `${provider.id}/${model.id}`;
             return <ModelRow key={model.id} id={rowId} label={modelLabel(model)} local={model.local} on={on} more={hasSubmenu(model)}
               open={aim.open?.id === rowId} pointer={aim.pointer} press={aim.press}
-              onPick={close(() => { if (!on) onPick(pickModel(value, provider.id, model)); })} />;
+              onPickId={onPickId} />;
           })}
         </View>)}
         {!showTeam && !found.length ? <Text selectable={false} numberOfLines={2} style={styles.empty}>{searching ? `No models match “${query.trim()}”` : 'No models found'}</Text> : null}

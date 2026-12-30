@@ -1,5 +1,5 @@
-import React, {forwardRef, useEffect, useRef, useState, type ReactNode} from 'react';
-import {Animated, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type MouseEvent, type PressableProps, type StyleProp, type TextStyle, type ViewStyle} from 'react-native';
+import React, {forwardRef, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import {Animated, Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type MouseEvent, type PressableProps, type StyleProp, type TextStyle, type ViewStyle} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {CircleFill} from './Avatar';
 import {mono} from './colors';
@@ -26,13 +26,24 @@ const PlainHoverable = forwardRef<View, HoverableProps>(function PlainHoverable(
   const hovered = (bits & 1) !== 0;
   const pressed = (bits & 2) !== 0;
   useHoverCursor('pointer', hovered && !props.disabled);
+  const handlersRef = useRef({onHoverIn, onHoverOut, onPressIn, onPressOut});
+  handlersRef.current = {onHoverIn, onHoverOut, onPressIn, onPressOut};
+  const hoverHandlers = useMemo(() => pressableHover((over, event) => {
+    if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
+    (over ? handlersRef.current.onHoverIn : handlersRef.current.onHoverOut)?.(event as MouseEvent);
+  }), []);
+  const handlePressIn = useCallback((event: GestureResponderEvent) => {
+    setBits(b => b | 2);
+    handlersRef.current.onPressIn?.(event);
+  }, []);
+  const handlePressOut = useCallback((event: GestureResponderEvent) => {
+    setBits(b => b & ~2);
+    handlersRef.current.onPressOut?.(event);
+  }, []);
   return <Pressable ref={ref} {...noFocusRing} {...INSTANT_PRESS} {...props}
-    {...pressableHover((over, event) => {
-      if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
-      (over ? onHoverIn : onHoverOut)?.(event as MouseEvent);
-    })}
-    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
-    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
+    {...hoverHandlers}
+    onPressIn={handlePressIn}
+    onPressOut={handlePressOut}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed})]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </Pressable>;
@@ -45,13 +56,24 @@ const SpringHoverable = forwardRef<View, HoverableProps & {press: number}>(funct
   useHoverCursor('pointer', hovered && !props.disabled);
   const active = pressed && !props.disabled;
   const scale = useSpring(active ? press : 1, active ? SPRING.pressIn : SPRING.pressOut, NATIVE_DRIVER);
+  const handlersRef = useRef({onHoverIn, onHoverOut, onPressIn, onPressOut});
+  handlersRef.current = {onHoverIn, onHoverOut, onPressIn, onPressOut};
+  const hoverHandlers = useMemo(() => pressableHover((over, event) => {
+    if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
+    (over ? handlersRef.current.onHoverIn : handlersRef.current.onHoverOut)?.(event as MouseEvent);
+  }), []);
+  const handlePressIn = useCallback((event: GestureResponderEvent) => {
+    setBits(b => b | 2);
+    handlersRef.current.onPressIn?.(event);
+  }, []);
+  const handlePressOut = useCallback((event: GestureResponderEvent) => {
+    setBits(b => b & ~2);
+    handlersRef.current.onPressOut?.(event);
+  }, []);
   return <AnimatedPressable ref={ref} {...noFocusRing} {...INSTANT_PRESS} {...props}
-    {...pressableHover((over, event) => {
-      if (!over) setBits(b => b & ~1); else if (!isScrolling()) setBits(b => b | 1);
-      (over ? onHoverIn : onHoverOut)?.(event as MouseEvent);
-    })}
-    onPressIn={event => { setBits(b => b | 2); onPressIn?.(event); }}
-    onPressOut={event => { setBits(b => b & ~2); onPressOut?.(event); }}
+    {...hoverHandlers}
+    onPressIn={handlePressIn}
+    onPressOut={handlePressOut}
     style={[cursorStyle(props.disabled ? 'default' : 'pointer'), style({hovered, pressed}), {transform: [{scale}]}]}>
     {typeof children === 'function' ? children({hovered, pressed}) : children}
   </AnimatedPressable>;

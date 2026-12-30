@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption} from './archive';
 import {Avatar} from './Avatar';
@@ -46,6 +46,7 @@ const NOTICES: {id: Exclude<keyof NotificationSettings, 'sound'>; label: string}
 ];
 /** Each browser's part of the Browser choice: room for the longest name, Microsoft Edge. */
 const BROWSER_SEGMENT = 108;
+const EMPTY_FOUND: ReturnType<typeof findSettings> = [];
 
 /** A shortcut being recorded, and why the last chord pressed was refused, if it was. */
 export type Recording = {id: string; refusal: string | null};
@@ -359,8 +360,24 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
     </>;
   }
 
-  const visible = settingsSections({awayName, hasLocal: !!local, hasRemote: !!remote, hasUpdates: !!awayUpdates || !!serverUpdates, hasNotices: desktop || linux});
-  const found = findSettings(query, visible);
+  const hasLocal = !!local;
+  const hasRemote = !!remote;
+  const hasAwayOrServerUpdates = !!awayUpdates || !!serverUpdates;
+  const visible = useMemo(
+    () => settingsSections({awayName, hasLocal, hasRemote, hasUpdates: hasAwayOrServerUpdates, hasNotices: desktop || linux}),
+    [awayName, hasLocal, hasRemote, hasAwayOrServerUpdates],
+  );
+  const trimmedQuery = query.trim();
+  const found = useMemo(
+    () => (trimmedQuery ? findSettings(query, visible) : EMPTY_FOUND),
+    [trimmedQuery, query, visible],
+  );
+  const navGroups = useMemo(
+    () => SETTINGS_GROUPS
+      .map(group => ({name: group.name, pages: group.pages.filter(page => visible.includes(page.id))}))
+      .filter(group => group.pages.length > 0),
+    [visible],
+  );
   const goTo = (next: SettingsSection) => { setQuery(''); choose(next); };
   return <View style={styles.page}>
     <View style={styles.nav}>
@@ -373,7 +390,7 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       <SingleLineInput value={query} onChangeText={setQuery} placeholder="Search" accessibilityLabel="Search settings" autoCapitalize="none" autoCorrect={false}
         onSubmitEditing={() => { if (found[0]) goTo(found[0].section); }} style={styles.search} />
       <ScrollView {...noFocusRing} style={styles.navList} contentContainerStyle={styles.navContent} keyboardShouldPersistTaps="handled">
-        {query.trim() ? <>
+        {trimmedQuery ? <>
           {found.map(item => {
             const page = sectionLabel(item.section);
             return <Hoverable key={`${item.section}/${item.label}`} accessibilityRole="button" accessibilityLabel={item.label === page ? page : `${item.label}, in ${page}`}
@@ -383,11 +400,10 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
             </Hoverable>;
           })}
           {!found.length ? <Text selectable={false} style={styles.foundNone}>No settings found.</Text> : null}
-        </> : SETTINGS_GROUPS.map(group => {
-          const pages = group.pages.filter(page => visible.includes(page.id));
-          return pages.length ? <View key={group.name ?? ''}>
+        </> : navGroups.map(group => (
+          <View key={group.name ?? ''}>
             {group.name ? <Text selectable={false} style={styles.navGroup}>{group.name}</Text> : null}
-            {pages.map(page => {
+            {group.pages.map(page => {
               const here = page.id === section;
               return <Hoverable key={page.id} accessibilityRole="tab" accessibilityLabel={page.label} accessibilityState={{selected: here}} onPress={() => choose(page.id)}
                 style={({hovered, pressed}) => [styles.navRow, (here || hovered) && {backgroundColor: here ? colors.menuSelected : colors.fill}, pressed && {opacity: 0.78}]}>
@@ -395,8 +411,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
                 <Text selectable={false} numberOfLines={1} style={styles.navText}>{page.label}</Text>
               </Hoverable>;
             })}
-          </View> : null;
-        })}
+          </View>
+        ))}
       </ScrollView>
     </View>
     <ScrollView ref={scrollRef} {...noFocusRing} style={styles.main} contentContainerStyle={styles.mainContent} keyboardShouldPersistTaps="handled">

@@ -7,10 +7,27 @@ const SEPARATOR = /[\s/\\_\-.:@#]/;
 const UPPER = /\p{Lu}/u;
 const LOWER = /\p{Ll}/u;
 
+const ASCII_SEP = new Uint8Array(128);
+for (const code of [9, 10, 11, 12, 13, 32, 47, 92, 95, 45, 46, 58, 64, 35]) ASCII_SEP[code] = 1;
+
 /** Whether a word starts at `at`: after a separator, or an upper-case letter after a lower-case one. */
 function startsWord(text: string, at: number): boolean {
+  const beforeCode = text.charCodeAt(at - 1);
+  const curCode = text.charCodeAt(at);
+  if (beforeCode < 128 && curCode < 128) {
+    return ASCII_SEP[beforeCode] === 1 || (beforeCode >= 97 && beforeCode <= 122 && curCode >= 65 && curCode <= 90);
+  }
   const before = text[at - 1];
   return SEPARATOR.test(before) || (LOWER.test(before) && UPPER.test(text[at]));
+}
+
+function fastLower(text: string): string {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 128) return text.toLowerCase();
+    if (code >= 65 && code <= 90) return text.toLowerCase();
+  }
+  return text;
 }
 
 /**
@@ -18,9 +35,9 @@ function startsWord(text: string, at: number): boolean {
  * start of a word and after the letter before it, less after a gap: a prefix beats a word start, which beats letters
  * scattered through the text. The same as `score` in the engine's `finder.rs`.
  */
-export function score(query: string, text: string): number | null {
-  const needle = query.toLowerCase();
-  const lower = text.toLowerCase();
+export function score(query: string, text: string, preLowerNeedle?: string): number | null {
+  const needle = preLowerNeedle ?? fastLower(query);
+  const lower = fastLower(text);
   // A letter that lowercases to more than one would move the others: such a text is matched as written.
   const hay = lower.length === text.length ? lower : text;
   if (!needle || needle.length > hay.length) return null;
@@ -52,14 +69,13 @@ type Named = {name: string; more?: (string | null | undefined)[]};
 
 /** How well `query` names an item: by its name above all; the rest counts only where a word of it starts with the query,
  * and never as much as the name. */
-function scoreNamed(query: string, named: Named): number | null {
-  const byName = score(query, named.name);
+function scoreNamed(query: string, needle: string, named: Named): number | null {
+  const byName = score(query, named.name, needle);
   if (byName !== null) return byName + 100;
-  const needle = query.toLowerCase();
   let best: number | null = null;
   for (const more of named.more ?? []) {
     if (!more) continue;
-    const lower = more.toLowerCase();
+    const lower = fastLower(more);
     for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + 1)) {
       if (at === 0 || startsWord(more, at)) {
         const value = 10 - Math.min(at, 5) / 5;
@@ -74,9 +90,10 @@ function scoreNamed(query: string, named: Named): number | null {
 /** The items `query` names, best first; as good ones keep their order. No query: all of them, in their order. */
 export function rank<T>(query: string, items: readonly T[], named: (item: T) => Named): T[] {
   if (!query) return [...items];
+  const needle = fastLower(query);
   const scored: {item: T; value: number; index: number}[] = [];
   items.forEach((item, index) => {
-    const value = scoreNamed(query, named(item));
+    const value = scoreNamed(query, needle, named(item));
     if (value !== null) scored.push({item, value, index});
   });
   scored.sort((a, b) => b.value - a.value || a.index - b.index);

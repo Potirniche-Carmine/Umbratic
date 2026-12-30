@@ -1,15 +1,14 @@
 import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Hoverable, Tip} from './controls';
-import {setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
+import {desktop, setDragRegion, TITLE_INSET, useWindowMaximized, windowCommand, windows} from './host';
 import {Icon, type IconName} from './Icon';
 import {useViewport} from './Portal';
 import {themed, useTheme} from './theme';
 
 export const TITLE_HEIGHT = 40;
 
-/** The empty stretch of the title bar. The native host treats it as the title bar: drag to move, double-click to zoom. */
-export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
+function DesktopWindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   const styles = useStyles();
   const space = useRef<View>(null);
   const lastRect = useRef<string>('');
@@ -29,6 +28,13 @@ export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
   useEffect(() => { const frame = requestAnimationFrame(report); return () => cancelAnimationFrame(frame); }, [width, height, layoutKey]);
   useEffect(() => () => { lastRect.current = ''; setDragRegion(0, 0, 0, 0); }, []);
   return <View ref={space} collapsable={false} style={styles.dragSpace} onLayout={report} />;
+}
+
+/** The empty stretch of the title bar. The native host treats it as the title bar: drag to move, double-click to zoom. */
+export function WindowDragSpace({layoutKey}: {layoutKey?: unknown}) {
+  const styles = useStyles();
+  if (!desktop) return <View style={styles.dragSpace} />;
+  return <DesktopWindowDragSpace layoutKey={layoutKey} />;
 }
 
 function WindowControls() {
