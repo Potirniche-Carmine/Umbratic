@@ -362,6 +362,21 @@ export function openLink(url: string) {
   Linking.openURL(url).catch(() => undefined);
 }
 
+/** Creates a short-lived Blob URL for sandboxed HTML previews on web; returns null on native or unsupported runtimes. */
+export function createHtmlBlobUrl(html: string): string | null {
+  if (!web || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return null;
+  }
+  return URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
+}
+
+/** Releases a Blob URL previously created by `createHtmlBlobUrl`. */
+export function revokeHtmlBlobUrl(url: string): void {
+  if (url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    URL.revokeObjectURL(url);
+  }
+}
+
 /** Shows a folder of this computer in File Explorer, the Finder, or the file manager on Linux. */
 export function openFolder(path: string) {
   if (windows) window_?.openFolder?.(path);

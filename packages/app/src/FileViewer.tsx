@@ -16,6 +16,9 @@ import {themed, useTheme} from './theme';
 
 const LINE_HEIGHT = 20;
 const VIRTUALIZE_AT = 120;
+const SYNC_TOKENIZE_LINES = 220;
+const TOKENIZE_CHUNK_LINES = 400;
+const TOKEN_CACHE_MAX = 12;
 const OVERSCAN = 25;
 const BODY_PAD = 10;
 const GUTTER_GAP = 12;
@@ -24,6 +27,25 @@ const CHAR_WIDTH_FALLBACK = 13 * 0.6;
 const PROBE_TEXT = '0'.repeat(80);
 // Browsers put tab stops every 8 characters; native text puts them closer.
 const TAB_CELLS = web ? 8 : 4;
+
+const tokenizedCache = new Map<string, Token[][]>();
+
+function getTokenizedCache(key: string): Token[][] | undefined {
+  const hit = tokenizedCache.get(key);
+  if (!hit) return undefined;
+  tokenizedCache.delete(key);
+  tokenizedCache.set(key, hit);
+  return hit;
+}
+
+function setTokenizedCache(key: string, value: Token[][]) {
+  tokenizedCache.delete(key);
+  tokenizedCache.set(key, value);
+  if (tokenizedCache.size > TOKEN_CACHE_MAX) {
+    const oldest = tokenizedCache.keys().next().value;
+    if (oldest !== undefined) tokenizedCache.delete(oldest);
+  }
+}
 
 function isWide(code: number): boolean {
   return (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0x303e) || (code >= 0x3041 && code <= 0x33ff)
@@ -35,25 +57,22 @@ function isWide(code: number): boolean {
 
 // Monospace cells a line takes: a tab runs to the next tab stop, and East Asian wide characters and emoji take two, so
 // the height and width worked out from it are not short.
-function lineCells(tokens: Token[]): number {
+function lineCellsText(text: string): number {
   let cells = 0;
-  for (let t = 0; t < tokens.length; t++) {
-    const text = tokens[t].text;
-    const len = text.length;
-    for (let i = 0; i < len; i++) {
-      let code = text.charCodeAt(i);
-      if (code >= 32 && code < 127) { cells++; continue; }
-      if (code === 9) { cells += TAB_CELLS - (cells % TAB_CELLS); continue; }
-      if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
-        const next = text.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
-          i++;
-        }
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    let code = text.charCodeAt(i);
+    if (code >= 32 && code < 127) { cells++; continue; }
+    if (code === 9) { cells += TAB_CELLS - (cells % TAB_CELLS); continue; }
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i++;
       }
-      if ((code >= 0x300 && code < 0x370) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) continue;
-      cells += code >= 0x1100 && isWide(code) ? 2 : 1;
     }
+    if ((code >= 0x300 && code < 0x370) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) continue;
+    cells += code >= 0x1100 && isWide(code) ? 2 : 1;
   }
   return cells;
 }
@@ -314,10 +333,80 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   }, []);
 
   const lang = useMemo(() => detectLanguage(file?.name ?? parsed.path), [file?.name, parsed.path]);
-  const tokenized = useMemo(() => (file && isSource ? tokenizeCode(file.content, lang) : []), [file, lang, isSource]);
-  const cells = useMemo(() => Int32Array.from(tokenized, lineCells), [tokenized]);
+  const rawLines = useMemo(() => (file && isSource ? file.content.split('\n') : []), [file, isSource]);
+  const cells = useMemo(() => Int32Array.from(rawLines, lineCellsText), [rawLines]);
   const maxCells = useMemo(() => cells.reduce((max, value) => (value > max ? value : max), 0), [cells]);
-  const virtualized = tokenized.length > VIRTUALIZE_AT;
+  const tokenCacheKey = file && isSource ? `${file.path}\0${file.size}\0${file.content.length}\0${lang}` : null;
+  const targetStart = parsed.line;
+  const targetEnd = parsed.endLine ?? parsed.line;
+
+  const initialTokenized = useMemo<Token[][]>(() => {
+    if (!file || !isSource || !tokenCacheKey) return [];
+    const cached = getTokenizedCache(tokenCacheKey);
+    if (cached) return cached;
+    if (rawLines.length <= SYNC_TOKENIZE_LINES) {
+      const full = tokenizeCode(file.content, lang);
+      setTokenizedCache(tokenCacheKey, full);
+      return full;
+    }
+    const out: Token[][] = rawLines.map(line => (line ? [{kind: 'plain', text: line}] : []));
+    const focusStart = targetStart && targetStart > SYNC_TOKENIZE_LINES - 60
+      ? Math.max(0, targetStart - 60)
+      : 0;
+    const focusEnd = Math.min(rawLines.length, Math.max(focusStart + SYNC_TOKENIZE_LINES, (targetEnd ?? 0) + 60));
+    const sliceTokens = tokenizeCode(rawLines.slice(focusStart, focusEnd).join('\n'), lang);
+    for (let i = 0; i < sliceTokens.length && focusStart + i < out.length; i++) {
+      out[focusStart + i] = sliceTokens[i];
+    }
+    return out;
+  }, [file, isSource, tokenCacheKey, rawLines, lang, targetStart, targetEnd]);
+
+  const [progressive, setProgressive] = useState<{key: string; tokens: Token[][]} | null>(null);
+  const tokenized = progressive && progressive.key === tokenCacheKey ? progressive.tokens : initialTokenized;
+
+  useEffect(() => {
+    if (!file || !isSource || !tokenCacheKey || rawLines.length <= SYNC_TOKENIZE_LINES) return;
+    if (getTokenizedCache(tokenCacheKey)) return;
+    let cancelled = false;
+    let cursor = 0;
+    const focusStart = targetStart && targetStart > SYNC_TOKENIZE_LINES - 60
+      ? Math.max(0, targetStart - 60)
+      : 0;
+    const focusEnd = Math.min(rawLines.length, Math.max(focusStart + SYNC_TOKENIZE_LINES, (targetEnd ?? 0) + 60));
+    const working = initialTokenized.slice();
+    let frame = 0;
+    const step = () => {
+      if (cancelled) return;
+      if (cursor >= focusStart && cursor < focusEnd) cursor = focusEnd;
+      if (cursor >= rawLines.length) {
+        setTokenizedCache(tokenCacheKey, working);
+        setProgressive({key: tokenCacheKey, tokens: working});
+        return;
+      }
+      const nextEnd = cursor < focusStart
+        ? Math.min(focusStart, cursor + TOKENIZE_CHUNK_LINES)
+        : Math.min(rawLines.length, cursor + TOKENIZE_CHUNK_LINES);
+      const chunk = tokenizeCode(rawLines.slice(cursor, nextEnd).join('\n'), lang);
+      for (let i = 0; i < chunk.length && cursor + i < working.length; i++) {
+        working[cursor + i] = chunk[i];
+      }
+      cursor = nextEnd;
+      if (cursor >= rawLines.length) {
+        setTokenizedCache(tokenCacheKey, working);
+      }
+      setProgressive({key: tokenCacheKey, tokens: working.slice()});
+      if (cursor < rawLines.length) {
+        frame = requestAnimationFrame(step);
+      }
+    };
+    frame = requestAnimationFrame(step);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [file, isSource, tokenCacheKey, rawLines, lang, initialTokenized, targetStart, targetEnd]);
+
+  const virtualized = rawLines.length > VIRTUALIZE_AT;
 
   useEffect(() => {
     setNoWrapScrollY(0);
@@ -344,11 +433,9 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   const titleName = file?.name ?? (parsed.path.split(/[/\\]/).pop() || parsed.path);
   const relPath = file?.relativePath ?? parsed.path;
   const showSubPath = relPath !== titleName;
-  const targetStart = parsed.line;
-  const targetEnd = parsed.endLine ?? parsed.line;
   const lineBadge = targetStart ? (targetEnd && targetEnd > targetStart ? `L${targetStart}–${targetEnd}` : `L${targetStart}`) : null;
 
-  const digits = Math.max(3, String(tokenized.length || 1).length);
+  const digits = Math.max(3, String(rawLines.length || 1).length);
   const gutterWidth = Math.round(digits * 8.2 + 22);
 
   // A page was made to be looked at in a window, and gets most of this one; what is read stays narrow.
@@ -357,6 +444,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   const cardHeight = Math.min(page ? 1080 : 780, Math.max(320, viewport.height - (page ? 56 : 72)));
   const bodyHeight = bodySize.height || Math.max(240, cardHeight - 54);
   const bodyWidth = bodySize.width || cardWidth;
+  const effectiveSize = useMemo(() => ({width: bodyWidth, height: bodyHeight}), [bodyWidth, bodyHeight]);
 
   const onNoWrapScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     if (!virtualized) return;
@@ -456,16 +544,16 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
           <Icon name="circleAlert" color={colors.danger} size={18} />
           <Text selectable {...noFocusRing} style={[styles.stateText, {color: colors.danger}]}>{error}</Text>
         </View> : shown && shown.kind !== 'none' ? <View key="document" style={styles.body} onLayout={onBodyLayout}>
-          {!bodySize.width ? null : shown.kind === 'pdf' ? <PdfPages key={file!.path} view={shown} size={bodySize} load={drawPage} />
-            : shown.kind === 'image' ? <PictureView uri={shown.url!} size={bodySize} />
-            : <SectionsView key={file!.path} view={shown} width={bodySize.width} />}
+          {shown.kind === 'pdf' ? <PdfPages key={file!.path} view={shown} size={effectiveSize} load={drawPage} cacheKey={`${file!.path}:${file!.size}`} />
+            : shown.kind === 'image' ? <PictureView uri={shown.url!} size={effectiveSize} />
+            : <SectionsView key={file!.path} view={shown} width={bodyWidth} />}
         </View> : shown ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{shown.message}</Text>
         </View> : preview ? <View key="preview" style={styles.body} onLayout={onBodyLayout}>
           {preview === 'markdown' ? <MarkdownPreview body={file!.content} onOpenFile={onOpenFile} />
             : preview === 'html' ? <HtmlPreview key={file!.path} html={file!.content} title={titleName} />
             : preview === 'svg' && !web ? <HtmlPreview key={file!.path} html={file!.content} title={titleName} />
-            : preview === 'svg' ? (bodySize.width ? <PictureView uri={svgDataUrl(file!.content)} size={bodySize} /> : null)
+            : preview === 'svg' ? <PictureView uri={svgDataUrl(file!.content)} size={effectiveSize} />
             : <TableView rows={table!.rows} width={bodyWidth} />}
         </View> : file?.binary ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{`Binary file (${formatBytes(file.size)}) cannot be previewed as text.`}</Text>

@@ -37,9 +37,72 @@ export function cardGrid(width: number): {columns: number; card: number} {
   return {columns, card: Math.floor((width - CARD_GAP * (columns - 1)) / columns)};
 }
 
+function isArtifact(item: unknown): item is Artifact {
+  return !!item && typeof item === 'object' && 'id' in item && 'projectId' in item && 'channelId' in item
+    && 'title' in item && 'path' in item && 'updatedAt' in item && 'createdAt' in item;
+}
+
 /** Whether `next` lists what `last` did: a list asked again changes nothing on screen then. */
 export function sameList(last: unknown, next: unknown): boolean {
+  if (last === next) return true;
+  if (Array.isArray(last) && Array.isArray(next)) {
+    if (last.length !== next.length) return false;
+    if (last.length === 0) return true;
+    if (isArtifact(last[0]) && isArtifact(next[0])) {
+      for (let i = 0; i < last.length; i++) {
+        const a = last[i], b = next[i];
+        if (!isArtifact(a) || !isArtifact(b)) return JSON.stringify(last) === JSON.stringify(next);
+        if (a.id !== b.id || a.projectId !== b.projectId || a.channelId !== b.channelId
+          || a.title !== b.title || a.path !== b.path || a.provider !== b.provider
+          || a.createdAt !== b.createdAt || a.updatedAt !== b.updatedAt) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
   return JSON.stringify(last) === JSON.stringify(next);
+}
+
+const MOST_ARTIFACT_FILES = 16;
+
+/** Bounded LRU cache of loaded artifact `FileView` payloads with deduplicated in-flight reads. */
+export class ArtifactFileCache {
+  private kept = new Map<string, FileView>();
+  private inFlight = new Map<string, Promise<FileView>>();
+
+  get(key: string): FileView | undefined {
+    const hit = this.kept.get(key);
+    if (!hit) return undefined;
+    this.kept.delete(key);
+    this.kept.set(key, hit);
+    return hit;
+  }
+
+  load(key: string, ask: () => Promise<FileView>): Promise<FileView> {
+    const hit = this.get(key);
+    if (hit !== undefined) return Promise.resolve(hit);
+    const pending = this.inFlight.get(key);
+    if (pending) return pending;
+    const promise = ask().then(file => {
+      this.kept.delete(key);
+      this.kept.set(key, file);
+      if (this.kept.size > MOST_ARTIFACT_FILES) {
+        const oldest = this.kept.keys().next().value;
+        if (oldest !== undefined) this.kept.delete(oldest);
+      }
+      return file;
+    }).finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, promise);
+    return promise;
+  }
+
+  prefetch(key: string, ask: () => Promise<FileView>): void {
+    if (this.kept.has(key) || this.inFlight.has(key)) return;
+    void this.load(key, ask).catch(() => undefined);
+  }
 }
 
 const MOST_PREVIEWS = 160;

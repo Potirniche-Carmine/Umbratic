@@ -56,6 +56,45 @@ static HWND NewPageWindow() {
   return CreateWindowExW(0, L"UmbraticPage", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, mainWindow, nullptr, GetModuleHandleW(nullptr), nullptr);
 }
 
+static std::wstring g_envFolder;
+static CoreWebView2Environment g_cachedEnv{nullptr};
+static Windows::Foundation::IAsyncOperation<CoreWebView2Environment> g_pendingEnv{nullptr};
+static event_token g_envExitedToken{};
+
+static Windows::Foundation::IAsyncOperation<CoreWebView2Environment> GetSharedEnvironment(std::wstring const& folder) {
+  if (g_cachedEnv && g_envFolder == folder) {
+    co_return g_cachedEnv;
+  }
+  if (g_pendingEnv && g_envFolder == folder) {
+    co_return co_await g_pendingEnv;
+  }
+  if (g_cachedEnv && g_envExitedToken.value) {
+    try { g_cachedEnv.BrowserProcessExited(g_envExitedToken); } catch (...) {}
+    g_envExitedToken = {};
+  }
+  g_envFolder = folder;
+  g_cachedEnv = nullptr;
+  auto op = CoreWebView2Environment::CreateWithOptionsAsync(L"", folder.c_str(), CoreWebView2EnvironmentOptions{});
+  g_pendingEnv = op;
+  try {
+    auto env = co_await op;
+    if (g_pendingEnv == op) {
+      g_pendingEnv = nullptr;
+      g_cachedEnv = env;
+      g_envExitedToken = env.BrowserProcessExited([folder](auto&&, auto&&) {
+        if (g_envFolder == folder) {
+          g_cachedEnv = nullptr;
+          g_envExitedToken = {};
+        }
+      });
+    }
+    co_return env;
+  } catch (...) {
+    if (g_pendingEnv == op) g_pendingEnv = nullptr;
+    throw;
+  }
+}
+
 // One page, held by the handlers of the element whose place it takes. Used by the window's thread alone.
 struct Page : std::enable_shared_from_this<Page> {
   weak_ref<FrameworkElement> element;
@@ -78,7 +117,7 @@ struct Page : std::enable_shared_from_this<Page> {
     auto const mine = window;
     try {
       auto folder = std::filesystem::path(to_hstring(DataDirectory()).c_str()) / L"web";
-      auto environment = co_await CoreWebView2Environment::CreateWithOptionsAsync(L"", folder.c_str(), CoreWebView2EnvironmentOptions{});
+      auto environment = co_await GetSharedEnvironment(folder.wstring());
       if (window != mine) co_return;
       auto options = environment.CreateCoreWebView2ControllerOptions();
       options.IsInPrivateModeEnabled(true);

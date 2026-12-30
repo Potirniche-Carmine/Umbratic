@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
 import {pageLayout, pagePixels, pagesInView} from './documents';
-import {noFocusRing, web} from './host';
+import {createHtmlBlobUrl, noFocusRing, revokeHtmlBlobUrl, web} from './host';
 import {Markdown} from './Markdown';
 import {NativePage} from './NativePage';
 import type {DocumentBlock, DocumentView, PageImage} from './protocol';
@@ -13,12 +13,32 @@ type Size = {width: number; height: number};
 
 const PAGE_GAP = 14;
 const MOST_PAGE_WIDTH = 920;
-/** Pages kept drawn, so scrolling back does not draw them again. */
+/** Pages kept drawn per mounted viewer, so scrolling back does not draw them again. */
 const KEPT_PAGES = 12;
+/** Pages kept drawn across viewer mounts (bounded LRU), keyed by `${cacheKey}@${page}@${pixels}`. */
+const SHARED_PDF_PAGES_MAX = 32;
+const sharedPdfPages = new Map<string, PageImage>();
+
+function getSharedPdfPage(key: string): PageImage | undefined {
+  const hit = sharedPdfPages.get(key);
+  if (!hit) return undefined;
+  sharedPdfPages.delete(key);
+  sharedPdfPages.set(key, hit);
+  return hit;
+}
+
+function setSharedPdfPage(key: string, image: PageImage) {
+  sharedPdfPages.delete(key);
+  sharedPdfPages.set(key, image);
+  if (sharedPdfPages.size > SHARED_PDF_PAGES_MAX) {
+    const oldest = sharedPdfPages.keys().next().value;
+    if (oldest !== undefined) sharedPdfPages.delete(oldest);
+  }
+}
 
 /** A PDF's pages, each drawn by the engine only when it is near the view. */
-export function PdfPages({view, size, load}: {
-  view: DocumentView; size: Size; load: (page: number, width: number) => Promise<PageImage>;
+export function PdfPages({view, size, load, cacheKey}: {
+  view: DocumentView; size: Size; load: (page: number, width: number) => Promise<PageImage>; cacheKey?: string;
 }) {
   const styles = useStyles();
   const pages = view.pages ?? [];
@@ -37,10 +57,26 @@ export function PdfPages({view, size, load}: {
   useEffect(() => {
     for (let page = first; page <= last; page++) {
       const key = `${page}@${pixels}`;
+      const sharedKey = cacheKey ? `${cacheKey}@${page}@${pixels}` : null;
       if (images.current.get(page)?.pixels === pixels || asked.current.has(key)) continue;
+      if (sharedKey) {
+        const cached = getSharedPdfPage(sharedKey);
+        if (cached) {
+          const kept = images.current;
+          kept.delete(page);
+          kept.set(page, {pixels, url: cached.url});
+          for (const old of kept.keys()) {
+            if (kept.size <= KEPT_PAGES) break;
+            kept.delete(old);
+          }
+          setDrawn(n => n + 1);
+          continue;
+        }
+      }
       asked.current.add(key);
-      const keep = (result: {url?: string; error?: string}) => {
+      const keep = (result: {url?: string; error?: string}, raw?: PageImage) => {
         asked.current.delete(key);
+        if (sharedKey && raw) setSharedPdfPage(sharedKey, raw);
         if (!alive.current) return;
         const kept = images.current;
         kept.delete(page);
@@ -51,9 +87,9 @@ export function PdfPages({view, size, load}: {
         }
         setDrawn(n => n + 1);
       };
-      load(page, pixels).then(image => keep({url: image.url}), cause => keep({error: cause instanceof Error ? cause.message : String(cause)}));
+      load(page, pixels).then(image => keep({url: image.url}, image), cause => keep({error: cause instanceof Error ? cause.message : String(cause)}));
     }
-  }, [first, last, pixels, load]);
+  }, [first, last, pixels, load, cacheKey]);
 
   const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const y = event.nativeEvent.contentOffset.y;
@@ -65,10 +101,14 @@ export function PdfPages({view, size, load}: {
     <View style={{height: layout.total}}>
       {pages.slice(first, last + 1).map((_, offset) => {
         const page = first + offset;
-        const image = images.current.get(page);
+        const local = images.current.get(page);
+        const url = local?.pixels === pixels
+          ? local.url
+          : (cacheKey ? getSharedPdfPage(`${cacheKey}@${page}@${pixels}`)?.url : undefined);
+        const error = local?.pixels === pixels ? local.error : undefined;
         return <View key={page} style={[styles.page, {top: layout.tops[page], left: Math.max(PAGE_GAP, (size.width - width) / 2), width, height: layout.heights[page]}]}>
-          {image?.url ? <Image accessibilityLabel={`Page ${page + 1}`} source={{uri: image.url}} resizeMode="contain" style={{width, height: layout.heights[page]}} />
-            : <Text selectable={false} style={styles.pageState}>{image?.error ?? 'Loading…'}</Text>}
+          {url ? <Image accessibilityLabel={`Page ${page + 1}`} source={{uri: url}} resizeMode="contain" style={{width, height: layout.heights[page]}} />
+            : <Text selectable={false} style={styles.pageState}>{error ?? 'Loading…'}</Text>}
         </View>;
       })}
     </View>
@@ -203,8 +243,12 @@ export const canShowPage = web || NativePage !== null;
  */
 export function HtmlPreview({html, title}: {html: string; title: string}) {
   const styles = useStyles();
-  // Encoding a long page takes a moment: once for each page, and not each time the sheet around it is drawn.
-  const src = useMemo(() => (web ? `data:text/html;charset=utf-8,${encodeURIComponent(html)}` : ''), [html]);
+  const blobUrl = useMemo(() => (web ? createHtmlBlobUrl(html) : null), [html]);
+  useEffect(() => () => {
+    if (blobUrl) revokeHtmlBlobUrl(blobUrl);
+  }, [blobUrl]);
+  // Fall back to data: URI only when Blob URLs are unavailable; `sandbox` omits `allow-same-origin` so the frame gets an opaque origin.
+  const src = useMemo(() => (web ? (blobUrl ?? `data:text/html;charset=utf-8,${encodeURIComponent(html)}`) : ''), [blobUrl, html]);
   if (NativePage) return <NativePage html={html} accessibilityLabel={title} style={styles.fill} />;
   return React.createElement('iframe', {
     title,

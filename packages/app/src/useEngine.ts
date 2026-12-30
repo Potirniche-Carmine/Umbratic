@@ -1440,6 +1440,9 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
     claudeArtifacts(refresh: boolean): Promise<ClaudeArtifacts> { return call('artifacts.claude', {refresh}); },
     readClaudeArtifact(url: string, version: string): Promise<FileView> { return call('artifacts.claudeRead', {url, version}); },
     artifactPreview(path: string, dark: boolean): Promise<string | null> { return call('artifacts.preview', {path, dark}); },
+    previewUrl(path: string, dark: boolean, version?: number | string): string | null {
+      return engine?.previewUrl?.(path, dark, version) ?? null;
+    },
     claudeArtifactPreview(url: string, version: string, dark: boolean): Promise<string | null> { return call('artifacts.claudePreview', {url, version, dark}); },
     /** Calls `heard` with the project whose artifacts changed. Returns what stops it. */
     onArtifacts(heard: (projectId: string) => void): () => void {

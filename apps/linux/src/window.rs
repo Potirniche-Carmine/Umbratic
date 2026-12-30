@@ -112,7 +112,9 @@ pub fn run() {
                     return true;
                 }
                 // A page in the file viewer's frame, which has no origin (`HtmlPreview` in DocumentViews.tsx).
-                if url.starts_with("data:text/html;charset=utf-8,") {
+                if url.starts_with("data:text/html;charset=utf-8,")
+                    || url.starts_with(&format!("blob:http://127.0.0.1:{}/", port.load(Ordering::SeqCst)))
+                {
                     return true;
                 }
                 open_outside(&url);

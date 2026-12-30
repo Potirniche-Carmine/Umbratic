@@ -17,6 +17,8 @@ export interface EngineLink {
   onStatus(listener: (status: EngineStatus) => void): () => void;
   /** Direct authenticated HTTP URL for a kept image on loopback / SSH-tunneled engines, or null if unsupported. */
   mediaUrl?(path: string, maxPx?: number): string | null;
+  /** Direct authenticated HTTP URL for an artifact preview image on loopback / SSH-tunneled engines, or null if unsupported. */
+  previewUrl?(path: string, dark: boolean, version?: number | string): string | null;
   close(): void;
 }
 
@@ -54,10 +56,12 @@ export class Engine implements EngineLink {
   private delay = 100;
   private closed = false;
   private readonly mediaBase: string | null;
+  private readonly previewBase: string | null;
   status: EngineStatus = 'connecting';
 
   constructor(private url: string, private key: string, private options?: EngineOptions) {
-    this.mediaBase = mediaBaseOf(url);
+    this.mediaBase = httpBaseOf(url, '/media');
+    this.previewBase = httpBaseOf(url, '/preview');
     this.connect();
   }
 
@@ -65,6 +69,12 @@ export class Engine implements EngineLink {
     if (!this.ready || !this.mediaBase) return null;
     const size = maxPx && maxPx > 0 ? `&w=${Math.round(maxPx)}` : '';
     return `${this.mediaBase}?p=${encodeURIComponent(path)}&t=${this.mediaToken}${size}`;
+  }
+
+  previewUrl(path: string, dark: boolean, version?: number | string): string | null {
+    if (!this.ready || !this.previewBase) return null;
+    const ver = version !== undefined ? `&v=${encodeURIComponent(String(version))}` : '';
+    return `${this.previewBase}?p=${encodeURIComponent(path)}&d=${dark ? '1' : '0'}${ver}&t=${this.mediaToken}`;
   }
 
   private setStatus(status: EngineStatus) {
@@ -236,17 +246,17 @@ export class Engine implements EngineLink {
   }
 }
 
-function mediaBaseOf(wsUrl: string): string | null {
+function httpBaseOf(wsUrl: string, suffix: string): string | null {
   if (/^wss?:\/\//i.test(wsUrl)) {
     const http = wsUrl.replace(/^ws/i, 'http');
     const clean = http.split(/[?#]/)[0];
-    if (clean.endsWith('/ws')) return `${clean.slice(0, -3)}/media`;
+    if (clean.endsWith('/ws')) return `${clean.slice(0, -3)}${suffix}`;
   }
   return null;
 }
 
-/** Keeps only the newest event for purely latest-state event kinds (`snapshot`, `stream`, `context`) within one batch,
- * preserving relative order of all other events. */
+/** Keeps only the newest event for purely latest-state event kinds (`snapshot`, `stream`, `context`, `activity`, `channel`)
+ * within one batch, preserving relative order of all other events. */
 function coalesceEvents(events: {event: keyof Events; data: unknown}[]): {event: keyof Events; data: unknown}[] {
   const latest = new Map<string, number>();
   const keys: (string | null)[] = new Array(events.length);
@@ -261,6 +271,12 @@ function coalesceEvents(events: {event: keyof Events; data: unknown}[]): {event:
     } else if (event === 'context' && data && typeof data === 'object') {
       const item = data as {channelId?: unknown};
       if (typeof item.channelId === 'string') key = `context\0${item.channelId}`;
+    } else if (event === 'activity' && data && typeof data === 'object') {
+      const item = data as {channelId?: unknown; handle?: unknown};
+      if (typeof item.channelId === 'string' && typeof item.handle === 'string') key = `activity\0${item.channelId}\0${item.handle}`;
+    } else if (event === 'channel' && data && typeof data === 'object') {
+      const item = data as {id?: unknown};
+      if (typeof item.id === 'string') key = `channel\0${item.id}`;
     }
     keys[i] = key;
     if (key !== null) latest.set(key, i);

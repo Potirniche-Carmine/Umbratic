@@ -9,6 +9,29 @@
 @property (nonatomic, copy) NSString *html;
 @end
 
+static WKWebView *standbyWebView = nil;
+
+static WKWebView *UMCreateWebView(NSRect frame)
+{
+  WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+  configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+  configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+  WKWebView *view = [[WKWebView alloc] initWithFrame:frame configuration:configuration];
+  view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  view.allowsLinkPreview = NO;
+  return view;
+}
+
+static void UMWarmStandbyWebView(void)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (standbyWebView) return;
+    WKWebView *view = UMCreateWebView(NSMakeRect(0, 0, 1, 1));
+    [view loadHTMLString:@"" baseURL:nil];
+    standbyWebView = view;
+  });
+}
+
 @implementation UMPageView {
   WKWebView *_page;
 }
@@ -16,15 +39,19 @@
 - (instancetype)initWithFrame:(NSRect)frame
 {
   if ((self = [super initWithFrame:frame])) {
-    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
-    configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-    configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
-    _page = [[WKWebView alloc] initWithFrame:self.bounds configuration:configuration];
-    _page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    if (standbyWebView) {
+      _page = standbyWebView;
+      standbyWebView = nil;
+      _page.frame = self.bounds;
+      _page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+      _page.allowsLinkPreview = NO;
+    } else {
+      _page = UMCreateWebView(self.bounds);
+    }
     _page.navigationDelegate = self;
     _page.UIDelegate = self;
-    _page.allowsLinkPreview = NO;
     [self addSubview:_page];
+    UMWarmStandbyWebView();
   }
   return self;
 }
