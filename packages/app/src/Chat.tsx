@@ -36,6 +36,9 @@ const ROW = 16;
 const THREAD = 40;
 /** Long chats open with the newest threads mounted and reveal earlier ones on demand to keep DOM & RAM lean. */
 const INITIAL_THREADS = 10;
+/** Mount only enough newest threads to fill the window on the switch frame, then mount the rest on subsequent frames. */
+const FIRST_PAINT_THREADS = 3;
+const GROW_THREADS_STEP = 4;
 const OLDER_THREADS_STEP = 12;
 
 type AskedQuestion = ReturnType<typeof questionsOf>;
@@ -755,21 +758,20 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   const follow = useRef(createFollow());
   const [preview, setPreview] = useState<ImagePreview | null>(null);
   const closePreview = useCallback(() => setPreview(null), []);
-  const [shownThreads, setShownThreads] = useState(INITIAL_THREADS);
-  const [prevChannelId, setPrevChannelId] = useState(channelId);
+  const [shownState, setShownState] = useState<{channelId: string | null; count: number}>({channelId, count: FIRST_PAINT_THREADS});
+  const prevChannelIdRef = useRef<string | null>(channelId);
   // Measured per-thread heights for ScrollView viewport windowing (preserves native cross-message text selection).
   const measuredHeights = useRef<Map<string, number>>(new Map());
   const anchorAdjustRef = useRef<{prevCount: number; prevHeight: number; prevY: number} | null>(null);
-  const [windowRange, setWindowRange] = useState<[number, number]>([0, INITIAL_WINDOW_TAIL]);
-  const channelChanged = prevChannelId !== channelId;
+  const [windowState, setWindowState] = useState<{channelId: string | null; range: [number, number]}>({channelId, range: [0, INITIAL_WINDOW_TAIL]});
+  const channelChanged = prevChannelIdRef.current !== channelId;
   if (channelChanged) {
-    setPrevChannelId(channelId);
-    if (shownThreads !== INITIAL_THREADS) setShownThreads(INITIAL_THREADS);
+    prevChannelIdRef.current = channelId;
     measuredHeights.current.clear();
     resetFollow(follow.current);
     anchorAdjustRef.current = null;
   }
-  const activeShownThreads = channelChanged ? INITIAL_THREADS : shownThreads;
+  const activeShownThreads = shownState.channelId === channelId ? shownState.count : FIRST_PAINT_THREADS;
   const person = userName?.trim() || 'You';
 
   // A channel's main chat is its main messages: what is said in a task's thread stays in the thread.
@@ -936,11 +938,24 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     }
   }, []);
 
-  if (channelChanged) {
-    const len = visibleThreads.length;
-    const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
-    if (windowRange[0] !== start || windowRange[1] !== len) setWindowRange([start, len]);
-  }
+  // After the switch frame paints FIRST_PAINT_THREADS, mount the rest up to INITIAL_THREADS on following frames.
+  useEffect(() => {
+    const target = Math.min(INITIAL_THREADS, threads.length);
+    if (activeShownThreads >= target || !follow.current.following) return;
+    const raf = requestAnimationFrame(() => {
+      if (!follow.current.following) return;
+      setShownState(prev => {
+        const base = prev.channelId === channelId ? prev.count : FIRST_PAINT_THREADS;
+        if (base >= target) return prev;
+        return {channelId, count: Math.min(target, base + GROW_THREADS_STEP)};
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [channelId, activeShownThreads, threads.length]);
+
+  const activeWindowRange: [number, number] = windowState.channelId === channelId
+    ? windowState.range
+    : [Math.max(0, visibleThreads.length - INITIAL_WINDOW_TAIL), visibleThreads.length];
   const offsetsRef = useRef(offsets);
   offsetsRef.current = offsets;
   const visibleLenRef = useRef(visibleThreads.length);
@@ -955,19 +970,23 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
     const bottomBound = y + h + VIRTUAL_OVERSCAN_PX;
     const nextStart = Math.max(0, threadIndexAt(offs, topBound));
     const nextEnd = Math.min(total, threadIndexAt(offs, bottomBound) + 1);
-    setWindowRange(prev => (prev[0] === nextStart && prev[1] === nextEnd ? prev : [nextStart, nextEnd]));
-  }, []);
+    setWindowState(prev => (prev.channelId === channelId && prev.range[0] === nextStart && prev.range[1] === nextEnd
+      ? prev
+      : {channelId, range: [nextStart, nextEnd]}));
+  }, [channelId]);
 
   useEffect(() => {
     if (!virtualize) return;
     if (follow.current.following) {
       const len = visibleThreads.length;
       const start = Math.max(0, len - INITIAL_WINDOW_TAIL);
-      setWindowRange(prev => (prev[0] === start && prev[1] === len ? prev : [start, len]));
+      setWindowState(prev => (prev.channelId === channelId && prev.range[0] === start && prev.range[1] === len
+        ? prev
+        : {channelId, range: [start, len]}));
     } else {
       updateWindow(follow.current.lastY, follow.current.viewHeight);
     }
-  }, [virtualize, visibleThreads.length, updateWindow]);
+  }, [channelId, virtualize, visibleThreads.length, updateWindow]);
 
   // Switching between two non-empty channels of the same height skips onContentSizeChange/onLayout: scroll explicitly.
   const hasThreads = threads.length > 0;
@@ -978,11 +997,14 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
   const showEarlier = useCallback(() => {
     pauseFollow(follow.current);
     anchorAdjustRef.current = {prevCount: visibleLenRef.current, prevHeight: follow.current.contentHeight, prevY: follow.current.lastY};
-    setShownThreads(count => count + OLDER_THREADS_STEP);
+    setShownState(prev => {
+      const base = prev.channelId === channelId ? prev.count : FIRST_PAINT_THREADS;
+      return {channelId, count: Math.max(INITIAL_THREADS, base) + OLDER_THREADS_STEP};
+    });
     if (hasMoreEarlier && hiddenCount <= OLDER_THREADS_STEP) {
       onLoadEarlier?.();
     }
-  }, [hasMoreEarlier, hiddenCount, onLoadEarlier]);
+  }, [channelId, hasMoreEarlier, hiddenCount, onLoadEarlier]);
 
   // What was here when the channel opened is drawn in place with zero animation wrapper overhead; what comes
   // after is added to `arrived` so it animates in once and keeps a stable tree shape without remounting.
@@ -1051,8 +1073,8 @@ export const Chat = memo(function Chat({channelId, working, limit, agents, messa
         return found >= 0 ? found : visibleThreads.length - 1;
       })();
 
-  const winStart = virtualize && offsets ? Math.min(windowRange[0], visibleThreads.length) : 0;
-  const winEnd = virtualize && offsets ? Math.min(windowRange[1], visibleThreads.length) : visibleThreads.length;
+  const winStart = virtualize && offsets ? Math.min(activeWindowRange[0], visibleThreads.length) : 0;
+  const winEnd = virtualize && offsets ? Math.min(activeWindowRange[1], visibleThreads.length) : visibleThreads.length;
   const topSpacer = virtualize && offsets ? offsets[winStart] : 0;
   const bottomSpacer = virtualize && offsets ? Math.max(0, offsets[visibleThreads.length] - offsets[winEnd]) : 0;
   const renderedThreads = virtualize ? visibleThreads.slice(winStart, winEnd) : visibleThreads;
