@@ -1,5 +1,6 @@
 // Builds the interface for a browser.
 //   node apps/web/build.mjs [--watch]              build/web: index.html and umbratic.js, which the engine serves
+//   node apps/web/build.mjs --names                 the same unminified, for scripts/perf-ui.mjs --profile
 //   node apps/web/build.mjs --demo [--out DIR]     build/demo, or DIR: the website's demo (src/demo)
 // The demo is umbratic-demo.js, the licenses of the packages inside it in umbratic-demo.notices.txt, and in build/demo
 // a page to look at it with. The website keeps its copy of the first two in assets/app.
@@ -48,7 +49,7 @@ const options = {
   entryPoints: [resolve(here, demo ? 'src/demo/index.tsx' : 'src/index.tsx')],
   outfile: resolve(out, demo ? 'umbratic-demo.js' : 'umbratic.js'),
   absWorkingDir: root, bundle: true, format: 'iife', platform: 'browser', target: ['es2020', 'safari15'],
-  minify: !watch, sourcemap: watch ? 'inline' : false, legalComments: 'none', logLevel: 'info', metafile: demo,
+  minify: !watch && !args.includes('--names'), sourcemap: watch ? 'inline' : false, legalComments: 'none', logLevel: 'info', metafile: demo,
   jsx: 'automatic',
   resolveExtensions: ['.web.tsx', '.web.ts', '.web.js', '.tsx', '.ts', '.mjs', '.js', '.json'],
   mainFields: ['browser', 'module', 'main'],
