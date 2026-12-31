@@ -122,6 +122,14 @@ struct KeptContext {
     usage: ContextUsage,
 }
 
+/// Payload metadata for `"stream"` broadcast events so connections can pace and delta-encode without re-parsing JSON.
+#[derive(Clone, Debug)]
+pub struct StreamUpdate {
+    pub channel_id: String,
+    pub handle: String,
+    pub text: Arc<String>,
+}
+
 /// One serialized event broadcast to connected windows, with cheap metadata for per-socket filtering.
 #[derive(Clone, Debug)]
 pub struct BroadcastEvent {
@@ -129,6 +137,10 @@ pub struct BroadcastEvent {
     pub line: Arc<String>,
     /// Present for events scoped to a single channel (such as `"stream"`), enabling zero-parse per-socket filtering.
     pub channel_id: Option<String>,
+    /// Pacing subject for remote links (`snapshot`, `stream`, `activity`, `channel`, `context`), avoiding per-connection JSON parsing.
+    pub subject: Option<String>,
+    /// Present only for `"stream"` events.
+    pub stream: Option<StreamUpdate>,
     /// Present only for `"step"` events: `(channel_id, run_id, handle)`.
     pub step: Option<(String, String, String)>,
     /// Present only for `"browserframe"` events: the watched browser session id.
@@ -1333,6 +1345,7 @@ impl Engine {
         self.computers.register_watcher()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_tagged<T: Serialize>(
         &self,
         event: &'static str,
@@ -1341,6 +1354,8 @@ impl Engine {
         browser: Option<String>,
         computer: Option<String>,
         channel_id: Option<String>,
+        subject: Option<String>,
+        stream: Option<StreamUpdate>,
     ) {
         // Nobody listening is not an error: the windows may all be closed while a team works.
         if self.events.receiver_count() == 0 {
@@ -1352,15 +1367,27 @@ impl Engine {
             data: &'a T,
         }
         if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, step, browser, computer });
+            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, subject, stream, step, browser, computer });
         }
     }
 
     fn emit<T: Serialize>(&self, event: &'static str, data: &T) {
-        self.emit_tagged(event, data, None, None, None, None);
+        self.emit_tagged(event, data, None, None, None, None, None, None);
     }
 
-    fn emit_stream(&self, channel_id: &str, handle: &str, text: &str) {
+    fn emit_snapshot(&self, snapshot: &Snapshot) {
+        self.emit_tagged("snapshot", snapshot, None, None, None, None, Some("snapshot".to_owned()), None);
+    }
+
+    fn emit_channel(&self, channel: &Channel) {
+        self.emit_tagged("channel", channel, None, None, None, None, Some(format!("channel\n{}", channel.id)), None);
+    }
+
+    fn emit_activity(&self, activity: &Activity) {
+        self.emit_tagged("activity", activity, None, None, None, None, Some(format!("activity\n{}\n{}", activity.channel_id, activity.handle)), None);
+    }
+
+    pub(crate) fn emit_stream(&self, channel_id: &str, handle: &str, text: &str) {
         {
             let mut streams = held(&self.streams);
             if text.is_empty() {
@@ -1378,7 +1405,26 @@ impl Engine {
             handle: &'a str,
             text: &'a str,
         }
-        self.emit_tagged("stream", &StreamEvent { channel_id, handle, text }, None, None, None, Some(channel_id.to_owned()));
+        let stream = StreamUpdate { channel_id: channel_id.to_owned(), handle: handle.to_owned(), text: Arc::new(text.to_owned()) };
+        self.emit_tagged(
+            "stream",
+            &StreamEvent { channel_id, handle, text },
+            None,
+            None,
+            None,
+            Some(channel_id.to_owned()),
+            Some(format!("stream\n{channel_id}\n{handle}")),
+            Some(stream),
+        );
+    }
+
+    /// Active `(channel_id, handle, text)` stream entries for `channel_id`, replayed when a connection switches to or watches it.
+    pub fn active_stream_entries(&self, channel_id: &str) -> Vec<(String, String, String)> {
+        held(&self.streams)
+            .iter()
+            .filter(|((ch, _), text)| ch == channel_id && !text.is_empty())
+            .map(|((ch, handle), text)| (ch.clone(), handle.clone(), text.clone()))
+            .collect()
     }
 
     /// Serialized `"stream"` events for agents currently streaming in `channel_id`, replayed when a window switches to it.
@@ -1427,7 +1473,7 @@ impl Engine {
     }
 
     fn emit_browser_frame(&self, frame: &crate::model::BrowserFrame) {
-        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None, None);
+        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None, None, None, None);
     }
 
     fn computers_changed(&self, list: &[crate::model::ComputerSession]) {
@@ -1435,7 +1481,7 @@ impl Engine {
     }
 
     fn emit_computer_frame(&self, frame: &crate::model::ComputerFrame) {
-        self.emit_tagged("computerframe", frame, None, None, Some(frame.id.clone()), None);
+        self.emit_tagged("computerframe", frame, None, None, Some(frame.id.clone()), None, None, None);
     }
 
     fn emit_step(&self, step: &crate::model::Step) {
@@ -1455,7 +1501,7 @@ impl Engine {
                 return;
             }
         }
-        self.emit_tagged("step", step, Some(target), None, None, None);
+        self.emit_tagged("step", step, Some(target), None, None, None, None, None);
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -1480,7 +1526,7 @@ impl Engine {
             channel_id: &'a str,
             context: &'a ContextUsage,
         }
-        self.emit("context", &ContextEvent { channel_id, context });
+        self.emit_tagged("context", &ContextEvent { channel_id, context }, None, None, None, None, Some(format!("context\n{channel_id}")), None);
     }
 
     fn record_lead_usage(&self, channel_id: &str, lead: &Agent, reported: TurnUsage) {
@@ -2056,7 +2102,7 @@ impl Engine {
             return;
         }
         if let Ok(snapshot) = self.snapshot() {
-            self.emit("snapshot", &snapshot);
+            self.emit_snapshot(&snapshot);
         }
     }
 
@@ -2067,7 +2113,7 @@ impl Engine {
             return;
         }
         if let Ok(channel) = self.single_channel(id) {
-            self.emit("channel", &channel);
+            self.emit_channel(&channel);
         }
     }
 
@@ -2802,7 +2848,7 @@ impl Engine {
                     self.look_for_updates(paths).await;
                 }
                 let snap = self.snapshot()?;
-                self.emit("snapshot", &snap);
+                self.emit_snapshot(&snap);
                 answer(snap)
             }
             "browser.download" => {
@@ -3106,7 +3152,7 @@ impl Engine {
                     }
                 }
                 let channel = self.single_channel(&id)?;
-                self.emit("channel", &channel);
+                self.emit_channel(&channel);
                 answer(channel)
             }
             "dms.create" => answer(self.create_direct_chat(params)?),
@@ -3125,7 +3171,7 @@ impl Engine {
                 }
                 self.store.set_channel_worktree(&id, worktree)?;
                 let channel = self.single_channel(&id)?;
-                self.emit("channel", &channel);
+                self.emit_channel(&channel);
                 answer(channel)
             }
             "dms.setEffort" => {
@@ -3140,7 +3186,7 @@ impl Engine {
                 }
                 self.store.set_channel_model(&id, &model)?;
                 let channel = self.single_channel(&id)?;
-                self.emit("channel", &channel);
+                self.emit_channel(&channel);
                 answer(channel)
             }
             "channels.land" => {
@@ -4159,7 +4205,7 @@ impl Engine {
         let seat = Seat { provider, model, effort, fast: params["fast"].as_bool() == Some(true) };
         self.store.set_channel_model(&id, &seat)?;
         let channel = self.single_channel(&id)?;
-        self.emit("channel", &channel);
+        self.emit_channel(&channel);
         Ok(channel)
     }
 
@@ -5052,7 +5098,7 @@ impl Engine {
             removed
         };
         for idle in cleared {
-            self.emit("activity", &idle);
+            self.emit_activity(&idle);
         }
         for kept in &open {
             self.end_task(kept, TaskStatus::Stopped);
@@ -5260,7 +5306,7 @@ impl Engine {
         }
         self.store.set_channel_landing(id, Some(&landing))?;
         let channel = self.single_channel(id)?;
-        self.emit("channel", &channel);
+        self.emit_channel(&channel);
         Ok(channel)
     }
 
@@ -7740,7 +7786,7 @@ impl Engine {
                 activity.push(now.clone());
             }
         }
-        self.emit("activity", &now);
+        self.emit_activity(&now);
     }
 
     /// Updates live generation speed (`tok/s`) for an already active agent without changing its activity note.
@@ -7756,7 +7802,7 @@ impl Engine {
             item.speed = Some(speed);
             item.clone()
         };
-        self.emit("activity", &updated);
+        self.emit_activity(&updated);
     }
 
     /// Keeps a message and shows it. A reply to the person also changes the channel's unread count.

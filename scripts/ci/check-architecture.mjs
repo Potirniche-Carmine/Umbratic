@@ -254,6 +254,7 @@ export function parseRustRpcAndEvents(engineSource, serverSource, sshSource) {
     for (const arm of block.matchAll(/^\s*"([a-z]+(?:\.[a-zA-Z]+)?)"\s*=>/gm)) methods.add(arm[1]);
   }
   if (serverSource.includes('method == "steps.watch"')) methods.add('steps.watch');
+  if (serverSource.includes('method == "streams.watch"')) methods.add('streams.watch');
 
   const events = new Set();
   for (const m of engineSource.matchAll(/\bself\.emit(?:_tagged)?\(\s*"([a-z]+)"/g)) events.add(m[1]);

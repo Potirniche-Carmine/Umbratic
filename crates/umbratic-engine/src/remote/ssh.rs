@@ -265,7 +265,7 @@ impl Asks {
             return;
         }
         let line = json!({"event": "serverprompt", "data": data}).to_string();
-        let _ = self.events.send(BroadcastEvent { name: "serverprompt", line: Arc::new(line), channel_id: None, step: None, browser: None, computer: None });
+        let _ = self.events.send(BroadcastEvent { name: "serverprompt", line: Arc::new(line), channel_id: None, subject: None, stream: None, step: None, browser: None, computer: None });
     }
 
     /// The door, opened the first time it is needed, and the task answering at it.

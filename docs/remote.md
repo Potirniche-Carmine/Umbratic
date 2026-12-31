@@ -308,14 +308,26 @@ over was sealed for the session before, and is dropped.
 
 ### Pace and resync
 
-The computer sends events no more often than its pace. Between two sends it holds them back, keeps of `stream`,
-`activity`, `snapshot`, `channel` and `context` only the newest of each subject, and then sends what it holds as one
+The computer sends events no more often than its pace. Between two sends it holds them back, keeps of whole `stream`,
+`activity`, `snapshot`, `channel` and `context` events only the newest of each subject, and then sends what it holds as one
 message, a **batch**: `{"batch": [<event>, ...]}`, the events in the order they were held, which the phone takes one
 after another. To a phone that did not say `batch` it sends them as messages of their own. Answers are never held.
-Until it is told a pace, the computer holds nothing.
+Until it is told a pace, the computer holds nothing in the room loop.
+
+Each remote connection (`Role::Computer`, `Role::Phone`, and any `Role::Window` that opts in) also paces `stream`
+events inside the session (`server.rs`) to at most once every 50 ms — the first update after a quiet time and empty
+end-of-stream clears go at once, and held stream updates are flushed before any other event or `channels.open` answer so
+a stale stream never arrives after the `message` that replaces it. With `streams.watch {channelId, delta: true}` a
+connection chooses which chat's streams it hears (`null` for none while off screen), receives a whole-text replay of
+active streams in that chat, and opts in to incremental UTF-16 deltas (`{"event":"stream","data":{channelId,handle,at,add}}`)
+whenever the new text extends what was last sent (falling back to whole `text` otherwise). Deltas carry no pacing
+subject so relay pacing never drops one; whole `stream` events keep their subject. A client that never calls
+`streams.watch` receives whole texts as before and filters to its last `channels.open` chat. Consecutive byte-identical
+`snapshot` events are skipped on remote connections.
 
 A session always begins with no events; they start with its first request, and the phone asks for all it shows again, as
-the interface does after any reconnect. The engine sends `behind` when it dropped events.
+the interface does after any reconnect. The engine sends `behind` when it dropped events and forgets what stream text
+and snapshot it last sent so the next update is whole.
 
 ## The phone app
 
@@ -334,7 +346,7 @@ another device." and has no effect.
 
 Allowed: `snapshot`, `board`, `automations.list`, `skills.list`, `skills.get`, `projects.create`, `projects.update`,
 `projects.remove`, `channels.open`, `channels.earlier`, `channels.read`, `channels.create`, `channels.rename`,
-`channels.remove`, `channels.git`, `channels.autoContinue`, `channels.continue`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `dms.create`, `dms.setModel`,
+`channels.remove`, `channels.git`, `channels.autoContinue`, `channels.continue`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `streams.watch`, `dms.create`, `dms.setModel`,
 `dms.setEffort`, `dms.archive`, `dms.unarchive`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
 `images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
 

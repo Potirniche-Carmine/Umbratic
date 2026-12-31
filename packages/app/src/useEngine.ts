@@ -552,6 +552,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
   /** The agent logs on screen, whose live steps this socket hears: counted, as the chat and the panel can show one log at once, and re-applied across reconnects. */
   const watchedStepsRef = useRef<Map<string, {target: {channelId: string; runId: string; handle: string}; count: number}>>(new Map());
   const lastWatchedKeyRef = useRef<string | null>(null);
+  const lastStreamWatchRef = useRef<string | null | undefined>(undefined);
   const watchFlushScheduledRef = useRef(false);
   /** The browser session currently being streamed in this window, re-applied across reconnects. */
   const watchedBrowserRef = useRef<string | null>(null);
@@ -735,7 +736,7 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
         inFlightByIdRef.current.delete(id);
         setLoadingById(prev => (!prev[id] ? prev : {...prev, [id]: false}));
       }
-      fail(cause);
+      if (id === openRef.current) fail(cause);
     });
   }, [call, fail, rememberMessages, pruneOpenMessages]);
 
@@ -1043,19 +1044,24 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       const targets = Array.from(watchedStepsRef.current.values(), entry => entry.target);
       lastWatchedKeyRef.current = targets.map(t => stepCacheKey(t.channelId, t.runId, t.handle)).sort().join('\0');
       engine.call('steps.watch', {targets}).catch(() => undefined);
+      if (phone) {
+        const wanted = activeRef.current ? shown : null;
+        lastStreamWatchRef.current = wanted;
+        engine.call('streams.watch', {channelId: wanted, delta: true}).catch(() => undefined);
+      }
       if (watchedBrowserRef.current) {
         engine.call('browser.watch', {id: watchedBrowserRef.current}).catch(() => undefined);
       }
       if (watchedComputerRef.current) {
         engine.call('computer.watch', {id: watchedComputerRef.current}).catch(() => undefined);
       }
+      if (shown) loadChannel(shown);
       const fetchSnapshot = () => {
         engine.call('snapshot', {fast: true}).then(result => {
           if (!alive) return;
           clearSnapshotRetry();
           notices.seedChannels(result.channels);
           accept(result);
-          if (shown && shown === openRef.current) loadChannel(shown);
         }, cause => {
           if (!alive) return;
           fail(cause);
@@ -1218,11 +1224,20 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       }
       pendingStepsCacheRef.current.clear();
       lastWatchedKeyRef.current = null;
+      lastStreamWatchRef.current = undefined;
       watchFlushScheduledRef.current = false;
       offs.forEach(off => off());
       if (!phone) engine.close();
     };
   }, [engine, remote, accept, acceptChannel, acceptSettings, loadChannel, fail, keepExtensions, rememberMessages, flushPendingStepsCache]);
+
+  useEffect(() => {
+    if (!remote || status !== 'open') return;
+    const wanted = active ? openId : null;
+    if (lastStreamWatchRef.current === wanted) return;
+    lastStreamWatchRef.current = wanted;
+    remote.call('streams.watch', {channelId: wanted, delta: true}).catch(() => undefined);
+  }, [remote, active, openId, status]);
 
   /** Asks for the snapshot after a change, in case the engine's own push is still on its way. */
   const refresh = useCallback(() => call('snapshot', {}).then(accept, fail), [call, accept, fail]);

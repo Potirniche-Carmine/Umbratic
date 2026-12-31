@@ -36,6 +36,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("providers.limits", &["provider"]),
     ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
     ("steps.watch", &["targets"]),
+    ("streams.watch", &["channelId", "delta"]),
     ("dms.create", &["projectId", "provider", "model", "effort", "fast"]),
     ("dms.setModel", &["id", "provider", "model", "effort", "fast"]),
     ("dms.setEffort", &["id", "effort", "fast"]),
@@ -75,6 +76,16 @@ const COMPUTER_BLOCKED_PREFIXES: &[&str] = &["remote.", "environments."];
 const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictation.devices", "feedback.send", "updates.report", "app.reset"];
 /// Events that stay on the host computer alone.
 const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation", "updateasked"];
+
+/// Whether a phone hears events named `name`.
+pub fn phone_allows_event(name: &str) -> bool {
+    EVENTS.contains(&name)
+}
+
+/// Whether a paired desktop computer hears events named `name`.
+pub fn computer_allows_event(name: &str) -> bool {
+    !COMPUTER_BLOCKED_EVENTS.contains(&name)
+}
 
 /// Whether a phone may call `method` at all.
 pub fn allowed(method: &str) -> bool {
@@ -413,7 +424,7 @@ mod tests {
         }
         assert!(allowed("team.set") && allowed("providers.limits") && allowed("projects.create") && allowed("projects.update") && allowed("projects.remove") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.create") && allowed("dms.setModel") && allowed("dms.archive") && allowed("dms.unarchive"));
         assert!(!allowed("projects.reorder") && !allowed("dms.open") && !allowed("dms.newSession") && !allowed("dms.past"));
-        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
+        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("streams.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
