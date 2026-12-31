@@ -39,8 +39,8 @@ export function latestDm(channels: Channel[], seat: Pick<Seat, 'provider' | 'mod
   return latest;
 }
 
-/** The chat a model's row opens in `projectId`: the one last open with it, or the latest when that one is gone,
- * archived, an automation's, or now with another model. */
+/** The chat a model's row opens in `projectId`: the one last open with it, an automation's too, or the latest of
+ * the person's own when that one is gone, archived, or now with another model. */
 export function modelChat(
   channels: Channel[],
   seat: Pick<Seat, 'provider' | 'model'>,
@@ -49,7 +49,7 @@ export function modelChat(
 ): Channel | null {
   const id = lastChats?.[dmLastChatKey(projectId, seat)];
   const last = id ? channels.find(channel => channel.id === id) : undefined;
-  return last && chatsWith(last, seat, projectId) && !last.archived && !last.automation
+  return last && chatsWith(last, seat, projectId) && !last.archived
     ? last
     : latestDm(channels, seat, projectId);
 }

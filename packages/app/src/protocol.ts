@@ -544,7 +544,7 @@ export type Channel = {
   archived: boolean;
   /** When it was archived, while it is: it is deleted 30 days after. Absent from an engine older than 0.5.2. */
   archivedAt?: number | null;
-  /** A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone. */
+  /** A DM chat an automation made for itself: a model's row opens it only while it is the chat last open with that model. */
   automation?: boolean;
   /** Milliseconds since 1970. */
   createdAt: number;

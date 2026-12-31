@@ -46,6 +46,9 @@ test('Direct Messages helpers scope chats, dots, last open chat, and next chat p
   assert.equal(modelChat(channels, seat, 'p1', lastChats)?.id, 'a1');
   assert.equal(modelChat(channels, seat, 'p1', {[dmLastChatKey('p1', seat)]: 'aArch'})?.id, 'a2');
   assert.equal(modelChat(channels, seat, 'p2', lastChats)?.id, 'b1');
+  // An automation's chat opens again only when it is the one last open.
+  assert.equal(modelChat(channels, seat, 'p1', {[dmLastChatKey('p1', seat)]: 'aAuto'})?.id, 'aAuto');
+  assert.equal(modelChat(channels, seat, 'p1', {})?.id, 'a2');
 
   assert.equal(modelDots(channels, 'p1').get('claude/opus'), 'unread');
   assert.equal(modelDots(channels, 'p2').get('claude/opus'), 'waiting');

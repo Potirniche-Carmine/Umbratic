@@ -1197,11 +1197,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     }
   }, []);
   // The open chat is the one its project's icon opens next (and for a DM, its model's row in that project), unless
-  // archived or made by an automation.
+  // archived.
   const keepsChats = can('settings.set') && (!away || fullControl);
-  const openChatId = channel && !channel.archived && !channel.automation ? channel.id : null;
-  const openChatProject = channel && !channel.archived && !channel.automation ? channel.projectId : null;
-  const openDmKey = dm && !dm.archived && !dm.automation ? dmLastChatKey(dm.projectId, dm.model) : null;
+  const openChatId = channel && !channel.archived ? channel.id : null;
+  const openChatProject = channel && !channel.archived ? channel.projectId : null;
+  const openDmKey = dm && !dm.archived ? dmLastChatKey(dm.projectId, dm.model) : null;
   useEffect(() => {
     if (!keepsChats || !openChatId || !openChatProject) return;
     const prev = lastChatsRef.current ?? {};

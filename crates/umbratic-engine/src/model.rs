@@ -806,7 +806,8 @@ pub struct Channel {
     /// When it was archived, while it is: it is deleted 30 days after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,
-    /// A DM chat an automation made for itself: a model's row does not open it, even once the automation is gone.
+    /// A DM chat an automation made for itself: a model's row opens it only while it is the chat last open with
+    /// that model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automation: bool,
     pub created_at: i64,
