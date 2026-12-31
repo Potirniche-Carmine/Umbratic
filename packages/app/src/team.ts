@@ -6,23 +6,10 @@ export const ACCESS: {id: Access; label: string}[] = [{id: 'read', label: 'Read'
 /** The most workers a team can have: `TeamSetup::MOST_WORKERS` in the engine. */
 export const MOST_WORKERS = 8;
 
-const ROLE_LABELS: Record<string, string> = {
-  lead: 'Lead',
-  reviewer: 'Reviewer',
-  'worker-1': 'Worker 1',
-  'worker-2': 'Worker 2',
-  'worker-3': 'Worker 3',
-  'worker-4': 'Worker 4',
-  'worker-5': 'Worker 5',
-  'worker-6': 'Worker 6',
-  'worker-7': 'Worker 7',
-  'worker-8': 'Worker 8',
-};
-
 /** "Lead", "Worker 1", "Reviewer": the tag beside an agent's name, from its handle. */
 export function roleLabel(handle: string): string {
-  const known = ROLE_LABELS[handle];
-  if (known !== undefined) return known;
+  if (handle === 'lead') return 'Lead';
+  if (handle === 'reviewer') return 'Reviewer';
   const worker = /^worker-(\d+)$/.exec(handle);
   if (worker) return `Worker ${worker[1]}`;
   const subagent = /^subagent-(\d+)$/.exec(handle);
@@ -63,10 +50,8 @@ export function authorLabel(author: Author, handle: string): string {
 
 /** Agents ordered strictly by role: lead first, workers in seat order, the reviewer last. */
 export function orderedAgents(team: Team): Agent[] {
-  const lead = team.agents.filter(agent => agent.role === 'lead');
-  const workers = team.agents.filter(agent => agent.role === 'worker');
-  const reviewer = team.agents.filter(agent => agent.role === 'reviewer');
-  return [...lead, ...workers, ...reviewer];
+  const by = (role: Role) => team.agents.filter(agent => agent.role === role);
+  return [...by('lead'), ...by('worker'), ...by('reviewer')];
 }
 
 /** What an effort last chosen for a model in a DM is kept under: `Settings.efforts`. */
@@ -136,7 +121,8 @@ export function agentModelName(agent: Pick<Agent, 'provider' | 'model' | 'name'>
   // A seat left on the CLI's own default is named by the model the CLI marks as its default, else by the CLI.
   if ((!agent.model || agent.model === DEFAULT) && provider?.models.length && !provider.models.some(model => model.default)) return provider.name;
   const model = resolvedModel(agent, providers);
-  const rawLabel = model?.label?.trim() || (agent.model && agent.model !== DEFAULT ? agent.model.trim() : '');
+  const label = model?.label.trim();
+  const rawLabel = label?.length ? label : (agent.model && agent.model !== DEFAULT ? agent.model.trim() : '');
   const formatted = rawLabel ? formatModelSlug(rawLabel) : '';
   if (formatted) {
     if (agent.provider === 'claude') {
@@ -242,7 +228,7 @@ export function modelsMatching<P extends Pick<Provider, 'name' | 'signedIn' | 'm
 }
 
 /** While a channel is running and the lead is waiting on sub-agents rather than taking its own turn, names who it waits on. */
-export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>, working: boolean): string | null {
+export function leadWaitNote(agents: Agent[], activity: Partial<Record<string, Activity>>, working: boolean): string | null {
   if (!working || activity.lead?.working) return null;
   const workers = agents.filter(agent => agent.role === 'worker');
   const activeWorkers = workers.filter(agent => activity[agent.handle]?.working);
@@ -255,7 +241,8 @@ export function leadWaitNote(agents: Agent[], activity: Record<string, Activity>
   }
   if (activeReviewer) return 'Waiting on reviewer';
   if (activeWorkers.length > 1) return 'Waiting on workers';
-  return workers.length > 1 ? `Waiting on ${roleLabel(activeWorkers[0].handle)}` : 'Waiting on worker';
+  const first = activeWorkers.at(0);
+  return workers.length > 1 && first ? `Waiting on ${roleLabel(first.handle)}` : 'Waiting on worker';
 }
 
 const WORKER_QUESTION_RE = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
@@ -263,9 +250,40 @@ const WORKER_BLOCKED_RE = /^\s*[*_`#>]*\s*BLOCKED\b/i;
 
 /** High-level live verb for an agent while it is actively taking a turn or waiting on teammates. */
 export function agentWorkingLabel(handle: string, leadWait?: string | null): string {
-  if (handle === 'lead') return leadWait || 'Working…';
+  if (handle === 'lead') return leadWait?.length ? leadWait : 'Working…';
   if (handle === 'reviewer') return 'Reviewing…';
   return 'Working…';
+}
+
+const status = (text: string, active = false) => ({text, active});
+const errorStatus = (msg: Message) => status(msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish');
+
+function workerStatus(handle: string, messages: Message[], working: boolean): {text: string; active: boolean} {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages.at(i);
+    if (!msg || msg.main) continue;
+    if (msg.from !== handle && !msg.to.includes(handle)) continue;
+    switch (msg.kind) {
+      case 'task':
+        return status(working ? 'Waiting…' : '');
+      case 'report':
+        if (msg.to.includes('reviewer')) return status('Sent to review');
+        if (msg.to.includes('lead') && WORKER_QUESTION_RE.test(msg.body)) return status('Asked lead');
+        if (msg.to.includes('lead') && WORKER_BLOCKED_RE.test(msg.body)) return status('Needs lead');
+        return status('Done');
+      case 'review':
+        return status(msg.verdict === 'pass' ? 'Done' : working ? 'Reworking…' : 'Sent back');
+      case 'error':
+        return errorStatus(msg);
+      case 'automation':
+      case 'message':
+      case 'moved':
+      case 'scheduled':
+      case 'skill':
+        break;
+    }
+  }
+  return status('');
 }
 
 /**
@@ -273,11 +291,8 @@ export function agentWorkingLabel(handle: string, leadWait?: string | null): str
  * workflow states ("Working…", "Reviewing…", "Waiting…", "Sent to review", "Done", etc.).
  */
 export function agentStatus(
-  agent: Pick<Agent, 'handle' | 'role'>,
-  messages: Message[],
-  activity: Record<string, Activity>,
-  working: boolean,
-  leadWait: string | null,
+  ...[agent, messages, activity, working, leadWait]:
+  [Pick<Agent, 'handle' | 'role'>, Message[], Partial<Record<string, Activity>>, boolean, string | null]
 ): {text: string; active: boolean} {
   let started = false;
   for (const key in activity) {
@@ -286,59 +301,28 @@ export function agentStatus(
   const busy = working && (started ? !!activity[agent.handle]?.working : agent.handle === 'lead');
 
   if (agent.role === 'lead') {
-    if (working && leadWait) return {text: leadWait, active: true};
-    if (busy || working) return {text: 'Working…', active: true};
+    if (working && leadWait) return status(leadWait, true);
+    if (busy || working) return status('Working…', true);
     for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i];
-      if (msg.from === 'lead' && msg.main) {
-        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
-        return {text: 'Done', active: false};
-      }
+      const msg = messages.at(i);
+      if (msg?.from !== 'lead' || !msg.main) continue;
+      return msg.kind === 'error' ? errorStatus(msg) : status('Done');
     }
-    return {text: '', active: false};
+    return status('');
   }
 
   if (agent.role === 'reviewer') {
-    if (busy) return {text: 'Reviewing…', active: true};
+    if (busy) return status('Reviewing…', true);
     for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i];
-      if (msg.main) continue;
-      if (msg.from === 'reviewer') {
-        if (msg.kind === 'error') return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
-        return {text: 'Done', active: false};
-      }
-      if (msg.to.includes('reviewer')) {
-        return {text: working ? 'Waiting…' : '', active: false};
-      }
+      const msg = messages.at(i);
+      if (!msg || msg.main) continue;
+      if (msg.from === 'reviewer') return msg.kind === 'error' ? errorStatus(msg) : status('Done');
+      if (msg.to.includes('reviewer')) return status(working ? 'Waiting…' : '');
     }
-    return {text: '', active: false};
+    return status('');
   }
 
-  if (busy) return {text: 'Working…', active: true};
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.main) continue;
-    if (msg.from !== agent.handle && !msg.to.includes(agent.handle)) continue;
-    switch (msg.kind) {
-      case 'task':
-        return {text: working ? 'Waiting…' : '', active: false};
-      case 'report':
-        if (msg.to.includes('reviewer')) return {text: 'Sent to review', active: false};
-        if (msg.to.includes('lead')) {
-          if (WORKER_QUESTION_RE.test(msg.body)) return {text: 'Asked lead', active: false};
-          if (WORKER_BLOCKED_RE.test(msg.body)) return {text: 'Needs lead', active: false};
-        }
-        return {text: 'Done', active: false};
-      case 'review':
-        if (msg.verdict === 'pass') return {text: 'Done', active: false};
-        return {text: working ? 'Reworking…' : 'Sent back', active: false};
-      case 'error':
-        return {text: msg.body.startsWith('Stopped') ? 'Stopped' : 'Could not finish', active: false};
-      default:
-        break;
-    }
-  }
-  return {text: '', active: false};
+  return busy ? status('Working…', true) : workerStatus(agent.handle, messages, working);
 }
 
 /** The seat an agent sits on. */
@@ -378,7 +362,7 @@ export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[])
   const workers = team.agents.filter(agent => agent.role === 'worker');
   const lead = before('lead');
   const fallback = (): Agent => {
-    const provider = providers.find(item => item.signedIn && !item.freeOnly) ?? providers[0];
+    const provider = providers.find(item => item.signedIn && !item.freeOnly) ?? providers.at(0);
     const id = provider?.id ?? 'claude';
     return {provider: id, model: provider?.models.find(model => model.default)?.id ?? DEFAULT, effort: DEFAULT, fast: false, handle: '', role: 'worker', name: provider?.agent ?? id};
   };
@@ -389,7 +373,7 @@ export function teamPreview(setup: TeamSetup, team: Team, providers: Provider[])
     access: setup.access,
     agents: [
       seat('lead', 'lead', setup.lead, lead),
-      ...setup.workers.map((chosen, index) => seat(`worker-${index + 1}`, 'worker', chosen, before(`worker-${index + 1}`) ?? workers[workers.length - 1] ?? lead)),
+      ...setup.workers.map((chosen, index) => seat(`worker-${index + 1}`, 'worker', chosen, before(`worker-${index + 1}`) ?? workers.at(-1) ?? lead)),
       ...(setup.review ? [seat('reviewer', 'reviewer', setup.reviewer, before('reviewer') ?? lead)] : []),
     ],
   };

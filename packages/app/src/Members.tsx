@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {Pulse} from './Chat';
 import {Hoverable, Tip} from './controls';
@@ -42,7 +42,7 @@ function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | 
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   return <Hoverable ref={ref} collapsable={false} accessibilityRole="button" accessibilityLabel={label}
-    onPress={() => { measure(ref).then(onOpen); }} style={({pressed}) => [styles.face, pressed && {opacity: 0.7}]}>
+    onPress={() => { void measure(ref).then(onOpen); }} style={({pressed}) => [styles.face, pressed && {opacity: 0.7}]}>
     {({hovered}) => <>
       <View pointerEvents="none" style={[styles.halo, hovered && {backgroundColor: colors.fill}]} />
       <View style={dim && styles.off}><Face provider={provider} size={FACE} /></View>
@@ -55,19 +55,18 @@ function FaceButton({provider, label, dim, onOpen}: {provider: Provider['id'] | 
  * One agent of the team: its face, which changes its model, and beside it its model's name over what it is doing, or
  * else its seat in words (which worker, its effort, Fast, At limit), which opens what it is doing.
  */
-const Member = memo(function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap, removeIndex, onRemoveWorker}: {
+function Member({channelId, agent, providers, active, status, paused, onSelect, onSwap, removeIndex, onRemoveWorker}: {
   channelId: string; agent: Agent; providers: Provider[]; active: boolean; status: string; paused?: boolean;
   onSelect: (handle: string) => void; onSwap?: (handle: string, anchor: Rect) => void; removeIndex?: number; onRemoveWorker?: (index: number) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [rowHovered, setRowHovered] = useState(false);
-  const rowHover = useMemo(() => hoverProps(setRowHovered), []);
   const note = useNote(channelId, agent.handle);
   const role = roleLabel(agent.handle);
   const name = agentModelName(agent, providers);
   const line = active ? (note || status) : memberSeatLine(agent, providers, atLimit(providers.find(provider => provider.id === agent.provider)));
   const canRemove = removeIndex !== undefined && !!onRemoveWorker;
-  return <View {...rowHover} style={styles.member}>
+  return <View {...hoverProps(setRowHovered)} style={styles.member}>
     {onSwap ? <FaceButton provider={agent.provider} label={`Change the model of ${role}`} onOpen={anchor => onSwap(agent.handle, anchor)} />
       : <View style={styles.face}><Face provider={agent.provider} size={FACE} /></View>}
     <Hoverable accessibilityRole="button" accessibilityLabel={`${role}, ${name}: show what it is doing`}
@@ -86,7 +85,7 @@ const Member = memo(function Member({channelId, agent, providers, active, status
       </Hoverable>
     </Tip> : null}
   </View>;
-});
+}
 
 /** The reviewer while review is off: dimmed, reading Off over the model it had (or the lead's); its face turns it back on. */
 function ReviewerOff({providers, fallback, onSwap}: {providers: Provider[]; fallback: Seat | null; onSwap?: (anchor: Rect) => void}) {
@@ -124,6 +123,39 @@ function Section({title, color, children, right}: {title: string; color?: string
   </View>;
 }
 
+const resolvedSeat = (agent: Agent | undefined): Seat | null =>
+  (agent ? {provider: agent.provider, model: agent.model, effort: agent.effort, fast: agent.fast} : null);
+
+function pickerFor(
+  seatKind: Picking['seat'],
+  setup: TeamSetup,
+  agents: {lead?: Agent; workers: Agent[]; reviewer?: Agent; leadSeat: Seat | null; remembered: Seat | null},
+  set: (change: Partial<TeamSetup>) => void,
+): {label: string; value: Seat | null; current?: Seat | null; unset?: boolean; actions?: PickerAction[]; pick: (seat: Seat | null) => void} {
+  if (seatKind === 'lead') {
+    return {label: 'Lead model', value: setup.lead, current: resolvedSeat(agents.lead), pick: seat => { if (seat) set({lead: seat}); }};
+  }
+  if (seatKind === 'workers') {
+    const first = setup.workers[0] ?? null;
+    const same = setup.workers.every(seat => sameSeat(seat, first));
+    return {label: 'Every worker’s model', value: first, current: same ? resolvedSeat(agents.workers[0]) : null, unset: !same,
+      pick: seat => { if (seat) set({workers: setup.workers.map(() => seat)}); }};
+  }
+  if (seatKind === 'reviewer') {
+    const offSeat = agents.remembered ?? agents.leadSeat;
+    return setup.review
+      ? {label: 'Reviewer model', value: setup.reviewer, current: resolvedSeat(agents.reviewer), actions: [{label: 'Off', onPress: () => set({review: false})}],
+        pick: seat => { if (seat) set({reviewer: seat, review: true}); }}
+      : {label: 'Turn the reviewer on', value: offSeat, current: offSeat, unset: true, pick: seat => { if (seat) set({reviewer: seat, review: true}); }};
+  }
+  const index = seatKind;
+  return {
+    label: `${roleLabel(`worker-${index + 1}`)} model`, value: setup.workers[index] ?? null, current: resolvedSeat(agents.workers[index]),
+    actions: setup.workers.length > 1 ? [{label: 'Remove', danger: true, onPress: () => set({workers: setup.workers.filter((_, at) => at !== index)})}] : undefined,
+    pick: seat => { if (seat) set({workers: setup.workers.map((was, at) => (at === index ? seat : was))}); },
+  };
+}
+
 /**
  * A channel's members: the person, then the team every channel has, by role. A face picks that seat's model, ⇄ on
  * Workers every worker's; + adds a worker like the last one; × beside Reviewer turns review off, + back on. The
@@ -139,29 +171,30 @@ export const Members = memo(function Members({channelId, team, userName, provide
   const {colors} = useTheme(); const styles = useStyles();
   const panelRef = useRef<View>(null);
   const panelRectRef = useRef<Rect | null>(null);
-  const measurePanel = useCallback(() => {
-    measure(panelRef).then(panel => {
+  const measurePanel = () => {
+    void measure(panelRef).then(panel => {
       if (panel.width > 0) panelRectRef.current = panel;
     });
-  }, []);
+  };
   useEffect(() => {
     measurePanel();
     return () => { panelRectRef.current = null; };
-  }, [measurePanel]);
+  }, []);
   const [picking, setPicking] = useState<Picking | null>(null);
   const messages = latestRun?.messages ?? EMPTY_MESSAGES;
   const live = working ? activity : EMPTY_ACTIVITY;
-  const leadWait = useMemo(() => leadWaitNote(team.agents, live, working), [team.agents, live, working]);
-  const lead = useMemo(() => team.agents.find(agent => agent.role === 'lead'), [team.agents]);
-  const leadSeat = useMemo(() => (lead ? seatOf(lead) : null), [lead]);
-  const workers = useMemo(() => team.agents.filter(agent => agent.role === 'worker'), [team.agents]);
-  const reviewer = useMemo(() => team.agents.find(agent => agent.role === 'reviewer'), [team.agents]);
-  if (reviewer) lastReviewer = seatOf(reviewer);
-  const setup = useMemo(() => teamSetup(team, lastReviewer), [team, reviewer]);
-  const subagents = useMemo(() => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []), [latestRun]);
+  const leadWait = leadWaitNote(team.agents, live, working);
+  const lead = team.agents.find(agent => agent.role === 'lead');
+  const leadSeat = lead ? seatOf(lead) : null;
+  const workers = team.agents.filter(agent => agent.role === 'worker');
+  const reviewer = team.agents.find(agent => agent.role === 'reviewer');
+  useEffect(() => { if (reviewer) lastReviewer = seatOf(reviewer); }, [reviewer]);
+  const rememberedReviewer = reviewer ? seatOf(reviewer) : lastReviewer;
+  const setup = teamSetup(team, rememberedReviewer);
+  const subagents = latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : [];
 
-  const set = useCallback((change: Partial<TeamSetup>) => onSetTeam?.({...teamSetup(team, lastReviewer), ...change}), [team, onSetTeam]);
-  const openPicker = useCallback((anchor: Rect, seat: Picking['seat']) => {
+  const set = (change: Partial<TeamSetup>) => onSetTeam?.({...setup, ...change});
+  const openPicker = (anchor: Rect, seat: Picking['seat']) => {
     const apply = (panel: Rect) => {
       if (panel.width > 0) {
         const width = Math.min(MODEL_PICKER_WIDTH, Math.max(180, panel.width - FACE_LEFT - CONTENT_RIGHT));
@@ -172,19 +205,19 @@ export const Members = memo(function Members({channelId, team, userName, provide
     };
     const cached = panelRectRef.current;
     if (cached) { apply(cached); return; }
-    measure(panelRef).then(panel => {
+    void measure(panelRef).then(panel => {
       if (panel.width > 0) panelRectRef.current = panel;
       apply(panel);
     });
-  }, []);
-  const swap = useCallback((handle: string, anchor: Rect) => {
+  };
+  const swap = (handle: string, anchor: Rect) => {
     const worker = /^worker-(\d+)$/.exec(handle);
     openPicker(anchor, worker ? Number(worker[1]) - 1 : handle === 'lead' ? 'lead' : 'reviewer');
-  }, [openPicker]);
+  };
 
-  const removeWorkerAt = useCallback((index: number) => {
+  const removeWorkerAt = (index: number) => {
     set({workers: setup.workers.filter((_, at) => at !== index)});
-  }, [set, setup.workers]);
+  };
 
   const renderAgent = (agent: Agent, removeIndex?: number) => {
     const status = agentStatus(agent, messages, live, working, leadWait);
@@ -211,30 +244,8 @@ export const Members = memo(function Members({channelId, team, userName, provide
     </Hoverable>;
   };
 
-  const resolvedSeat = (agent: Agent | undefined): Seat | null => (agent ? {provider: agent.provider, model: agent.model, effort: agent.effort, fast: agent.fast} : null);
-
   // The picker that is open: its seat now, what a pick does, and the rows at its foot.
-  let picker: {label: string; value: Seat | null; current?: Seat | null; unset?: boolean; actions?: PickerAction[]; pick: (seat: Seat | null) => void} | null = null;
-  if (picking?.seat === 'lead') {
-    picker = {label: 'Lead model', value: setup.lead, current: resolvedSeat(lead), pick: seat => { if (seat) set({lead: seat}); }};
-  } else if (picking?.seat === 'workers') {
-    const first = setup.workers[0] ?? null;
-    const same = setup.workers.every(seat => sameSeat(seat, first));
-    picker = {label: 'Every worker’s model', value: first, current: same ? resolvedSeat(workers[0]) : null, unset: !same, pick: seat => { if (seat) set({workers: setup.workers.map(() => seat)}); }};
-  } else if (picking?.seat === 'reviewer') {
-    const offSeat = lastReviewer ?? leadSeat;
-    picker = setup.review
-      ? {label: 'Reviewer model', value: setup.reviewer, current: resolvedSeat(reviewer), actions: [{label: 'Off', onPress: () => set({review: false})}],
-        pick: seat => { if (seat) set({reviewer: seat, review: true}); }}
-      : {label: 'Turn the reviewer on', value: offSeat, current: offSeat, unset: true, pick: seat => { if (seat) set({reviewer: seat, review: true}); }};
-  } else if (typeof picking?.seat === 'number') {
-    const index = picking.seat;
-    picker = {
-      label: `${roleLabel(`worker-${index + 1}`)} model`, value: setup.workers[index] ?? null, current: resolvedSeat(workers[index]),
-      actions: setup.workers.length > 1 ? [{label: 'Remove', danger: true, onPress: () => set({workers: setup.workers.filter((_, at) => at !== index)})}] : undefined,
-      pick: seat => { if (seat) set({workers: setup.workers.map((was, at) => (at === index ? seat : was))}); },
-    };
-  }
+  const picker = picking ? pickerFor(picking.seat, setup, {lead, workers, reviewer, leadSeat, remembered: rememberedReviewer}, set) : null;
 
   const addWorker = () => set({workers: [...setup.workers, setup.workers[setup.workers.length - 1] ?? leadSeat]});
   const removeLastWorker = () => { if (setup.workers.length > 1) set({workers: setup.workers.slice(0, -1)}); };

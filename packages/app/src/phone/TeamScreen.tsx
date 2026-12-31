@@ -49,10 +49,7 @@ export const TeamScreen = memo(function TeamScreen({
     return runs.length ? runs[runs.length - 1] : null;
   }, [list]);
 
-  const subagentHandles = useMemo(
-    () => (latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : []),
-    [latestRun],
-  );
+  const subagentHandles = latestRun ? subAgents(latestRun).filter(handle => SUBAGENT.test(handle)) : [];
 
   const lead = team?.agents.find(agent => agent.role === 'lead');
   const workers = team?.agents.filter(agent => agent.role === 'worker') ?? [];
@@ -85,12 +82,7 @@ export const TeamScreen = memo(function TeamScreen({
     latest.onSetTeam(change(teamSetup(latest.team, latest.effectiveLastReviewer), latest.effectiveLastReviewer));
   };
 
-  const latestTaskFor = (handle: string) => {
-    for (let i = taskList.length - 1; i >= 0; i--) {
-      if (taskList[i].handle === handle) return taskList[i];
-    }
-    return undefined;
-  };
+  const latestTaskFor = (handle: string) => [...taskList].reverse().find(item => item.handle === handle);
 
   const openLeadPicker = () => {
     const current = resolvedSeat(lead);
@@ -118,7 +110,7 @@ export const TeamScreen = memo(function TeamScreen({
   };
 
   const openWorkerPicker = (index: number) => {
-    const worker = workers[index];
+    const worker = workers.at(index);
     const handle = worker?.handle ?? `worker-${index + 1}`;
     const task = latestTaskFor(handle);
     const current = resolvedSeat(worker);
@@ -167,7 +159,8 @@ export const TeamScreen = memo(function TeamScreen({
   const pickAccess = () => {
     const options = [...ACCESS.map(item => (item.id === access ? `${item.label} ✓` : item.label)), 'Cancel'];
     ActionSheetIOS.showActionSheetWithOptions({title: 'Access', options, cancelButtonIndex: ACCESS.length}, index => {
-      if (index < ACCESS.length) onSetAccess(ACCESS[index].id as Access);
+      const picked = ACCESS.at(index);
+      if (picked) onSetAccess(picked.id);
     });
   };
 
@@ -249,7 +242,7 @@ export const TeamScreen = memo(function TeamScreen({
         <Heading text={`Subagents — ${subagentHandles.length}`} />
         <Group>
           {subagentHandles.map((handle, index) => {
-            const doing = live[handle];
+            const doing = handle in live ? live[handle] : undefined;
             const msg = latestRun?.messages.find(item => item.from === handle);
             const author = doing?.author ?? msg?.author;
             const name = author ? authorModelName(author, handle, team.agents, providers) : roleLabel(handle);
@@ -282,7 +275,7 @@ export const NewProjectScreen = memo(function NewProjectScreen({
   const {colors} = useTheme(); const styles = useStyles();
   const [name, setName] = useState('');
   const [folder, setFolder] = useState<string | null>(null);
-  const folders = useMemo(() => knownFolders([...projects, ...channels]), [projects, channels]);
+  const folders = knownFolders([...projects, ...channels]);
   const trimmed = name.trim();
 
   const create = () => {

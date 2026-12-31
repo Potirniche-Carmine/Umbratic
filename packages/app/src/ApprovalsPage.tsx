@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
+import React, {memo, useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {AppIcon} from './AppIcon';
 import {approvalGroups} from './asking';
@@ -22,34 +22,38 @@ export const ApprovalsPage = memo(function ApprovalsPage({actions, onError}: {ac
   const [kept, setKept] = useState<Approval[] | null>(null);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const failed = useCallback((cause: unknown) => { if (alive.current) onError(cause instanceof Error ? cause.message : String(cause)); }, [onError]);
   useEffect(() => {
-    const look = () => { actions.approvals().then(list => { if (alive.current) setKept(list); }, failed); };
+    const look = () => {
+      void actions.approvals().then(
+        list => { if (alive.current) setKept(list); },
+        cause => { if (alive.current) onError(cause instanceof Error ? cause.message : String(cause)); },
+      );
+    };
     look();
     return actions.onApprovals(look);
-  }, [actions, failed]);
+  }, [actions, onError]);
   if (!kept) return null;
   const remove = (item: Approval) => {
     onError(null);
     setKept(list => list && list.filter(one => one.id !== item.id));
-    actions.removeApproval(item.id).then(list => { if (alive.current) setKept(list); }, cause => {
-      failed(cause);
-      actions.approvals().then(list => { if (alive.current) setKept(list); }, () => undefined);
+    void actions.removeApproval(item.id).then(list => { if (alive.current) setKept(list); }, cause => {
+      if (alive.current) onError(cause instanceof Error ? cause.message : String(cause));
+      void actions.approvals().then(list => { if (alive.current) setKept(list); }, () => undefined);
     });
   };
   if (!kept.length) return <View style={styles.group}><Text style={styles.none}>What you answer with Always allow is listed here.</Text></View>;
-  return <>{approvalGroups(kept).map(group => <View key={group[0].kind === 'app' ? 'apps' : 'rest'} style={styles.group}>
+  return <>{approvalGroups(kept).map(group => <View key={group[0]?.kind === 'app' ? 'apps' : 'rest'} style={styles.group}>
     {group.map((item, index) => <ApprovalRow key={item.id} item={item} last={index === group.length - 1} onRemove={remove} />)}
   </View>)}</>;
 });
 
 function ApprovalRow({item, last, onRemove}: {item: Approval; last: boolean; onRemove: (item: Approval) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const app = item.kind === 'app' || !!item.icon;
+  const app = item.kind === 'app' || Boolean(item.icon);
   const under = [item.detail, item.project].filter(Boolean).join(' · ');
   return <View style={[styles.row, last && styles.last]}>
-    {app ? <AppIcon app={{name: item.name, icon: item.icon}} size={32} />
-      : <View style={styles.tile}><Icon name={ICONS[item.kind as keyof typeof ICONS]} size={16} color={colors.secondary} /></View>}
+    {app || item.kind === 'app' ? <AppIcon app={{name: item.name, icon: item.icon}} size={32} />
+      : <View style={styles.tile}><Icon name={ICONS[item.kind]} size={16} color={colors.secondary} /></View>}
     <View style={styles.words}>
       <Text numberOfLines={2} style={[styles.name, item.kind === 'command' && !app && styles.command]}>{item.name}</Text>
       {under ? <Text numberOfLines={1} ellipsizeMode="middle" style={styles.under}>{under}</Text> : null}

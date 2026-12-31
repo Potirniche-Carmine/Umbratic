@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {themed, useTheme} from './theme';
 import {Button, Hoverable} from './controls';
@@ -16,7 +16,7 @@ type FolderBrowserProps = {
   onChoose: (path: string) => void; onClose: () => void;
 };
 
-const EntryRow = memo(function EntryRow({entry, onChoose}: {entry: BrowseEntry; onChoose: (entry: BrowseEntry) => void}) {
+function EntryRow({entry, onChoose}: {entry: BrowseEntry; onChoose: (entry: BrowseEntry) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   return <Hoverable accessibilityRole="button"
     accessibilityLabel={entry.folder ? `Open folder ${entry.name}` : `Choose file ${entry.name}`} onPress={() => onChoose(entry)}
@@ -25,7 +25,7 @@ const EntryRow = memo(function EntryRow({entry, onChoose}: {entry: BrowseEntry; 
     <Text selectable={false} numberOfLines={1} style={[styles.entryText, !entry.folder && {color: colors.secondary}]}>{entry.name}</Text>
     {entry.folder && <Icon name="chevronRight" color={colors.muted} size={14} />}
   </Hoverable>;
-});
+}
 
 function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrowserProps) {
   const styles = useStyles();
@@ -37,18 +37,18 @@ function FolderBrowserBody({start, files, browse, onChoose, onClose}: FolderBrow
     browse(path, files).then(result => { setListing(result); setShownCount(INITIAL_ENTRIES); setField(result.path); setError(null); },
       cause => setError(cause instanceof Error ? cause.message : String(cause)));
   }, [browse, files]);
-  useEffect(() => { go(start); }, []);
-  const choose = useCallback((entry: BrowseEntry) => {
+  useEffect(() => { go(start); }, [go, start]);
+  const choose = (entry: BrowseEntry) => {
     if (entry.folder) go(entry.path);
     else { onClose(); onChoose(entry.path); }
-  }, [go, onClose, onChoose]);
+  };
   const total = listing?.entries.length ?? 0;
-  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, contentSize, layoutMeasurement} = event.nativeEvent;
     if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 140) {
       setShownCount(prev => (prev < total ? Math.min(total, prev + LOAD_MORE_ENTRIES) : prev));
     }
-  }, [total]);
+  };
   const entries = listing ? (total <= shownCount ? listing.entries : listing.entries.slice(0, shownCount)) : null;
   return <DialogSheet title={files ? 'Choose a file' : 'Choose a folder'} onClose={onClose} style={styles.card} actions={<>
     <Text accessibilityRole={error ? 'alert' : undefined} numberOfLines={2} style={styles.error}>{error ?? ''}</Text>

@@ -1,19 +1,19 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {PanResponder, Pressable, StyleSheet, Text, View} from 'react-native';
+import React, {memo, useEffect, useMemo, useRef, useState} from 'react';
+import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {Avatar, CircleDot, CircleFill} from './Avatar';
 import {Pulse} from './Chat';
 import {type Colors} from './colors';
-import {AnimatedChevron, Hoverable} from './controls';
+import {AnimatedChevron, Hoverable, useDragResize} from './controls';
 import {useEscape} from './escape';
 import {FadingScroll} from './FadingScroll';
-import {copyText, cursorStyle, hoverProps, lockDragCursor, noFocusRing, pressableHover, useHoverCursor} from './host';
+import {copyText, cursorStyle, hoverProps, noFocusRing, pressableHover, useHoverCursor} from './host';
 import {Icon} from './Icon';
 import {Markdown} from './Markdown';
 import {useViewport} from './Portal';
-import type {Activity, Agent, Message, Provider, Step} from './protocol';
+import type {Activity, Agent, Message, Provider} from './protocol';
 import {subAgentName, subAgentSteps} from './running';
 import {agentLog, caption, firstLines, leadLog, subAgents, thread, threadBody, type Run} from './runs';
-import {SUBAGENT, agentEffortLabel, agentModelName, agentStatus, agentWorkingLabel, authorModelName, authorModelSummary, leadWaitNote, roleLabel} from './team';
+import {agentEffortLabel, agentModelName, agentWorkingLabel, authorModelName, authorModelSummary, leadWaitNote, roleLabel} from './team';
 import {speedWords} from './localModels';
 import {themed, useTheme} from './theme';
 import {Steps, useNote, useSpeed, useSteps, type StepsSource} from './Work';
@@ -21,7 +21,6 @@ import {Steps, useNote, useSpeed, useSteps, type StepsSource} from './Work';
 export const MIN_PANEL_WIDTH = 260;
 export const DEFAULT_PANEL_WIDTH = 300;
 export const MAX_PANEL_WIDTH = 540;
-const EMPTY_MESSAGES: Message[] = [];
 
 /** What the right-hand side panel is currently showing. */
 export type PanelView =
@@ -46,10 +45,14 @@ export const PanelHeaderButton = memo(function PanelHeaderButton({icon, label, s
   </Hoverable>;
 });
 
+const activityOf = (map: Record<string, Activity>, key: string): Activity | undefined => map[key];
+
 /** Who an agent is in a run: as what it wrote there says, else as the engine said when it set to work, else by its seat.
  * One with no seat, a subagent, is named with its effort too ("Claude Opus 5.5 · Medium"). */
-export function whoIs(handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>): {provider: Provider['id'] | null; name: string} {
-  const author = run?.messages.find(message => message.from === handle)?.author ?? seen[handle]?.author;
+export function whoIs(...[handle, run, agents, providers, seen]: [
+  handle: string, run: Run | null, agents: Agent[], providers: Provider[], seen: Record<string, Activity>,
+]): {provider: Provider['id'] | null; name: string} {
+  const author = run?.messages.find(message => message.from === handle)?.author ?? activityOf(seen, handle)?.author;
   const agent = agents.find(item => item.handle === handle);
   return {
     provider: author?.provider ?? agent?.provider ?? null,
@@ -62,12 +65,25 @@ function resolveRun(runs: Run[], handle: string, preferredRunId?: string, workin
   const hasHandle = (run: Run) => run.messages.some(message => message.from === handle || message.to.includes(handle));
   if (preferredRunId) {
     const exact = runs.find(run => run.id === preferredRunId);
-    if (exact && (hasHandle(exact) || (working && exact === runs[runs.length - 1]))) return exact;
+    if (exact && (hasHandle(exact) || (working && exact === runs.at(-1)))) return exact;
   }
   for (let index = runs.length - 1; index >= 0; index--) {
-    if (hasHandle(runs[index])) return runs[index];
+    const run = runs.at(index);
+    if (run && hasHandle(run)) return run;
   }
-  return working && runs.length ? runs[runs.length - 1] : null;
+  return working ? (runs.at(-1) ?? null) : null;
+}
+
+function doingLabelFor(
+  view: PanelView, working: boolean, agentRun: Run | null,
+  extra: {latestRun: Run | null; agents: Agent[]; liveActivity: Record<string, Activity>},
+): string | undefined {
+  if (view.kind !== 'agent' || !working || (agentRun && agentRun !== extra.latestRun)) return undefined;
+  const {agents, liveActivity} = extra;
+  const leadWait = view.handle === 'lead' ? leadWaitNote(agents, liveActivity, working) : null;
+  const started = Object.values(liveActivity).some(item => item.working);
+  const activeHere = started ? !!activityOf(liveActivity, view.handle)?.working : view.handle === 'lead';
+  return activeHere || (view.handle === 'lead' && !!leadWait) ? agentWorkingLabel(view.handle, leadWait) : undefined;
 }
 
 /**
@@ -84,77 +100,13 @@ const PanelSash = memo(function PanelSash({width, minWidth, maxWidth, onDrag, on
   onResizeEnd?: (width: number) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const widthRef = useRef(width);
-  widthRef.current = width;
-  const pendingWidth = useRef<number | null>(null);
-  const dragRaf = useRef<number | null>(null);
-  const [sashHovered, setSashHovered] = useState(false);
-  const [resizing, setResizing] = useState(false);
-  const startWidth = useRef(width);
-  const minWidthRef = useRef(minWidth);
-  minWidthRef.current = minWidth;
-  const maxWidthRef = useRef(maxWidth);
-  maxWidthRef.current = maxWidth;
-  const onDragRef = useRef(onDrag);
-  onDragRef.current = onDrag;
-  const onResizeRef = useRef(onResize);
-  onResizeRef.current = onResize;
-  const onResizeEndRef = useRef(onResizeEnd);
-  onResizeEndRef.current = onResizeEnd;
-  const lastDraggedWidth = useRef<number | null>(null);
-
-  useHoverCursor('col-resize', sashHovered);
-  useEffect(() => () => {
-    lockDragCursor(null);
-    if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
-  }, []);
-
-  const sashPan = useMemo(() => {
-    const flushWidth = () => {
-      dragRaf.current = null;
-      if (pendingWidth.current !== null) onDragRef.current(pendingWidth.current);
-    };
-    const finish = () => {
-      if (dragRaf.current !== null) cancelAnimationFrame(dragRaf.current);
-      dragRaf.current = null;
-      pendingWidth.current = null;
-      setResizing(false);
-      lockDragCursor(null);
-      const finalWidth = lastDraggedWidth.current;
-      lastDraggedWidth.current = null;
-      if (finalWidth !== null) {
-        onResizeRef.current?.(finalWidth);
-        onResizeEndRef.current?.(finalWidth);
-      }
-      onDragRef.current(null);
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 2,
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => {
-        startWidth.current = widthRef.current;
-        lastDraggedWidth.current = widthRef.current;
-        pendingWidth.current = widthRef.current;
-        setResizing(true);
-        lockDragCursor('col-resize');
-      },
-      onPanResponderMove: (_, g) => {
-        const next = Math.round(Math.max(minWidthRef.current, Math.min(maxWidthRef.current, startWidth.current - g.dx)));
-        if (next === pendingWidth.current) return;
-        pendingWidth.current = next;
-        lastDraggedWidth.current = next;
-        if (dragRaf.current === null) {
-          dragRaf.current = requestAnimationFrame(flushWidth);
-        }
-      },
-      onPanResponderRelease: finish,
-      onPanResponderTerminate: finish,
-    });
-  }, []);
-
-  return <View {...sashPan.panHandlers} {...hoverProps(setSashHovered)} accessibilityLabel="Resize panel" style={[styles.sash, cursorStyle('col-resize')]}>
-    <View style={[styles.sashLine, (sashHovered || resizing) && {backgroundColor: colors.muted}]} />
+  const {pan, hovered, setHovered, resizing} = useDragResize({
+    width, min: minWidth, max: maxWidth, direction: -1,
+    onLive: onDrag,
+    onEnd: next => { onResize?.(next); onResizeEnd?.(next); },
+  });
+  return <View {...pan.panHandlers} {...hoverProps(setHovered)} accessibilityLabel="Resize panel" style={[styles.sash, cursorStyle('col-resize')]}>
+    <View style={[styles.sashLine, (hovered || resizing) && {backgroundColor: colors.muted}]} />
   </View>;
 });
 
@@ -199,56 +151,47 @@ export const ThreadsPanel = memo(function ThreadsPanel({open, channelId, view, w
   const shownWidth = dragWidth ?? clampedPropWidth;
 
   const canGoBack = view.kind !== 'roster';
-  const goRoster = useCallback(() => onView({kind: 'roster'}), [onView]);
-  const goBack = useCallback(() => {
-    onView(view.kind === 'agent' && view.back ? view.back : {kind: 'roster'});
-  }, [view, onView]);
+  const goRoster = () => onView({kind: 'roster'});
+  const goBack = () => onView(view.kind === 'agent' && view.back ? view.back : {kind: 'roster'});
   useEscape(goBack, open && canGoBack);
 
-  const selectAgentFromThreads = useCallback((handle: string, runId: string) => {
+  const selectAgentFromThreads = (handle: string, runId: string) => {
     onView({kind: 'agent', handle, runId, back: {kind: 'threads', runId}});
-  }, [onView]);
-  const selectAgentFromLog = useCallback((handle: string, runId: string) => {
+  };
+  const selectAgentFromLog = (handle: string, runId: string) => {
     if (view.kind === 'agent') onView({kind: 'agent', handle, runId, back: view});
-  }, [view, onView]);
-
-  const latestRun = runs[runs.length - 1] ?? null;
-  const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
-  const agentRun = view.kind === 'agent' ? resolveRun(runs, view.handle, view.runId, working) : null;
-  const liveActivity = working ? activity : NOBODY;
-  const leadWait = view.kind === 'agent' && view.handle === 'lead' ? leadWaitNote(agents, liveActivity, working) : null;
+  };
 
   if (!open) return null;
 
-  let agentDoingLabel: string | undefined;
-  if (view.kind === 'agent' && working && (!agentRun || agentRun === latestRun)) {
-    const started = Object.values(liveActivity).some(item => item.working);
-    const activeHere = started ? !!liveActivity[view.handle]?.working : view.handle === 'lead';
-    if (activeHere || (view.handle === 'lead' && !!leadWait)) {
-      agentDoingLabel = agentWorkingLabel(view.handle, leadWait);
-    }
+  const latestRun = runs.at(-1) ?? null;
+  const threadsRun = view.kind === 'threads' ? runs.find(run => run.id === view.runId) ?? null : null;
+  const agentRun = view.kind === 'agent' ? resolveRun(runs, view.handle, view.runId, working) : null;
+  const liveActivity = working ? activity : NOBODY;
+  const agentDoingLabel = doingLabelFor(view, working, agentRun, {latestRun, agents, liveActivity});
+
+  let content: React.ReactNode = home;
+  if (view.kind === 'threads' && threadsRun) {
+    content = <ThreadsView run={threadsRun} agents={agents} providers={providers} activity={threadsRun === latestRun ? liveActivity : NOBODY}
+      seen={threadsRun === latestRun ? activity : NOBODY} paused={paused} onBack={goRoster}
+      onSelectAgent={selectAgentFromThreads} onOpenFile={onOpenFile} onDismiss={goRoster} />;
+  } else if (view.kind === 'agent' && view.call && view.runId) {
+    content = <SubAgentView runId={view.runId} handle={view.handle} call={view.call} working={working} steps={steps} paused={paused}
+      onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />;
+  } else if (view.kind === 'agent') {
+    content = <AgentView channelId={channelId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
+      seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
+      doingLabel={agentDoingLabel} steps={steps} paused={paused}
+      backLabel={view.back?.kind === 'threads' ? 'Back to sub-agent threads' : 'Back'}
+      onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />;
+  } else if ((view.kind === 'task' || view.kind === 'diff') && side) {
+    content = side;
   }
 
   return <View accessibilityLabel="Side panel" style={[styles.docked, {width: shownWidth}]}>
     <PanelSash width={shownWidth} minWidth={minWidth} maxWidth={maxWidth} onDrag={setDragWidth}
       onResize={onResize} onResizeEnd={onResizeEnd} />
-    <View style={styles.panelBody}>
-      {view.kind === 'threads' && threadsRun ? (
-        <ThreadsView run={threadsRun} agents={agents} providers={providers} activity={working && threadsRun === latestRun ? activity : NOBODY}
-          seen={threadsRun === latestRun ? activity : NOBODY}
-          paused={paused} onBack={goRoster} onSelectAgent={selectAgentFromThreads}
-          onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : view.kind === 'agent' && view.call && view.runId ? (
-        <SubAgentView runId={view.runId} handle={view.handle} call={view.call} working={working} steps={steps} paused={paused}
-          onBack={goBack} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : view.kind === 'agent' ? (
-        <AgentView channelId={channelId} handle={view.handle} run={agentRun} agents={agents} providers={providers}
-          seen={!agentRun || agentRun === latestRun ? activity : NOBODY} direct={direct}
-          doingLabel={agentDoingLabel} steps={steps} paused={paused}
-          backLabel={view.back?.kind === 'threads' ? 'Back to sub-agent threads' : 'Back'}
-          onBack={goBack} onOpenAgent={selectAgentFromLog} onOpenFile={onOpenFile} onDismiss={goRoster} />
-      ) : (view.kind === 'task' || view.kind === 'diff') && side ? side : home}
-    </View>
+    <View style={styles.panelBody}>{content}</View>
   </View>;
 });
 
@@ -278,11 +221,11 @@ export function roleColor(role: Agent['role'], colors: Colors): string {
 /** The person's own row at the top of the Team panel: face and name, no activity line or click action. */
 export function RosterPerson({userName, size = 32}: {userName?: string; size?: number}) {
   const {colors} = useTheme(); const styles = useStyles();
-  const trimmed = userName?.trim() || undefined;
+  const trimmed = userName?.trim() ?? '';
   return <View style={[styles.member, {gap: 12}, size > 32 && {height: size + 16}]}>
-    <Face userName={trimmed} size={size} />
+    <Face userName={trimmed || undefined} size={size} />
     <View style={styles.memberBody}>
-      <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleUser}]}>{trimmed ?? 'You'}</Text>
+      <Text selectable={false} numberOfLines={1} style={[styles.memberName, {color: colors.roleUser}]}>{trimmed || 'You'}</Text>
     </View>
   </View>;
 }
@@ -293,10 +236,9 @@ const SubAgentCard = memo(function SubAgentCard({handle, runId, provider, name, 
   onSelect: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const handlePress = useCallback(() => onSelect(handle, runId), [onSelect, handle, runId]);
   return <View style={styles.agentCard}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`Everything ${roleLabel(handle)} did`}
-      onPress={handlePress}
+      onPress={() => onSelect(handle, runId)}
       style={({hovered, pressed}) => [styles.agentCardHead, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.7}]}>
       {({hovered}) => <>
         <Face provider={provider} size={26} status={working ? 'working' : undefined} ring={hovered ? colors.fill : colors.raised} paused={paused} />
@@ -328,10 +270,7 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
   onBack: () => void; onSelectAgent: (handle: string, runId: string) => void; onOpenFile?: (path: string) => void; onDismiss: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const cards = useMemo(
-    () => subAgents(run).map(handle => ({handle, ...whoIs(handle, run, agents, providers, seen), messages: thread(run, handle)})),
-    [run, agents, providers, seen],
-  );
+  const cards = subAgents(run).map(handle => ({handle, ...whoIs(handle, run, agents, providers, seen), messages: thread(run, handle)}));
   return <>
     <View style={styles.top}>
       <View style={styles.backTitle}>
@@ -345,7 +284,7 @@ const ThreadsView = memo(function ThreadsView({run, agents, providers, activity,
     <FadingScroll surface={colors.panel} onward="page" label="Scroll down" contentContainerStyle={styles.threadsContent}>
       {cards.map(card => (
         <SubAgentCard key={card.handle} handle={card.handle} runId={run.id} provider={card.provider} name={card.name}
-          messages={card.messages} working={!!activity[card.handle]?.working} paused={paused}
+          messages={card.messages} working={!!activityOf(activity, card.handle)?.working} paused={paused}
           onSelect={onSelectAgent} onOpenFile={onOpenFile} />
       ))}
     </FadingScroll>
@@ -361,13 +300,14 @@ const AgentView = memo(function AgentView({channelId, handle, run, agents, provi
   const agent = agents.find(item => item.handle === handle);
   const {provider, name: displayName} = whoIs(handle, run, agents, providers, seen);
   const effort = agent ? agentEffortLabel(agent, providers) : null;
-  const liveRate = useSpeed(channelId, seen[handle]?.working ? handle : '');
-  const activeSpeed = seen[handle]?.working ? (liveRate ?? seen[handle]?.speed) : undefined;
+  const currentActivity = activityOf(seen, handle);
+  const liveRate = useSpeed(channelId, currentActivity?.working ? handle : '');
+  const activeSpeed = currentActivity?.working ? (liveRate ?? currentActivity.speed) : undefined;
   let lastSpeed: number | undefined;
   if (run?.messages) {
     for (let i = run.messages.length - 1; i >= 0; i--) {
-      const m = run.messages[i];
-      if (m.from === handle && m.author?.speed) { lastSpeed = m.author.speed; break; }
+      const m = run.messages.at(i);
+      if (m && m.from === handle && m.author?.speed) { lastSpeed = m.author.speed; break; }
     }
   }
   const speed = activeSpeed ?? lastSpeed;
@@ -478,7 +418,7 @@ const Entry = memo(function Entry({message, reader, onOpenFile}: {message: Messa
   const [keepCopy, setKeepCopy] = useState(false);
   const said = caption(message, reader);
   const body = threadBody(message);
-  const first = useMemo(() => firstLines(body), [body]);
+  const first = firstLines(body);
   const [whole, setWhole] = useState(false);
   const shown = first !== null && !whole ? first : body;
   const isReview = message.kind === 'review';

@@ -28,7 +28,7 @@ export function defaultName(pairing: Pick<StoredPairing, 'relay'>): string {
 /** The computer's own name for an environment still called by its default one, or null to leave its name be. */
 export function namedAfter(environment: {name: string; pairing: unknown}, computer: string | null | undefined): string | null {
   const said = computer?.trim();
-  const relay = (environment.pairing as {relay?: unknown} | null)?.relay;
+  const relay = ((environment.pairing ?? {}) as {relay?: unknown}).relay;
   if (!said || typeof relay !== 'string' || environment.name !== defaultName({relay}) || said === environment.name) return null;
   return said;
 }
@@ -89,8 +89,7 @@ export function viewSettings(remote: Settings, here: Partial<Settings>): Setting
 /** Quiet status label shown while switching to a remote environment before its first snapshot arrives. */
 export function environmentLoadingLabel(name: string, state: RemoteState | undefined, status: EngineStatus): string {
   const computer = name.trim() || 'computer';
-  if (state?.kind === 'ready' || status === 'open') return `Loading ${computer}…`;
-  return `Connecting to ${computer}…`;
+  return state?.kind === 'ready' || status === 'open' ? `Loading ${computer}…` : `Connecting to ${computer}…`;
 }
 
 /** How long to wait while disconnected before offering a manual Try again action. */
@@ -153,8 +152,7 @@ export function desktopConnectionView(
   const serverFailed = !!options.server && effective.kind === 'failed';
   const retry = held || serverFailed || (!!options.retryElapsed && (effective.kind === 'connecting' || effective.kind === 'offline'));
   const retryLabel = held ? 'Go on' : retry ? 'Try again' : null;
-  const composerReason = reconnecting ? 'Reconnecting…' : notice;
-  return {kind: 'ready', dimmed: true, notice, retry, retryLabel, composerReason};
+  return {kind: 'ready', dimmed: true, notice, retry, retryLabel, composerReason: notice};
 }
 
 /** What the window says of the link to another computer, or null while it is up. */
@@ -167,7 +165,7 @@ export function remoteWords(state: RemoteState, computer: string): string | null
     case 'replaced': return 'Opened elsewhere · Click to go on';
     case 'limited': return state.until ? `The relay's daily limit is reached · Until ${clockTime(state.until)}` : "The relay's daily limit is reached";
     case 'unpaired': return 'No longer paired';
-    case 'failed': return state.message || 'Could not pair';
+    case 'failed': return state.message?.length ? state.message : 'Could not pair';
   }
 }
 

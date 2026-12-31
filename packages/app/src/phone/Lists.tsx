@@ -1,5 +1,5 @@
 /** The phone's lists: projects, a project's chats and direct chats, the computers paired with, and the Board by column. */
-import React, {memo, useMemo} from 'react';
+import React, {memo} from 'react';
 import {ScrollView, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from '../attention';
 import {Avatar} from '../Avatar';
@@ -53,9 +53,9 @@ export const Home = memo(function Home({title, projects, channels, providers, bo
       {list.map(project => {
         const state = projectDot(all, project.id);
         const {chats, direct} = projectChats(all, project.id);
-        const latest = chats[0] && direct[0]
-          ? (lastAt(chats[0]) >= lastAt(direct[0]) ? chats[0] : direct[0])
-          : (chats[0] ?? direct[0] ?? null);
+        const chat = chats.at(0);
+        const dm = direct.at(0);
+        const latest = chat && dm ? (lastAt(chat) >= lastAt(dm) ? chat : dm) : (chat ?? dm ?? null);
         return <Row key={project.id} label={project.name} onPress={() => onProject(project)}
           onLongPress={onProjectMenu ? () => onProjectMenu(project) : undefined}>
           <ProjectIcon project={project} size={40} radius={11} />
@@ -91,9 +91,9 @@ export const ProjectScreen = memo(function ProjectScreen({
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const all = channels ?? NO_CHANNELS;
-  const {chats} = useMemo(() => projectChats(all, project.id), [all, project.id]);
-  const dms = useMemo(() => dmModels(settings.dmModels, providers), [settings.dmModels, providers]);
-  const dots = useMemo(() => modelDots(all, project.id), [all, project.id]);
+  const {chats} = projectChats(all, project.id);
+  const dms = dmModels(settings.dmModels, providers);
+  const dots = modelDots(all, project.id);
   const chatRow = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
     onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
     <View style={styles.face}>
@@ -143,7 +143,7 @@ export const DmChats = memo(function DmChats({project, seat, channels, providers
 }) {
   const styles = useStyles();
   const now = useNow();
-  const {active} = useMemo(() => pastModelChats(channels ?? NO_CHANNELS, seat, project.id), [channels, seat, project.id]);
+  const {active} = pastModelChats(channels ?? NO_CHANNELS, seat, project.id);
   const chat = (channel: Channel) => <Row key={channel.id} label={channel.name} onPress={() => onOpen(channel)}
     onLongPress={onChatMenu ? () => onChatMenu(channel) : undefined}>
     <Text numberOfLines={1} style={[styles.name, styles.grow, channel.unread > 0 && styles.strong]}>{channel.name}</Text>
@@ -165,8 +165,7 @@ export const BoardList = memo(function BoardList({tasksById, channels, automatio
 }) {
   const styles = useStyles();
   const now = useNow();
-  const columns = useMemo(() => boardColumns(tasksById, channels, now, automations, settings.boardWorkers),
-    [tasksById, channels, now, automations, settings.boardWorkers]);
+  const columns = boardColumns(tasksById, channels, now, automations, settings.boardWorkers);
   const nameOf = (id: string) => channels.find(channel => channel.id === id)?.name ?? '';
   return <View style={styles.screen}>
     <Bar back title="Board" />
@@ -202,7 +201,7 @@ export function stateWords(state: RemoteState, computer: string, reconnecting = 
     case 'replaced': return 'Opened elsewhere · Touch to go on';
     case 'limited': return state.until ? `The relay's daily limit is reached · Until ${clockTime(state.until)}` : "The relay's daily limit is reached";
     case 'unpaired': return 'No longer paired';
-    case 'failed': return state.message || 'Could not pair';
+    case 'failed': return state.message?.length ? state.message : 'Could not pair';
   }
 }
 

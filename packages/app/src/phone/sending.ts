@@ -43,21 +43,23 @@ export function sendDictation({take, rest, feed, heard, every = 600}: {
   });
   const send = async (audio: string, end: boolean): Promise<Dictated> => {
     const all = pieces(audio);
-    let last: Dictated | null = null;
+    let last: Dictated = {id: id ?? 0, text: '', done: false, loading: false, error: null};
     for (const [index, piece] of all.entries()) {
       last = await feed(id, piece, end && index === all.length - 1);
       id = last.id;
-      if (cancelled || last.done) break;
+      if (isCancelled() || last.done) break;
     }
-    return last!;
+    return last;
   };
+  const isCancelled = () => cancelled;
+  const isStopping = () => stopping;
   const done = (async () => {
     for (;;) {
-      if (!stopping) await pause();
-      if (cancelled) return '';
-      const end = stopping;
+      if (!isStopping()) await pause();
+      if (isCancelled()) return '';
+      const end = isStopping();
       const said = await send(end ? await rest() : await take(), end);
-      if (cancelled) return '';
+      if (isCancelled()) return '';
       if (end || said.done) {
         // Ended by the computer (it went on too long): the microphone closes too.
         if (!end) await rest().catch(() => '');

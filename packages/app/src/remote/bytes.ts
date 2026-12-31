@@ -6,18 +6,17 @@ const INDEX = new Int8Array(128).fill(-1);
 for (let i = 0; i < ALPHABET.length; i++) INDEX[ALPHABET.charCodeAt(i)] = i;
 
 export function toBase64url(bytes: Uint8Array): string {
+  const ch = (n: number) => ALPHABET.charAt(n);
+  const at = (k: number) => bytes.at(k) ?? 0;
   let out = '';
   let i = 0;
   for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out += ALPHABET[n >> 18] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63] + ALPHABET[n & 63];
+    const n = (at(i) << 16) | (at(i + 1) << 8) | at(i + 2);
+    out += ch(n >> 18) + ch((n >> 12) & 63) + ch((n >> 6) & 63) + ch(n & 63);
   }
-  if (i + 1 === bytes.length) {
-    const n = bytes[i] << 16;
-    out += ALPHABET[n >> 18] + ALPHABET[(n >> 12) & 63];
-  } else if (i + 2 === bytes.length) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out += ALPHABET[n >> 18] + ALPHABET[(n >> 12) & 63] + ALPHABET[(n >> 6) & 63];
+  if (i < bytes.length) {
+    const n = (at(i) << 16) | (at(i + 1) << 8);
+    out += ch(n >> 18) + ch((n >> 12) & 63) + (i + 2 === bytes.length ? ch((n >> 6) & 63) : '');
   }
   return out;
 }
@@ -30,7 +29,7 @@ export function fromBase64url(text: string): Uint8Array | null {
   let bits = 0, value = 0, at = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    const digit = code < 128 ? INDEX[code] : -1;
+    const digit = code < 128 ? (INDEX.at(code) ?? -1) : -1;
     if (digit < 0) return null;
     value = (value << 6) | digit;
     bits += 6;
@@ -85,24 +84,23 @@ export function decodeUtf8(bytes: Uint8Array): string {
   const len = bytes.length;
   if (!len) return '';
   const parts: string[] = [];
-  const units = new Array<number>(8192);
-  let count = 0;
+  const units: number[] = [];
   const bad = (): never => { throw new Error('Not UTF-8.'); };
   const flush = () => {
-    if (!count) return;
-    if (count === 8192) parts.push(String.fromCharCode.apply(null, units));
-    else parts.push(String.fromCharCode.apply(null, units.slice(0, count)));
-    count = 0;
+    if (!units.length) return;
+    parts.push(String.fromCharCode.apply(null, units));
+    units.length = 0;
+  };
+  const pushUnit = (u: number) => {
+    units.push(u);
+    if (units.length === 8192) flush();
   };
   for (let i = 0; i < len;) {
     // Fast path for contiguous ASCII runs (JSON keys, base64 payloads, identifiers).
-    let b = bytes[i];
+    const b = bytes.at(i);
+    if (b === undefined) break;
     if (b < 0x80) {
-      while (i < len && (b = bytes[i]) < 0x80) {
-        units[count++] = b;
-        i++;
-        if (count === 8192) flush();
-      }
+      for (let next: number | undefined; i < len && (next = bytes.at(i)) !== undefined && next < 0x80; i++) pushUnit(next);
       continue;
     }
     let code: number, extra: number, min: number;
@@ -112,24 +110,22 @@ export function decodeUtf8(bytes: Uint8Array): string {
     else return bad();
     if (i + extra >= len) bad();
     for (let k = 1; k <= extra; k++) {
-      const c = bytes[i + k];
-      if (c === undefined || (c & 0xc0) !== 0x80) bad();
+      const c = bytes.at(i + k);
+      if (c === undefined || (c & 0xc0) !== 0x80) return bad();
       code = (code << 6) | (c & 63);
     }
     if (code < min || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) bad();
     i += extra + 1;
     if (code >= 0x10000) {
       code -= 0x10000;
-      if (count >= 8191) flush();
-      units[count++] = 0xd800 + (code >> 10);
-      units[count++] = 0xdc00 + (code & 1023);
+      if (units.length >= 8191) flush();
+      units.push(0xd800 + (code >> 10), 0xdc00 + (code & 1023));
     } else {
-      units[count++] = code;
-      if (count === 8192) flush();
+      pushUnit(code);
     }
   }
   flush();
-  return parts.length === 1 ? parts[0] : parts.join('');
+  return parts.join('');
 }
 
 export function concat(...parts: Uint8Array[]): Uint8Array {
@@ -145,6 +141,6 @@ export function concat(...parts: Uint8Array[]): Uint8Array {
 export function equal(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  for (let i = 0; i < a.length; i++) diff |= (a.at(i) ?? 0) ^ (b.at(i) ?? 0);
   return diff === 0;
 }

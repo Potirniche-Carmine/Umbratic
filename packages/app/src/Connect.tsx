@@ -1,15 +1,14 @@
-import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import Svg, {Path} from 'react-native-svg';
 import {CircleDot} from './Avatar';
 import {mono} from './colors';
 import {themed, useTheme} from './theme';
 import {AnimatedChevron, Button, CommandBox, Hoverable, SteadyText} from './controls';
-import {DialogSheet, SingleLineInput} from './Dialog';
+import {Dialog, SingleLineInput} from './Dialog';
 import {copyText, linux, noFocusRing, onReturn, openLink} from './host';
 import {Icon} from './Icon';
 import {Spin} from './motion';
-import {Portal} from './Portal';
 import type {Provider, ProviderId} from './protocol';
 import {ProviderMark} from './ProviderMark';
 
@@ -71,7 +70,7 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
   const press = () => {
     if (refreshing || cooldown > 0 || disabled) return;
     setRefreshing(true);
-    Promise.resolve().then(() => onRefresh()).finally(() => {
+    void Promise.resolve().then(() => onRefresh()).finally(() => {
       if (!mounted.current) return;
       setRefreshing(false);
       startCooldown();
@@ -84,7 +83,7 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
     accessibilityState={{disabled: isDisabled}} disabled={isDisabled} onPress={press}
     style={({hovered, pressed}) => [
       styles.refreshBtn,
-      quiet ? styles.refreshQuiet : styles.refreshSecondary,
+      !quiet && styles.refreshSecondary,
       hovered && !isDisabled && {backgroundColor: colors.fill},
       pressed && !isDisabled && {opacity: 0.8},
       isDisabled && styles.refreshDisabled,
@@ -95,14 +94,44 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
   </Hoverable>;
 }
 
+const DOING = {installing: 'installing', updating: 'updating', signingIn: 'signing in to', signingOut: 'signing out of'};
+
+type RowProps = {
+  provider: Provider; last: boolean; onDetails: (id: ProviderId) => void; onOpen?: (id: ProviderId) => void;
+} & Omit<ProviderActions, 'onRefresh'>;
+
+function ProviderRowActions({provider, error, onDetails, onInstall, onUpdate, onSignIn, onCancel}: {error: string | null} & Omit<RowProps, 'last' | 'onOpen' | 'onSignOut' | 'onSubmitCode'>) {
+  const styles = useStyles();
+  const busy = provider.busy;
+  if (busy) {
+    const link = busy === 'signingIn' ? provider.link : null;
+    return <>
+      {link ? <Button label="Open sign-in page" icon="external" quiet onPress={() => openLink(link)} /> : null}
+      <Button label="Cancel" style={styles.next} onPress={() => onCancel(provider.id)} accessibilityLabel={`Cancel ${DOING[busy]} ${provider.name}`} />
+    </>;
+  }
+  const details = error ? <Button label="Details" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
+  const next = provider.signedIn
+    ? <>
+      {/* Signing in to a provider is optional for a CLI that runs free models without one: the dialog has its command. */}
+      {provider.freeOnly && !error ? <Button label="Add a provider" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`Add a provider to ${provider.name}`} /> : null}
+      {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} />
+        // On Linux an update is the installer run again, which the person can ask for at any time.
+        : linux ? <Button label="Update" quiet onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name}`} /> : null}
+    </>
+    : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
+    : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
+    // A CLI that signs in only in a terminal: the dialog has its command.
+    : <Button label="Sign in…" primary style={styles.next} onPress={() => onDetails(provider.id)} accessibilityLabel={`How to sign in to ${provider.name}`} />;
+  return <>{details}{next}</>;
+}
+
 /**
  * One CLI: its mark, its name over a dot and a line that say how it stands, and at the right what it needs next. The
  * row is the same height and its name and line are in the same place whatever it says, so nothing moves when a CLI
  * changes. With `onOpen`, the row of an installed CLI is pressed to open its page.
  */
-const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: {
-  provider: Provider; last: boolean; onDetails: (id: ProviderId) => void; onOpen?: (id: ProviderId) => void;
-} & Omit<ProviderActions, 'onRefresh'>) {
+function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: RowProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -129,7 +158,7 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
     const trimmed = code.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
-    onSubmitCode(provider.id, trimmed).then(
+    void onSubmitCode(provider.id, trimmed).then(
       () => { setCode(''); setSubmitting(false); },
       () => { setSubmitting(false); },
     );
@@ -139,30 +168,7 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
   const line = signInCode ? 'Confirm this code in your browser…'
     : waitingForCode ? 'Finish in your browser, or paste the code below…'
     : busy ? BUSY[busy] : error ?? (provider.signedIn ? `Connected${provider.version ? ` · ${provider.version}` : ''}` : provider.installed ? 'Not signed in' : 'Not installed');
-  let actions: React.ReactNode;
-  if (busy) {
-    const doing = {installing: 'installing', updating: 'updating', signingIn: 'signing in to', signingOut: 'signing out of'}[busy];
-    actions = <>
-      {busy === 'signingIn' && provider.link ? <Button label="Open sign-in page" icon="external" quiet onPress={() => openLink(provider.link!)} /> : null}
-      <Button label="Cancel" style={styles.next} onPress={() => onCancel(provider.id)} accessibilityLabel={`Cancel ${doing} ${provider.name}`} />
-    </>;
-  } else {
-    const details = error ? <Button label="Details" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`What went wrong with ${provider.name}`} /> : null;
-    const next = provider.signedIn
-      ? <>
-        {/* Signing in to a provider is optional for a CLI that runs free models without one: the dialog has its command. */}
-        {provider.freeOnly && !error ? <Button label="Add a provider" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`Add a provider to ${provider.name}`} /> : null}
-        {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} />
-          // On Linux an update is the installer run again, which the person can ask for at any time.
-          : linux ? <Button label="Update" quiet onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name}`} /> : null}
-      </>
-      : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
-      : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
-      // A CLI that signs in only in a terminal: the dialog has its command.
-      : <Button label="Sign in…" primary style={styles.next} onPress={() => onDetails(provider.id)} accessibilityLabel={`How to sign in to ${provider.name}`} />;
-    actions = <>{details}{next}</>;
-  }
-  const opens = onOpen && provider.installed ? onOpen : undefined;
+  const opens = provider.installed ? onOpen : undefined;
   const renderRow = (hovered: boolean) => <>
     <View style={styles.mark}><ProviderMark provider={provider.id} size={18} /></View>
     <View style={styles.copy}>
@@ -173,7 +179,9 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
           style={[styles.line, connected && {color: colors.secondary}, error ? {color: colors.danger} : null]}>{line}</Text>
       </View>
     </View>
-    <View style={styles.actions}>{actions}</View>
+    <View style={styles.actions}>
+      <ProviderRowActions provider={provider} error={error} onDetails={onDetails} onInstall={onInstall} onUpdate={onUpdate} onSignIn={onSignIn} onCancel={onCancel} />
+    </View>
     {opens ? <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} /> : null}
   </>;
   return <View style={[styles.providerWrap, last && {borderBottomWidth: 0}]}>
@@ -198,18 +206,6 @@ const ProviderRow = memo(function ProviderRow({provider, last, onDetails, onOpen
         accessibilityLabel={`Submit authentication code for ${provider.name}`} style={styles.codeSubmit} />
     </View> : null}
   </View>;
-});
-
-function ProviderDetailsBody({provider, computer, onClose}: {provider: Provider; computer?: string; onClose: () => void}) {
-  const styles = useStyles();
-  const command = terminalCommand(provider);
-  // Another computer's CLI signs in on that computer: a terminal here would sign this one in.
-  const where = computer ? ` on ${computer}` : '';
-  return <DialogSheet title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
-    {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
-    <Text style={styles.detailsLead}>{provider.error ? `You can also run this in a terminal${where}:` : `Run this in a terminal${where} and sign in there:`}</Text>
-    <CommandBox command={command} onCopy={() => copyText(command)} />
-  </DialogSheet>;
 }
 
 /**
@@ -217,7 +213,15 @@ function ProviderDetailsBody({provider, computer, onClose}: {provider: Provider;
  * to one on free models alone, with the command.
  */
 function ProviderDetails({provider, computer, onClose}: {provider: Provider; computer?: string; onClose: () => void}) {
-  return <Portal><ProviderDetailsBody provider={provider} computer={computer} onClose={onClose} /></Portal>;
+  const styles = useStyles();
+  const command = terminalCommand(provider);
+  // Another computer's CLI signs in on that computer: a terminal here would sign this one in.
+  const where = computer ? ` on ${computer}` : '';
+  return <Dialog title={provider.name} onClose={onClose} style={styles.details} actions={<Button label="Done" primary onPress={onClose} />}>
+    {provider.error ? <Text selectable {...noFocusRing} accessibilityRole="alert" style={styles.detailsError}>{provider.error}</Text> : null}
+    <Text style={styles.detailsLead}>{provider.error ? `You can also run this in a terminal${where}:` : `Run this in a terminal${where} and sign in there:`}</Text>
+    <CommandBox command={command} onCopy={() => copyText(command)} />
+  </Dialog>;
 }
 
 export type ProviderActions = {
@@ -245,10 +249,10 @@ export function ProviderList({providers, computer, onRefresh, onOpen, ...actions
   const [details, setDetails] = useState<ProviderId | null>(null);
   // A CLI that signs in only in its own terminal is looked at again once the person is back from it: as they close
   // how to, and as they come back to the window with it open.
-  const closeDetails = useCallback(() => { setDetails(null); void onRefresh?.(); }, [onRefresh]);
+  const closeDetails = () => { setDetails(null); void onRefresh?.(); };
   useEffect(() => (details && onRefresh ? onReturn(() => { void onRefresh(); }) : undefined), [details, onRefresh]);
   // The dialog goes away with what it was about: an error that cleared, or a sign-in or a provider that took.
-  const explained = providers.find(provider => provider.id === details && !provider.busy && (provider.error || !provider.signedIn || provider.freeOnly));
+  const explained = providers.find(provider => provider.id === details && !provider.busy && (Boolean(provider.error) || !provider.signedIn || provider.freeOnly));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
       onDetails={setDetails} onOpen={onOpen} {...actions} />)}
@@ -313,7 +317,6 @@ const useStyles = themed(colors => StyleSheet.create({
   detailsLead: {fontSize: 13, lineHeight: 19, color: colors.secondary, marginBottom: -6},
   refreshBtn: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, height: 30, minWidth: 114, paddingHorizontal: 12, borderRadius: 8},
   refreshSecondary: {backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
-  refreshQuiet: {backgroundColor: 'transparent'},
   refreshDisabled: {opacity: 0.4},
   refreshLabel: {fontSize: 13, fontWeight: '500', color: colors.text},
   connectActions: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 22},

@@ -75,12 +75,15 @@ export function indentMarkdownList(text: string, caret: number, outdent: boolean
   if (!ordered && !bullet) return null;
 
   if (!outdent) {
-    if (ordered && !ordered[5] && ordered[2] !== '1') {
-      const nextLine = `${LIST_INDENT}${ordered[1]}1${ordered[3]}${ordered[4]}`;
-      return {
-        text: text.slice(0, start) + nextLine + text.slice(end),
-        cursor: start + nextLine.length,
-      };
+    if (ordered) {
+      const [, indent = '', num = '', punct = '', space = '', rest = ''] = ordered;
+      if (!rest && num !== '1') {
+        const nextLine = `${LIST_INDENT}${indent}1${punct}${space}`;
+        return {
+          text: text.slice(0, start) + nextLine + text.slice(end),
+          cursor: start + nextLine.length,
+        };
+      }
     }
     return {
       text: text.slice(0, start) + LIST_INDENT + text.slice(start),
@@ -114,27 +117,29 @@ export function continueMarkdownList(prev: string, next: string, caret?: number)
 
   const ordered = ORDERED.exec(line);
   if (ordered) {
-    if (!ordered[5]) {
-      if (ordered[1].length >= 4 && ordered[1].startsWith(LIST_INDENT)) {
-        const dedented = `${ordered[1].slice(LIST_INDENT.length)}${ordered[2]}${ordered[3]}${ordered[4]}`;
+    const [, indent = '', num = '', punct = '', space = '', rest = ''] = ordered;
+    if (!rest) {
+      if (indent.length >= 4 && indent.startsWith(LIST_INDENT)) {
+        const dedented = `${indent.slice(LIST_INDENT.length)}${num}${punct}${space}`;
         return {text: prev.slice(0, lineStart) + dedented + prev.slice(pos), cursor: lineStart + dedented.length};
       }
       return {text: prev.slice(0, lineStart) + prev.slice(pos), cursor: lineStart};
     }
-    const prefix = `${ordered[1]}${Number(ordered[2]) + 1}${ordered[3]}${ordered[4]}`;
+    const prefix = `${indent}${Number(num) + 1}${punct}${space}`;
     return {text: next.slice(0, pos + 1) + prefix + next.slice(pos + 1), cursor: pos + 1 + prefix.length};
   }
 
   const bullet = BULLET.exec(line);
   if (bullet) {
-    if (!bullet[4]) {
-      if (bullet[1].length >= 4 && bullet[1].startsWith(LIST_INDENT)) {
-        const dedented = `${bullet[1].slice(LIST_INDENT.length)}${bullet[2]}${bullet[3]}`;
+    const [, indent = '', mark = '', space = '', rest = ''] = bullet;
+    if (!rest) {
+      if (indent.length >= 4 && indent.startsWith(LIST_INDENT)) {
+        const dedented = `${indent.slice(LIST_INDENT.length)}${mark}${space}`;
         return {text: prev.slice(0, lineStart) + dedented + prev.slice(pos), cursor: lineStart + dedented.length};
       }
       return {text: prev.slice(0, lineStart) + prev.slice(pos), cursor: lineStart};
     }
-    const prefix = `${bullet[1]}${bullet[2]}${bullet[3]}`;
+    const prefix = `${indent}${mark}${space}`;
     return {text: next.slice(0, pos + 1) + prefix + next.slice(pos + 1), cursor: pos + 1 + prefix.length};
   }
 
@@ -152,13 +157,16 @@ export function normalizeMarkdownLists(source: string): string {
   let fenceLen = 0;
   let i = 0;
   while (i < lines.length) {
-    const trimmed = lines[i].trimStart();
+    const line = lines[i] ?? '';
+    const trimmed = line.trimStart();
     const fence = /^(`{3,}|~{3,})/.exec(trimmed);
     if (fence) {
+      const [, mark = ''] = fence;
+      const [ch = ''] = mark;
       if (!fenceChar) {
-        fenceChar = fence[1][0];
-        fenceLen = fence[1].length;
-      } else if (fence[1][0] === fenceChar && fence[1].length >= fenceLen && trimmed.slice(fence[1].length).trim() === '') {
+        fenceChar = ch;
+        fenceLen = mark.length;
+      } else if (ch === fenceChar && mark.length >= fenceLen && trimmed.slice(mark.length).trim() === '') {
         fenceChar = '';
         fenceLen = 0;
       }
@@ -167,21 +175,24 @@ export function normalizeMarkdownLists(source: string): string {
     }
     if (fenceChar) { i++; continue; }
 
-    const match = ORDERED.exec(lines[i]) ?? BULLET.exec(lines[i]);
+    const match = ORDERED.exec(line) ?? BULLET.exec(line);
     if (!match) { i++; continue; }
 
     const start = i;
-    let minSpaces = match[1].includes('\t') ? 0 : match[1].length;
+    const [, indent = ''] = match;
+    let minSpaces = indent.includes('\t') ? 0 : indent.length;
     i++;
     while (i < lines.length) {
-      const m = ORDERED.exec(lines[i]) ?? BULLET.exec(lines[i]);
+      const nextLine = lines[i] ?? '';
+      const m = ORDERED.exec(nextLine) ?? BULLET.exec(nextLine);
       if (!m) break;
-      const spaces = m[1].includes('\t') ? 0 : m[1].length;
+      const [, ind = ''] = m;
+      const spaces = ind.includes('\t') ? 0 : ind.length;
       if (spaces < minSpaces) minSpaces = spaces;
       i++;
     }
     if (minSpaces > 0 && minSpaces <= 3) {
-      for (let j = start; j < i; j++) lines[j] = lines[j].slice(minSpaces);
+      for (let j = start; j < i; j++) lines[j] = (lines[j] ?? '').slice(minSpaces);
     }
   }
   return lines.join('\n');

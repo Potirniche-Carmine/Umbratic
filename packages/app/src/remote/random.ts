@@ -14,7 +14,7 @@ export function randomBytes(n: number): Uint8Array {
   const bytes = new Uint8Array(n);
   if (source) source(bytes);
   else {
-    const system = (globalThis as {crypto?: {getRandomValues?: (bytes: Uint8Array) => Uint8Array}}).crypto;
+    const system = 'crypto' in globalThis ? globalThis.crypto : undefined;
     if (typeof system?.getRandomValues !== 'function') throw new Error('This device gave no secure random numbers.');
     system.getRandomValues(bytes);
   }

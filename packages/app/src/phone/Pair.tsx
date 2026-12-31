@@ -1,4 +1,4 @@
-import React, {useCallback, useMemo, useRef, useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {Clipboard, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Logo} from '../Connect';
 import {parsePhrase} from '../remote/phrase';
@@ -20,27 +20,25 @@ export function Pair({onLink, error, back}: {onLink: (text: string, address?: st
   const [denied, setDenied] = useState(false);
   const seen = useRef<string | null>(null);
 
-  const isRelayPhrase = useMemo(() => {
-    const trimmed = text.trim();
-    if (!trimmed || trimmed.startsWith('umbratic://')) return false;
-    const decoded = parsePhrase(trimmed, __DEV__);
-    return decoded.ok && decoded.value.kind === 'relay';
-  }, [text]);
+  const trimmed = text.trim();
+  const decoded = trimmed && !trimmed.startsWith('umbratic://') ? parsePhrase(trimmed, __DEV__) : null;
+  const isRelayPhrase = !!decoded?.ok && decoded.value.kind === 'relay';
 
-  const submit = useCallback((value: string, relayAddress?: string) => {
-    const why = onLink(value.trim(), relayAddress?.trim() || undefined);
+  const submit = (value: string, relayAddress?: string) => {
+    const trimmedAddress = relayAddress?.trim();
+    const why = onLink(value.trim(), trimmedAddress?.length ? trimmedAddress : undefined);
     setWrong(why);
     return why === null;
-  }, [onLink]);
+  };
 
-  const paste = useCallback(() => {
+  const paste = () => {
     Clipboard.getString().then(value => {
       if (!value) return;
       setText(value);
       setWrong(null);
       if (value.trim().startsWith('umbratic://pair?')) submit(value);
     }, () => undefined);
-  }, [submit]);
+  };
 
   if (mode === 'scan' && ScannerView) {
     return <View style={styles.scan}>

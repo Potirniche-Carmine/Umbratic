@@ -26,6 +26,7 @@ const NO_MESSAGES: Message[] = [];
 const NO_TASKS: Task[] = [];
 const NOBODY: Record<string, Activity> = {};
 const MOST_PHOTOS = 4;
+const noop = () => undefined;
 
 function dmAgent(seat: Seat, name: string): Agent {
   return {...seat, handle: 'lead', role: 'lead', name};
@@ -55,7 +56,7 @@ export type ChatProps = {
 };
 
 /** A direct chat's model, effort and Fast, as its bar shows them under its name: a tap changes them. */
-function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: Seat) => void, onEffort?: (change: {effort?: string; fast?: boolean}) => void, onPickModelScreen?: () => void) {
+function tuningOf(channel: Channel, providers: Provider[], {onPickModel, onEffort, onPickModelScreen}: Pick<ChatProps, 'onPickModel' | 'onEffort' | 'onPickModelScreen'>) {
   const seat = channel.kind === 'dm' ? channel.model : null;
   if (!seat) return {line: null, tune: undefined};
   const model = resolvedModel(seat, providers);
@@ -73,11 +74,17 @@ function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: 
       .flatMap(provider => provider.models.map(item => ({provider, item})));
     pick('Model', ready.map(({provider, item}) => `${provider.agent} ${modelLabel(item)}`),
       ready.findIndex(({provider, item}) => provider.id === seat.provider && item.id === model?.id),
-      index => onPickModel?.({provider: ready[index].provider.id, model: ready[index].item.id, effort: 'default', fast: false}));
+      index => {
+        const picked = ready.at(index);
+        if (picked) onPickModel?.({provider: picked.provider.id, model: picked.item.id, effort: 'default', fast: false});
+      });
   };
   const efforts = () => {
     const list = model?.efforts ?? [];
-    pick('Effort', list.map(effortLabel), list.indexOf(seat.effort), index => onEffort?.({effort: list[index]}));
+    pick('Effort', list.map(effortLabel), list.indexOf(seat.effort), index => {
+      const picked = list.at(index);
+      if (picked) onEffort?.({effort: picked});
+    });
   };
   const actions: [string, () => void][] = [];
   if (onPickModel || onPickModelScreen) actions.push(['Model…', models]);
@@ -91,7 +98,7 @@ function tuningOf(channel: Channel, providers: Provider[], onPickModel?: (seat: 
 }
 
 export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
-  const {channel, providers} = props;
+  const {channel, providers, onOpenTask, onSend, onAutoContinue, onContinue} = props;
   const styles = useStyles();
   const messages = props.messages ?? NO_MESSAGES;
   const tasks = props.tasks ?? NO_TASKS;
@@ -103,17 +110,14 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
   // A worker's name opens its task, when it has one.
   const openAgent = useCallback((handle: string) => {
     const task = [...tasks].reverse().find(item => item.handle === handle);
-    if (task) props.onOpenTask(task.id);
-  }, [tasks, props.onOpenTask]);
-  const sendText = useCallback((body: string) => props.onSend(body), [props.onSend]);
-  const noop = useCallback(() => undefined, []);
-  const {onAutoContinue, onContinue} = props;
+    if (task) onOpenTask(task.id);
+  }, [tasks, onOpenTask]);
   const limit = useMemo<ChatLimit | null>(() => {
     const line = pausedLine(channel, providers, tasks);
     return line ? {line, auto: channel.autoContinue, over: channel.waiting === 'limit',
       onAuto: on => onAutoContinue(channel.id, on), onContinue: () => onContinue(channel.id)} : null;
   }, [channel, providers, tasks, onAutoContinue, onContinue]);
-  const tuning = tuningOf(channel, providers, props.onPickModel, props.onEffort, props.onPickModelScreen);
+  const tuning = tuningOf(channel, providers, props);
   const rightButton = <>
     {props.onNewChat ? <GlyphButton name="plus" label={channel.kind === 'dm' ? 'New direct chat' : 'New chat'} onPress={props.onNewChat} /> : null}
     {channel.kind === 'channel' && props.onOpenTeam ? <GlyphButton name="panelRight" label="Team & settings" onPress={props.onOpenTeam} /> : null}
@@ -125,7 +129,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
       <Chat channelId={channel.id} working={channel.working} limit={limit} agents={agents} messages={messages} runs={runs} tasks={tasks}
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}
         loading={props.loading} hasMoreEarlier={props.hasMoreEarlier} loadingEarlier={props.loadingEarlier} onLoadEarlier={props.onLoadEarlier}
-        steps={props.steps} onSend={sendText} onOpenThreads={noop} onOpenAgent={openAgent}
+        steps={props.steps} onSend={onSend} onOpenThreads={noop} onOpenAgent={openAgent}
         onOpenTask={props.onOpenTask} automations={props.automations}
         queued={channel.queued} sent={channel.sent} read={channel.read} />
     </View>
@@ -134,7 +138,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
       ? <Questions key={channel.asking.id} asking={channel.asking} questions={channel.asking.questions} connected={props.connected}
         onAnswer={props.onAllow} onFeed={props.onFeed} />
       : channel.asking ? <Ask asking={channel.asking} onAnswer={props.onAllow} />
-        : props.connected ? <GitRow channel={channel} load={props.loadGit} onSend={sendText} /> : null}
+        : props.connected ? <GitRow channel={channel} load={props.loadGit} onSend={onSend} /> : null}
     <Composer key={channel.id} connected={props.connected} working={channel.working || !!channel.pausedUntil} onSend={props.onSend} onStop={props.onStop} onFeed={props.onFeed}
       suggestion={suggestedReply(channel, props.suggestReplies)} />
   </View>;
@@ -231,16 +235,21 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
   const [other, setOther] = useState<Record<number, string>>({});
   const [at, setAt] = useState(0);
   const [busy, setBusy] = useState(false);
-  const question = questions[at];
-  const multi = question.multiSelect;
-  const written = other[at] ?? '';
+  const question = questions.at(at);
+  const firstQuestion = questions.at(0);
   // What is written replaces a single choice, and comes after the chosen ones where several may be chosen.
   const write = (index: number, next: (before: string) => string) => {
     setOther(current => ({...current, [index]: next(current[index] ?? '')}));
-    if (!questions[index].multiSelect) setChosen(current => ({...current, [index]: []}));
+    if (!questions.at(index)?.multiSelect) setChosen(current => ({...current, [index]: []}));
   };
   const dictation = useDictation(onFeed, connected, said => write(at, before => joinSpeech(before.trimEnd(), said)));
-  const answered = (index: number) => ready([questions[index]], {0: chosen[index] ?? []}, {0: other[index] ?? ''});
+  if (!question || !firstQuestion) return null;
+  const multi = question.multiSelect;
+  const written = other[at] ?? '';
+  const answered = (index: number) => {
+    const item = questions.at(index);
+    return item ? ready([item], {0: chosen[index] ?? []}, {0: other[index] ?? ''}) : false;
+  };
   const send = (picked: Record<number, string[]>, typed: Record<number, string>) => {
     if (busy || !ready(questions, picked, typed)) return;
     setBusy(true);
@@ -291,16 +300,17 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
     : <View style={[styles.number, {backgroundColor: on ? colors.ink : colors.tag}]}>
       <Text style={[styles.numberLabel, {color: on ? colors.onInk : colors.tagText}]}>{number}</Text>
     </View>;
+  const chosenAt = at in chosen ? chosen[at] : undefined;
   return <View accessibilityRole="alert" style={styles.questions}>
     <View style={styles.top}>
       {head ?? title}
-      <GlyphButton name="close" label={`Dismiss: ${questions[0].question}`} size={16} color={colors.muted} disabled={busy}
+      <GlyphButton name="close" label={`Dismiss: ${firstQuestion.question}`} size={16} color={colors.muted} disabled={busy}
         onPress={() => { setBusy(true); onAnswer(asking.id, false); }} />
     </View>
     <ScrollView style={styles.body} contentContainerStyle={styles.bodyInside} keyboardShouldPersistTaps="handled">
       {head ? title : null}
       {question.options.map((item, index) => {
-        const on = !!chosen[at]?.includes(item.label);
+        const on = Boolean(chosenAt?.includes(item.label));
         return <Pressable key={item.label} accessibilityRole={multi ? 'checkbox' : 'button'}
           accessibilityLabel={item.description ? `${item.label}, ${item.description}` : item.label}
           accessibilityState={multi ? {checked: on, disabled: busy} : {selected: on, disabled: busy}} disabled={busy} onPress={() => pick(item.label)}
@@ -326,7 +336,7 @@ const Questions = memo(function Questions({asking, questions, connected, onAnswe
       </View>
       {dictation.error ? <Text accessibilityRole="alert" style={styles.micError} onPress={dictation.clearError}>{dictation.error}</Text> : null}
     </ScrollView>
-    {!answersAtOnce(questions) || written.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={step.label === 'Next' ? 'Next unanswered question' : `Send answers: ${questions[0].question}`}
+    {!answersAtOnce(questions) || written.trim() ? <Pressable accessibilityRole="button" accessibilityLabel={step.label === 'Next' ? 'Next unanswered question' : `Send answers: ${firstQuestion.question}`}
       accessibilityState={{disabled: busy || !step.on}} disabled={busy || !step.on} onPress={submit}
       style={({pressed}) => [styles.sendAll, {backgroundColor: colors.ink}, (busy || !step.on) && styles.off, pressed && styles.pressed]}>
       <Text style={[styles.askLabel, {color: colors.onInk}]}>{step.label}</Text>
@@ -372,7 +382,7 @@ const Composer = memo(function Composer({connected, working, suggestion, onSend,
     Keyboard.dismiss();
     setPreviewUri(uri);
   };
-  const closePreview = useCallback(() => setPreviewUri(null), []);
+  const closePreview = () => setPreviewUri(null);
   const addPhotos = () => {
     pickPhotos(MOST_PHOTOS - photos.length).then(picked => {
       if (picked.length) setPhotos(current => [...current, ...picked].slice(0, MOST_PHOTOS));
@@ -415,7 +425,7 @@ export const TaskScreen = memo(function TaskScreen({task, messages, agents, prov
   onDiff: () => Promise<string>;
 }) {
   const styles = useStyles();
-  const thread = useMemo(() => taskThread(messages ?? NO_MESSAGES, task.id), [messages, task.id]);
+  const thread = taskThread(messages ?? NO_MESSAGES, task.id);
   const [diff, setDiff] = useState<string | null>(null);
   const showDiff = () => { onDiff().then(setDiff, cause => setDiff(cause instanceof Error ? cause.message : String(cause))); };
   return <View style={styles.screen}>

@@ -1,10 +1,10 @@
-import React, {memo, useCallback, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {memo, useRef, useState, type ReactNode} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle} from 'react-native';
 import {CircleFill} from './Avatar';
 import {Hoverable} from './controls';
 import type {Size} from './aim';
 import {pressEscape} from './escape';
-import {desktop, hoverProps, macos, noFocusRing, pressedKey, useCursorOver, windows} from './host';
+import {desktop, hoverProps, macos, noFocusRing, pressedKey, useHoverCursor, windows} from './host';
 import {Icon} from './Icon';
 import {measure, MenuRow, MenuRule, PopoverSheet, SubmenuPanel, useSubmenuAim, type Rect, type SubmenuAim} from './Menu';
 import {Portal, useViewport} from './Portal';
@@ -38,7 +38,7 @@ export const SwapBadge = memo(function SwapBadge({label, ring, size = 16, style,
 }) {
   const ref = useRef<View>(null);
   return <Hoverable ref={ref} accessibilityRole="button" accessibilityLabel={label} hitSlop={4} collapsable={false}
-    onPress={() => { measure(ref).then(onOpen); }} style={({pressed}) => [style, pressed && {opacity: 0.7}]}>
+    onPress={() => { void measure(ref).then(onOpen); }} style={({pressed}) => [style, pressed && {opacity: 0.7}]}>
     {({hovered}) => <SwapGlyph ring={ring} size={size} hovered={hovered} />}
   </Hoverable>;
 });
@@ -60,18 +60,17 @@ function submenuSize(model: Model): Size {
 
 /** A model's row: a check when it is on, a chevron when it has a submenu, lit while that is open. A model that runs on
  * this computer says Local, quietly, among its CLI's hosted ones. */
-const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, more, open, pointer, press, onPickId}: {
+function ModelRow({id, label, providerMark, local, on, more, open, pointer, press, onPickId}: {
   id: string; label: string; providerMark?: Provider['id']; local?: boolean; on: boolean; more: boolean;
   open: boolean; pointer: SubmenuAim['pointer']; press: SubmenuAim['press']; onPickId: (id: string) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const pointerRef = useRef(pointer); pointerRef.current = pointer;
-  const hover = useMemo(() => hoverProps((over, event) => {
+  const hover = hoverProps((over, event) => {
     setHovered(over);
-    pointerRef.current(id, more ? ref : null)(over, event);
-  }), [id, more]);
+    pointer(id, more ? ref : null)(over, event);
+  });
   return <View ref={ref} collapsable={false} {...hover}
     style={[styles.row, (open || hovered) && {backgroundColor: open ? colors.menuSelected : colors.menuField}]}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={local ? `${label}, local` : label} accessibilityState={{selected: on, expanded: more ? open : undefined}}
@@ -85,14 +84,11 @@ const ModelRow = memo(function ModelRow({id, label, providerMark, local, on, mor
       </View> : null}
     </Pressable>
   </View>;
-});
+}
 
 /** A row with no submenu of its own: pointing at it closes the one open, as `useSubmenuAim` allows. */
 function Plain({id, aim, children}: {id: string; aim: SubmenuAim; children: ReactNode}) {
-  const pointerRef = useRef(aim.pointer);
-  pointerRef.current = aim.pointer;
-  const hover = useMemo(() => hoverProps((over, event) => pointerRef.current(id, null)(over, event)), [id]);
-  return <View {...hover}>{children}</View>;
+  return <View {...hoverProps((over, event) => aim.pointer(id, null)(over, event))}>{children}</View>;
 }
 
 /**
@@ -146,73 +142,69 @@ export const ModelPicker = memo(function ModelPicker(props: ModelPickerProps) {
   return <Portal><ModelPickerBody {...props} /></Portal>;
 });
 
+function pinLeadModel(found: {provider: Provider; models: Model[]}[], leadSeat: Seat | null) {
+  if (!leadSeat) return {pinned: null, groups: found};
+  const group = found.find(({provider}) => provider.id === leadSeat.provider);
+  const model = group
+    ? (leadSeat.model === DEFAULT
+      ? (group.models.find(item => item.default) ?? group.models.at(0))
+      : group.models.find(item => item.id === leadSeat.model))
+    : undefined;
+  if (!group || !model) return {pinned: null, groups: found};
+  const groups = found
+    .map(item => (item.provider.id === group.provider.id
+      ? {...item, models: item.models.filter(entry => entry.id !== model.id)}
+      : item))
+    .filter(item => item.models.length > 0);
+  return {pinned: {provider: group.provider, model}, groups};
+}
+
+function pickerBounds(anchor: Rect, viewportHeight: number, actionCount: number) {
+  const below = viewportHeight - (anchor.y + anchor.height) - 6 - 8;
+  const roomAbove = anchor.y - 6 - 8;
+  const above = below < 360 && roomAbove > below;
+  const maxHeight = Math.max(80, Math.min(MAX_HEIGHT, above ? roomAbove : below) - SEARCH_HEIGHT - (actionCount ? actionCount * ACTION_HEIGHT + 9 : 0));
+  return {above, maxHeight};
+}
+
 /** Kept inside the Portal subtree so the search field's value updates in the same pass as its typing on Windows. */
 function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, value, current, team, unset, actions, onPick, onClose}: ModelPickerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [query, setQuery] = useState('');
   // While searching, the list keeps the height it had before, so the field does not move as rows go.
   const [listHeight, setListHeight] = useState<number | null>(null);
-  const fieldOver = useCursorOver('field');
+  const [fieldHovered, setFieldHovered] = useState(false);
+  useHoverCursor('field', fieldHovered);
   const searching = query.trim().length > 0;
-  const found = useMemo(() => modelsMatching(providers, query), [providers, query]);
-  const showTeam = useMemo(() => !!team && searchWords(query).every(word => 'team'.includes(word)), [team, query]);
+  const found = modelsMatching(providers, query);
+  const showTeam = !!team && searchWords(query).every(word => 'team'.includes(word));
   const close = (action: () => void) => () => { onClose(); action(); };
-  const activeModel = useMemo(() => (!unset && value ? resolvedModel(value, providers) : undefined), [unset, value, providers]);
+  const activeModel = !unset && value ? resolvedModel(value, providers) : undefined;
   const isOn = (provider: Provider['id'], model: Model) => !unset && !!value && value.provider === provider
     && (value.model === model.id || activeModel?.id === model.id);
   // Pin the currently active model at the top of the list (when not searching) so changing its reasoning effort takes one click.
-  const leadSeat = value ?? current ?? null;
-  const pinned = useMemo(() => {
-    if (searching || !leadSeat) return null;
-    const group = found.find(({provider}) => provider.id === leadSeat.provider);
-    if (!group) return null;
-    const model = leadSeat.model === DEFAULT
-      ? (group.models.find(item => item.default) ?? group.models[0])
-      : group.models.find(item => item.id === leadSeat.model);
-    return model ? {provider: group.provider, model} : null;
-  }, [searching, leadSeat, found]);
-  const groups = useMemo(() => {
-    if (!pinned) return found;
-    return found
-      .map(group => (group.provider.id === pinned.provider.id
-        ? {...group, models: group.models.filter(item => item.id !== pinned.model.id)}
-        : group))
-      .filter(group => group.models.length > 0);
-  }, [found, pinned]);
+  const {pinned, groups} = pinLeadModel(found, searching ? null : (value ?? current ?? null));
   const pickTeam = () => { if (unset || value) onPick(null); };
   // Enter takes the first row the search left, as it is shown: Team, else the first model found.
   const submit = () => {
     if (!searching) return;
-    const first = found[0];
+    const first = found.at(0);
+    const model = first?.models.at(0);
     if (showTeam) close(pickTeam)();
-    else if (first) {
-      const model = first.models[0];
+    else if (first && model) {
       onClose();
       if (!isOn(first.provider.id, model)) onPick(pickModel(value, first.provider.id, model));
     }
   };
-  const byId = useMemo(
-    () => new Map<string, {provider: Provider['id']; model: Model}>(found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const))),
-    [found],
+  const byId = new Map<string, {provider: Provider['id']; model: Model}>(
+    found.flatMap(({provider, models}) => models.map(model => [`${provider.id}/${model.id}`, {provider: provider.id, model}] as const)),
   );
-  const byIdRef = useRef(byId);
-  byIdRef.current = byId;
-  const isOnRef = useRef(isOn);
-  isOnRef.current = isOn;
-  const valueRef = useRef(value);
-  valueRef.current = value;
-  const onPickRef = useRef(onPick);
-  onPickRef.current = onPick;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const onPickId = useCallback((id: string) => {
-    const entry = byIdRef.current.get(id);
+  const onPickId = (id: string) => {
+    const entry = byId.get(id);
     if (!entry) return;
-    onCloseRef.current();
-    if (!isOnRef.current(entry.provider, entry.model)) {
-      onPickRef.current(pickModel(valueRef.current, entry.provider, entry.model));
-    }
-  }, []);
+    onClose();
+    if (!isOn(entry.provider, entry.model)) onPick(pickModel(value, entry.provider, entry.model));
+  };
   const aim = useSubmenuAim(id => {
     const entry = byId.get(id);
     return entry ? submenuSize(entry.model) : {width: SUBMENU_WIDTH, height: 0};
@@ -227,14 +219,10 @@ function ModelPickerBody({anchor, width = MODEL_PICKER_WIDTH, label, providers, 
     aim.close();
   };
   // It opens below the badge, or above it when there is more room there, and scrolls within what the window has.
-  const viewport = useViewport();
-  const below = viewport.height - (anchor.y + anchor.height) - 6 - 8;
-  const roomAbove = anchor.y - 6 - 8;
-  const above = below < 360 && roomAbove > below;
-  const maxHeight = Math.max(80, Math.min(MAX_HEIGHT, above ? roomAbove : below) - SEARCH_HEIGHT - (actions?.length ? actions.length * ACTION_HEIGHT + 9 : 0));
+  const {above, maxHeight} = pickerBounds(anchor, useViewport().height, actions?.length ?? 0);
   return <>
     <PopoverSheet anchor={anchor} width={width} offset={6} above={above} label={label} onClose={onClose} style={styles.panel}>
-      <View {...fieldOver} style={styles.search}>
+      <View {...hoverProps(setFieldHovered)} style={styles.search}>
         <Icon name="search" color={colors.secondary} size={14} />
         <TextInput autoFocus {...noFocusRing} spellCheck={false} autoCorrect={false} autoCapitalize="none"
           value={query} onChangeText={text => { setQuery(text); aim.close(); }} onSubmitEditing={submit} placeholder="Search models…"

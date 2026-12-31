@@ -99,7 +99,7 @@ export const TitleBar = memo(function TitleBar({
   onSearch?: () => void; searchTip?: string;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const hasNav = !!(onToggleSidebar || onBack || onForward || onSearch);
+  const hasNav = !!(onToggleSidebar ?? onBack ?? onForward ?? onSearch);
   return <View style={styles.bar}>
     {hasNav ? <View style={styles.leftControls}>
       {onToggleSidebar ? <BarButton icon={sidebarOpen ? 'panelLeftOpen' : 'panelLeft'} label={sidebarOpen ? 'Hide sidebar' : 'Show sidebar'}

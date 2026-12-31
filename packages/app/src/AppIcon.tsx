@@ -6,7 +6,8 @@ import {themed, useTheme} from './theme';
 
 /** An app's own icon; a plain one where it has none, or this device cannot draw it. */
 export const AppIcon = memo(function AppIcon({app, size}: {app: AskApp; size: number}) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const {colors} = useTheme();
+  const styles = useStyles();
   const [failed, setFailed] = useState(false);
   const box = {width: size, height: size};
   if (app.icon && !failed) return <Image source={{uri: app.icon}} accessible={false} resizeMode="contain" onError={() => setFailed(true)} style={box} />;

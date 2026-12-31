@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
 import {RefreshButton} from './Connect';
@@ -54,7 +54,7 @@ export function LocalModelsPage({actions, internet, onInternet, chosen, onChoose
   const [open, setOpen] = useState<string | null>(null);
   /** The model a call is out for: its buttons wait for the answer. */
   const [busy, setBusy] = useState<string | null>(null);
-  const refresh = useCallback(() => actions.list().then(setLocal, cause => onError(said(cause))), [actions, onError]);
+  const refresh = () => actions.list().then(setLocal, cause => onError(said(cause)));
   useEffect(() => {
     let heard = false;
     const off = actions.listen(next => { heard = true; setLocal(next); });
@@ -148,7 +148,7 @@ const ENGINE = '.engine';
 
 /** One local model: its name and size, the line under them, and what can be done with it. Pressed, its settings.
  * One that is in memory says Loaded beside a green dot, with Unload, which waits while a turn uses the model. */
-const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownload, onCancel, onDelete, onUnload}: {
+function LocalRow({model, support, busy, onOpen, onDownload, onCancel, onDelete, onUnload}: {
   model: LocalModel; support: LocalSupport; busy: boolean;
   onOpen: (model: LocalModel) => void;
   onDownload: (model: LocalModel) => void; onCancel: (model: LocalModel) => void; onDelete: (model: LocalModel) => void;
@@ -180,14 +180,13 @@ const LocalRow = memo(function LocalRow({model, support, busy, onOpen, onDownloa
         accessibilityLabel={`${action === 'resume' ? 'Resume downloading' : 'Download'} ${model.name}`} />
       : null}
   </Hoverable>;
-});
+}
 
 /** A model's settings: its context length and its KV cache's precision, kept at once; what it needs follows. */
 function ModelSettings({model, support, chosen, onChange, onClose}: {
   model: LocalModel; support: LocalSupport; chosen?: LocalModelSettings;
   onChange: (next: LocalModelSettings) => void; onClose: () => void;
 }) {
-  const {colors} = useTheme();
   const styles = useStyles();
   const mark = verdict(model, support);
   return <Dialog title={model.name} onClose={onClose} style={styles.dialog} actions={<Button label="Done" primary onPress={onClose} />}>
@@ -229,7 +228,6 @@ function Mark({verdict}: {verdict: LocalVerdict}) {
 
 /** A line in place of the list: why this computer cannot run local models. */
 function Note({children}: {children: string}) {
-  const {colors} = useTheme();
   const styles = useStyles();
   return <View style={styles.row}><Text style={styles.note}>{children}</Text></View>;
 }

@@ -1,7 +1,7 @@
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Button, Segmented} from './controls';
-import {DialogSheet, SingleLineInput} from './Dialog';
+import {DialogField, FormDialog, SingleLineInput} from './Dialog';
 import {pressEscape} from './escape';
 import {sshAddress} from './environments';
 import {FolderBrowser} from './FolderBrowser';
@@ -52,12 +52,9 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: 
   const inputRef = useRef<TextInput>(null);
   useHoverCursor('field', over);
 
-  const isRelayPhrase = useMemo(() => {
-    const trimmed = value.trim();
-    if (!trimmed || trimmed.startsWith('umbratic://')) return false;
-    const decoded = parsePhrase(trimmed, __DEV__);
-    return decoded.ok && decoded.value.kind === 'relay';
-  }, [value]);
+  const trimmedValue = value.trim();
+  const decoded = trimmedValue && !trimmedValue.startsWith('umbratic://') ? parsePhrase(trimmedValue, __DEV__) : null;
+  const isRelayPhrase = !!decoded?.ok && decoded.value.kind === 'relay';
 
   const showAddress = isRelayPhrase || customAddress;
   const isLink = /^umbratic:\/\//i.test(value.trim());
@@ -115,15 +112,15 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: 
   };
 
   const desktopKeys = desktop ? keyProps(['Escape'], () => pressEscape()) : {};
+  const close = () => { live.current = false; onClose(); };
 
-  return <DialogSheet title="Add environment" onClose={() => { live.current = false; onClose(); }} style={styles.sheet} actions={<>
-    {!ssh && !isRelayPhrase ? <Button label={customAddress ? 'Hide address' : 'Custom address'} quiet onPress={() => {
+  return <FormDialog title="Add environment" confirm={busy ? (ssh ? 'Adding…' : 'Pairing…') : 'Add'}
+    confirmLabels={['Add', 'Pairing…', 'Adding…']} canSubmit={canAdd} error={error}
+    leadingAction={!ssh && !isRelayPhrase ? <Button label={customAddress ? 'Hide address' : 'Custom address'} quiet onPress={() => {
       setCustomAddress(shown => !shown);
       setError(null);
-    }} style={styles.lead} /> : null}
-    <Button label="Cancel" onPress={() => { live.current = false; onClose(); }} />
-    <Button label={busy ? (ssh ? 'Adding…' : 'Pairing…') : 'Add'} labels={['Add', 'Pairing…', 'Adding…']} primary disabled={!canAdd} onPress={() => { void add(); }} />
-  </>}>
+    }} /> : null}
+    onSubmit={() => { void add(); }} onClose={close} style={styles.sheet}>
     <Segmented label="Add with" value={way} options={[{id: 'phrase', label: 'Pairing phrase'}, {id: 'ssh', label: 'SSH'}]}
       onChange={next => { setWay(next); setError(null); }} />
     {ssh ? <View style={styles.row}>
@@ -156,7 +153,7 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: 
           const pressed = pressedKey(event);
           if (!desktop && pressed.key === 'Escape') pressEscape();
           if (pressed.key === 'Enter' && !pressed.shift) {
-            event.preventDefault?.();
+            event.preventDefault();
             void add();
           }
         }}
@@ -168,18 +165,16 @@ function AddEnvironmentBody({onAdd, onAddServer, resolveHost, browse, onClose}: 
       onChangeText={text => { setName(text); setError(null); }}
       placeholder="Name (optional)" accessibilityLabel="Name"
       onSubmitEditing={() => { void add(); }} />
-    {!ssh && showAddress ? <View style={styles.field}>
-      <Text style={styles.label}>{isRelayPhrase ? 'Relay address' : 'Tailscale IP or hostname'}</Text>
+    {!ssh && showAddress ? <DialogField label={isRelayPhrase ? 'Relay address' : 'Tailscale IP or hostname'}>
       <SingleLineInput autoCapitalize="none" autoCorrect={false} keyboardType="url" value={address}
         onChangeText={text => { setAddress(text); setError(null); }}
         placeholder={isRelayPhrase ? 'relay.example.com' : 'my-pc.tailnet.ts.net or 100.x.y.z'}
         accessibilityLabel={isRelayPhrase ? 'Relay address' : 'Custom address'}
         onSubmitEditing={() => { void add(); }} />
-    </View> : null}
-    {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+    </DialogField> : null}
     {choosingKey ? <FolderBrowser start="~/.ssh" files browse={browse}
       onChoose={path => { setIdentity(path); setError(null); setChoosingKey(false); }} onClose={() => setChoosingKey(false)} /> : null}
-  </DialogSheet>;
+  </FormDialog>;
 }
 
 const useStyles = themed(colors => StyleSheet.create({
@@ -189,11 +184,7 @@ const useStyles = themed(colors => StyleSheet.create({
   phraseInput: {minHeight: 58, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, lineHeight: 20, color: colors.text,
     backgroundColor: 'transparent', borderWidth: 0, textAlignVertical: 'top'},
   count: {marginTop: -6, alignSelf: 'flex-end', fontSize: 12, color: colors.faint, fontVariant: ['tabular-nums']},
-  field: {gap: 6},
   row: {flexDirection: 'row', alignItems: 'center', gap: 8},
   grow: {flex: 1},
   port: {width: 72},
-  label: {fontSize: 12.5, color: colors.muted},
-  lead: {marginRight: 'auto'},
-  error: {fontSize: 13, lineHeight: 18, color: colors.danger},
 }));

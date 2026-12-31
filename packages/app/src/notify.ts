@@ -59,11 +59,15 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
   const sent = new Set<string>();
   const taskKey = (task: Pick<Task, 'channelId' | 'id'>) => `${task.channelId}/${task.id}`;
   const name = (channelId: string) => channels.get(channelId)?.name ?? '';
+  const cap = (items: Set<string> | Map<string, string>) => {
+    const oldest = items.size > REMEMBERED ? items.keys().next().value : undefined;
+    if (oldest !== undefined) items.delete(oldest);
+  };
 
   function tell(key: string, notice: Notice) {
     if (sent.has(key)) return;
     sent.add(key);
-    if (sent.size > REMEMBERED) sent.delete(sent.values().next().value as string);
+    cap(sent);
     if (!quiet(notice.channelId)) send(notice);
   }
 
@@ -79,19 +83,20 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
     channel(next: Channel) {
       const before = channels.get(next.id);
       channels.set(next.id, next);
-      if (before && !next.archived && next.asking && before.asking?.id !== next.asking.id) {
+      if (!before || next.archived) return;
+      if (next.asking && before.asking?.id !== next.asking.id) {
         tell(`asking/${next.id}/${next.asking.id}`, {kind: 'questions', title: next.name, body: clip(askLine(next.asking)), channelId: next.id});
       }
       // A run that ended without asking or failing: its last words.
       const words = said.get(next.id);
-      if (before?.working && !next.working && !next.archived && !next.waiting && !next.asking && words) {
+      if (before.working && !next.working && !next.waiting && !next.asking && words) {
         said.delete(next.id);
         tell(`reply/${next.id}/${next.repliedAt ?? ''}`, {kind: 'replies', title: next.name, body: clip(words), channelId: next.id});
       }
-      if (before && !next.archived && next.waiting === 'limit' && before.waiting !== 'limit') {
+      if (next.waiting === 'limit' && before.waiting !== 'limit') {
         tell(`limit/${next.id}/${next.pausedUntil ?? Date.now()}`, {kind: 'questions', title: next.name, body: 'Limit reset', channelId: next.id});
       }
-      if (!before || next.archived || next.waiting !== 'question' || before.waiting === 'question') return;
+      if (next.waiting !== 'question' || before.waiting === 'question') return;
       tell(`question/${next.id}/${next.repliedAt ?? ''}`, {kind: 'questions', title: next.name, body: clip(next.question ?? ''), channelId: next.id});
     },
     task(next: Task) {
@@ -108,7 +113,7 @@ export function createNotifier(send: (notice: Notice) => void, quiet: (channelId
     message(message: Message) {
       if (message.main && message.kind === 'message' && message.author && !message.thread && message.body.trim()) {
         said.set(message.channelId, message.body);
-        if (said.size > REMEMBERED) said.delete(said.keys().next().value as string);
+        cap(said);
       }
       const run = message.main ? automationRun(message) : null;
       if (!run) return;

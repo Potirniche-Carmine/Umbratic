@@ -23,6 +23,12 @@ const TAGLEN = 16;
 export const MAX_MESSAGE = 65535;
 const EMPTY = new Uint8Array(0);
 
+function buffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : Uint8Array.from(bytes);
+}
+
 function getSubtle(): SubtleCrypto | null {
   const c = (globalThis as {crypto?: {subtle?: SubtleCrypto}}).crypto;
   return c?.subtle && typeof c.subtle.importKey === 'function' ? c.subtle : null;
@@ -49,7 +55,7 @@ export class CipherState {
     if (!subtle) return;
     const raw = this.k;
     this.subtleKeyPromise = subtle
-      .importKey('raw', raw as BufferSource, 'AES-GCM', false, ['encrypt', 'decrypt'])
+      .importKey('raw', buffer(raw), 'AES-GCM', false, ['encrypt', 'decrypt'])
       .then(key => { this.subtleKey = key; return key; }, () => null);
   }
 
@@ -81,12 +87,9 @@ export class CipherState {
     return out;
   }
 
-  /** Hardware-accelerated AES-GCM encryption when WebCrypto is available (falls back to sync JS AES-GCM).
-   * Allocates its Noise nonce counter synchronously so pipelined chunks preserve exact order. */
-  async encryptWithAdAsync(ad: Uint8Array, plaintext: Uint8Array): Promise<Uint8Array> {
-    if (!this.k) return plaintext;
-    const counter = this.n++;
-    const iv = this.nonceOf(counter);
+  private async cryptAsync(op: 'encrypt' | 'decrypt', ad: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+    if (!this.k) return data;
+    const iv = this.nonceOf(this.n++);
     const subtle = getSubtle();
     if (subtle) {
       if (!this.subtleKey) {
@@ -94,41 +97,32 @@ export class CipherState {
         await this.subtleKeyPromise;
       }
       if (this.subtleKey) {
-        const algo: AesGcmParams = ad.length ? {name: 'AES-GCM', iv: iv as BufferSource, additionalData: ad as BufferSource} : {name: 'AES-GCM', iv: iv as BufferSource};
-        return new Uint8Array(await subtle.encrypt(algo, this.subtleKey, plaintext as BufferSource));
+        const algo: AesGcmParams = ad.length ? {name: 'AES-GCM', iv: buffer(iv), additionalData: buffer(ad)} : {name: 'AES-GCM', iv: buffer(iv)};
+        return new Uint8Array(await subtle[op](algo, this.subtleKey, buffer(data)));
       }
     }
-    return gcm(this.k, iv, ad).encrypt(plaintext);
+    return gcm(this.k, iv, ad)[op](data);
+  }
+
+  /** Hardware-accelerated AES-GCM encryption when WebCrypto is available (falls back to sync JS AES-GCM).
+   * Allocates its Noise nonce counter synchronously so pipelined chunks preserve exact order. */
+  encryptWithAdAsync(ad: Uint8Array, plaintext: Uint8Array): Promise<Uint8Array> {
+    return this.cryptAsync('encrypt', ad, plaintext);
   }
 
   /** Hardware-accelerated AES-GCM decryption when WebCrypto is available (falls back to sync JS AES-GCM).
    * Allocates its Noise nonce counter synchronously so pipelined chunks decrypt concurrently; callers must end the
    * session on failure (as Noise transport does). */
-  async decryptWithAdAsync(ad: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array> {
-    if (!this.k) return ciphertext;
-    const counter = this.n++;
-    const iv = this.nonceOf(counter);
-    const subtle = getSubtle();
-    if (subtle) {
-      if (!this.subtleKey) {
-        this.prepareSubtle();
-        await this.subtleKeyPromise;
-      }
-      if (this.subtleKey) {
-        const algo: AesGcmParams = ad.length ? {name: 'AES-GCM', iv: iv as BufferSource, additionalData: ad as BufferSource} : {name: 'AES-GCM', iv: iv as BufferSource};
-        return new Uint8Array(await subtle.decrypt(algo, this.subtleKey, ciphertext as BufferSource));
-      }
-    }
-    return gcm(this.k, iv, ad).decrypt(ciphertext);
+  decryptWithAdAsync(ad: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array> {
+    return this.cryptAsync('decrypt', ad, ciphertext);
   }
 }
 
 /** HKDF as Noise defines it, with HMAC-SHA256: two or three outputs. */
-function hkdf(ck: Uint8Array, ikm: Uint8Array, outputs: 2 | 3): Uint8Array[] {
+function hkdf(ck: Uint8Array, ikm: Uint8Array): [Uint8Array, Uint8Array, Uint8Array] {
   const temp = hmac(sha256, ck, ikm);
   const one = hmac(sha256, temp, Uint8Array.of(1));
   const two = hmac(sha256, temp, concat(one, Uint8Array.of(2)));
-  if (outputs === 2) return [one, two];
   return [one, two, hmac(sha256, temp, concat(two, Uint8Array.of(3)))];
 }
 
@@ -147,7 +141,7 @@ class SymmetricState {
   }
 
   mixKey(ikm: Uint8Array) {
-    const [ck, k] = hkdf(this.ck, ikm, 2);
+    const [ck, k] = hkdf(this.ck, ikm);
     this.ck = ck;
     this.cipher = new CipherState(k);
   }
@@ -155,7 +149,7 @@ class SymmetricState {
   mixHash(data: Uint8Array) { this.h = sha256(concat(this.h, data)); }
 
   mixKeyAndHash(ikm: Uint8Array) {
-    const [ck, h, k] = hkdf(this.ck, ikm, 3);
+    const [ck, h, k] = hkdf(this.ck, ikm);
     this.ck = ck;
     this.mixHash(h);
     this.cipher = new CipherState(k);
@@ -174,7 +168,7 @@ class SymmetricState {
   }
 
   split(): [CipherState, CipherState] {
-    const [one, two] = hkdf(this.ck, EMPTY, 2);
+    const [one, two] = hkdf(this.ck, EMPTY);
     return [new CipherState(one), new CipherState(two)];
   }
 }
@@ -229,9 +223,14 @@ export class Handshake {
     this.state.mixHash(options.prologue);
     if (this.pattern === 'IK') {
       // The responder's static key is known before the first message.
-      this.remoteStatic = initiator ? (options.rs ?? null) : null;
-      if (initiator && (!this.remoteStatic || this.remoteStatic.length !== DHLEN)) throw new Error('IK needs the responder\'s static key.');
-      this.state.mixHash(initiator ? this.remoteStatic! : this.sKey.public);
+      if (initiator) {
+        if (!options.rs || options.rs.length !== DHLEN) throw new Error('IK needs the responder\'s static key.');
+        this.remoteStatic = options.rs;
+        this.state.mixHash(options.rs);
+      } else {
+        this.remoteStatic = null;
+        this.state.mixHash(this.sKey.public);
+      }
     } else {
       this.remoteStatic = null;
     }
@@ -244,7 +243,7 @@ export class Handshake {
   get done(): boolean { return this.index >= this.messages.length; }
 
   private tokens(): string[] {
-    const tokens = this.messages[this.index];
+    const tokens = this.messages.at(this.index);
     if (!tokens) throw new Error('The handshake is over.');
     return this.pattern === 'IK' && this.index === 1 && this.psk ? [...tokens, 'psk'] : tokens;
   }
@@ -271,7 +270,8 @@ export class Handshake {
       } else if (token === 's') {
         parts.push(this.state.encryptAndHash(this.sKey.public));
       } else if (token === 'psk') {
-        this.state.mixKeyAndHash(this.psk!);
+        if (!this.psk) throw new Error('A key of the handshake is missing.');
+        this.state.mixKeyAndHash(this.psk);
       } else {
         this.state.mixKey(this.dhOf(token));
       }
@@ -303,7 +303,8 @@ export class Handshake {
         const sealed = take(this.state.cipher.hasKey() ? DHLEN + TAGLEN : DHLEN);
         this.remoteStatic = Uint8Array.from(this.state.decryptAndHash(sealed));
       } else if (token === 'psk') {
-        this.state.mixKeyAndHash(this.psk!);
+        if (!this.psk) throw new Error('A key of the handshake is missing.');
+        this.state.mixKeyAndHash(this.psk);
       } else {
         this.state.mixKey(this.dhOf(token));
       }

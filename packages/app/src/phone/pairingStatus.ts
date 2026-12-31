@@ -43,17 +43,18 @@ export function phoneConnectingLabel(firstPairing: boolean, computer: string): s
 
 /** What the phone's banner says for the current link state, snapshot presence, and error. */
 export function phoneConnectionBanner(
-  state: RemoteState,
-  words: string | null,
-  hasSnapshot: boolean,
-  apiError: string | null,
-  /** An open chat says what went wrong itself, by the message box. */
-  inChat = false,
+  ...[
+    state,
+    words,
+    hasSnapshot,
+    apiError,
+    /** An open chat says what went wrong itself, by the message box. */
+    inChat = false,
+  ]: [RemoteState, string | null, boolean, string | null, boolean?]
 ): PhoneBanner | null {
   const text = words ?? (hasSnapshot && inChat ? null : apiError) ?? (hasSnapshot ? null : 'Connecting…');
   if (!text) return null;
   const tappable = state.kind === 'paused' || state.kind === 'replaced';
-  const spinning = (!hasSnapshot && !apiError && state.kind === 'connecting' && !state.unreachable)
-    || (!!words && state.kind === 'connecting' && !state.unreachable);
+  const spinning = state.kind === 'connecting' && !state.unreachable && (!!words || (!hasSnapshot && !apiError));
   return {text, spinning, tappable};
 }

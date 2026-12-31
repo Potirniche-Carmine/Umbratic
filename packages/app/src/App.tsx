@@ -35,7 +35,7 @@ function Interface(props: AppProps) {
       setStarting(false);
       if (!started) return setEngineError('It did not start again.');
       setEngineError(undefined);
-      setEngine(started as EngineProps);
+      setEngine(started);
     });
   }, []);
   // Uncloak the Windows host window once the initial themed React frame has committed to XAML.

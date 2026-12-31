@@ -8,7 +8,7 @@ export const lastAt = (channel: Channel) => channel.repliedAt ?? channel.created
 /** A folder by the last part of its path. */
 export function folderName(path: string): string {
   const parts = path.split(/[\\/]+/).filter(Boolean);
-  return parts[parts.length - 1] ?? path;
+  return parts.at(-1) ?? path;
 }
 
 /** The chat an automation opens when clicked on the Board: the direct chat it last ran in when that chat still exists
@@ -23,9 +23,7 @@ export function automationTargetChannel(automation: Pick<Automation, 'channelId'
 
 /** A project's chats grouped for its sidebar: team chats, direct chats, and archived chats, each newest first. */
 export function projectChats(channels: Channel[], projectId: string): {chats: Channel[]; direct: Channel[]; archived: Channel[]} {
-  const chats: Channel[] = [];
-  const direct: Channel[] = [];
-  const archived: Channel[] = [];
+  const chats: Channel[] = [], direct: Channel[] = [], archived: Channel[] = [];
   for (const channel of channels) {
     if (channel.projectId !== projectId) continue;
     if (channel.archived) archived.push(channel);
@@ -46,8 +44,7 @@ export function archivable(channels: Channel[], automations: Pick<Automation, 'c
 
 /** The most pressing dot of a project's chats that are not archived: waiting, then unread, then working. */
 export function projectDot(channels: Channel[], projectId: string): Dot | null {
-  let unread = false;
-  let working = false;
+  let unread = false, working = false;
   for (const channel of channels) {
     if (channel.projectId !== projectId || channel.archived) continue;
     const state = dot(channel);
@@ -55,23 +52,23 @@ export function projectDot(channels: Channel[], projectId: string): Dot | null {
     if (state === 'unread') unread = true;
     else if (state === 'working') working = true;
   }
-  return unread ? 'unread' : working ? 'working' : null;
+  if (unread) return 'unread';
+  return working ? 'working' : null;
 }
+
+const newer = (best: Channel | null, candidate: Channel) => (!best || lastAt(candidate) > lastAt(best) ? candidate : best);
 
 /** The chat a project's icon opens: its last open chat while it still belongs to the project and is not archived, else
  * its newest non-archived chat that no automation made, else its newest non-archived chat, else null. */
 export function projectChat(channels: Channel[], projectId: string, lastChats?: Record<string, string>): Channel | null {
   const id = lastChats?.[projectId];
-  if (id) {
-    const last = channels.find(channel => channel.id === id);
-    if (last && last.projectId === projectId && !last.archived) return last;
-  }
-  let latest: Channel | null = null;
-  let anyLatest: Channel | null = null;
+  const last = id ? channels.find(c => c.id === id && c.projectId === projectId && !c.archived) : undefined;
+  if (last) return last;
+  let latest: Channel | null = null, anyLatest: Channel | null = null;
   for (const channel of channels) {
     if (channel.projectId !== projectId || channel.archived) continue;
-    if (!anyLatest || lastAt(channel) > lastAt(anyLatest)) anyLatest = channel;
-    if (!channel.automation && (!latest || lastAt(channel) > lastAt(latest))) latest = channel;
+    anyLatest = newer(anyLatest, channel);
+    if (!channel.automation) latest = newer(latest, channel);
   }
   return latest ?? anyLatest;
 }
@@ -81,15 +78,11 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 /** Where to go when the open chat is deleted or archived along with `gone`: the newest other chat of its project, of
  * its kind first, that is not archived or in `gone`; else null. */
 export function chatAfter(channels: Channel[], open: Channel, gone: ReadonlySet<string>): Channel | null {
-  let sameKind: Channel | null = null;
-  let otherKind: Channel | null = null;
+  let sameKind: Channel | null = null, otherKind: Channel | null = null;
   for (const channel of channels) {
     if (channel.projectId !== open.projectId || channel.id === open.id || channel.archived || gone.has(channel.id)) continue;
-    if (channel.kind === open.kind) {
-      if (!sameKind || lastAt(channel) > lastAt(sameKind)) sameKind = channel;
-    } else if (!otherKind || lastAt(channel) > lastAt(otherKind)) {
-      otherKind = channel;
-    }
+    if (channel.kind === open.kind) sameKind = newer(sameKind, channel);
+    else otherKind = newer(otherKind, channel);
   }
   return sameKind ?? otherKind;
 }
@@ -102,13 +95,13 @@ export function fallbackChat(channels: Channel[], current: string | null, wasOpe
     if (sameProject) return sameProject.id;
   }
   if (current && channels.some(item => item.id === current && !item.archived)) return current;
-  return (channels.find(item => !item.archived && item.kind === 'channel')
-    ?? channels.find(item => !item.archived))?.id ?? null;
+  return (channels.find(item => !item.archived && item.kind === 'channel') ?? channels.find(item => !item.archived))?.id ?? null;
 }
 
 /** A direct chat's model name for lists, or '' for a team chat. */
 export function chatModelName(channel: Channel, providers: Provider[]): string {
-  if (channel.kind !== 'dm' || !channel.model) return '';
-  const name = providers.find(item => item.id === channel.model!.provider)?.agent ?? channel.model.provider;
-  return agentModelName({provider: channel.model.provider, model: channel.model.model, name}, providers);
+  const model = channel.kind === 'dm' ? channel.model : null;
+  if (!model) return '';
+  const name = providers.find(item => item.id === model.provider)?.agent ?? model.provider;
+  return agentModelName({provider: model.provider, model: model.model, name}, providers);
 }

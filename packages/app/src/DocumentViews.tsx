@@ -1,8 +1,8 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
-import {pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType} from './documents';
-import {createHtmlBlobUrl, createVideoBlobUrl, noFocusRing, revokeBlobUrl, web, whyNoVideo} from './host';
+import {joined, pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType} from './documents';
+import {noFocusRing, web, whyNoVideo} from './host';
 import {Markdown} from './Markdown';
 import {NativePage} from './NativePage';
 import type {DocumentBlock, DocumentView, PageImage} from './protocol';
@@ -19,21 +19,16 @@ const KEPT_PAGES = 12;
 const SHARED_PDF_PAGES_MAX = 32;
 const sharedPdfPages = new Map<string, PageImage>();
 
-function getSharedPdfPage(key: string): PageImage | undefined {
-  const hit = sharedPdfPages.get(key);
+function touchPdfPage(key: string, image?: PageImage): PageImage | undefined {
+  const hit = image ?? sharedPdfPages.get(key);
   if (!hit) return undefined;
   sharedPdfPages.delete(key);
   sharedPdfPages.set(key, hit);
-  return hit;
-}
-
-function setSharedPdfPage(key: string, image: PageImage) {
-  sharedPdfPages.delete(key);
-  sharedPdfPages.set(key, image);
   if (sharedPdfPages.size > SHARED_PDF_PAGES_MAX) {
     const oldest = sharedPdfPages.keys().next().value;
     if (oldest !== undefined) sharedPdfPages.delete(oldest);
   }
+  return hit;
 }
 
 /** A PDF's pages, each drawn by the engine only when it is near the view. */
@@ -44,7 +39,7 @@ export function PdfPages({view, size, load, cacheKey}: {
   const pages = view.pages ?? [];
   const width = Math.max(120, Math.min(MOST_PAGE_WIDTH, size.width - 2 * PAGE_GAP));
   const pixels = pagePixels(width, PixelRatio.get() || 1);
-  const layout = useMemo(() => pageLayout(view.pages ?? [], width, PAGE_GAP), [view, width]);
+  const layout = pageLayout(pages, width, PAGE_GAP);
   const [top, setTop] = useState(0);
   const [first, last] = pagesInView(layout, top, size.height);
   const [, setDrawn] = useState(0);
@@ -55,46 +50,36 @@ export function PdfPages({view, size, load, cacheKey}: {
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   useEffect(() => {
+    const store = (page: number, entry: {pixels: number; url?: string; error?: string}) => {
+      const kept = images.current;
+      kept.delete(page);
+      kept.set(page, entry);
+      for (const old of kept.keys()) {
+        if (kept.size <= KEPT_PAGES) break;
+        kept.delete(old);
+      }
+      setDrawn(n => n + 1);
+    };
     for (let page = first; page <= last; page++) {
       const key = `${page}@${pixels}`;
       const sharedKey = cacheKey ? `${cacheKey}@${page}@${pixels}` : null;
       if (images.current.get(page)?.pixels === pixels || asked.current.has(key)) continue;
-      if (sharedKey) {
-        const cached = getSharedPdfPage(sharedKey);
-        if (cached) {
-          const kept = images.current;
-          kept.delete(page);
-          kept.set(page, {pixels, url: cached.url});
-          for (const old of kept.keys()) {
-            if (kept.size <= KEPT_PAGES) break;
-            kept.delete(old);
-          }
-          setDrawn(n => n + 1);
-          continue;
-        }
-      }
+      const cached = sharedKey ? touchPdfPage(sharedKey) : undefined;
+      if (cached) { store(page, {pixels, url: cached.url}); continue; }
       asked.current.add(key);
       const keep = (result: {url?: string; error?: string}, raw?: PageImage) => {
         asked.current.delete(key);
-        if (sharedKey && raw) setSharedPdfPage(sharedKey, raw);
-        if (!alive.current) return;
-        const kept = images.current;
-        kept.delete(page);
-        kept.set(page, {pixels, ...result});
-        for (const old of kept.keys()) {
-          if (kept.size <= KEPT_PAGES) break;
-          kept.delete(old);
-        }
-        setDrawn(n => n + 1);
+        if (sharedKey && raw) touchPdfPage(sharedKey, raw);
+        if (alive.current) store(page, {pixels, ...result});
       };
       load(page, pixels).then(image => keep({url: image.url}, image), cause => keep({error: cause instanceof Error ? cause.message : String(cause)}));
     }
   }, [first, last, pixels, load, cacheKey]);
 
-  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const y = event.nativeEvent.contentOffset.y;
     setTop(prev => (Math.abs(y - prev) >= 40 ? y : prev));
-  }, []);
+  };
 
   const more = (view.pageTotal ?? pages.length) - pages.length;
   return <ScrollView onScroll={onScroll} scrollEventThrottle={32} {...noFocusRing} style={styles.paper}>
@@ -104,10 +89,11 @@ export function PdfPages({view, size, load, cacheKey}: {
         const local = images.current.get(page);
         const url = local?.pixels === pixels
           ? local.url
-          : (cacheKey ? getSharedPdfPage(`${cacheKey}@${page}@${pixels}`)?.url : undefined);
+          : (cacheKey ? touchPdfPage(`${cacheKey}@${page}@${pixels}`)?.url : undefined);
         const error = local?.pixels === pixels ? local.error : undefined;
-        return <View key={page} style={[styles.page, {top: layout.tops[page], left: Math.max(PAGE_GAP, (size.width - width) / 2), width, height: layout.heights[page]}]}>
-          {url ? <Image accessibilityLabel={`Page ${page + 1}`} source={{uri: url}} resizeMode="contain" style={{width, height: layout.heights[page]}} />
+        const height = layout.heights[page];
+        return <View key={page} style={[styles.page, {top: layout.tops[page], left: Math.max(PAGE_GAP, (size.width - width) / 2), width, height}]}>
+          {url ? <Image accessibilityLabel={`Page ${page + 1}`} source={{uri: url}} resizeMode="contain" style={{width, height}} />
             : <Text selectable={false} style={styles.pageState}>{error ?? 'Loading…'}</Text>}
         </View>;
       })}
@@ -132,10 +118,10 @@ export function PictureView({uri, size}: {uri: string; size: Size}) {
 function useGrowing(of: unknown, step: number): [number, (event: NativeSyntheticEvent<NativeScrollEvent>) => void] {
   const [limit, setLimit] = useState(step);
   useEffect(() => setLimit(step), [of, step]);
-  const onScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+  const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const {contentOffset, contentSize, layoutMeasurement} = event.nativeEvent;
     if (contentSize.height - contentOffset.y - layoutMeasurement.height < 600) setLimit(current => current + step);
-  }, [step]);
+  };
   return [limit, onScroll];
 }
 
@@ -149,7 +135,7 @@ function Grid({rows, width, most}: {rows: string[][]; width: number; most: numbe
     const count = rows.reduce((max, row) => Math.max(max, row.length), 0);
     return Array.from({length: count}, (_, column) => {
       let longest = 3;
-      for (let r = 0; r < rows.length && r < 200; r++) longest = Math.max(longest, rows[r][column]?.length ?? 0);
+      for (const row of rows.slice(0, 200)) longest = Math.max(longest, row[column]?.length ?? 0);
       return Math.round(Math.min(44, longest) * CELL_CHARACTER) + 22;
     });
   }, [rows]);
@@ -201,14 +187,13 @@ export function SectionsView({view, width}: {view: DocumentView; width: number})
   let left = most;
   const sections = view.sections ?? [];
   const drawn: React.ReactNode[] = [];
-  for (let s = 0; s < sections.length && left > 0; s++) {
-    const section = sections[s];
+  for (const [s, section] of sections.entries()) {
+    if (left <= 0) break;
     const blocks: React.ReactNode[] = [];
-    for (let b = 0; b < section.blocks.length && left > 0; b++) {
-      const block = section.blocks[b];
-      const rows = block.rows?.length ?? 0;
+    for (const [b, block] of section.blocks.entries()) {
+      if (left <= 0) break;
       blocks.push(<Block key={b} block={block} width={inner} most={Math.max(1, left)} number={b} />);
-      left -= Math.max(1, rows);
+      left -= Math.max(1, block.rows?.length ?? 0);
     }
     left -= 1;
     drawn.push(<View key={s} style={[{width: column}, slides ? styles.slide : styles.section]}>
@@ -217,7 +202,7 @@ export function SectionsView({view, width}: {view: DocumentView; width: number})
       {blocks}
     </View>);
   }
-  const empty = !sections.some(section => section.title || section.blocks.length);
+  const empty = !sections.some(section => Boolean(section.title) || section.blocks.length > 0);
   return <ScrollView onScroll={onScroll} scrollEventThrottle={64} {...noFocusRing} style={styles.fill} contentContainerStyle={styles.sectionsPad}>
     {empty ? <Text selectable={false} style={styles.quiet}>Nothing to show.</Text> : drawn}
   </ScrollView>;
@@ -241,14 +226,21 @@ export const canShowPage = web || NativePage !== null;
  * base, where its script could read it. In the Linux app its script can reach the app's message handler, which takes
  * nothing without that key (`apps/linux/src/window.rs`).
  */
+const hasUrl = typeof URL !== 'undefined';
+/** Creates a short-lived Blob URL for sandboxed HTML previews or video playback on web; returns null on native or unsupported runtimes. */
+const makeBlobUrl = (parts: BlobPart[], type: string): string | null =>
+  (typeof Blob !== 'undefined' && hasUrl && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(new Blob(parts, {type})) : null);
+/** Releases a Blob URL previously created here. */
+const dropBlobUrl = (url: string | null) => {
+  if (url?.startsWith('blob:') && hasUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+};
+
 export function HtmlPreview({html, title}: {html: string; title: string}) {
   const styles = useStyles();
-  const blobUrl = useMemo(() => (web ? createHtmlBlobUrl(html) : null), [html]);
-  useEffect(() => () => {
-    if (blobUrl) revokeBlobUrl(blobUrl);
-  }, [blobUrl]);
+  const blobUrl = useMemo(() => (web ? makeBlobUrl([html], 'text/html;charset=utf-8') : null), [html]);
+  useEffect(() => () => dropBlobUrl(blobUrl), [blobUrl]);
   // Fall back to data: URI only when Blob URLs are unavailable; `sandbox` omits `allow-same-origin` so the frame gets an opaque origin.
-  const src = useMemo(() => (web ? (blobUrl ?? `data:text/html;charset=utf-8,${encodeURIComponent(html)}`) : ''), [blobUrl, html]);
+  const src = web ? (blobUrl ?? `data:text/html;charset=utf-8,${encodeURIComponent(html)}`) : '';
   if (NativePage) return <NativePage html={html} accessibilityLabel={title} style={styles.fill} />;
   return React.createElement('iframe', {
     title,
@@ -268,15 +260,16 @@ export function VideoView({name, size, load}: {name: string; size: number; load:
   useEffect(() => {
     let gone = false;
     let url: string | null = null;
-    const why = web ? whyNoVideo(videoType(name)) : null;
+    const type = videoType(name);
+    const why = web ? whyNoVideo(type, UNPLAYABLE) : null;
     if (why) { setError(why); return; }
     videoParts(size, load, setDone, () => gone).then(parts => {
       if (!parts) return;
-      if (web) setSource(url = createVideoBlobUrl(parts, videoType(name)));
-      else if (NativePage) setSource(videoPage(parts, videoType(name), brandColors.videoGround, brandColors.playMark));
+      if (web) setSource(url = makeBlobUrl([joined(parts)], type));
+      else if (NativePage) setSource(videoPage(parts, type, brandColors.videoGround, brandColors.playMark));
       else setError(UNPLAYABLE);
     }).catch(cause => { if (!gone) setError(cause instanceof Error ? cause.message : String(cause)); });
-    return () => { gone = true; if (url) revokeBlobUrl(url); };
+    return () => { gone = true; dropBlobUrl(url); };
   }, [name, size, load]);
   if (error || !source) return <View style={[styles.centered, styles.stage]}><Text selectable={false} style={styles.stageText}>{error ?? `Loading… ${Math.round(done * 100)}%`}</Text></View>;
   if (NativePage) return <NativePage html={source} accessibilityLabel={name} style={[styles.fill, styles.stage]} />;

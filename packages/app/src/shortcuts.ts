@@ -34,16 +34,19 @@ const BY_ID = new Map<string, Shortcut>(shortcuts.map(item => [item.id, item]));
 const JUMP_CHORDS = Array.from({length: 9}, (_, index) => `Mod+${index + 1}`);
 const ACTION_CACHE = new WeakMap<Overrides, Map<string, ShortcutAction>>();
 
+function addJumpChords(map: Map<string, ShortcutAction>, id: string) {
+  for (const [index, chord] of JUMP_CHORDS.entries()) {
+    if (!map.has(chord)) map.set(chord, {id, index});
+  }
+}
+
 function actionMap(overrides: Overrides): Map<string, ShortcutAction> {
-  let map = ACTION_CACHE.get(overrides);
-  if (map) return map;
-  map = new Map();
-  for (let i = 0; i < shortcuts.length; i++) {
-    const item = shortcuts[i];
+  const cached = ACTION_CACHE.get(overrides);
+  if (cached) return cached;
+  const map = new Map<string, ShortcutAction>();
+  for (const item of shortcuts) {
     if (item.id === 'channel.jump') {
-      for (let index = 0; index < JUMP_CHORDS.length; index++) {
-        if (!map.has(JUMP_CHORDS[index])) map.set(JUMP_CHORDS[index], {id: item.id, index});
-      }
+      addJumpChords(map, item.id);
       continue;
     }
     const chord = item.fixed || !own(overrides, item.id) ? item.key : (overrides[item.id] ?? null);
@@ -72,10 +75,9 @@ export function chordsOf(id: string, overrides: Overrides): string[] {
 export function activeChords(overrides: Overrides, ids?: readonly string[]): string[] {
   const chosen = ids ? shortcuts.filter(item => ids.includes(item.id)) : shortcuts;
   const seen = new Set<string>();
-  for (let i = 0; i < chosen.length; i++) {
-    const item = chosen[i];
+  for (const item of chosen) {
     if (item.id === 'channel.jump') {
-      for (let j = 0; j < JUMP_CHORDS.length; j++) seen.add(JUMP_CHORDS[j]);
+      for (const c of JUMP_CHORDS) seen.add(c);
     } else {
       const chord = binding(item.id, overrides);
       if (chord) seen.add(chord);
@@ -147,34 +149,24 @@ export type KeyPress = {key: string; code?: string; metaKey: boolean; ctrlKey: b
  * The chord of a key press, as the Mac host names it: null for a modifier alone, for Tab, and (on a Mac) for anything
  * with Control, which belongs to text editing there.
  */
+function keyFromPress(press: KeyPress): string | null {
+  const code = press.code ?? '';
+  if (/^Key[A-Z]$/.test(code)) return code.charAt(3);
+  if (/^Digit[0-9]$/.test(code)) return code.charAt(5);
+  const mapped = CODES[code];
+  if (mapped) return mapped;
+  if (NAMED.has(press.key)) return press.key;
+  if (press.key === ' ') return 'Space';
+  return press.key.length === 1 ? press.key.toUpperCase() : null;
+}
+
 export function chordOf(press: KeyPress, mac: boolean): string | null {
   if (mac ? press.ctrlKey : press.metaKey) return null;
-  let key: string | null = null;
-  const code = press.code ?? '';
-  const codeLen = code.length;
-  if (codeLen === 4 && code.startsWith('Key')) {
-    const ch = code.charCodeAt(3);
-    if (ch >= 65 && ch <= 90) key = code[3];
-  } else if (codeLen === 6 && code.startsWith('Digit')) {
-    const ch = code.charCodeAt(5);
-    if (ch >= 48 && ch <= 57) key = code[5];
-  } else if (CODES[code]) {
-    key = CODES[code];
-  } else if (NAMED.has(press.key)) {
-    key = press.key;
-  } else if (press.key === ' ') {
-    key = 'Space';
-  } else if (press.key.length === 1) {
-    key = press.key.toUpperCase();
-  }
+  const key = keyFromPress(press);
   if (!key || key === 'Tab') return null;
   const mod = mac ? press.metaKey : press.ctrlKey;
   if (!mod && !press.altKey && !press.shiftKey) return key;
-  let out = '';
-  if (mod) out = 'Mod+';
-  if (press.altKey) out += 'Alt+';
-  if (press.shiftKey) out += 'Shift+';
-  return out + key;
+  return `${mod ? 'Mod+' : ''}${press.altKey ? 'Alt+' : ''}${press.shiftKey ? 'Shift+' : ''}${key}`;
 }
 
 /** True for a key that only modifies others: pressed alone while recording, it is waited past. */
@@ -193,7 +185,7 @@ const RESERVED = new Set(['Mod+Q', 'Mod+W', 'Mod+H', 'Mod+M', 'Mod+C', 'Mod+X', 
 export function bindingError(id: string, chord: string, overrides: Overrides, mac: boolean): string | null {
   const parts = chord.split('+');
   if (!parts.includes('Mod') && !parts.includes('Alt')) return mac ? 'Hold ⌘ or ⌥ as part of the chord.' : 'Hold Ctrl or Alt as part of the chord.';
-  if (parts.length < 2 || MODIFIERS.has(parts[parts.length - 1])) return 'Press a key with the modifiers.';
+  if (parts.length < 2 || MODIFIERS.has(parts.at(-1) ?? '')) return 'Press a key with the modifiers.';
   const owner = shortcuts.find(item => item.id !== id && chordsOf(item.id, overrides).includes(chord));
   if (owner) return `That chord already belongs to “${owner.label}”.`;
   if (RESERVED.has(chord)) return 'That chord is kept for the system or for editing text.';

@@ -21,19 +21,22 @@ export type Pairing = {
 const PREFIX = 'umbratic://pair?';
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
+const localHost = (host: string, debug: boolean) => tailscale(host) || (debug && (host === '127.0.0.1' || host === 'localhost'));
+
 /** The relay's origin as `r` gives it, or null. Only `https`, except `http` to a Tailscale address (`100.64.0.0/10`,
  * where Tailscale encrypts between the devices and the session is sealed end to end on top), and to `127.0.0.1` and
  * `localhost` in a debug build; any port. No user, path, query or fragment. */
 export function relayOrigin(text: string, debug: boolean): string | null {
   const match = /^(https?):\/\/([^/?#@\s]+)\/?$/i.exec(text);
-  if (!match) return null;
-  const scheme = match[1].toLowerCase();
-  const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(match[2].toLowerCase());
-  if (!hostPort) return null;
-  const [, host, port] = hostPort;
-  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535 || port[0] === '0')) return null;
-  if (!HOST.test(host) || host.length > 253) return null;
-  if (scheme === 'http' && !tailscale(host) && !(debug && (host === '127.0.0.1' || host === 'localhost'))) return null;
+  const scheme = match?.at(1)?.toLowerCase();
+  const authority = match?.at(2)?.toLowerCase();
+  if (!scheme || !authority) return null;
+  const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(authority);
+  const host = hostPort?.at(1);
+  const port = hostPort?.at(2);
+  if (!host || !HOST.test(host) || host.length > 253) return null;
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535 || port.startsWith('0'))) return null;
+  if (scheme === 'http' && !localHost(host, debug)) return null;
   return `${scheme}://${host}${port ? `:${port}` : ''}`;
 }
 
@@ -50,10 +53,8 @@ function tailscale(host: string): boolean {
 
 /** Whether a stored relay origin points straight to a computer over Tailscale (or debug loopback), not an external relay. */
 export function isTailscaleOrigin(relay: string): boolean {
-  const match = /^http:\/\/([^:/?#\s]+)(?::\d{1,5})?$/i.exec(relay);
-  if (!match) return false;
-  const host = match[1].toLowerCase();
-  return tailscale(host) || host === '127.0.0.1' || host === 'localhost';
+  const host = /^http:\/\/([^:/?#\s]+)(?::\d{1,5})?$/i.exec(relay)?.at(1)?.toLowerCase();
+  return !!host && localHost(host, true);
 }
 
 /** Normalizes a user-typed relay address (`relay.example.com` -> `https://relay.example.com`), returning null if invalid. */
@@ -61,8 +62,8 @@ export function normalizeRelayAddress(text: string, debug: boolean): string | nu
   const trimmed = text.trim().replace(/\/+$/, '');
   if (!trimmed) return null;
   if (/^https?:\/\//i.test(trimmed)) return relayOrigin(trimmed, debug);
-  const hostOnly = trimmed.split(':')[0].toLowerCase();
-  const scheme = tailscale(hostOnly) || (debug && (hostOnly === '127.0.0.1' || hostOnly === 'localhost')) ? 'http' : 'https';
+  const hostOnly = trimmed.split(':').at(0)?.toLowerCase() ?? '';
+  const scheme = localHost(hostOnly, debug) ? 'http' : 'https';
   return relayOrigin(`${scheme}://${trimmed}`, debug);
 }
 
@@ -70,20 +71,19 @@ export function normalizeRelayAddress(text: string, debug: boolean): string | nu
 export function parseAddressOverride(text: string, fallbackPort: number): {host: string; port: number; scheme: 'http' | 'https' | null} | null {
   const trimmed = text.trim().replace(/\/+$/, '');
   if (!trimmed) return null;
-  let scheme: 'http' | 'https' | null = null;
-  let rest = trimmed;
   const withScheme = /^(https?):\/\/(.+)$/i.exec(trimmed);
-  if (withScheme) {
-    scheme = withScheme[1].toLowerCase() as 'http' | 'https';
-    rest = withScheme[2];
-  }
+  const rawScheme = withScheme?.at(1)?.toLowerCase();
+  const scheme = rawScheme === 'http' ? 'http' : rawScheme === 'https' ? 'https' : null;
+  const rest = withScheme?.at(2) ?? trimmed;
   if (/[/?#@\s]/.test(rest)) return null;
   const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(rest.toLowerCase());
-  if (!hostPort) return null;
-  const host = hostPort[1].replace(/\.+$/, '');
-  const port = hostPort[2] !== undefined ? Number(hostPort[2]) : fallbackPort;
+  const rawHost = hostPort?.at(1);
+  const rawPort = hostPort?.at(2);
+  if (!rawHost) return null;
+  const host = rawHost.replace(/\.+$/, '');
+  const port = rawPort !== undefined ? Number(rawPort) : fallbackPort;
   if (!host || !HOST.test(host) || host.length > 253) return null;
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || (hostPort[2] && hostPort[2][0] === '0')) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || rawPort?.startsWith('0')) return null;
   return {host, port, scheme};
 }
 
@@ -147,7 +147,7 @@ export function parsePairInput(
       const origin = relayOrigin(`https://${override.host}${address.includes(':') && !address.endsWith('://') ? `:${override.port}` : ''}`, debug);
       if (!origin) return {ok: false, error: 'Enter a valid address.'};
       relay = origin;
-    } else if (tailscale(override.host) || (debug && (override.host === '127.0.0.1' || override.host === 'localhost'))) {
+    } else if (localHost(override.host, debug)) {
       relay = `http://${override.host}:${override.port}`;
     } else if (options.resolvedIp && (tailscale(options.resolvedIp) || (debug && options.resolvedIp === '127.0.0.1'))) {
       relay = `http://${options.resolvedIp}:${override.port}`;

@@ -13,21 +13,20 @@ type Layers = {
   subscribe: (listener: () => void) => () => void;
   list: () => [string, ReactNode][];
 };
-const PortalContext = createContext<Layers>({set: () => undefined, subscribe: () => () => undefined, list: () => []});
+const noop = () => { /* empty */ };
+const PortalContext = createContext<Layers>({set: noop, subscribe: () => noop, list: () => []});
 const ViewportContext = createContext<Viewport>({width: 1028, height: 636});
+
+/** The top layer, which the one PortalHost of the app draws, for `measure` to place an anchor in. */
+let layer: View | null = null;
+let layerOrigin: {x: number; y: number} | null = null;
 
 function setLayerNode(node: View | null) {
   if (layer !== node) layerOrigin = null;
   layer = node;
 }
 
-/**
- * Live logical dimensions of the app window, measured from the root container's own layout rather than relying solely
- * on Dimensions (which reports 0x0 on Windows System XAML Islands until resized).
- */
-export function useViewport(): Viewport {
-  return useContext(ViewportContext);
-}
+export const useViewport = (): Viewport => useContext(ViewportContext);
 
 /** Renders open portal layers independently so opening/closing a menu never reconciles the app tree. */
 function PortalLayers({store}: {store: Layers}) {
@@ -36,13 +35,9 @@ function PortalLayers({store}: {store: Layers}) {
   return <>{layers.map(([key, node]) => <View key={key} style={StyleSheet.absoluteFill} pointerEvents="box-none">{node}</View>)}</>;
 }
 
-/**
- * Where menus, popovers and dialogs draw: over the whole window, whatever part of the interface opened them, so a
- * popover from the composer is not clipped by it and a click anywhere outside reaches its backdrop.
- */
 export function PortalHost({children}: {children: ReactNode}) {
   const win = useWindowDimensions();
-  const [measured, setMeasured] = useState<{width: number; height: number}>({width: 0, height: 0});
+  const [measured, setMeasured] = useState({width: 0, height: 0});
   const [api] = useState<Layers>(() => {
     let entries: [string, ReactNode][] = [];
     const listeners = new Set<() => void>();
@@ -56,13 +51,8 @@ export function PortalHost({children}: {children: ReactNode}) {
           emit();
           return;
         }
-        if (at >= 0 && Object.is(entries[at][1], node)) return;
-        if (at < 0) entries = [...entries, [key, node]];
-        else {
-          const next = [...entries];
-          next[at] = [key, node];
-          entries = next;
-        }
+        if (at >= 0 && Object.is(entries[at]?.[1], node)) return;
+        entries = at < 0 ? [...entries, [key, node]] : entries.map((e, i) => (i === at ? [key, node] : e));
         emit();
       },
       subscribe: listener => {
@@ -73,15 +63,16 @@ export function PortalHost({children}: {children: ReactNode}) {
     };
   });
   const viewport = useMemo<Viewport>(() => ({
-    width: measured.width > 0 ? measured.width : (win.width > 0 ? win.width : 1028),
-    height: measured.height > 0 ? measured.height : (win.height > 0 ? win.height : 636),
+    width: measured.width || win.width || 1028,
+    height: measured.height || win.height || 636,
   }), [measured.width, measured.height, win.width, win.height]);
 
   const updateOrigin = useCallback(() => {
-    if (!layer) { layerOrigin = null; return; }
-    inWindow(layer).then(rect => {
-      layerOrigin = {x: rect.x, y: rect.y};
-    });
+    if (!layer) {
+      layerOrigin = null;
+      return;
+    }
+    void inWindow(layer).then(rect => { layerOrigin = {x: rect.x, y: rect.y}; });
   }, []);
 
   useEffect(() => {
@@ -91,9 +82,7 @@ export function PortalHost({children}: {children: ReactNode}) {
 
   const onLayout = (event: {nativeEvent: {layout: {width: number; height: number}}}) => {
     const {width, height} = event.nativeEvent.layout;
-    if (width > 0 && height > 0) {
-      setMeasured(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
-    }
+    if (width > 0 && height > 0) setMeasured(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
     updateOrigin();
   };
 
@@ -107,50 +96,36 @@ export function PortalHost({children}: {children: ReactNode}) {
   </ViewportContext.Provider>;
 }
 
-/** The top layer, which the one PortalHost of the app draws, for `measure` to place an anchor in. */
-let layer: View | null = null;
-let layerOrigin: {x: number; y: number} | null = null;
-
 function inWindow(node: View | null): Promise<Rect> {
   return new Promise(resolve => {
-    const target = node as (View & {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void}) | null;
-    if (!target || typeof target.measureInWindow !== 'function') { resolve({x: 0, y: 0, width: 0, height: 0}); return; }
-    target.measureInWindow((x, y, width, height) => resolve({
-      x: Number.isFinite(x) ? x : 0,
-      y: Number.isFinite(y) ? y : 0,
-      width: Number.isFinite(width) ? width : 0,
-      height: Number.isFinite(height) ? height : 0,
+    if (!node || typeof node.measureInWindow !== 'function') {
+      resolve({x: 0, y: 0, width: 0, height: 0});
+      return;
+    }
+    node.measureInWindow((x, y, width, height) => resolve({
+      x: Number.isFinite(x) ? x : 0, y: Number.isFinite(y) ? y : 0,
+      width: Number.isFinite(width) ? width : 0, height: Number.isFinite(height) ? height : 0,
     }));
   });
 }
 
-/**
- * Where a view is in the top layer, for a popover to open beside it. Uses the cached layer origin when available so
- * only the anchor view is measured; falls back to measuring both if the origin has not been cached yet.
- */
-export function measure(ref: RefObject<View | null>): Promise<Rect> {
-  const cached = layerOrigin;
-  if (cached) {
-    return inWindow(ref.current).then(rect => (
-      {x: rect.x - cached.x, y: rect.y - cached.y, width: rect.width, height: rect.height}));
-  }
-  return Promise.all([inWindow(ref.current), inWindow(layer)]).then(([rect, origin]) => {
-    if (layer) layerOrigin = {x: origin.x, y: origin.y};
-    return {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height};
-  });
+async function originOf(): Promise<{x: number; y: number}> {
+  if (layerOrigin) return layerOrigin;
+  const origin = await inWindow(layer);
+  if (layer) layerOrigin = {x: origin.x, y: origin.y};
+  return origin;
+}
+
+export async function measure(ref: RefObject<View | null>): Promise<Rect> {
+  const [rect, origin] = await Promise.all([inWindow(ref.current), originOf()]);
+  return {x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height};
 }
 
 /** A place in the window (`pressedAt`) as an anchor in the top layer: where the pointer was at a secondary click, for
  * a menu to open right there. */
-export function pointed(at: {x: number; y: number}): Promise<Rect> {
-  const cached = layerOrigin;
-  if (cached) {
-    return Promise.resolve({x: at.x - cached.x, y: at.y - cached.y, width: 0, height: 0, pointed: true});
-  }
-  return inWindow(layer).then(origin => {
-    if (layer) layerOrigin = {x: origin.x, y: origin.y};
-    return {x: at.x - origin.x, y: at.y - origin.y, width: 0, height: 0, pointed: true};
-  });
+export async function pointed(at: {x: number; y: number}): Promise<Rect> {
+  const origin = await originOf();
+  return {x: at.x - origin.x, y: at.y - origin.y, width: 0, height: 0, pointed: true};
 }
 
 /** The anchor of a row's menu, `width` wide: under the row with its right edge at the row's, or where the pointer was

@@ -26,7 +26,7 @@ export function useNotes(project: Project, onSave: SaveNotes) {
   /** The person changed the text since it was last kept. */
   const dirty = useRef(false);
 
-  const change = useCallback((next: string) => { dirty.current = true; latest.current = next; setText(next); }, []);
+  const change = (next: string) => { dirty.current = true; latest.current = next; setText(next); };
   const saveFor = useCallback((id: string) => {
     if (!dirty.current) return;
     dirty.current = false;
@@ -37,7 +37,7 @@ export function useNotes(project: Project, onSave: SaveNotes) {
       if (projectIdRef.current === id) { kept.current = before; dirty.current = true; }
     });
   }, [onSave]);
-  const save = useCallback(() => saveFor(project.id), [saveFor, project.id]);
+  const save = () => saveFor(project.id);
   useEffect(() => {
     if (projectIdRef.current !== project.id) {
       saveFor(projectIdRef.current);
@@ -57,8 +57,8 @@ export function useNotes(project: Project, onSave: SaveNotes) {
   leave.current = save;
   useEffect(() => () => leave.current(), []);
 
-  const edit = useCallback(() => setEditing(true), []);
-  const done = useCallback(() => { save(); setEditing(false); }, [save]);
+  const edit = () => setEditing(true);
+  const done = () => { save(); setEditing(false); };
   return {text, editing, change, save, edit, done};
 }
 
@@ -75,7 +75,7 @@ export const ProjectNotes = memo(function ProjectNotes({project, onSave, error, 
   };
   // As in the message box: the desktop hosts hand the field's keys over, the web reads them as they are pressed.
   const keys = desktop ? keyProps([{key: 's', mod: true}], onKey)
-    : {onKeyPress: (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => { if (onKey(pressedKey(event as never))) event.preventDefault(); }};
+    : {onKeyPress: (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => { if (onKey(pressedKey(event))) event.preventDefault(); }};
   const count = notesCount(text);
   // Coming back from writing, the notes arrive; opened, they are simply there.
   const [left, setLeft] = useState(false);

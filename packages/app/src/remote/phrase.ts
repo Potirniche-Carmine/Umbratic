@@ -125,7 +125,7 @@ export const WORDS: readonly string[] = [
 ];
 
 const WORD_INDEX = new Map<string, number>();
-for (let i = 0; i < WORDS.length; i++) WORD_INDEX.set(WORDS[i], i);
+WORDS.forEach((word, i) => WORD_INDEX.set(word, i));
 
 export type DecodedPhrase =
   | {kind: 'tailscale'; ip: string; port: number; relay: string; pairingId: string; secret: Uint8Array}
@@ -143,18 +143,23 @@ export function derivePhrasePairingId(rawSecret: Uint8Array): string {
 }
 
 function checkByte(head: Uint8Array): number {
-  return sha256(concat(CHECK_DOMAIN, head))[0];
+  const [first = 0] = sha256(concat(CHECK_DOMAIN, head));
+  return first;
 }
 
 function packWords(bytes: Uint8Array): string {
   const out: string[] = [];
   for (let at = 0; at < 20; at += 5) {
-    const b0 = bytes[at], b1 = bytes[at + 1], b2 = bytes[at + 2], b3 = bytes[at + 3], b4 = bytes[at + 4];
+    const b0 = bytes[at] ?? 0;
+    const b1 = bytes[at + 1] ?? 0;
+    const b2 = bytes[at + 2] ?? 0;
+    const b3 = bytes[at + 3] ?? 0;
+    const b4 = bytes[at + 4] ?? 0;
     out.push(
-      WORDS[(b0 << 2) | (b1 >> 6)],
-      WORDS[((b1 & 0x3f) << 4) | (b2 >> 4)],
-      WORDS[((b2 & 0x0f) << 6) | (b3 >> 2)],
-      WORDS[((b3 & 0x03) << 8) | b4],
+      WORDS[(b0 << 2) | (b1 >> 6)] ?? '',
+      WORDS[((b1 & 0x3f) << 4) | (b2 >> 4)] ?? '',
+      WORDS[((b2 & 0x0f) << 6) | (b3 >> 2)] ?? '',
+      WORDS[((b3 & 0x03) << 8) | b4] ?? '',
     );
   }
   return out.join(' ');
@@ -172,7 +177,8 @@ export function encodeTailscalePhrase(ip: string, port: number, rawSecret: Uint8
   if (!parts) return null;
   const octets = parts.slice(1).map(Number);
   if (octets.some(o => o < 0 || o > 255)) return null;
-  const ipv4 = (((octets[0] << 24) >>> 0) + (octets[1] << 16) + (octets[2] << 8) + octets[3]) >>> 0;
+  const [o0 = 0, o1 = 0, o2 = 0, o3 = 0] = octets;
+  const ipv4 = (((o0 << 24) >>> 0) + (o1 << 16) + (o2 << 8) + o3) >>> 0;
   const offset = ipv4 - TAILNET_BASE;
   if (offset < 0 || offset >= TAILNET_SPAN) return null;
   const bytes = new Uint8Array(20);
@@ -225,7 +231,10 @@ export function parsePhrase(text: string, debug: boolean): PhraseResult {
   const bytes = new Uint8Array(20);
   for (let group = 0; group < 4; group++) {
     const i = group * 4;
-    const w0 = indices[i], w1 = indices[i + 1], w2 = indices[i + 2], w3 = indices[i + 3];
+    const w0 = indices[i] ?? 0;
+    const w1 = indices[i + 1] ?? 0;
+    const w2 = indices[i + 2] ?? 0;
+    const w3 = indices[i + 3] ?? 0;
     const at = group * 5;
     bytes[at] = (w0 >>> 2) & 0xff;
     bytes[at + 1] = (((w0 & 0x03) << 6) | (w1 >>> 4)) & 0xff;
@@ -236,12 +245,13 @@ export function parsePhrase(text: string, debug: boolean): PhraseResult {
   if (bytes[19] !== checkByte(bytes.subarray(0, 19))) {
     return {ok: false, error: 'That phrase does not check out. Make sure all 16 words are in order.'};
   }
-  const kind = bytes[0] >>> 6;
+  const [b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0] = bytes;
+  const kind = b0 >>> 6;
   if (kind === KIND_TAILSCALE) {
-    const offset = (((bytes[0] & 0x3f) << 16) | (bytes[1] << 8) | bytes[2]) >>> 0;
+    const offset = (((b0 & 0x3f) << 16) | (b1 << 8) | b2) >>> 0;
     const ipv4 = (TAILNET_BASE + offset) >>> 0;
     const ip = `${(ipv4 >>> 24) & 0xff}.${(ipv4 >>> 16) & 0xff}.${(ipv4 >>> 8) & 0xff}.${ipv4 & 0xff}`;
-    const port = (bytes[3] << 8) | bytes[4];
+    const port = (b3 << 8) | b4;
     if (port === 0) return {ok: false, error: 'That phrase does not check out.'};
     const raw = bytes.subarray(5, 19);
     return {
@@ -257,14 +267,14 @@ export function parsePhrase(text: string, debug: boolean): PhraseResult {
     };
   }
   if (kind === KIND_RELAY) {
-    if ((bytes[0] & 0x3f) !== 0) return {ok: false, error: 'That phrase does not check out.'};
+    if ((b0 & 0x3f) !== 0) return {ok: false, error: 'That phrase does not check out.'};
     const pairingId = toBase64url(bytes.subarray(1, 9));
     const secret = derivePhraseSecret(bytes.subarray(9, 19));
     return {ok: true, value: {kind: 'relay', pairingId, secret}};
   }
   if (kind === KIND_LOOPBACK && debug) {
-    if ((bytes[0] & 0x3f) !== 0 || bytes[1] !== 0 || bytes[2] !== 0) return {ok: false, error: 'That phrase does not check out.'};
-    const port = (bytes[3] << 8) | bytes[4];
+    if ((b0 & 0x3f) !== 0 || b1 !== 0 || b2 !== 0) return {ok: false, error: 'That phrase does not check out.'};
+    const port = (b3 << 8) | b4;
     if (port === 0) return {ok: false, error: 'That phrase does not check out.'};
     const raw = bytes.subarray(5, 19);
     return {

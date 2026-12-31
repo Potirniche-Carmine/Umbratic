@@ -9,14 +9,24 @@ export const SHOWN_AFTER = 1_000;
 export function followLink(link: Pick<RemoteEngine, 'state' | 'onState'>, show: (state: RemoteState) => void): () => void {
   let shown = link.state;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const stop = () => { if (timer !== null) clearTimeout(timer); timer = null; };
-  const tell = (next: RemoteState) => { stop(); shown = next; show(next); };
+  const stop = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const tell = (next: RemoteState) => {
+    stop();
+    shown = next;
+    show(next);
+  };
   const off = link.onState(next => {
     if (shown.kind !== 'ready' || next.kind !== 'connecting' || next.unreachable) tell(next);
     else timer ??= setTimeout(() => tell(link.state), SHOWN_AFTER);
   });
   show(link.state);
-  return () => { stop(); off(); };
+  return () => {
+    stop();
+    off();
+  };
 }
 
 /** Where a link stands, for the screen. */
@@ -30,7 +40,10 @@ export function useLinkState(link: RemoteEngine): RemoteState {
 export function useLasting(on: boolean): boolean {
   const [lasted, setLasted] = useState(false);
   useEffect(() => {
-    if (!on) { setLasted(false); return; }
+    if (!on) {
+      setLasted(false);
+      return;
+    }
     const timer = setTimeout(() => setLasted(true), SHOWN_AFTER);
     return () => clearTimeout(timer);
   }, [on]);

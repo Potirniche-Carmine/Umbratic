@@ -2,7 +2,7 @@
  * The phone's Settings: the open computer (how it is reached, and the few of its settings a phone may change),
  * the phone's own notifications and appearance, and Unpair.
  */
-import React, {useEffect, useMemo, useState, type ReactNode} from 'react';
+import React, {useEffect, useState, type ReactNode} from 'react';
 import {ActionSheetIOS, Alert, AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
 import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption, autoArchiveLabel} from '../archive';
 import {Avatar} from '../Avatar';
@@ -35,7 +35,8 @@ export function reachedThrough(pairing: Pick<StoredPairing, 'relay' | 'computerD
 function choose<T>(title: string, choices: {label: string; value: T}[], chosen: T, pick: (value: T) => void) {
   const options = [...choices.map(choice => (choice.value === chosen ? `${choice.label} ✓` : choice.label)), 'Cancel'];
   ActionSheetIOS.showActionSheetWithOptions({title, options, cancelButtonIndex: choices.length}, index => {
-    if (index < choices.length) pick(choices[index].value);
+    const hit = choices.at(index);
+    if (hit) pick(hit.value);
   });
 }
 
@@ -50,7 +51,7 @@ export function PhoneSettings({computer, pairing, state, settings, providers = [
   const {colors} = useTheme(); const styles = useStyles();
   const [allowed, setAllowed] = useState<NoticeStatus | null>(null);
   useEffect(() => {
-    const look = () => { noticeStatus().then(setAllowed, () => undefined); };
+    const look = () => { void noticeStatus().then(setAllowed, () => undefined); };
     look();
     // Back from the system's Settings, where notifications may have been allowed.
     const listening = AppState.addEventListener('change', next => { if (next === 'active') look(); });
@@ -59,8 +60,9 @@ export function PhoneSettings({computer, pairing, state, settings, providers = [
   const notices = prefs.notices;
   const anyNotice = NOTICES.some(({id}) => notices[id]);
   const setNotice = (change: Partial<PhonePrefs['notices']>) => onPrefs({...prefs, notices: {...notices, ...change}});
-  const editable = connected && !!settings;
-  const listedDms = useMemo(() => (settings ? dmModels(settings.dmModels, providers) : []), [settings, providers]);
+  const editable = connected && Boolean(settings);
+  const listedDms = settings ? dmModels(settings.dmModels, providers) : [];
+  const autoArchive = settings?.autoArchiveHours;
 
   return <View style={styles.screen}>
     <Bar back title="Settings" />
@@ -86,10 +88,10 @@ export function PhoneSettings({computer, pairing, state, settings, providers = [
         <Toggle label="Show workers' tasks on the Board" value={settings.boardWorkers} disabled={!editable} onChange={boardWorkers => onSet({boardWorkers})} />
         <Line label="Board's Done shows" value={BOARD_HOURS.find(item => item.hours === settings.boardHours)?.label ?? `${settings.boardHours} hours`} disabled={!editable}
           onPress={() => choose("Board's Done shows", BOARD_HOURS.map(item => ({label: item.label, value: item.hours})), settings.boardHours, boardHours => onSet({boardHours}))} />
-        {settings.autoArchiveHours !== undefined ? <Line label="Archive chats after" value={autoArchiveLabel(settings.autoArchiveHours)} disabled={!editable}
-          onPress={() => choose('Archive chats after', AUTO_ARCHIVE_CHOICES.map(item => ({label: item.label, value: item.hours})), settings.autoArchiveHours!, autoArchiveHours => onSet({autoArchiveHours}))} /> : null}
+        {autoArchive !== undefined ? <Line label="Archive chats after" value={autoArchiveLabel(autoArchive)} disabled={!editable}
+          onPress={() => choose('Archive chats after', AUTO_ARCHIVE_CHOICES.map(item => ({label: item.label, value: item.hours})), autoArchive, autoArchiveHours => onSet({autoArchiveHours}))} /> : null}
       </Group> : null}
-      {settings && settings.autoArchiveHours !== undefined ? <Text style={styles.caption}>{autoArchiveCaption(settings.autoArchiveHours)}</Text> : null}
+      {autoArchive !== undefined ? <Text style={styles.caption}>{autoArchiveCaption(autoArchive)}</Text> : null}
 
       {settings ? <>
         <Heading text="Direct Messages" />
@@ -141,7 +143,7 @@ function stateWords(state: RemoteState): string | null {
     case 'replaced': return 'Opened elsewhere';
     case 'limited': return 'Relay limit reached';
     case 'unpaired': return 'No longer paired';
-    case 'failed': return state.message || 'Could not pair';
+    case 'failed': return state.message ?? 'Could not pair';
   }
 }
 

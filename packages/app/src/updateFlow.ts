@@ -16,11 +16,12 @@ type Operations = {
   open: (tag: string) => Promise<void>;
 };
 const running = (state: NativeUpdateState) => ['downloading', 'verifying', 'installing'].includes(state.status);
+const isLocked = (s: UpdateSnapshot) => !s.loaded || s.checking || s.action !== null || (!s.stateError && running(s.native));
 const message = (cause: unknown) => cause instanceof Error ? cause.message : 'The update could not be completed. Try again.';
 /** The first automatic check runs as the app opens: a moment in, or as soon after as it can (`first`). */
-export const FIRST_CHECK_MS = 5 * 1000;
+export const FIRST_CHECK_MS = 5000;
 /** Then it looks again this often while the app stays open. The engine looks for newer CLIs at the same times. */
-export const CHECK_INTERVAL_MS = 10 * 60 * 60 * 1000;
+export const CHECK_INTERVAL_MS = 36_000_000;
 
 /**
  * The app and Settings share one controller. Native owns the download and staged files. Automatic checks (the first as
@@ -41,7 +42,7 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
     snapshot = {...snapshot, ...change};
     listeners.forEach(listener => listener());
   };
-  const stopTimer = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined; };
+  const stopTimer = () => { clearTimeout(timer); timer = undefined; };
   const refresh = async () => {
     stopTimer();
     const ownGeneration = generation, ownRead = ++reading;
@@ -62,23 +63,24 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
     first();
   };
   const available = () => snapshot.release?.kind === 'available' ? snapshot.release : null;
-  const locked = () => !snapshot.loaded || snapshot.checking || snapshot.action !== null || (!snapshot.stateError && running(snapshot.native));
+  const locked = () => isLocked(snapshot);
   const check = async (automatic: boolean) => {
     if (automatic && !automaticChecks) return;
     if (locked() || (!snapshot.stateError && snapshot.native.status === 'ready')) return;
     const ownRequest = new AbortController(), ownGeneration = generation;
+    const aborted = () => ownRequest.signal.aborted;
     request = ownRequest;
-    publish({checking: true, ...(!automatic ? {error: ''} : {})});
+    publish(automatic ? {checking: true} : {checking: true, error: ''});
     try {
       if (snapshot.stateError) await refresh();
-      if (ownRequest.signal.aborted || snapshot.stateError || running(snapshot.native) || snapshot.native.status === 'ready') return;
+      if (aborted() || snapshot.stateError || running(snapshot.native) || snapshot.native.status === 'ready') return;
       const build = snapshot.build ?? await operations.build();
-      if (ownRequest.signal.aborted) return;
+      if (aborted()) return;
       publish({build});
       const release = await operations.check(build, ownRequest.signal);
-      if (!ownRequest.signal.aborted && ownGeneration === generation) publish({release});
+      if (!aborted() && ownGeneration === generation) publish({release});
     } catch (cause) {
-      if (!automatic && !ownRequest.signal.aborted && ownGeneration === generation) publish({error: message(cause)});
+      if (!automatic && !aborted() && ownGeneration === generation) publish({error: message(cause)});
     } finally {
       if (request === ownRequest) { request = null; publish({checking: false}); }
     }
@@ -89,9 +91,7 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
    * it would otherwise not run until the next one, ten hours on.
    */
   function first() {
-    if (!firstDue || !automaticChecks || !snapshot.loaded) return;
-    firstDue = false;
-    void check(true);
+    if (firstDue && automaticChecks && snapshot.loaded) { firstDue = false; void check(true); }
   }
   return {
     getSnapshot: () => snapshot,
@@ -112,14 +112,14 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
           firstDue = true;
           first();
         }, timing.firstCheckMs);
-        checkTimer = setInterval(() => { void check(true); }, timing.intervalMs);
+        checkTimer = setInterval(() => void check(true), timing.intervalMs);
       }
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
           ++generation; ++reading; stopTimer();
-          if (checkTimer !== undefined) clearInterval(checkTimer);
-          if (firstTimer !== undefined) clearTimeout(firstTimer);
+          clearInterval(checkTimer);
+          clearTimeout(firstTimer);
           checkTimer = undefined; firstTimer = undefined; firstDue = false;
           request?.abort(); request = null;
           publish({checking: false});
@@ -166,28 +166,35 @@ export function createUpdateController(operations: Operations, pollMs = 500, tim
 }
 export type UpdateController = ReturnType<typeof createUpdateController>;
 
+function downloadLabel(progress?: number): string {
+  return progress !== undefined && Number.isFinite(progress)
+    ? `Downloading ${Math.round(Math.max(0, Math.min(1, progress)) * 100)}%`
+    : 'Downloading…';
+}
+
 export function updatePresentation(snapshot: UpdateSnapshot) {
   const {native, release, build, action, checking} = snapshot;
-  const version = native.version || (release?.kind === 'available' ? release.version : undefined);
+  const available = release?.kind === 'available' ? release : null;
+  const version = native.version?.length ? native.version : available?.version;
   let label = 'Check for updates', press: 'check' | 'prepare' | 'restart' | 'open' = 'check';
   if (snapshot.stateError) label = 'Retry';
   else if (action === 'restart') label = 'Saving…';
   else if (native.status === 'installing') label = 'Restarting…';
-  else if (native.status === 'downloading') label = Number.isFinite(native.progress) ? `Downloading ${Math.round(Math.max(0, Math.min(1, native.progress!)) * 100)}%` : 'Downloading…';
+  else if (native.status === 'downloading') label = downloadLabel(native.progress);
   else if (native.status === 'verifying') label = 'Verifying…';
   else if (native.status === 'ready') { label = 'Restart to update'; press = 'restart'; }
   else if (checking) label = 'Checking…';
   else if (action === 'open') label = 'Opening…';
-  else if (release?.kind === 'available') {
-    label = release.asset ? native.status === 'error' ? 'Retry update' : 'Update' : 'View release';
-    press = release.asset ? 'prepare' : 'open';
+  else if (available) {
+    label = available.asset ? native.status === 'error' ? 'Retry update' : 'Update' : 'View release';
+    press = available.asset ? 'prepare' : 'open';
   }
-  const error = snapshot.error || (native.status === 'error' ? native.error || 'The update failed. Try again.' : '');
+  const error = snapshot.error || (native.status === 'error' ? native.error?.length ? native.error : 'The update failed. Try again.' : '');
   const status = error || (release?.kind === 'current' ? 'No updates available.' : release?.kind === 'unpublished' ? 'No published release is available yet.' : '');
   return {
     title: version ? `Version ${version}` : build ? `Umbratic ${build.version}` : 'Umbratic',
     label, press, status, error: !!error,
-    disabled: !snapshot.loaded || checking || action !== null || (!snapshot.stateError && running(native)),
+    disabled: isLocked(snapshot),
     primary: press === 'prepare' || press === 'restart',
   };
 }

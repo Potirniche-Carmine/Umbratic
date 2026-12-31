@@ -1,6 +1,6 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Animated, Image, StyleSheet, Text, View, type LayoutChangeEvent} from 'react-native';
-import {ArtifactFileCache, CARD_GAP, cardGrid, newestFirst, pageOf, Previews, sameList, stale, type ArtifactItem} from './artifacts';
+import {ArtifactFileCache, CARD_GAP, cardGrid, newestFirst, pageOf, Previews, stale, type ArtifactItem} from './artifacts';
 import {since} from './attention';
 import {useNow} from './Chat';
 import {Button, Hoverable, Segmented, Tip} from './controls';
@@ -38,7 +38,7 @@ function keptFor(actions: ArtifactActions): Kept {
 const messageOf = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 const INITIAL_CARDS = 12;
 const CARD_CHUNK = 12;
-const artifactFileKey = (item: ArtifactItem) => (item.url ? `${item.url}@${item.version ?? ''}` : `${item.artifact!.path}@${item.artifact!.updatedAt}`);
+const artifactFileKey = (item: ArtifactItem) => (item.url ? `${item.url}@${item.version ?? ''}` : item.artifact ? `${item.artifact.path}@${item.artifact.updatedAt}` : item.key);
 
 /** A project's artifacts, and with Claude Code connected those of the person's Claude account, the last changed first,
  * each with a picture of it. One opens in the file viewer; what is not a page opens on claude.ai. */
@@ -71,10 +71,10 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
     let active = true;
     const load = () => actions.artifacts(project.id).then(list => {
       kept.mine.set(project.id, list);
-      if (active) setMine(last => (sameList(last, list) ? last : list));
+      if (active) setMine(list);
     }, cause => { if (active) { setMine([]); setError(messageOf(cause)); } });
-    load();
-    const off = actions.onArtifacts(id => { if (id === project.id) load(); });
+    void load();
+    const off = actions.onArtifacts(id => { if (id === project.id) void load(); });
     return () => { active = false; off(); };
   }, [actions, kept, project.id]);
 
@@ -105,9 +105,12 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
       onOpen(pageOf(cached, item.title), item.url, from);
       return;
     }
+    const {url, version, artifact} = item;
+    const read = url ? () => actions.readClaudeArtifact(url, version ?? '') : artifact ? () => actions.readArtifact(artifact.path) : null;
+    if (!read) return;
     setOpening(item.key);
     setError(null);
-    kept.files.load(fileKey, () => (item.url ? actions.readClaudeArtifact(item.url, item.version!) : actions.readArtifact(item.artifact!.path))).then(
+    kept.files.load(fileKey, read).then(
       file => { if (alive.current) onOpen(pageOf(file, item.title), item.url, from); },
       cause => { if (alive.current) setError(messageOf(cause)); },
     ).finally(() => { if (alive.current) setOpening(null); });
@@ -141,13 +144,13 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
   }, [items.length, shown, project.id]);
   const visibleItems = items.length > shownCount ? items.slice(0, shownCount) : items;
   const grid = cardGrid(width);
-  const onWidth = useCallback((event: LayoutChangeEvent) => {
+  const onWidth = (event: LayoutChangeEvent) => {
     const measured = Math.floor(event.nativeEvent.layout.width);
     if (measured > 0) {
       kept.width = measured;
       setWidth(measured);
     }
-  }, [kept]);
+  };
   const waiting = shown === 'claude' ? !account || (asking && !items.length) : !mine;
   return <View style={styles.page}>
     <View style={styles.header}>
@@ -190,16 +193,18 @@ function usePreview(item: ArtifactItem, previews: Previews, actions: ArtifactAct
   useEffect(() => {
     if (!page || (directUrl && !directFailed) || previews.get(key) !== undefined) return;
     if (directUrl && directFailed) return;
+    const ask = url ? () => actions.claudeArtifactPreview(url, version ?? '', dark)
+      : artifact ? () => actions.artifactPreview(artifact.path, dark) : null;
+    if (!ask) return;
     let active = true;
-    void previews.load(key, () => (url ? actions.claudeArtifactPreview(url, version!, dark) : actions.artifactPreview(artifact!.path, dark)))
-      .then(picture => { if (active) setLoaded({key, picture}); });
+    void previews.load(key, ask).then(picture => { if (active) setLoaded({key, picture}); });
     return () => { active = false; };
   }, [key, page, url, version, artifact, dark, previews, actions, directUrl, directFailed]);
-  const onDirectError = useCallback(() => {
+  const onDirectError = () => {
     if (!directUrl) return;
     failedPreviewUrls.add(directUrl);
     setFailedUrl(directUrl);
-  }, [directUrl]);
+  };
   if (!page) return {picture: null, late: false};
   if (directUrl) {
     return directFailed ? {picture: null, late: false} : {picture: directUrl, late: false, onError: onDirectError};
@@ -218,17 +223,17 @@ const ArtifactCard = memo(function ArtifactCard({item, width, age, opening, prev
   const card = useRef<View>(null);
   const still = useReducedMotion();
   const lift = useSpring(hovered && !still ? 1 : 0, SPRING.lift);
-  const rise = useMemo(() => lift.interpolate({inputRange: [0, 1], outputRange: [0, -4]}), [lift]);
-  const onHover = useCallback((next: boolean) => {
+  const rise = lift.interpolate({inputRange: [0, 1], outputRange: [0, -4]});
+  const onHover = (next: boolean) => {
     setHovered(next);
-    if (next && !item.url && item.artifact) {
-      files.prefetch(artifactFileKey(item), () => actions.readArtifact(item.artifact!.path));
+    if (next && !item.url && artifact) {
+      files.prefetch(artifactFileKey(item), () => actions.readArtifact(artifact.path));
     }
-  }, [item, files, actions]);
+  };
   const away = !item.page;
   return <View {...hoverProps(onHover)} style={{width}}>
     <Hoverable press={0.975} accessibilityRole="button" accessibilityLabel={away ? `Open ${item.title} on claude.ai` : `Open ${item.title}`}
-      onPress={() => { measure(card).then(from => onOpen(item, from)); }} style={() => null}>
+      onPress={() => { void measure(card).then(from => onOpen(item, from)); }} style={() => null}>
       <Animated.View ref={card} collapsable={false} style={[styles.preview, hovered && styles.previewOver, {height: Math.round(width * 0.625), transform: [{translateY: rise}]}]}>
         <View style={styles.inside}>
           {picture ? <PreviewPicture uri={picture} fades={late} onError={onError} />

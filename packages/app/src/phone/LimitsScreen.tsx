@@ -1,7 +1,8 @@
 /** Usage limits on the iPhone: compact rings at the foot of Home, and a full screen with every CLI's windows. */
-import React, {memo, useCallback, useEffect, useState} from 'react';
+import React, {memo, useEffect, useRef} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from '../Avatar';
+import {useNow} from '../Chat';
 import {brandColors} from '../colors';
 import {ProgressRing} from '../controls';
 import {hasRing, LimitBars} from '../LimitRings';
@@ -22,24 +23,17 @@ export const HomeLimitRings = memo(function HomeLimitRings({providers, onOpen}: 
   onOpen: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [now, setNow] = useState(() => Date.now());
   const active = providers.filter(hasRing);
-  const hasTimed = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
-
-  useEffect(() => {
-    if (!hasTimed) return;
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, [hasTimed]);
-
+  const now = useNow(active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null)));
   if (!active.length) return null;
+  const palette = {danger: colors.danger, text: colors.text, claude: brandColors.claude, antigravityRing: brandColors.antigravityRing};
 
   return <View style={styles.ringsWrap}>
     {active.map(provider => {
       const disconnected = !provider.signedIn;
       const limit = disconnected ? null : shownLimit(provider.limits);
       const used = limit ? usedAt(limit, now) : 0;
-      const color = limitRingColor(provider.id, used, {danger: colors.danger, text: colors.text, claude: brandColors.claude, antigravityRing: brandColors.antigravityRing});
+      const color = limitRingColor(provider.id, used, palette);
       const label = disconnected
         ? `${provider.name}: disconnected. View usage limits`
         : limit
@@ -67,27 +61,15 @@ export const LimitsScreen = memo(function LimitsScreen({providers, onAskLimits}:
   onAskLimits: (provider: ProviderId) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const [now, setNow] = useState(() => Date.now());
   const active = providers.filter(hasRing);
-
-  const refresh = useCallback(() => {
-    setNow(Date.now());
-    for (const provider of providers) {
-      if (provider.signedIn && provider.tellsLimits) onAskLimits(provider.id);
-    }
-  }, [providers, onAskLimits]);
-
-  useEffect(() => {
-    refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const hasTimed = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
-  useEffect(() => {
-    if (!hasTimed) return;
-    const tick = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(tick);
-  }, [hasTimed]);
+  const now = useNow(active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null)));
+  const refresh = () => {
+    for (const provider of providers) if (provider.signedIn && provider.tellsLimits) onAskLimits(provider.id);
+  };
+  const init = useRef(refresh);
+  init.current = refresh;
+  useEffect(() => { init.current(); }, []);
+  const palette = {danger: colors.danger, text: colors.text, claude: brandColors.claude, antigravityRing: brandColors.antigravityRing};
 
   return <View style={styles.screen}>
     <Bar back title="Usage limits" right={<GlyphButton name="refresh" label="Refresh usage limits" onPress={refresh} />} />
@@ -98,7 +80,7 @@ export const LimitsScreen = memo(function LimitsScreen({providers, onAskLimits}:
         return <View key={provider.id} style={styles.card}>
           <View style={styles.cardHead}>
             <View style={styles.cardTitle}>
-              <ProviderMark provider={provider.id} size={18} color={disconnected ? colors.muted : limitRingColor(provider.id, 0, {danger: colors.danger, text: colors.text, claude: brandColors.claude, antigravityRing: brandColors.antigravityRing})} />
+              <ProviderMark provider={provider.id} size={18} color={disconnected ? colors.muted : limitRingColor(provider.id, 0, palette)} />
               <Text style={styles.name}>{provider.name}</Text>
             </View>
             <View style={styles.status}>

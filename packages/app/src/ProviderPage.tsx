@@ -5,7 +5,7 @@ import {useNow} from './Chat';
 import {mono} from './colors';
 import {ProviderList, RefreshButton, type ProviderActions} from './Connect';
 import {Button, Hoverable, IconButton, Segmented, Switch} from './controls';
-import {ConfirmDialog, DialogSheet, SingleLineInput} from './Dialog';
+import {ConfirmDialog, Dialog, FormDialog, SingleLineInput} from './Dialog';
 import {noFocusRing, openLink} from './host';
 import {LimitBars} from './LimitRings';
 import {Markdown} from './Markdown';
@@ -47,13 +47,203 @@ function skillWhose(skill: Skill): string | null {
   return skill.author ?? skill.from ?? null;
 }
 
-function skillFileView(skill: Skill, loadedContent?: string | null): FileView {
-  const path = skill.path!;
-  const content = loadedContent || skill.content || skill.description || '';
-  const name = path.split(/[/\\]/).pop() || path;
+function skillFileView(skill: Skill, path: string, loadedContent?: string | null): FileView {
+  const content = loadedContent ?? skill.content ?? skill.description ?? '';
+  const tail = path.split(/[/\\]/).pop();
+  const name = tail && tail.length > 0 ? tail : path;
   const lines = content ? content.split('\n').length : 0;
   const size = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(content).length : content.length;
   return {path, relativePath: path, name, content, lines, truncated: false, binary: false, size};
+}
+
+function NamedPluginRow({providerName, changing, onInstall}: {
+  providerName: string; changing: string | null; onInstall: (name: string) => void;
+}) {
+  const styles = useStyles();
+  const [named, setNamed] = useState('');
+  const name = named.trim();
+  const install = () => { if (name) { onInstall(name); setNamed(''); } };
+  return <View style={styles.row}>
+    <SingleLineInput value={named} onChangeText={setNamed} placeholder="A plugin's name" accessibilityLabel={`The name of a plugin to install in ${providerName}`}
+      autoCorrect={false} autoCapitalize="none" onSubmitEditing={install} style={styles.named} />
+    <Button label={changing === 'named' ? 'Installing…' : 'Install'} disabled={!name || !!changing} style={styles.install} onPress={install} />
+  </View>;
+}
+
+function useExtensions(provider: Provider, cached: Extensions | null | undefined, extensions: ExtensionActions, onError: (error: string | null) => void) {
+  const {id, installed} = provider;
+  const [listed, setListed] = useState<Extensions | null>(() => (installed ? cached ?? null : null));
+  const [failed, setFailed] = useState<string | null>(null);
+  /** The change being made, as `install:`, `remove:` or `switch:` and what it is made to. The others wait for it. */
+  const [changing, setChanging] = useState<string | null>(null);
+  /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
+  const asked = useRef(0);
+  const cachedRef = useRef(cached);
+  cachedRef.current = cached;
+  const listedRef = useRef(listed);
+  listedRef.current = listed;
+  const changingRef = useRef(changing);
+  changingRef.current = changing;
+
+  useEffect(() => {
+    if (!installed) { setListed(null); return; }
+    if (cached) { setListed(cached); setFailed(null); }
+  }, [installed, cached]);
+  const load = useCallback((refresh = false) => {
+    if (!installed) { setListed(null); return Promise.resolve(); }
+    const ticket = ++asked.current;
+    if (refresh) onError(null);
+    return extensions.load(id, refresh ? true : undefined).then(
+      result => { if (ticket === asked.current) { setListed(result); setFailed(null); } },
+      cause => {
+        if (ticket !== asked.current) return;
+        const message = said(cause);
+        if (listedRef.current) onError(message);
+        else setFailed(message);
+      },
+    );
+  }, [extensions, id, installed, onError]);
+  useEffect(() => {
+    if (installed && (!cachedRef.current || cachedRef.current.pluginsError)) void load(false);
+  }, [installed, load]);
+  useEffect(() => extensions.listen(next => { if (next.provider === id) { setListed(next); setFailed(null); } }), [extensions, id]);
+
+  /** Makes one change. Answers with why it did not take, or null. */
+  const change = (key: string, request: Omit<Extend, 'provider'>): Promise<string | null> => {
+    if (changingRef.current) return Promise.resolve(null);
+    const ticket = ++asked.current;
+    changingRef.current = key;
+    setChanging(key);
+    onError(null);
+    return extensions.change({provider: id, ...request}).then(
+      result => {
+        if (ticket === asked.current) setListed(result);
+        changingRef.current = null;
+        setChanging(null);
+        return null;
+      },
+      cause => {
+        changingRef.current = null;
+        setChanging(null);
+        return said(cause);
+      },
+    );
+  };
+  const act = (key: string, request: Omit<Extend, 'provider'>) => { void change(key, request).then(onError); };
+  return {listed, failed, changing, load, change, act};
+}
+
+function pluginMatches(listed: Extensions, wanted: string, most: number, found: {query: string; most: number; plugins: Plugin[]} | null) {
+  const looked = most && found?.query === wanted ? found : null;
+  // Until the engine has looked through everything, what is on the page that matches.
+  const shown = !most ? listed.plugins : looked ? looked.plugins
+    : listed.plugins.filter(plugin => [plugin.name, plugin.from, plugin.description].some(text => text?.toLowerCase().includes(wanted)));
+  const held = listed.plugins.filter(plugin => plugin.installed).length;
+  // There is more when the engine gave as many as it was asked for.
+  const further = most ? !!looked && looked.plugins.length >= looked.most : listed.plugins.length < held + listed.offered;
+  return {looked, shown, held, further};
+}
+
+function ExtensionsSection({provider, cached, extensions, onAskLimits, onOpenFile, onError}: {
+  provider: Provider; cached?: Extensions | null; extensions: ExtensionActions;
+  onAskLimits: (id: ProviderId) => void; onOpenFile?: (file: FileView) => void; onError: (error: string | null) => void;
+}) {
+  const styles = useStyles();
+  const {id} = provider;
+  const {listed, failed, changing, load, change, act} = useExtensions(provider, cached, extensions, onError);
+  const [tab, setTab] = useState<Tab>('plugins');
+  const [query, setQuery] = useState('');
+  /** How many plugins **Show more** has added to the ones the page started with, or to what a search shows. */
+  const [more, setMore] = useState(0);
+  /** What the engine found for `query`, once it has looked, and how many it was asked for. */
+  const [found, setFound] = useState<{query: string; most: number; plugins: Plugin[]} | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<Connector | null>(null);
+  const [selectedPlugin, setSelectedPlugin] = useState<Plugin | null>(null);
+  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+    const frame = requestAnimationFrame(() => setExpanded(true));
+    return () => cancelAnimationFrame(frame);
+  }, [id, tab]);
+  // The page's own list is the engine's first answer. A search, and more than that list, is asked for once the
+  // typing pauses, and again when the lists change under it.
+  const wanted = query.trim().toLowerCase();
+  const most = listed && (wanted || more) ? (wanted ? MORE : listed.plugins.length) + more : 0;
+  useEffect(() => {
+    if (!most) { setFound(null); return; }
+    let current = true;
+    const timer = setTimeout(() => {
+      extensions.search(id, wanted, most).then(plugins => { if (current) setFound({query: wanted, most, plugins}); }, () => undefined);
+    }, 160);
+    return () => { current = false; clearTimeout(timer); };
+  }, [extensions, id, wanted, most, listed]);
+
+  const onInstallPlugin = (name: string) => act(`install:${name}`, {kind: 'plugin', action: 'install', name});
+  const onRemovePlugin = (name: string) => act(`remove:${name}`, {kind: 'plugin', action: 'remove', name});
+  const onSwitchPlugin = (name: string, on: boolean) => act(`switch:${name}`, {kind: 'plugin', action: on ? 'enable' : 'disable', name});
+
+  const renderTab = () => {
+    const rows: React.ReactNode[] = [];
+    let tool: React.ReactNode = null;
+    if (!listed) {
+      rows.push(<Note key="note" danger={!!failed}>{failed ?? `Asking ${provider.name}…`}</Note>);
+    } else if (tab === 'connectors') {
+      tool = <Button label="Add connector…" icon="plus" disabled={!!changing} onPress={() => setAdding(true)} />;
+      if (listed.connectorsError) rows.push(<Note key="error" danger>{`${provider.name} could not list its connectors: ${listed.connectorsError}`}</Note>);
+      rows.push(...listed.connectors.map(connector => <ConnectorRow key={connector.name} connector={connector} switches={listed.switchesConnectors} changing={changing}
+        onRemove={setRemoving} onSwitch={(name, on) => act(`switch:${name}`, {kind: 'connector', action: on ? 'enable' : 'disable', name})} />));
+      if (!rows.length) rows.push(<Note key="none">No connectors yet.</Note>);
+    } else if (tab === 'skills') {
+      rows.push(...listed.skills.map((skill, index) => (
+        <SkillRow key={`${skill.kind ?? 'skill'}:${skill.name}:${skill.path ?? index}`} skill={skill} onSelect={setSelectedSkill} />
+      )));
+      if (!rows.length) rows.push(<Note key="none">No skills yet.</Note>);
+    } else {
+      const {looked, shown, held, further} = pluginMatches(listed, wanted, most, found);
+      if (listed.plugins.length > 8) {
+        tool = <SingleLineInput value={query} onChangeText={text => { setQuery(text); setMore(0); }} placeholder={`Search ${counted(held + listed.offered)} plugins`}
+          accessibilityLabel={`Search ${provider.name}'s plugins`} autoCorrect={false} autoCapitalize="none" style={styles.search} />;
+      }
+      if (listed.pluginsError) rows.push(<Note key="error" danger>{`${provider.name} could not list its plugins: ${listed.pluginsError}`}</Note>);
+      rows.push(...shown.map(plugin => <PluginRow key={plugin.id} plugin={plugin} switches={listed.switchesPlugins} changing={changing}
+        onSelect={setSelectedPlugin} onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} />));
+      if (further) rows.push(<View key="more" style={[styles.row, styles.center]}><Button label="Show more" quiet onPress={() => setMore(more + MORE)} /></View>);
+      if (wanted && !shown.length && looked) rows.push(<Note key="none">{`No plugin matches “${query.trim()}”.`}</Note>);
+      if (!wanted && !listed.offered) {
+        // Nothing to pick from: this CLI does not say what its marketplaces offer, so a plugin is asked for by name.
+        rows.push(<NamedPluginRow key="named" providerName={provider.name} changing={changing}
+          onInstall={name => act('named', {kind: 'plugin', action: 'install', name})} />);
+      }
+    }
+    return {rows, tool};
+  };
+  const {rows, tool} = renderTab();
+  const visibleRows = !expanded && rows.length > FIRST_FRAME_ROWS ? rows.slice(0, FIRST_FRAME_ROWS) : rows;
+  const activePlugin = selectedPlugin
+    ? (listed?.plugins.find(plugin => plugin.id === selectedPlugin.id) ?? found?.plugins.find(plugin => plugin.id === selectedPlugin.id) ?? selectedPlugin)
+    : null;
+  return <>
+    <View style={styles.bar}>
+      <Segmented label={`What ${provider.name} has`} value={tab} options={TABS} onChange={setTab} style={styles.tabs} />
+      <View style={styles.barTools}>
+        {tool}
+        <RefreshButton onRefresh={() => { onAskLimits(id); return load(true); }} disabled={!!changing}
+          accessibilityLabel={`Refresh ${provider.name}'s plugins, connectors, skills and limits`} />
+      </View>
+    </View>
+    <View style={styles.list}>{visibleRows}</View>
+    {adding && <Portal><AddConnector provider={provider.name} onClose={() => setAdding(false)}
+      onAdd={(name, target) => change('add', {kind: 'connector', action: 'install', name, target})} /></Portal>}
+    {activePlugin && <PluginDetailDialog plugin={activePlugin} switches={!!listed?.switchesPlugins} changing={changing}
+      onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} onClose={() => setSelectedPlugin(null)} />}
+    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onReadSkill={extensions.readSkill} onOpenFile={onOpenFile} onClose={() => setSelectedSkill(null)} />}
+    {removing && <ConfirmDialog title={`Remove ${removing.name}?`} confirm="Remove" onClose={() => setRemoving(null)}
+      body={`${provider.name} forgets where it is and what it signed in with.`}
+      onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
+  </>;
 }
 
 /**
@@ -79,196 +269,15 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   onError: (error: string | null) => void;
 }) {
   const styles = useStyles();
-  const {id, installed} = provider;
-  const [tab, setTab] = useState<Tab>('plugins');
-  const [listed, setListed] = useState<Extensions | null>(() => (installed ? cached ?? null : null));
-  const [failed, setFailed] = useState<string | null>(null);
-  /** The change being made, as `install:`, `remove:` or `switch:` and what it is made to. The others wait for it. */
-  const [changing, setChanging] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
-  /** How many plugins **Show more** has added to the ones the page started with, or to what a search shows. */
-  const [more, setMore] = useState(0);
-  /** What the engine found for `query`, once it has looked, and how many it was asked for. */
-  const [found, setFound] = useState<{query: string; most: number; plugins: Plugin[]} | null>(null);
-  const [named, setNamed] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [removing, setRemoving] = useState<Connector | null>(null);
-  const [selectedPlugin, setSelectedPlugin] = useState<Plugin | null>(null);
-  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
+  const {id, installed, planLink} = provider;
   const [signingOut, setSigningOut] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  /** The last thing asked of the CLI: an answer to anything asked before it is out of date. */
-  const asked = useRef(0);
-  const cachedRef = useRef(cached);
-  cachedRef.current = cached;
-  const listedRef = useRef(listed);
-  listedRef.current = listed;
-  const changingRef = useRef(changing);
-  changingRef.current = changing;
-
-  useEffect(() => {
-    setExpanded(false);
-    const frame = requestAnimationFrame(() => setExpanded(true));
-    return () => cancelAnimationFrame(frame);
-  }, [id, tab]);
-
-  useEffect(() => {
-    if (!installed) { setListed(null); return; }
-    if (cached) { setListed(cached); setFailed(null); }
-  }, [installed, cached]);
-
-  const load = useCallback((refresh = false) => {
-    if (!installed) { setListed(null); return Promise.resolve(); }
-    const ticket = ++asked.current;
-    if (refresh) onError(null);
-    return extensions.load(id, refresh ? true : undefined).then(
-      result => { if (ticket === asked.current) { setListed(result); setFailed(null); } },
-      cause => {
-        if (ticket !== asked.current) return;
-        const message = said(cause);
-        if (listedRef.current) onError(message);
-        else setFailed(message);
-      },
-    );
-  }, [extensions, id, installed, onError]);
-
-  useEffect(() => {
-    if (installed && (!cachedRef.current || cachedRef.current.pluginsError)) void load(false);
-  }, [installed, load]);
-
-  useEffect(() => extensions.listen(next => { if (next.provider === id) { setListed(next); setFailed(null); } }), [extensions, id]);
-
   const needsLimits = provider.signedIn && provider.tellsLimits && !provider.limits.length;
-  useEffect(() => {
-    if (needsLimits) onAskLimits(id);
-  }, [needsLimits, onAskLimits, id]);
-
-  const hasLimitReset = provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null);
-  const now = useNow(hasLimitReset);
-
+  useEffect(() => { if (needsLimits) onAskLimits(id); }, [needsLimits, onAskLimits, id]);
+  const now = useNow(provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   useEffect(() => () => onError(null), [onError]);
-
-  // The page's own list is the engine's first answer. A search, and more than that list, is asked for once the
-  // typing pauses, and again when the lists change under it.
-  const wanted = query.trim().toLowerCase();
-  const most = listed && (wanted || more) ? (wanted ? MORE : listed.plugins.length) + more : 0;
-  useEffect(() => {
-    if (!most) { setFound(null); return; }
-    let current = true;
-    const timer = setTimeout(() => {
-      extensions.search(id, wanted, most).then(plugins => { if (current) setFound({query: wanted, most, plugins}); }, () => undefined);
-    }, 160);
-    return () => { current = false; clearTimeout(timer); };
-  }, [extensions, id, wanted, most, listed]);
-
-  /** Makes one change. Answers with why it did not take, or null. */
-  const change = useCallback((key: string, request: Omit<Extend, 'provider'>): Promise<string | null> => {
-    if (changingRef.current) return Promise.resolve(null);
-    const ticket = ++asked.current;
-    changingRef.current = key;
-    setChanging(key);
-    onError(null);
-    return extensions.change({provider: id, ...request}).then(
-      result => {
-        if (ticket === asked.current) setListed(result);
-        changingRef.current = null;
-        setChanging(null);
-        return null;
-      },
-      cause => {
-        changingRef.current = null;
-        setChanging(null);
-        return said(cause);
-      },
-    );
-  }, [extensions, id, onError]);
-
-  const act = useCallback((key: string, request: Omit<Extend, 'provider'>) => {
-    void change(key, request).then(onError);
-  }, [change, onError]);
-
-  const onInstallPlugin = useCallback((pluginId: string) => {
-    act(`install:${pluginId}`, {kind: 'plugin', action: 'install', name: pluginId});
-  }, [act]);
-
-  const onRemovePlugin = useCallback((pluginId: string) => {
-    act(`remove:${pluginId}`, {kind: 'plugin', action: 'remove', name: pluginId});
-  }, [act]);
-
-  const onSwitchPlugin = useCallback((pluginId: string, on: boolean) => {
-    act(`switch:${pluginId}`, {kind: 'plugin', action: on ? 'enable' : 'disable', name: pluginId});
-  }, [act]);
-
-  const onSwitchConnector = useCallback((name: string, on: boolean) => {
-    act(`switch:${name}`, {kind: 'connector', action: on ? 'enable' : 'disable', name});
-  }, [act]);
-
-  const refresh = useCallback(() => {
-    onAskLimits(id);
-    return load(true);
-  }, [onAskLimits, id, load]);
-
-  const closePlugin = useCallback(() => setSelectedPlugin(null), []);
-  const closeSkill = useCallback(() => setSelectedSkill(null), []);
-  const closeAdding = useCallback(() => setAdding(false), []);
-  const addConnector = useCallback((name: string, target: string) => {
-    return change('add', {kind: 'connector', action: 'install', name, target});
-  }, [change]);
-
-  let rows: React.ReactNode[] = [];
-  let tool: React.ReactNode = null;
-  if (!listed) {
-    rows = [<Note key="note" danger={!!failed}>{failed ?? `Asking ${provider.name}…`}</Note>];
-  } else if (tab === 'plugins') {
-    const looked = most && found?.query === wanted ? found : null;
-    // Until the engine has looked through everything, what is on the page that matches.
-    const shown = !most ? listed.plugins : looked ? looked.plugins
-      : listed.plugins.filter(plugin => [plugin.name, plugin.from, plugin.description].some(text => text?.toLowerCase().includes(wanted)));
-    const held = listed.plugins.filter(plugin => plugin.installed).length;
-    // There is more when the engine gave as many as it was asked for.
-    const further = most ? !!looked && looked.plugins.length >= looked.most : listed.plugins.length < held + listed.offered;
-    if (listed.plugins.length > 8) {
-      tool = <SingleLineInput value={query} onChangeText={text => { setQuery(text); setMore(0); }} placeholder={`Search ${counted(held + listed.offered)} plugins`}
-        accessibilityLabel={`Search ${provider.name}'s plugins`} autoCorrect={false} autoCapitalize="none" style={styles.search} />;
-    }
-    if (listed.pluginsError) rows.push(<Note key="error" danger>{`${provider.name} could not list its plugins: ${listed.pluginsError}`}</Note>);
-    rows.push(...shown.map(plugin => <PluginRow key={plugin.id} plugin={plugin} switches={listed.switchesPlugins} changing={changing}
-      onSelect={setSelectedPlugin} onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} />));
-    if (further) rows.push(<View key="more" style={[styles.row, styles.center]}><Button label="Show more" quiet onPress={() => setMore(more + MORE)} /></View>);
-    if (wanted && !shown.length && looked) rows.push(<Note key="none">{`No plugin matches “${query.trim()}”.`}</Note>);
-    if (!wanted && !listed.offered) {
-      // Nothing to pick from: this CLI does not say what its marketplaces offer, so a plugin is asked for by name.
-      const name = named.trim();
-      const install = () => { if (name) change('named', {kind: 'plugin', action: 'install', name}).then(error => { onError(error); if (!error) setNamed(''); }); };
-      rows.push(<View key="named" style={styles.row}>
-        <SingleLineInput value={named} onChangeText={setNamed} placeholder="A plugin's name" accessibilityLabel={`The name of a plugin to install in ${provider.name}`}
-          autoCorrect={false} autoCapitalize="none" onSubmitEditing={install} style={styles.named} />
-        <Button label={changing === 'named' ? 'Installing…' : 'Install'} disabled={!name || !!changing} style={styles.install} onPress={install} />
-      </View>);
-    }
-  } else if (tab === 'connectors') {
-    tool = <Button label="Add connector…" icon="plus" disabled={!!changing} onPress={() => setAdding(true)} />;
-    if (listed.connectorsError) rows.push(<Note key="error" danger>{`${provider.name} could not list its connectors: ${listed.connectorsError}`}</Note>);
-    rows.push(...listed.connectors.map(connector => <ConnectorRow key={connector.name} connector={connector} switches={listed.switchesConnectors} changing={changing}
-      onRemove={setRemoving} onSwitch={onSwitchConnector} />));
-    if (!rows.length) rows.push(<Note key="none">No connectors yet.</Note>);
-  } else {
-    rows = listed.skills.map((skill, index) => (
-      <SkillRow key={`${skill.kind ?? 'skill'}:${skill.name}:${skill.path ?? index}`} skill={skill} onSelect={setSelectedSkill} />
-    ));
-    if (!rows.length) rows.push(<Note key="none">No skills yet.</Note>);
-  }
-
-  const visibleRows = !expanded && rows.length > FIRST_FRAME_ROWS ? rows.slice(0, FIRST_FRAME_ROWS) : rows;
-
-  const activePlugin = selectedPlugin
-    ? (listed?.plugins.find(plugin => plugin.id === selectedPlugin.id)
-      ?? found?.plugins.find(plugin => plugin.id === selectedPlugin.id)
-      ?? selectedPlugin)
-    : null;
-
   // The row of the account: who is signed in, and what can be done about it here.
-  const row = !!provider.account || !!provider.planLink || provider.canSignOut;
+  const row = !!provider.account || !!planLink || provider.canSignOut;
+
   return <>
     <ProviderList providers={[provider]} {...actions} />
     {provider.signedIn && (row || provider.limits.length) ? <View style={[styles.list, styles.account]}>
@@ -276,7 +285,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
         <Text selectable numberOfLines={1} style={styles.signedIn}>{provider.account?.name ?? 'Signed in'}</Text>
         {provider.account?.plan ? <View style={styles.plan}><Text selectable={false} numberOfLines={1} style={styles.planText}>{provider.account.plan}</Text></View> : null}
         <View style={styles.spring} />
-        {provider.planLink ? <Button label="Manage plan" icon="external" quiet onPress={() => openLink(provider.planLink!)}
+        {planLink ? <Button label="Manage plan" icon="external" quiet onPress={() => openLink(planLink)}
           accessibilityLabel={`Manage your ${provider.name} plan in the browser`} /> : null}
         {provider.canSignOut ? <Button label="Sign out" disabled={!!provider.busy} onPress={() => setSigningOut(true)} accessibilityLabel={`Sign out of ${provider.name}`} /> : null}
       </View> : null}
@@ -299,25 +308,11 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
       </View> : null}
     </View> : null}
     {/* OpenCode keeps its plugins, connectors and skills in its own config, which Umbratic does not change. */}
-    {installed && provider.id !== 'opencode' ? <>
-      <View style={styles.bar}>
-        <Segmented label={`What ${provider.name} has`} value={tab} options={TABS} onChange={setTab} style={styles.tabs} />
-        <View style={styles.barTools}>
-          {tool}
-          <RefreshButton onRefresh={refresh} disabled={!!changing} accessibilityLabel={`Refresh ${provider.name}'s plugins, connectors, skills and limits`} />
-        </View>
-      </View>
-      <View style={styles.list}>{visibleRows}</View>
-    </> : null}
-    {adding && <AddConnector provider={provider.name} onClose={closeAdding} onAdd={addConnector} />}
-    {activePlugin && <PluginDetailDialog plugin={activePlugin} switches={!!listed?.switchesPlugins} changing={changing}
-      onInstall={onInstallPlugin} onRemove={onRemovePlugin} onSwitch={onSwitchPlugin} onClose={closePlugin} />}
-    {selectedSkill && <SkillDetailDialog skill={selectedSkill} onReadSkill={extensions.readSkill} onOpenFile={onOpenFile} onClose={closeSkill} />}
+    {installed && provider.id !== 'opencode'
+      ? <ExtensionsSection provider={provider} cached={cached} extensions={extensions} onAskLimits={onAskLimits} onOpenFile={onOpenFile} onError={onError} />
+      : null}
     {signingOut && <ConfirmDialog title={`Sign out of ${provider.name}?`} confirm="Sign out" onClose={() => setSigningOut(false)}
       body={`Agents on ${provider.agent} cannot work until you sign in again.`} onConfirm={() => actions.onSignOut(id)} />}
-    {removing && <ConfirmDialog title={`Remove ${removing.name}?`} confirm="Remove" onClose={() => setRemoving(null)}
-      body={`${provider.name} forgets where it is and what it signed in with.`}
-      onConfirm={() => act(`remove:${removing.name}`, {kind: 'connector', action: 'remove', name: removing.name})} />}
   </>;
 });
 
@@ -333,7 +328,7 @@ function Note({children, danger}: {children: string; danger?: boolean}) {
  * A plugin: its name, non-clickable author/source metadata, and the start of what it is for. Clicking anywhere on the
  * row opens `PluginDetailDialog`. Offered, it has Install; installed, its switch and Remove.
  */
-const PluginRow = memo(function PluginRow({plugin, switches, changing, onSelect, onInstall, onRemove, onSwitch}: {
+function PluginRow({plugin, switches, changing, onSelect, onInstall, onRemove, onSwitch}: {
   plugin: Plugin; switches: boolean; changing: string | null;
   onSelect: (plugin: Plugin) => void;
   onInstall: (id: string) => void;
@@ -360,10 +355,10 @@ const PluginRow = memo(function PluginRow({plugin, switches, changing, onSelect,
     </View> : <Button label={changing === `install:${plugin.id}` ? 'Installing…' : 'Install'} disabled={!!changing} style={styles.install}
       onPress={() => onInstall(plugin.id)} accessibilityLabel={`Install the ${plugin.name} plugin`} />}
   </Hoverable>;
-});
+}
 
 /** A connector: its name over where it is reached, what the CLI says of it, and its switch and Remove. */
-const ConnectorRow = memo(function ConnectorRow({connector, switches, changing, onRemove, onSwitch}: {
+function ConnectorRow({connector, switches, changing, onRemove, onSwitch}: {
   connector: Connector; switches: boolean; changing: string | null;
   onRemove: (connector: Connector) => void;
   onSwitch: (name: string, on: boolean) => void;
@@ -388,10 +383,10 @@ const ConnectorRow = memo(function ConnectorRow({connector, switches, changing, 
       {connector.removable ? <IconButton icon="trash" label={`Remove the ${connector.name} connector`} size={15} onPress={() => onRemove(connector)} /> : <View style={styles.noButton} />}
     </View>
   </View>;
-});
+}
 
 /** A skill or slash command: clickable row opening `SkillDetailDialog`, with plain muted author/source text. */
-const SkillRow = memo(function SkillRow({skill, onSelect}: {skill: Skill; onSelect: (skill: Skill) => void}) {
+function SkillRow({skill, onSelect}: {skill: Skill; onSelect: (skill: Skill) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const whose = skillWhose(skill);
   return <Hoverable accessibilityRole="button" accessibilityLabel={`${skill.name}, view ${skill.kind === 'command' ? 'command' : 'skill'} details`}
@@ -406,19 +401,26 @@ const SkillRow = memo(function SkillRow({skill, onSelect}: {skill: Skill; onSele
       {skill.description ? <Text numberOfLines={2} style={styles.about}>{skill.description}</Text> : null}
     </View>
   </Hoverable>;
-});
+}
 
-function PluginDetailDialogBody({plugin, switches, changing, onInstall, onRemove, onSwitch, onClose}: {
+function DetailLink({url, fallback}: {url?: string | null; fallback: string}) {
+  const styles = useStyles();
+  const link = url?.startsWith('https://') ? url : null;
+  if (!link) return null;
+  return <>
+    <Button label={link.includes('github.com') ? 'Open on GitHub' : fallback} icon="external" quiet onPress={() => openLink(link)} style={styles.footerLink} />
+    <View style={styles.spring} />
+  </>;
+}
+
+function PluginDetailDialog({plugin, switches, changing, onInstall, onRemove, onSwitch, onClose}: {
   plugin: Plugin; switches: boolean; changing: string | null;
   onInstall: (id: string) => void; onRemove: (id: string) => void; onSwitch: (id: string, on: boolean) => void;
   onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const link = plugin.link?.startsWith('https://') ? plugin.link : null;
-  const linkLabel = link ? (link.includes('github.com') ? 'Open on GitHub' : 'Open source') : null;
   const actions = <>
-    {link && linkLabel ? <Button label={linkLabel} icon="external" quiet onPress={() => openLink(link)} style={styles.footerLink} /> : null}
-    {link ? <View style={styles.spring} /> : null}
+    <DetailLink url={plugin.link} fallback="Open source" />
     {plugin.installed ? <>
       {plugin.removable ? <Button label={changing === `remove:${plugin.id}` ? 'Removing…' : 'Remove'} danger disabled={!!changing}
         onPress={() => { onClose(); onRemove(plugin.id); }} /> : null}
@@ -430,7 +432,7 @@ function PluginDetailDialogBody({plugin, switches, changing, onInstall, onRemove
       <Button label={changing === `install:${plugin.id}` ? 'Installing…' : 'Install'} primary disabled={!!changing} onPress={() => onInstall(plugin.id)} />
     </>}
   </>;
-  return <DialogSheet title={plugin.name} onClose={onClose} style={styles.pluginDialog} actions={actions}>
+  return <Dialog title={plugin.name} onClose={onClose} style={styles.pluginDialog} actions={actions}>
     <View style={styles.metaRow}>
       {plugin.installed
         ? <View style={styles.badge}>
@@ -447,14 +449,10 @@ function PluginDetailDialogBody({plugin, switches, changing, onInstall, onRemove
         ? <Text selectable {...noFocusRing} style={styles.detailBody}>{plugin.description}</Text>
         : <Text style={styles.detailEmpty}>No description provided.</Text>}
     </ScrollView>
-  </DialogSheet>;
+  </Dialog>;
 }
 
-function PluginDetailDialog(props: Parameters<typeof PluginDetailDialogBody>[0]) {
-  return <Portal><PluginDetailDialogBody {...props} /></Portal>;
-}
-
-function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
+function SkillDetailDialog({skill, onReadSkill, onOpenFile, onClose}: {
   skill: Skill; onReadSkill?: (path: string) => Promise<string>; onOpenFile?: (file: FileView) => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -471,16 +469,16 @@ function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
     );
     return () => { current = false; };
   }, [skill.content, skill.path, onReadSkill]);
-  const link = skill.link?.startsWith('https://') ? skill.link : null;
-  const linkLabel = link ? (link.includes('github.com') ? 'Open on GitHub' : 'Open link') : null;
-  const canOpenFile = !!(skill.path && (content || skill.description) && onOpenFile);
+  const filePath = skill.path;
+  const openFile = filePath && Boolean(content ?? skill.description) && onOpenFile
+    ? () => { onClose(); onOpenFile(skillFileView(skill, filePath, content)); }
+    : null;
   const actions = <>
-    {link && linkLabel ? <Button label={linkLabel} icon="external" quiet onPress={() => openLink(link)} style={styles.footerLink} /> : null}
-    {link ? <View style={styles.spring} /> : null}
-    {canOpenFile ? <Button label="Open file" icon="bookOpen" onPress={() => { onClose(); onOpenFile!(skillFileView(skill, content)); }} /> : null}
+    <DetailLink url={skill.link} fallback="Open link" />
+    {openFile ? <Button label="Open file" icon="bookOpen" onPress={openFile} /> : null}
     <Button label="Close" primary onPress={onClose} />
   </>;
-  return <DialogSheet title={skill.name} onClose={onClose} style={styles.skillDialog} actions={actions}>
+  return <Dialog title={skill.name} onClose={onClose} style={styles.skillDialog} actions={actions}>
     <View style={styles.metaRow}>
       <View style={styles.badge}><Text selectable={false} style={styles.badgeText}>{skill.kind === 'command' ? 'Command' : 'Skill'}</Text></View>
       {skill.from ? <View style={styles.badge}><Text selectable={false} style={styles.badgeText}>{skill.from}</Text></View> : null}
@@ -493,14 +491,11 @@ function SkillDetailDialogBody({skill, onReadSkill, onOpenFile, onClose}: {
       {content ? <Markdown body={content} surface={colors.raised} /> : null}
       {!loading && !skill.description && !content ? <Text style={styles.detailEmpty}>No details available.</Text> : null}
     </ScrollView>
-  </DialogSheet>;
+  </Dialog>;
 }
 
-function SkillDetailDialog(props: Parameters<typeof SkillDetailDialogBody>[0]) {
-  return <Portal><SkillDetailDialogBody {...props} /></Portal>;
-}
-
-function AddConnectorBody({provider, onAdd, onClose}: {
+/** Asks for a connector's name and where it is reached: an address, or the command that starts it. */
+function AddConnector({provider, onAdd, onClose}: {
   provider: string; onAdd: (name: string, target: string) => Promise<string | null>; onClose: () => void;
 }) {
   const styles = useStyles();
@@ -513,25 +508,17 @@ function AddConnectorBody({provider, onAdd, onClose}: {
     if (!ready) return;
     setAdding(true);
     setError(null);
-    onAdd(name.trim(), target.trim()).then(refused => { setAdding(false); if (refused) setError(refused); else onClose(); });
+    void onAdd(name.trim(), target.trim()).then(refused => { setAdding(false); if (refused) setError(refused); else onClose(); });
   };
-  return <DialogSheet title={`Add a connector to ${provider}`} onClose={onClose} style={styles.dialog} actions={<>
-    <Button label="Cancel" onPress={onClose} />
-    <Button label={adding ? 'Adding…' : 'Add'} primary disabled={!ready} onPress={add} />
-  </>}>
+  return <FormDialog title={`Add a connector to ${provider}`} confirm={adding ? 'Adding…' : 'Add'} canSubmit={ready} error={error} onSubmit={add} onClose={onClose} style={styles.dialog}>
     <SingleLineInput autoFocus value={name} onChangeText={setName} placeholder="Name" accessibilityLabel="The connector's name"
       autoCorrect={false} autoCapitalize="none" onSubmitEditing={add} />
     <SingleLineInput value={target} onChangeText={setTarget} placeholder="https://… or a command" accessibilityLabel="The connector's address, or the command that starts it"
       autoCorrect={false} autoCapitalize="none" onSubmitEditing={add} inputStyle={styles.typed} />
-    {error ? <Text selectable accessibilityRole="alert" style={styles.refused}>{error}</Text> : null}
-  </DialogSheet>;
+  </FormDialog>;
 }
 
-/** Asks for a connector's name and where it is reached: an address, or the command that starts it. */
-function AddConnector(props: {provider: string; onAdd: (name: string, target: string) => Promise<string | null>; onClose: () => void}) {
-  return <Portal><AddConnectorBody {...props} /></Portal>;
-}
-
+const HAIR = StyleSheet.hairlineWidth;
 const useStyles = themed(colors => StyleSheet.create({
   account: {marginTop: 12},
   who: {gap: 8},
@@ -545,10 +532,10 @@ const useStyles = themed(colors => StyleSheet.create({
   barTools: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 8, flex: 1, minWidth: 0},
   search: {width: 206, minWidth: 120, flexShrink: 1, height: 30},
   center: {justifyContent: 'center'},
-  list: {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden', backgroundColor: colors.raised},
+  list: {borderWidth: HAIR, borderColor: colors.inputBorder, borderRadius: 12, overflow: 'hidden', backgroundColor: colors.raised},
   // The line under each row is drawn over the frame's own at the last one, where it does not show.
-  row: {flexDirection: 'row', alignItems: 'center', gap: 14, minHeight: 52, paddingHorizontal: 16, paddingVertical: 10, marginBottom: -StyleSheet.hairlineWidth,
-    borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
+  row: {flexDirection: 'row', alignItems: 'center', gap: 14, minHeight: 52, paddingHorizontal: 16, paddingVertical: 10, marginBottom: -HAIR,
+    borderBottomWidth: HAIR, borderColor: colors.hairline},
   rowClickable: {borderRadius: 0},
   // Being removed: the CLI is at it.
   leaving: {opacity: 0.45},
@@ -582,5 +569,4 @@ const useStyles = themed(colors => StyleSheet.create({
   footerLink: {paddingHorizontal: 8},
   dialog: {width: 440},
   typed: {fontFamily: mono, fontSize: 13},
-  refused: {fontSize: 13, lineHeight: 18, color: colors.danger},
 }));

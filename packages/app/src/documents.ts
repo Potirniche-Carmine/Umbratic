@@ -5,17 +5,17 @@ export type Preview = 'markdown' | 'html' | 'csv' | 'tsv' | 'svg';
 
 /** The preview a text file has beside its source, by its name. */
 export function previewKind(name: string): Preview | null {
-  const extension = /\.([a-z]+)$/i.exec(name)?.[1].toLowerCase();
-  if (extension === 'md' || extension === 'mdx' || extension === 'markdown') return 'markdown';
-  if (extension === 'html' || extension === 'htm') return 'html';
-  if (extension === 'csv' || extension === 'tsv' || extension === 'svg') return extension;
-  return null;
+  return /\.(?:md|mdx|markdown)$/i.test(name) ? 'markdown'
+    : /\.html?$/i.test(name) ? 'html'
+    : /\.csv$/i.test(name) ? 'csv'
+    : /\.tsv$/i.test(name) ? 'tsv'
+    : /\.svg$/i.test(name) ? 'svg' : null;
 }
 
 /** A CSV's or TSV's cells: quoted fields may hold the separator, line breaks and doubled quotes. A file separated by
  * semicolons, as some spreadsheets write, is told from its first line. */
 export function parseDelimited(text: string, kind: 'csv' | 'tsv', mostRows = 2000, mostColumns = 60): {rows: string[][]; cut: boolean} {
-  const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const source = text.startsWith('\ufeff') ? text.slice(1) : text;
   const first = source.slice(0, source.indexOf('\n') + 1 || source.length);
   const separator = kind === 'tsv' ? '\t' : !first.includes(',') && first.includes(';') ? ';' : ',';
   const rows: string[][] = [];
@@ -23,7 +23,12 @@ export function parseDelimited(text: string, kind: 'csv' | 'tsv', mostRows = 200
   let cell = '';
   let quoted = false;
   let cut = false;
-  const endCell = () => { if (row.length < mostColumns) row.push(cell); else cut = true; cell = ''; };
+  const endCell = () => {
+    const over = row.length >= mostColumns;
+    if (!over) row.push(cell);
+    cell = '';
+    return over;
+  };
   for (let i = 0; i < source.length; i++) {
     const c = source[i];
     if (quoted) {
@@ -31,15 +36,14 @@ export function parseDelimited(text: string, kind: 'csv' | 'tsv', mostRows = 200
       else if (source[i + 1] === '"') { cell += '"'; i++; }
       else quoted = false;
     } else if (c === '"' && !cell) quoted = true;
-    else if (c === separator) endCell();
+    else if (c === separator) cut ||= endCell();
     else if (c === '\n') {
-      endCell();
-      rows.push(row);
+      cut ||= endCell();
+      if (rows.push(row) >= mostRows) return {rows, cut: cut || i < source.length - 1};
       row = [];
-      if (rows.length >= mostRows) return {rows, cut: cut || i < source.length - 1};
     } else if (c !== '\r') cell += c;
   }
-  if (cell || row.length) { endCell(); rows.push(row); }
+  if (cell || row.length) { cut ||= endCell(); rows.push(row); }
   return {rows, cut};
 }
 
@@ -50,8 +54,8 @@ export function pageLayout(pages: {width: number; height: number}[], width: numb
   const tops: number[] = [];
   const heights: number[] = [];
   let at = gap;
-  for (const page of pages) {
-    const height = Math.round(width * page.height / page.width);
+  for (const {width: w, height: h} of pages) {
+    const height = Math.round(width * h / w);
     tops.push(at);
     heights.push(height);
     at += height + gap;
@@ -61,12 +65,13 @@ export function pageLayout(pages: {width: number; height: number}[], width: numb
 
 /** The first and last page to draw: those in view and `beyond` more on each side. */
 export function pagesInView(layout: PageLayout, top: number, height: number, beyond = 1): [number, number] {
-  const count = layout.tops.length;
+  const {tops, heights} = layout;
+  const end = tops.length - 1;
   let first = 0;
-  while (first < count - 1 && layout.tops[first] + layout.heights[first] < top) first++;
+  while (first < end && (tops.at(first) ?? 0) + (heights.at(first) ?? 0) < top) first++;
   let last = first;
-  while (last < count - 1 && layout.tops[last + 1] < top + height) last++;
-  return [Math.max(0, first - beyond), Math.min(count - 1, last + beyond)];
+  while (last < end && (tops.at(last + 1) ?? 0) < top + height) last++;
+  return [Math.max(0, first - beyond), Math.min(end, last + beyond)];
 }
 
 /** The pixel width to ask a page in: the screen's, in steps, so that a small resize draws nothing again. */
@@ -94,7 +99,7 @@ export async function videoParts(size: number, load: (offset: number) => Promise
   for (let at = 0; at < size;) {
     const part = await load(at);
     if (stopped()) return null;
-    const bytes = part.length / 4 * 3 - (part.endsWith('==') ? 2 : part.endsWith('=') ? 1 : 0);
+    const bytes = part.length * 0.75 - (part.endsWith('==') ? 2 : part.endsWith('=') ? 1 : 0);
     if (!(bytes > 0)) throw new Error('This video could not be read.');
     parts.push(part);
     at += bytes;
@@ -106,7 +111,7 @@ export async function videoParts(size: number, load: (offset: number) => Promise
 /** The bytes of a video in one piece: WebKit never starts one whose Blob is made of several. `videoPage`
  * does the same in its own script, as Hermes keeps no source of a function to hand over. */
 export function joined(parts: string[]): Uint8Array<ArrayBuffer> {
-  const pieces = parts.map(part => atob(part));
+  const pieces = parts.map(atob);
   const bytes = new Uint8Array(pieces.reduce((sum, piece) => sum + piece.length, 0));
   let at = 0;
   for (const piece of pieces) for (let i = 0; i < piece.length; i++) bytes[at++] = piece.charCodeAt(i);

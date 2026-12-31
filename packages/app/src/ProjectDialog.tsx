@@ -1,7 +1,7 @@
 import React, {useRef, useState} from 'react';
 import {StyleSheet, View} from 'react-native';
-import {Button, Hoverable} from './controls';
-import {DialogSheet, SingleLineInput} from './Dialog';
+import {Hoverable} from './controls';
+import {FormDialog, SingleLineInput} from './Dialog';
 import {FolderBrowser} from './FolderBrowser';
 import {FolderList, type Browsing} from './FolderDialog';
 import {channelFolders, splitFolders} from './folders';
@@ -58,19 +58,17 @@ function ProjectDialogBody({project, home, browse, readPicture, onSubmit, onClos
   };
   const onFoldersChange = (next: string[]) => {
     setFolders(next);
-    if (!editing && !typed && next.length > 0) setName(folderName(next[0]));
+    const first = next[0];
+    if (!editing && !typed && first) setName(folderName(first));
   };
 
   const icon = <ProjectIcon project={{seed, picture: picture && (preview ?? picture), name: trimmed || 'Project'}} size={52} radius={15} />;
 
-  return <DialogSheet title={editing ? 'Edit project' : 'New project'} onClose={onClose} style={styles.card} actions={<>
-    <Button label="Cancel" onPress={onClose} />
-    <Button label={editing ? 'Save' : 'Create'} primary disabled={!trimmed} onPress={submit} />
-  </>}>
+  return <FormDialog title={editing ? 'Edit project' : 'New project'} confirm={editing ? 'Save' : 'Create'} canSubmit={!!trimmed} onSubmit={submit} onClose={onClose} style={styles.card}>
     <View style={styles.identity}>
       {browse ? <View ref={tileRef} collapsable={false}>
         <Hoverable press={0.95} accessibilityRole="button" accessibilityLabel="Project picture" accessibilityState={{expanded: !!menuAnchor}}
-          onPress={() => { measure(tileRef).then(setMenuAnchor); }}
+          onPress={() => { void measure(tileRef).then(setMenuAnchor); }}
           style={({hovered, pressed}) => [styles.tile, hovered && {borderColor: colors.muted}, pressed && {opacity: 0.85}]}>
           {({hovered}) => <>
             {icon}
@@ -95,7 +93,7 @@ function ProjectDialogBody({project, home, browse, readPicture, onSubmit, onClos
         setPickingPicture(false);
         void readPicture(path).then(shown => { if (shown) { setPicture(path); setPreview(shown); } });
       }} onClose={() => setPickingPicture(false)} /> : null}
-  </DialogSheet>;
+  </FormDialog>;
 }
 
 /** Creates a new project or edits an existing one: picture, name, and folders. */

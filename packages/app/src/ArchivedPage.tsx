@@ -29,12 +29,12 @@ export const ArchivedPage = memo(function ArchivedPage({
   onUnarchive?: (channel: Channel) => void;
   onDelete?: (channel: Channel) => void;
 }) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const styles = useStyles();
   const now = useNow(!paused);
   const [query, setQuery] = useState('');
   const [menu, setMenu] = useState<{channel: Channel; anchor: Rect} | null>(null);
 
-  const totalArchived = useMemo(() => channels.reduce((sum, item) => sum + (item.archived ? 1 : 0), 0), [channels]);
+  const totalArchived = channels.reduce((sum, item) => sum + (item.archived ? 1 : 0), 0);
   const showFilter = totalArchived >= ARCHIVED_FILTER_MIN;
   useEffect(() => { if (!showFilter && query) setQuery(''); }, [showFilter, query]);
 
@@ -45,7 +45,7 @@ export const ArchivedPage = memo(function ArchivedPage({
   const rows = useMemo(() => flattenArchivedGroups(groups), [groups]);
 
   const openMenu = useCallback((channel: Channel, anchor: Rect) => setMenu({channel, anchor}), []);
-  const hasMenu = !!(onUnarchive || onDelete);
+  const hasMenu = !!(onUnarchive ?? onDelete);
   const shown = menu ? channels.find(item => item.id === menu.channel.id && item.archived) ?? null : null;
   useEffect(() => { if (menu && (!shown || !hasMenu)) setMenu(null); }, [menu, shown, hasMenu]);
   const run = (action: () => void) => () => { setMenu(null); action(); };
@@ -116,7 +116,7 @@ function RowActionButton({icon, label, danger, onPress}: {icon: IconName; label:
       hitSlop={1}
       accessibilityRole="button"
       accessibilityLabel={label}
-      onPress={event => { event.stopPropagation?.(); onPress(); }}
+      onPress={event => { event.stopPropagation(); onPress(); }}
       {...pressableHover(setHovered)}
       style={({pressed}) => [styles.actionButton, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
       <Icon name={icon} size={15} color={danger ? (hovered ? colors.danger : colors.secondary) : (hovered ? colors.text : colors.secondary)} />
@@ -138,19 +138,18 @@ const ArchivedRow = memo(function ArchivedRow({
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const hover = useMemo(() => hoverProps(setHovered), []);
-  const menuAt = useMemo(() => (onOpenMenu ? (at: {x: number; y: number} | null) => {
-    (at ? pointed(at) : measure(ref)).then(anchor => onOpenMenu(channel, anchor));
-  } : undefined), [onOpenMenu, channel]);
-  const handlePress = useCallback((event: GestureResponderEvent) => {
+  const menuAt = onOpenMenu ? (at: {x: number; y: number} | null) => {
+    void (at ? pointed(at) : measure(ref)).then(anchor => onOpenMenu(channel, anchor));
+  } : undefined;
+  const handlePress = (event: GestureResponderEvent) => {
     if (menuAt && isControlClick(event)) menuAt(pressedAt(event));
     else onOpen(channel.id);
-  }, [menuAt, onOpen, channel.id]);
+  };
   const isDm = channel.kind === 'dm';
   const remaining = deletedInLabel(channel.archivedAt, now);
-  const actionsShown = (hovered || menuOpen) && !!(onUnarchive || onDelete);
+  const actionsShown = (hovered || menuOpen) && !!(onUnarchive ?? onDelete);
 
-  return <View ref={ref} collapsable={false} {...hover}>
+  return <View ref={ref} collapsable={false} {...hoverProps(setHovered)}>
     <Pressable
       {...noFocusRing}
       {...INSTANT_PRESS}

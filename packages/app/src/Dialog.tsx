@@ -19,7 +19,9 @@ export function DialogSheet({title, onClose, children, actions, style}: {
       <Backdrop label="Close dialog" onPress={onClose} style={styles.backdrop} />
     </FadeBackdrop>
     <View style={styles.center} pointerEvents="box-none">
-      <Appear origin="center" from={0.96} response={SPRING.modal} accessibilityRole="none" accessibilityLabel={title} accessibilityViewIsModal style={[styles.card, style]}>
+      <Appear origin="center" from={0.96} response={SPRING.modal} accessibilityRole="none" accessibilityLabel={title}
+        accessibilityViewIsModal style={[styles.card,
+        style]}>
         <Text style={styles.title}>{title}</Text>
         {children}
         {actions && <View style={styles.actions}>{actions}</View>}
@@ -35,15 +37,36 @@ export function Dialog({title, onClose, children, actions, style}: {
   return <Portal><DialogSheet title={title} onClose={onClose} actions={actions} style={style}>{children}</DialogSheet></Portal>;
 }
 
+/** Shared form shell for modal dialogs: title, fields, optional error, Cancel + primary confirm button. */
+export function FormDialog({title, confirm, confirmLabels, canSubmit = true, error, leadingAction, onSubmit, onClose, style, children}: {
+  title: string; confirm: string; confirmLabels?: string[]; canSubmit?: boolean; error?: string | null;
+  leadingAction?: ReactNode; onSubmit: () => void; onClose: () => void;
+  style?: StyleProp<ViewStyle>; children: ReactNode;
+}) {
+  const styles = useStyles();
+  return <DialogSheet title={title} onClose={onClose} style={style} actions={<>
+    {leadingAction && <View style={styles.leading}>{leadingAction}</View>}
+    <Button label="Cancel" onPress={onClose} />
+    <Button label={confirm} labels={confirmLabels} primary disabled={!canSubmit} onPress={onSubmit} />
+  </>}>
+    {children}
+    {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+  </DialogSheet>;
+}
+
+export function DialogField({label, children}: {label: string; children: ReactNode}) {
+  const styles = useStyles();
+  return <View style={styles.field}><Text style={styles.fieldLabel}>{label}</Text>{children}</View>;
+}
+
 /** A single-line input framed in a rounded box, which is what puts placeholder, caret and text in the middle of it on
  * every OS: the box centres a field that is no taller than it has to be. */
 export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus, onBlur, onKeyPress, ...props}: Omit<TextInputProps, 'style'> & {
-  style?: StyleProp<ViewStyle>;
-  inputStyle?: StyleProp<TextStyle>;
+  style?: StyleProp<ViewStyle>; inputStyle?: StyleProp<TextStyle>;
 }) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const {colors} = useTheme();
+  const styles = useStyles();
   const [focused, setFocused] = useState(false);
-  // In a menu or a dialog, where the host holds the arrow, the field keeps the text cursor.
   const [over, setOver] = useState(false);
   useHoverCursor('field', over);
   const ref = useRef<TextInput>(null);
@@ -51,10 +74,19 @@ export function SingleLineInput({style, inputStyle, spellCheck = false, onFocus,
   // The box only hands a click to its field: Tab goes from field to field, past it.
   return <Pressable focusable={false} tabIndex={-1} onPress={() => ref.current?.focus()} {...pressableHover(setOver)}
     style={[styles.inputBox, focused && {borderColor: colors.muted}, style]}>
-    <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint} selectionColor={windows ? undefined : colors.selection}
+    <TextInput ref={ref} {...noFocusRing} spellCheck={spellCheck} placeholderTextColor={colors.faint}
+      selectionColor={windows
+      ? undefined
+      : colors.selection}
       {...props} {...desktopKeys}
-      onFocus={event => { setFocused(true); onFocus?.(event); }}
-      onBlur={event => { setFocused(false); onBlur?.(event); }}
+      onFocus={event => {
+        setFocused(true);
+        onFocus?.(event);
+      }}
+      onBlur={event => {
+        setFocused(false);
+        onBlur?.(event);
+      }}
       onKeyPress={event => {
         if (!desktop && pressedKey(event).key === 'Escape') pressEscape();
         onKeyPress?.(event);
@@ -72,15 +104,15 @@ type PromptDialogProps = {
 function PromptDialogBody({title, initial = '', placeholder, confirm, allowEmpty, onSubmit, onClose}: PromptDialogProps) {
   const [value, setValue] = useState(initial);
   const name = value.trim();
-  const canSubmit = allowEmpty || !!name;
-  const submit = () => { if (canSubmit) { onClose(); onSubmit(name); } };
-  return <DialogSheet title={title} onClose={onClose} actions={<>
-    <Button label="Cancel" onPress={onClose} />
-    <Button label={confirm} primary disabled={!canSubmit} onPress={submit} />
-  </>}>
+  const canSubmit = Boolean(allowEmpty) || Boolean(name);
+  const submit = () => { if (canSubmit) {
+    onClose();
+    onSubmit(name);
+  } };
+  return <FormDialog title={title} confirm={confirm} canSubmit={canSubmit} onSubmit={submit} onClose={onClose}>
     <SingleLineInput autoFocus value={value} onChangeText={setValue} placeholder={placeholder}
-      accessibilityLabel={title} onSubmitEditing={submit} selectTextOnFocus={!!initial} />
-  </DialogSheet>;
+      accessibilityLabel={title} onSubmitEditing={submit} selectTextOnFocus={Boolean(initial)} />
+  </FormDialog>;
 }
 
 /** Asks for a name: a person's display name, or a new name for a channel. */
@@ -93,7 +125,10 @@ export function ConfirmDialog({title, body, confirm, onConfirm, onClose}: {
   title: string; body: string; confirm: string; onConfirm: () => void; onClose: () => void;
 }) {
   const styles = useStyles();
-  const accept = () => { onClose(); onConfirm(); };
+  const accept = () => {
+    onClose();
+    onConfirm();
+  };
   useConfirm(accept);
   return <Dialog title={title} onClose={onClose} actions={<>
     <Button label="Cancel" onPress={onClose} />
@@ -115,7 +150,11 @@ const useStyles = themed(colors => StyleSheet.create({
     shadowColor: colors.shadow, shadowOpacity: 0.2, shadowRadius: 32, shadowOffset: {width: 0, height: 14}},
   title: {fontSize: 16, fontWeight: '600', color: colors.text, letterSpacing: -0.2},
   body: {fontSize: 14, lineHeight: 20, color: colors.secondary},
-  actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 2},
+  field: {gap: 6},
+  fieldLabel: {fontSize: 12.5, fontWeight: '500', color: colors.secondary},
+  error: {fontSize: 12.5, color: colors.danger},
+  actions: {flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 2},
+  leading: {marginRight: 'auto'},
   inputBox: {height: 38, borderRadius: 10, borderWidth: 1, borderColor: colors.inputBorder, paddingHorizontal: 11,
     backgroundColor: colors.panel, justifyContent: 'center'},
   inputField: {height: FIELD, paddingVertical: 0, paddingHorizontal: 0, fontSize: 14, color: colors.text,

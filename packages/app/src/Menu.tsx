@@ -1,10 +1,10 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import React, {memo, useEffect, useRef, useState, type ReactNode, type RefObject} from 'react';
 import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
 import {aimsAt, placeMenu, placeSubmenu, type Point, type Side, type Size} from './aim';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
-import {hoverProps, onWindowBlur, pointerAt, secondaryProps, useCursorOver, useSuspendDragRegion, web} from './host';
+import {hoverProps, onWindowBlur, pointerAt, secondaryProps, useHoverCursor, useSuspendDragRegion, web} from './host';
 import {Icon, type IconName} from './Icon';
 import {measure, Portal, useViewport, type Rect} from './Portal';
 
@@ -19,7 +19,8 @@ export function Backdrop({label, onPress, onPressEvent, style}: {
   label: string; onPress: () => void; onPressEvent?: (event: GestureResponderEvent) => void; style?: StyleProp<ViewStyle>;
 }) {
   useSuspendDragRegion(true);
-  const over = useCursorOver('panel');
+  const [over, setOver] = useState(false);
+  useHoverCursor('panel', over);
   const dismissed = useRef(false);
   const dismiss = (event?: GestureResponderEvent) => {
     if (dismissed.current) return;
@@ -28,7 +29,7 @@ export function Backdrop({label, onPress, onPressEvent, style}: {
     else onPress();
   };
   const immediatePress = web ? ({delayPressIn: 0} as object) : {unstable_pressDelay: 0};
-  return <View {...over} style={StyleSheet.absoluteFill}>
+  return <View {...hoverProps(setOver)} style={StyleSheet.absoluteFill}>
     <Pressable accessibilityLabel={label} focusable={false} style={[StyleSheet.absoluteFill, style]}
       {...immediatePress} onPressIn={dismiss} onPress={dismiss} {...secondaryProps(() => dismiss())} />
   </View>;
@@ -58,7 +59,7 @@ export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8,
     ? Math.max(8, Math.min(ax - offset - clampedWidth, Math.max(8, viewport.width - clampedWidth - 8)))
     : Math.max(8, Math.min(ax, Math.max(8, viewport.width - clampedWidth - 8)));
   const [height, setHeight] = useState(0);
-  const onLayout = useCallback((event: LayoutChangeEvent) => setHeight(Math.ceil(event.nativeEvent.layout.height)), []);
+  const onLayout = (event: LayoutChangeEvent) => setHeight(Math.ceil(event.nativeEvent.layout.height));
   const {above: upward, ...placed} = placeMenu({y: ay, height: anchor.height}, height, viewport.height, !!above, offset);
   const place: ViewStyle = placeLeft
     ? {bottom: Math.max(8, Math.min(viewport.height - (ay + anchor.height), Math.max(8, viewport.height - 64))), left}
@@ -95,12 +96,11 @@ export const MenuRow = memo(function MenuRow({label, icon, selected, danger, rig
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
-  const hover = useMemo(() => hoverProps(setHovered), []);
-  return <View {...hover}>
+  return <View {...hoverProps(setHovered)}>
     <Pressable accessibilityRole="menuitem" accessibilityLabel={accessibilityLabel ?? label} accessibilityState={{selected}}
       onPress={event => (onSecondary && isControlClick(event) ? onSecondary() : onPress())}
       onLongPress={onSecondary} {...secondaryProps(onSecondary)}
-      style={[styles.row, typeof right === 'function' && {paddingRight: 58}, (selected || hovered) && {backgroundColor: selected ? colors.menuSelected : colors.menuField}]}>
+      style={[styles.row, typeof right === 'function' && {paddingRight: 58}, (!!selected || hovered) && {backgroundColor: selected ? colors.menuSelected : colors.menuField}]}>
       <View style={styles.rowIcon}>{icon ? <Icon name={icon} color={danger ? colors.danger : colors.secondary} size={15} /> : null}</View>
       <Text numberOfLines={1} selectable={false} style={[styles.rowText, danger && {color: colors.danger}]}>{label}</Text>
       {typeof right === 'function' ? null : right}
@@ -157,7 +157,7 @@ export function useSubmenuAim(sizeOf: (id: string) => Size) {
       wanted = id;
       const ask = ++asked;
       // Only the latest row asked for opens, and nothing once the menu is gone; a row gone meanwhile closes it.
-      measure(row).then(rect => {
+      void measure(row).then(rect => {
         if (!live || ask !== asked) return;
         if (rect.width > 0) setShown({id, row: rect});
         else close();
@@ -189,7 +189,7 @@ export function useSubmenuAim(sizeOf: (id: string) => Size) {
       mount: () => { live = true; return () => { live = false; wait(); }; },
     };
   });
-  useEffect(aim.mount, [aim]);
+  useEffect(() => aim.mount(), [aim]);
   return {open, pointer: aim.pointer, press: aim.press, reached: aim.reached, close: aim.close};
 }
 
@@ -198,8 +198,7 @@ export type SubmenuAim = ReturnType<typeof useSubmenuAim>;
 /** The panel of the open submenu, where `useSubmenuAim` put it: it grows in as it first opens, then moves at once from row to row. */
 export function SubmenuPanel({open, label, onReach, children}: {open: OpenSubmenu; label: string; onReach: () => void; children: ReactNode}) {
   const styles = useStyles();
-  const hover = useMemo(() => hoverProps(over => { if (over) onReach(); }), [onReach]);
-  return <Appear {...hover} origin={open.side === 'right' ? '0% 0%' : '100% 0%'} accessibilityRole="menu" accessibilityLabel={label}
+  return <Appear {...hoverProps(over => { if (over) onReach(); })} origin={open.side === 'right' ? '0% 0%' : '100% 0%'} accessibilityRole="menu" accessibilityLabel={label}
     style={[styles.panel, {left: open.left, top: open.top, width: open.size.width}]}>
     {children}
   </Appear>;

@@ -71,8 +71,9 @@ function PanelToggle({open, label, onPress}: {open: boolean; label: string; onPr
 /** A green dot that says a model of this computer is in memory, with its name where the header does not say it. */
 function LoadedMark({name}: {name?: string}) {
   const {colors} = useTheme(); const styles = useStyles();
-  return <Tip text={name ? `${name} is loaded in memory` : 'Loaded in memory'}>
-    <View accessibilityLabel={name ? `${name} is loaded in memory` : 'Loaded in memory'} style={styles.loaded}>
+  const label = name ? `${name} is loaded in memory` : 'Loaded in memory';
+  return <Tip text={label}>
+    <View accessibilityLabel={label} style={styles.loaded}>
       <CircleDot size={7} color={colors.pass} />
       {name ? <Text selectable={false} numberOfLines={1} style={styles.chipText}>{name}</Text> : null}
     </View>
@@ -108,11 +109,13 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
   const {colors} = useTheme();
   const ref = useRef<View>(null);
   const [anchor, setAnchor] = useState<Rect | null>(null);
+  const current = effortLabel(seat.effort);
+  const options = [DEFAULT, ...efforts];
   return <View ref={ref} collapsable={false}>
-    <Chip label={effortLabel(seat.effort)} labels={[DEFAULT, ...efforts].map(effortLabel)} menu accessibilityLabel={`Effort: ${effortLabel(seat.effort)}`}
-      onPress={() => { measure(ref).then(setAnchor); }} />
+    <Chip label={current} labels={options.map(effortLabel)} menu accessibilityLabel={`Effort: ${current}`}
+      onPress={() => { void measure(ref).then(setAnchor); }} />
     {anchor ? <Popover anchor={anchor} width={180} offset={6} label="Effort" onClose={() => setAnchor(null)}>
-      {[DEFAULT, ...efforts].map(effort => <MenuRow key={effort} label={effortLabel(effort)} selected={seat.effort === effort}
+      {options.map(effort => <MenuRow key={effort} label={effortLabel(effort)} selected={seat.effort === effort}
         right={seat.effort === effort ? <Icon name="check" color={colors.text} size={14} /> : null}
         onPress={() => { setAnchor(null); if (effort !== seat.effort) onPick(effort); }} />)}
     </Popover> : null}
@@ -148,7 +151,7 @@ export const DmHeader = memo(function DmHeader({channel, fresh, providers, worki
   const model = resolvedModel(seat, providers);
   const name = agentModelName({...seat, name: provider?.agent ?? seat.provider}, providers);
   const hasWorktree = !!channel.folder && ((fresh && !!onWorkspace) || !!channel.worktree);
-  const tuning = !!model?.efforts.length || !!(model?.fast && (onEffort || seat.fast)) || (!!loaded && !loaded.inUse);
+  const tuning = !!model?.efforts.length || !!(model?.fast && (onEffort ?? seat.fast)) || (!!loaded && !loaded.inUse);
   return <View style={styles.header}>
     <View style={styles.titleWrap}>
       <View>

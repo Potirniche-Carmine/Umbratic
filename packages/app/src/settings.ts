@@ -1,7 +1,19 @@
 import type {IconName} from './Icon';
 import type {Browser, BrowserSettings, BrowserState, ComputerSettings, ProviderId} from './protocol';
 
-export type SettingsSection = 'general' | 'chats' | 'notifications' | 'keyboard' | 'connections' | 'team' | 'dms' | 'tools' | 'approvals' | 'skills' | 'local' | 'remote' | 'updates';
+export type SettingsSection = 'general'
+  | 'chats'
+  | 'notifications'
+  | 'keyboard'
+  | 'connections'
+  | 'team'
+  | 'dms'
+  | 'tools'
+  | 'approvals'
+  | 'skills'
+  | 'local'
+  | 'remote'
+  | 'updates';
 
 /** The pages of Settings as its sidebar lists them, a gap and a name before each group but the first. */
 export const SETTINGS_GROUPS: readonly {name: string | null; pages: readonly {id: SettingsSection; label: string; icon: IconName}[]}[] = [
@@ -19,8 +31,10 @@ export const SETTINGS_GROUPS: readonly {name: string | null; pages: readonly {id
     {id: 'remote', label: 'Phone & remote', icon: 'phone'}, {id: 'updates', label: 'Updates & about', icon: 'info'},
   ]},
 ];
-const ALL_SECTIONS: readonly SettingsSection[] = SETTINGS_GROUPS.flatMap(group => group.pages.map(page => page.id));
-export const sectionLabel = (id: SettingsSection): string => SETTINGS_GROUPS.flatMap(group => group.pages).find(page => page.id === id)!.label;
+const ALL_PAGES = SETTINGS_GROUPS.flatMap(group => group.pages);
+const ALL_SECTIONS: readonly SettingsSection[] = ALL_PAGES.map(page => page.id);
+const LABELS = new Map(ALL_PAGES.map(page => [page.id, page.label]));
+export const sectionLabel = (id: SettingsSection): string => LABELS.get(id) ?? id;
 
 /** What a search in Settings finds beside the pages: each setting by its name on screen, its page, and other words for it. */
 const FINDABLE: readonly {label: string; section: SettingsSection; words?: string}[] = [
@@ -81,56 +95,40 @@ export function parseCopyIgnored(raw: string): string[] {
   const out: string[] = [];
   for (const part of raw.split(/[,\n]/)) {
     const trimmed = part.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
   }
   return out;
 }
+export const formatCopyIgnored = (list: string[]): string => list.join(', ');
 
-export function formatCopyIgnored(list: string[]): string {
-  return list.join(', ');
-}
-
-/**
- * Browser access for many CLIs at once: what the switch in Settings › Browser & computer turns on or off. On, it is on for the
- * `installed` CLIs only (every CLI when not given); off, it is off for all of them.
- */
-export function everyBrowser(on: boolean, installed?: readonly ProviderId[]): Omit<BrowserSettings, 'chosen'> {
+function everyCli(on: boolean, installed?: readonly ProviderId[]): ComputerSettings {
+  // A slot that has this very frame does not load it again: it is there to show.
   const has = (id: ProviderId) => on && (!installed || installed.includes(id));
   return {claude: has('claude'), codex: has('codex'), antigravity: has('antigravity'), grok: has('grok'), opencode: has('opencode')};
 }
+const anyCli = (flags: Record<ProviderId, boolean>, installed?: readonly ProviderId[]): boolean =>
+  CLIS.some(id => flags[id] && (!installed || installed.includes(id)));
 
+export const everyBrowser = (on: boolean, installed?: readonly ProviderId[]): Omit<BrowserSettings, 'chosen'> => everyCli(on, installed);
 /** Whether any of the `installed` CLIs (any CLI when not given) has browser access: then the switch in Settings ›
  * Browser & computer is on and lists them. */
-export function anyBrowser(browser: BrowserSettings, installed?: readonly ProviderId[]): boolean {
-  return CLIS.some(id => browser[id] && (!installed || installed.includes(id)));
-}
-
-/**
- * Computer use for many CLIs at once: what the switch in Settings › Browser & computer turns on or off. On, it is on for the
- * `installed` CLIs only (every CLI when not given); off, it is off for all of them.
- */
-export function everyComputer(on: boolean, installed?: readonly ProviderId[]): ComputerSettings {
-  const has = (id: ProviderId) => on && (!installed || installed.includes(id));
-  return {claude: has('claude'), codex: has('codex'), antigravity: has('antigravity'), grok: has('grok'), opencode: has('opencode')};
-}
-
+export const anyBrowser = (browser: BrowserSettings, installed?: readonly ProviderId[]): boolean => anyCli(browser, installed);
+export const everyComputer = everyCli;
 /** Whether any of the `installed` CLIs (any CLI when not given) has computer use: then the switch in Settings ›
  * Browser & computer is on and lists them. */
-export function anyComputer(computer: ComputerSettings, installed?: readonly ProviderId[]): boolean {
-  return CLIS.some(id => computer[id] && (!installed || installed.includes(id)));
-}
+export const anyComputer = anyCli;
 
 /** Each browser by the name it has on screen. */
 export const BROWSER_NAMES: Record<Browser, string> = {chromium: 'Chromium', chrome: 'Google Chrome', edge: 'Microsoft Edge'};
+const BROWSERS: Browser[] = ['chromium', 'chrome', 'edge'];
 
 /** What the Browser picker offers: Chromium always, which is downloaded when it is not, and Google Chrome and
  * Microsoft Edge where they are installed. */
 export function browserChoices(state: BrowserState): {id: Browser; label: string}[] {
-  return (['chromium', 'chrome', 'edge'] as Browser[])
-    .filter(id => id === 'chromium' || state.installed.includes(id))
-    .map(id => ({id, label: BROWSER_NAMES[id]}));
+  return BROWSERS.filter(id => id === 'chromium' || state.installed.includes(id)).map(id => ({id, label: BROWSER_NAMES[id]}));
 }
 
 /** What the Browser row in Settings shows at its right: Chromium's download when Chromium is in effect and not
@@ -138,8 +136,9 @@ export function browserChoices(state: BrowserState): {id: Browser; label: string
  * as a choice of one offers nothing. */
 export function browserRow(state: BrowserState): {download: 'offer' | number | null; choices: {id: Browser; label: string}[]; only: string | null} {
   const choices = browserChoices(state);
-  const download = state.current === 'chromium' && !state.downloaded ? state.download.progress ?? 'offer' : null;
-  return {download, choices, only: choices.length === 1 ? choices[0].label : null};
+  const download = state.current === 'chromium' && !state.downloaded ? (state.download.progress ?? 'offer') : null;
+  const only = choices.length === 1 ? (choices[0]?.label ?? null) : null;
+  return {download, choices, only};
 }
 
 /** Whether `next` Browser access, from `before`, has to download Chromium first: it turns access on for a CLI or

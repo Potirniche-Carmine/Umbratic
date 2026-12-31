@@ -26,6 +26,8 @@ const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Wor
 
 const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
 
+const ACTIVE_TASK = new Set<Task['status']>(['working', 'waiting', 'paused', 'queued', 'reviewing']);
+
 /**
  * The Board's columns from every chat's tasks the interface knows and the chats as the engine says they are:
  * what needs the person (newest first, a lead's question as a card of its own), what is at work (newest first), the
@@ -35,14 +37,16 @@ const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
  * those hours. Archived chats of either kind are left out. Tasks of a chat that is gone, and of direct chats, are left
  * out. Without `workers` a worker's task has no card.
  */
-export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = [], workers = true, hours = 168): BoardColumn[] {
+export function boardColumns(
+  ...[tasksById, channels, now = Date.now(), automations = [], workers = true, hours = 168]:
+  [Record<string, Task[] | undefined>, Channel[], number?, Automation[]?, boolean?, number?]
+): BoardColumn[] {
   const live = new Set<string>();
   const needs: BoardCard[] = [];
   const working: BoardCard[] = [];
   const done: BoardCard[] = [];
   const since = now - hours * 60 * 60 * 1000;
-  for (let i = 0; i < channels.length; i++) {
-    const channel = channels[i];
+  for (const channel of channels) {
     if (channel.archived) continue;
     if (channel.kind === 'dm') {
       const key = `${channel.id}/chat`;
@@ -56,13 +60,12 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
-  if (workers) for (const channelId in tasksById) {
+  for (const channelId of workers ? Object.keys(tasksById) : []) {
     if (!live.has(channelId)) continue;
     const tasks = tasksById[channelId];
-    if (!tasks || !tasks.length) continue;
-    for (let i = 0; i < tasks.length; i++) {
-      const task = tasks[i];
-      if (task.status === 'working' || task.status === 'waiting' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
+    if (!tasks?.length) continue;
+    for (const task of tasks) {
+      if (ACTIVE_TASK.has(task.status)) {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
         done.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
@@ -111,15 +114,19 @@ export function cardStatus(card: BoardCard, now = Date.now()): string {
 export function cardTitle(card: BoardCard): string {
   if (card.kind === 'automation') return card.automation.title;
   if (card.kind === 'task') return card.task.title;
-  if (card.kind === 'chat') {
-    return (card.channel.waiting === 'question' && card.channel.question)
-      || card.channel.asking?.questions?.[0]?.question
-      || card.channel.name;
+  const {channel} = card;
+  if (channel.waiting === 'question' && channel.question) return channel.question;
+  const asking = channel.asking;
+  const asked = asking?.questions?.at(0)?.question;
+  if (asked) return asked;
+  if (card.kind === 'chat') return channel.name;
+  if (asking) {
+    if (asking.app) return `${appVerb(asking) === 'use' ? 'Use' : 'Open'} ${asking.app.name}`;
+    if (asking.detail) return asking.detail;
+    if (asking.tool) return asking.tool;
+    return 'Question';
   }
-  if (card.channel.waiting === 'question' && card.channel.question) return card.channel.question;
-  const asking = card.channel.asking;
-  if (asking) return asking.questions?.[0]?.question || (asking.app && `${appVerb(asking) === 'use' ? 'Use' : 'Open'} ${asking.app.name}`) || asking.detail || asking.tool || 'Question';
-  return card.channel.waiting === 'limit' ? card.channel.name : 'Question';
+  return channel.waiting === 'limit' ? channel.name : 'Question';
 }
 
 /** What a landed task's card says when git would not take its changes: "Not applied". */
@@ -131,24 +138,22 @@ export function cardChanges(landing: Pick<TaskLanding, 'status'> | null): string
 export function mergeTasks(known: Record<string, Task[]>, heard: Task[]): Record<string, Task[]> {
   if (!heard.length) return known;
   const byChannel = new Map<string, Task[]>();
-  for (let i = 0; i < heard.length; i++) {
-    const task = heard[i];
+  for (const task of heard) {
     let group = byChannel.get(task.channelId);
     if (!group) { group = []; byChannel.set(task.channelId, group); }
     group.push(task);
   }
   const out: Record<string, Task[]> = {...known};
   for (const [channelId, incoming] of byChannel) {
-    const prev = known[channelId];
-    if (!prev || !prev.length) {
+    const prev = Object.hasOwn(known, channelId) ? known[channelId] : undefined;
+    if (!prev?.length) {
       out[channelId] = incoming;
       continue;
     }
     const next = prev.slice();
     const indexById = new Map<string, number>();
-    for (let i = 0; i < next.length; i++) indexById.set(next[i].id, i);
-    for (let i = 0; i < incoming.length; i++) {
-      const task = incoming[i];
+    next.forEach((task, i) => indexById.set(task.id, i));
+    for (const task of incoming) {
       const at = indexById.get(task.id);
       if (at !== undefined) next[at] = task;
       else {

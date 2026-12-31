@@ -109,12 +109,12 @@ const AutomationCard = memo(function AutomationCard({automation, channel, projec
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const hover = useMemo(() => hoverProps(setHovered), []);
   const where = cardWhere(channel, project);
-  const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(automation, anchor)); };
+  const menu = () => { if (onMenu) void measure(ref).then(anchor => onMenu(automation, anchor)); };
   // A secondary click opens the menu where the pointer is; ⋯ opens it under the card's right end.
-  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
-  return <View ref={ref} collapsable={false} {...hover}>
+  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { void (at ? pointed(at) : measure(ref)).then(anchor => onMenu(automation, anchor)); } : undefined;
+  const firstSkill = automation.skills[0];
+  return <View ref={ref} collapsable={false} {...hoverProps(setHovered)}>
     <Hoverable accessibilityRole="button" accessibilityLabel={`${automation.title}, ${where}`} onPress={() => onOpen(targetId)} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.card, hovered && styles.cardHovered, pressed && {opacity: 0.8}]}>
       <Text selectable={false} numberOfLines={2} style={[styles.title, styles.automationTitle]}>{automation.title}</Text>
@@ -127,9 +127,9 @@ const AutomationCard = memo(function AutomationCard({automation, channel, projec
           : <Icon name="users" color={colors.secondary} size={15} />}</View>
         <Text selectable={false} numberOfLines={1} style={styles.who}>{automationRunnerLabel(automation.model, providers)}</Text>
       </View>
-      {automation.skills.length > 0 ? (onOpenSkill
-        ? <Hoverable accessibilityRole="button" accessibilityLabel={`Open skill ${automation.skills[0]}`}
-          onPress={event => { event?.stopPropagation?.(); onOpenSkill(automation.skills[0]); }}
+      {firstSkill ? (onOpenSkill
+        ? <Hoverable accessibilityRole="button" accessibilityLabel={`Open skill ${firstSkill}`}
+          onPress={event => { event.stopPropagation(); onOpenSkill(firstSkill); }}
           style={({hovered: over}) => [styles.line, over && {opacity: 0.72}]}>
           <View style={styles.lineIcon}><Icon name="bookOpen" color={colors.muted} size={13} /></View>
           <Text selectable={false} numberOfLines={1} style={styles.skillLine}>{automation.skills.join(' · ')}</Text>
@@ -220,16 +220,16 @@ export const Board = memo(function Board({channels, projects, tasksById, automat
   // Bucket the "Done" cutoff to 10-minute intervals so the 30s relative clock never rebuilds all columns.
   const cutoffBucket = Math.floor(now / 600_000) * 600_000;
   const columns = useMemo(() => boardColumns(tasksById, channels, cutoffBucket, automations, workers, hours), [tasksById, channels, cutoffBucket, automations, workers, hours]);
-  const lead = useMemo(() => agents.find(agent => agent.role === 'lead'), [agents]);
+  const lead = agents.find(agent => agent.role === 'lead');
   const onMenu = useMemo(() => (automation: Automation, anchor: Rect) => setMenu({automation, anchor}), []);
   const run = (act: (automation: Automation) => void) => () => { const shown = menu?.automation; setMenu(null); if (shown) act(shown); };
   const byId = useMemo(() => new Map(channels.map(channel => [channel.id, channel])), [channels]);
   const projectById = useMemo(() => new Map(projects.map(project => [project.id, project])), [projects]);
-  const onPageLayout = useMemo(() => (event: LayoutChangeEvent) => {
+  const onPageLayout = (event: LayoutChangeEvent) => {
     const w = event.nativeEvent.layout.width;
     const next = w > 0 && w < STACK_BELOW;
     setStacked(prev => (prev === next ? prev : next));
-  }, []);
+  };
 
   // With no active chat yet and nothing on a card, the way to make the first chat.
   if (!channels.some(channel => !channel.archived) && !columns.some(column => column.cards.length)) {

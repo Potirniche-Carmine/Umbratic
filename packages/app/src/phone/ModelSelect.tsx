@@ -1,5 +1,5 @@
 /** A searchable model, effort, and Fast picker screen for the iPhone app. */
-import React, {memo, useMemo, useState} from 'react';
+import React, {memo, useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Icon} from '../Icon';
 import type {Model, Provider, Seat} from '../protocol';
@@ -38,10 +38,12 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
   const [picked, setPicked] = useState(false);
 
   const isUnset = unset && !picked;
-  const groups = useMemo(() => modelsMatching(providers, query), [providers, query]);
+  const groups = modelsMatching(providers, query);
   const activeSeat = isUnset ? null : (selected ?? current ?? null);
-  const activeModel = useMemo(() => (activeSeat ? resolvedModel(activeSeat, providers) : undefined), [activeSeat, providers]);
-  const showTuning = tuning && !isUnset && selected !== null && !!activeModel && (activeModel.efforts.length > 0 || activeModel.fast);
+  const activeModel = activeSeat ? resolvedModel(activeSeat, providers) : undefined;
+  const tuningState = tuning && !isUnset && selected && activeModel && (activeModel.efforts.length > 0 || activeModel.fast)
+    ? {seat: selected, model: activeModel}
+    : null;
 
   const commit = (next: Seat) => {
     setPicked(true);
@@ -77,23 +79,23 @@ export const ModelSelectScreen = memo(function ModelSelectScreen({
       {query ? <GlyphButton name="close" label="Clear search" size={14} color={colors.muted} onPress={() => setQuery('')} /> : null}
     </View>
     <ScrollView contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
-      {showTuning && selected && activeModel ? <View style={styles.tuning}>
-        {activeModel.efforts.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
-          {modelEffortOptions(activeModel.efforts).map(effort => {
-            const on = selected.effort === effort || (!selected.effort && effort === DEFAULT);
+      {tuningState ? <View style={styles.tuning}>
+        {tuningState.model.efforts.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+          {modelEffortOptions(tuningState.model.efforts).map(effort => {
+            const on = tuningState.seat.effort === effort || (!tuningState.seat.effort && effort === DEFAULT);
             return <Pressable key={effort} accessibilityRole="button" accessibilityState={{selected: on}}
-              onPress={() => commit({...selected, effort})}
+              onPress={() => commit({...tuningState.seat, effort})}
               style={({pressed}) => [styles.chip, on ? {backgroundColor: colors.ink} : {backgroundColor: colors.fill}, pressed && styles.pressed]}>
               <Text style={[styles.chipLabel, {color: on ? colors.onInk : colors.text}]}>{effortLabel(effort)}</Text>
             </Pressable>;
           })}
         </ScrollView> : null}
-        {activeModel.fast ? <Pressable accessibilityRole="switch" accessibilityState={{checked: selected.fast}}
-          onPress={() => commit({...selected, fast: !selected.fast})}
-          style={({pressed}) => [styles.fastRow, selected.fast && {backgroundColor: colors.fill}, pressed && styles.pressed]}>
-          <Icon name="zap" size={16} color={selected.fast ? colors.text : colors.muted} />
+        {tuningState.model.fast ? <Pressable accessibilityRole="switch" accessibilityState={{checked: tuningState.seat.fast}}
+          onPress={() => commit({...tuningState.seat, fast: !tuningState.seat.fast})}
+          style={({pressed}) => [styles.fastRow, tuningState.seat.fast && {backgroundColor: colors.fill}, pressed && styles.pressed]}>
+          <Icon name="zap" size={16} color={tuningState.seat.fast ? colors.text : colors.muted} />
           <Text style={[styles.fastLabel, styles.grow]}>Fast</Text>
-          {selected.fast ? <Icon name="check" size={17} color={colors.text} /> : null}
+          {tuningState.seat.fast ? <Icon name="check" size={17} color={colors.text} /> : null}
         </Pressable> : null}
       </View> : null}
 

@@ -13,6 +13,10 @@ const GAP = 4;
 /** How far the menu's rows are inset from its edges. */
 const INSET = 8;
 
+function clamp(value: number, hi: number): number {
+  return Math.max(MARGIN, Math.min(value, hi));
+}
+
 function cross(a: Point, b: Point, p: Point): number {
   return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
 }
@@ -22,7 +26,7 @@ function cross(a: Point, b: Point, p: Point): number {
  * triangle from `from` to the submenu's near edge, `slack` points taller at each end. A pointer already at or past
  * that edge, or one not moving toward it, aims nowhere.
  */
-export function aimsAt(from: Point, to: Point, box: Box, side: Side, slack = 8): boolean {
+export function aimsAt(...[from, to, box, side, slack = 8]: [Point, Point, Box, Side, number?]): boolean {
   const edge = side === 'right' ? box.x : box.x + box.width;
   const toward = side === 'right' ? 1 : -1;
   if ((edge - from.x) * toward <= 0 || (to.x - from.x) * toward < 0) return false;
@@ -42,9 +46,9 @@ export function placeSubmenu(row: Box, size: Size, viewport: Size): {side: Side;
   const roomLeft = menuLeft - GAP - MARGIN;
   const side: Side = roomRight >= size.width || roomRight >= roomLeft ? 'right' : 'left';
   const wanted = side === 'right' ? menuRight + GAP : menuLeft - GAP - size.width;
-  const left = Math.max(MARGIN, Math.min(wanted, viewport.width - MARGIN - size.width));
+  const left = clamp(wanted, viewport.width - MARGIN - size.width);
   // The first row of the submenu sits level with the row: the panel's own padding above it.
-  const top = Math.max(MARGIN, Math.min(row.y - INSET, viewport.height - MARGIN - size.height));
+  const top = clamp(row.y - INSET, viewport.height - MARGIN - size.height);
   return {side, left, top};
 }
 
@@ -53,7 +57,7 @@ export function placeSubmenu(row: Box, size: Size, viewport: Size): {side: Side;
  * of it fits there, else on the other when it fits there, else wherever the window shows the most of it. A height of
  * 0, before the menu has been laid out, keeps the side it was asked for.
  */
-export function placeMenu(anchor: {y: number; height: number}, height: number, windowHeight: number, above: boolean, offset: number): {top: number; above: boolean} | {bottom: number; above: boolean} {
+export function placeMenu(...[anchor, height, windowHeight, above, offset]: [{y: number; height: number}, number, number, boolean, number]) {
   const under = anchor.y + anchor.height + offset;
   const over = anchor.y - offset;
   const fitsUnder = under + height <= windowHeight - MARGIN;
@@ -61,6 +65,6 @@ export function placeMenu(anchor: {y: number; height: number}, height: number, w
   const upward = above ? fitsOver || !fitsUnder : !fitsUnder && fitsOver;
   const most = Math.max(MARGIN, windowHeight - MARGIN - Math.max(height, 56));
   return upward
-    ? {bottom: Math.max(MARGIN, Math.min(windowHeight - over, most)), above: true}
-    : {top: Math.max(MARGIN, Math.min(under, most)), above: false};
+    ? {bottom: clamp(windowHeight - over, most), above: true}
+    : {top: clamp(under, most), above: false};
 }

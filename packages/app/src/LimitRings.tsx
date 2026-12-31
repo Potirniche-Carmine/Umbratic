@@ -1,4 +1,4 @@
-import React, {memo, useMemo, useRef, useState, type RefObject} from 'react';
+import React, {memo, useRef, useState, type RefObject} from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import {CircleDot} from './Avatar';
 import {useNow} from './Chat';
@@ -113,11 +113,8 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
   const over = useRef<ProviderId | null>(null);
   const [hoverNow, setHoverNow] = useState(0);
   const [shown, setShown] = useState<{id: ProviderId; anchor: Rect} | null>(null);
-  const active = useMemo(() => providers.filter(hasRing), [providers]);
-  const hasTimedLimits = useMemo(
-    () => active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null)),
-    [active],
-  );
+  const active = providers.filter(hasRing);
+  const hasTimedLimits = active.some(provider => provider.signedIn && provider.limits.some(limit => limit.resetsAt !== null));
   const sharedNow = useNow(hasTimedLimits);
   const now = Math.max(sharedNow, hoverNow);
   if (!active.length) return null;
@@ -126,7 +123,7 @@ export const LimitRings = memo(function LimitRings({providers, small, onAsk, onO
     setHoverNow(Date.now());
     if (provider.signedIn) onAsk(provider.id);
     // Measuring takes a moment: a pointer that has left the ring by then opens nothing.
-    measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });
+    void measure(ref).then(anchor => { if (over.current === provider.id) setShown({id: provider.id, anchor}); });
   };
   return <View style={[styles.row, small && styles.rowSmall]}>
     {active.map(provider => <Ring key={provider.id} provider={provider} now={now} small={small} onOpen={() => { setShown(null); onOpen(provider.id); }}

@@ -18,13 +18,14 @@ export type ProseRun<T> = {nodes: (T | string)[]; press: boolean; afterHeading: 
  */
 export function proseRuns<T>(blocks: {nodes: T[]; heading: boolean}[], split: boolean): ProseRun<T>[] {
   const runs: ProseRun<T>[] = [];
-  blocks.forEach((block, index) => {
+  let afterHeading = false;
+  for (const block of blocks) {
     const press = split && holdsPress(block.nodes);
-    const afterHeading = index > 0 && blocks[index - 1].heading;
-    let run = runs[runs.length - 1];
+    let run = runs.at(-1);
     if (run && run.press === press) run.nodes.push(afterHeading ? '\n' : '\n\n');
     else runs.push(run = {nodes: [], press, afterHeading});
     for (const node of block.nodes) run.nodes.push(node);
-  });
+    afterHeading = block.heading;
+  }
   return runs;
 }

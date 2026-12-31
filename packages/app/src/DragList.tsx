@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {PanResponder, View, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
+import {PanResponder, View, type LayoutChangeEvent, type ViewStyle} from 'react-native';
 import {useEscape} from './escape';
 import {lockDragCursor} from './host';
 import {DRAG_SLOP, dragOffset, dropIndex, moved, rowShift} from './reorder';
@@ -24,8 +24,8 @@ export function DragList({keys, gap = 0, lifted, onReorder, children}: {
   const dragRef = useRef(drag);
   const height = useRef(0);
   const list = keys.join('\n');
-  const latest = useRef({keys, onReorder});
-  latest.current = {keys, onReorder};
+  const latest = useRef({keys, onReorder, gap});
+  latest.current = {keys, onReorder, gap};
 
   const put = useCallback((next: Drag | null) => {
     dragRef.current = next;
@@ -33,19 +33,18 @@ export function DragList({keys, gap = 0, lifted, onReorder, children}: {
   }, []);
   const cancel = useCallback(() => {
     const now = dragRef.current;
-    if (now && !now.off) { lockDragCursor(null); put({...now, off: true}); }
+    if (now && !now.off) {
+      lockDragCursor(null);
+      put({...now, off: true});
+    }
   }, [put]);
-  useEscape(cancel, !!drag && !drag.off);
+  useEscape(cancel, Boolean(drag) && !drag?.off);
   // A row that came or went under the pointer ends the drag.
   useEffect(() => cancel, [list, cancel]);
 
-  // The row the pointer went down on. The list takes the gesture, not the row: a quick pointer has left its row by the
-  // first move, and the row would no longer be asked.
   const pressed = useRef(0);
   // How far the pointer had gone when the row was taken: the gesture counts again from there.
   const taken = useRef(0);
-  const gapRef = useRef(gap);
-  gapRef.current = gap;
   const responder = useMemo(() => {
     const wants = (dy: number) => {
       const {keys: all, onReorder: reorder} = latest.current;
@@ -53,29 +52,29 @@ export function DragList({keys, gap = 0, lifted, onReorder, children}: {
       taken.current = dy;
       return true;
     };
-    const move = (dy: number) => {
-      const now = dragRef.current;
-      if (now && !now.off && now.dy !== dy) put({from: now.from, dy});
-    };
     const end = (drop: boolean) => {
       const now = dragRef.current;
       if (!now) return;
       lockDragCursor(null);
       put(null);
       if (!drop || now.off) return;
-      const {keys: all, onReorder: reorder} = latest.current;
-      const to = dropIndex(now.from, now.dy, height.current + gapRef.current, all.length);
+      const {keys: all, onReorder: reorder, gap: g} = latest.current;
+      const to = dropIndex(now.from, now.dy, height.current + g, all.length);
       if (to !== now.from) reorder?.(moved(all, now.from, to));
     };
     return PanResponder.create({
-      onMoveShouldSetPanResponder: (_, gesture) => wants(gesture.dy),
-      onMoveShouldSetPanResponderCapture: (_, gesture) => wants(gesture.dy),
+      onMoveShouldSetPanResponder: (_, g) => wants(g.dy),
+      onMoveShouldSetPanResponderCapture: (_, g) => wants(g.dy),
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         lockDragCursor('default');
         put({from: pressed.current, dy: taken.current});
       },
-      onPanResponderMove: (_, gesture) => move(taken.current + gesture.dy),
+      onPanResponderMove: (_, g) => {
+        const now = dragRef.current;
+        const dy = taken.current + g.dy;
+        if (now && !now.off && now.dy !== dy) put({from: now.from, dy});
+      },
       onPanResponderRelease: () => end(true),
       onPanResponderTerminate: () => end(false),
     });
@@ -90,11 +89,15 @@ export function DragList({keys, gap = 0, lifted, onReorder, children}: {
   return <View {...responder.panHandlers} collapsable={false} style={{gap}}>
     {keys.map((key, index) => {
       const held = drag?.from === index;
-      const offset = !shown ? 0 : held ? dragOffset(index, shown.dy, pitch, keys.length) : rowShift(index, shown.from, to, pitch);
+      let offset = 0;
+      if (shown) offset = held ? dragOffset(index, shown.dy, pitch, keys.length) : rowShift(index, shown.from, to, pitch);
       // While held, what is in the row takes no pointer: on web a press is the browser's click, which would otherwise
       // follow the drag and open the row, or take it off.
       return <View key={key} collapsable={false} onLayout={onLayout}
-        onStartShouldSetResponderCapture={() => { pressed.current = index; return false; }}
+        onStartShouldSetResponderCapture={() => {
+          pressed.current = index;
+          return false;
+        }}
         style={[offset ? {transform: [{translateY: offset}]} : null, held && !drag.off && lifted]}>
         <View pointerEvents={held ? 'none' : undefined}>{children(index)}</View>
       </View>;

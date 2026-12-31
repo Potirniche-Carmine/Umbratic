@@ -1,4 +1,4 @@
-import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useEffect, useRef, useState} from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import {dot, since} from './attention';
 import {useNow} from './Chat';
@@ -42,22 +42,16 @@ export const PastChats = memo(function PastChats({
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const now = useNow(!paused);
-  const {active} = useMemo(
-    () => pastModelChats(channels, chat.model, chat.projectId),
-    [channels, chat.model.provider, chat.model.model, chat.projectId],
-  );
-  const activeList = useMemo(() => {
-    if (chat.archived || active.some(item => item.id === chat.id)) return active;
-    return [chat, ...active];
-  }, [active, chat]);
+  const {active} = pastModelChats(channels, chat.model, chat.projectId);
+  const activeList = chat.archived || active.some(item => item.id === chat.id) ? active : [chat, ...active];
 
   const [menu, setMenu] = useState<OpenMenu | null>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
   useEffect(() => { onMenu(!!menu || !!asking); }, [menu, asking, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
 
-  const openChatMenu = useCallback((item: Channel, anchor: Rect) => setMenu({chat: item, anchor}), []);
-  const editable = !!(onRename || onArchive || onDelete);
+  const openChatMenu = (item: Channel, anchor: Rect) => setMenu({chat: item, anchor});
+  const editable = !!(onRename ?? onArchive ?? onDelete);
   const run = (action: () => void) => () => { setMenu(null); action(); };
 
   const row = (item: Channel) => (
@@ -128,12 +122,11 @@ const ChatRow = memo(function ChatRow({item, current, now, paused, menuOpen, onO
   const {colors} = useTheme(); const styles = useStyles();
   const ref = useRef<View>(null);
   const [hovered, setHovered] = useState(false);
-  const hover = useMemo(() => hoverProps(setHovered), []);
-  const menu = () => { if (onMenu) measure(ref).then(anchor => onMenu(item, anchor)); };
-  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { (at ? pointed(at) : measure(ref)).then(anchor => onMenu(item, anchor)); } : undefined;
+  const menu = () => { if (onMenu) void measure(ref).then(anchor => onMenu(item, anchor)); };
+  const menuAt = onMenu ? (at: {x: number; y: number} | null) => { void (at ? pointed(at) : measure(ref)).then(anchor => onMenu(item, anchor)); } : undefined;
   const shown = !!onMenu && (hovered || menuOpen);
   const state = item.archived ? null : dot(item);
-  return <View ref={ref} collapsable={false} {...hover}>
+  return <View ref={ref} collapsable={false} {...hoverProps(setHovered)}>
     <Pressable {...noFocusRing} {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel={item.name} accessibilityState={{selected: current}}
       onPress={event => { if (menuAt && isControlClick(event)) menuAt(pressedAt(event)); else if (!current) onOpen(item.id); }} {...secondaryProps(menuAt)}
       style={({pressed}) => [styles.row, cursorStyle('pointer'), current ? {backgroundColor: colors.menuSelected} : hovered && {backgroundColor: colors.fill},

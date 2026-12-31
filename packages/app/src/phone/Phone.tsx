@@ -21,7 +21,7 @@ import {chooseNotices} from '../notify';
 import {ThemeProvider, themed, useTheme} from '../theme';
 import {DEFAULT, effortKey, teamSetup} from '../team';
 import {useEngine} from '../useEngine';
-import type {StepsSource} from '../Work';
+import {stepsOf, usePerChat} from '../perChat';
 import {ChatScreen, TaskScreen} from './ChatScreen';
 import {addComputer, type Computer, computerName, type Computers, openComputer, readComputers, removeComputer, renameComputer,
   switchComputer, updateComputer} from './computers';
@@ -52,7 +52,7 @@ const FLUSH_CLOSE_MS = 250;
 export default function Phone() {
   // The phone's own settings: the same for every computer, kept on the phone.
   const [prefs, setPrefs] = useState<PhonePrefs>(() => parsePrefs(keptPrefs));
-  const changePrefs = useCallback((next: PhonePrefs) => { setPrefs(next); keepPrefs(JSON.stringify(next)); }, []);
+  const changePrefs = (next: PhonePrefs) => { setPrefs(next); keepPrefs(JSON.stringify(next)); };
   useEffect(() => { chooseNotices(prefs.notices); }, [prefs.notices]);
   return <ThemeProvider theme={prefs.theme} syncNative={false}>
     <PortalHost><Root prefs={prefs} onPrefs={changePrefs} /></PortalHost>
@@ -241,8 +241,9 @@ function Root({prefs, onPrefs}: {prefs: PhonePrefs; onPrefs: (prefs: PhonePrefs)
 
   // A tap on a notification switches to its computer (when paired with more than one) and opens its chat or task.
   useEffect(() => onNotificationClick(target => {
-    if (target.computer && computersRef.current?.list.some(item => item.pairing.pairingId === target.computer)) {
-      change(computers => switchComputer(computers, target.computer!));
+    const comp = target.computer;
+    if (comp && computersRef.current?.list.some(item => item.pairing.pairingId === comp)) {
+      change(computers => switchComputer(computers, comp));
     }
     setPendingTap(target);
   }), [change]);
@@ -310,15 +311,14 @@ function PhoneComputer({computer, active, multi, registerLink, onKept, onRevoked
   const keptRef = useRef({onKept, onRevoked, registerLink});
   keptRef.current = {onKept, onRevoked, registerLink};
   // One link for this pairing; what it changes of the pairing is kept, but does not make another.
-  const link = useMemo(() => new RemoteEngine({
+  const [link] = useState(() => new RemoteEngine({
     pairing: computer.pairing,
     name: deviceName,
     onPairing: updated => {
       if (updated) keptRef.current.onKept(updated);
       else keptRef.current.onRevoked(id, nameRef.current);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [id]);
+  }));
   useEffect(() => {
     keptRef.current.registerLink(id, link);
     return () => {
@@ -381,14 +381,14 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
   useEffect(() => { if (!pendingTapRef.current) actions.goHome(); }, [actions]);
   const screensRef = useRef(screens);
   screensRef.current = screens;
-  const push = useCallback((screen: Screen) => setScreens(current => [...current, screen]), []);
+  const push = (screen: Screen) => setScreens(current => [...current, screen]);
   const pop = useCallback(() => {
     const next = screensRef.current.slice(0, -1);
     if (!next.some(screen => screen.kind === 'chat')) actions.goHome();
     setScreens(next);
   }, [actions]);
   const lastReviewerRef = useRef<Seat | null>(null);
-  const rememberReviewer = useCallback((seat: Seat) => { lastReviewerRef.current = seat; }, []);
+  const rememberReviewer = (seat: Seat) => { lastReviewerRef.current = seat; };
 
   // A tap on a notification opens its chat, or its task, once the computer's channels are known.
   useEffect(() => {
@@ -406,8 +406,6 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
-  const latestRef = useRef({channel: api.channel, chats: api.chats, efforts: settings.efforts});
-  latestRef.current = {channel: api.channel, chats: api.chats, efforts: settings.efforts};
 
   // Once a new project's first chat is open, move from NewProjectScreen to it; if creation failed, stay put.
   useEffect(() => {
@@ -436,37 +434,33 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     setScreens(next);
   }, [snapshot, screens, channel, pendingChat, actions]);
 
-  const environments = useMemo(() => computers.list.map(item => ({id: item.pairing.pairingId, name: computerName(item), open: item === open})), [computers, open]);
-  const openChannel = useCallback((target: Channel) => { actions.open(target.id); push({kind: 'chat'}); }, [actions, push]);
-  const openCard = useCallback((card: BoardCard) => {
+  const environments = computers.list.map(item => ({id: item.pairing.pairingId, name: computerName(item), open: item === open}));
+  const openChannel = (target: Channel) => { actions.open(target.id); push({kind: 'chat'}); };
+  const openCard = (card: BoardCard) => {
     if (card.kind === 'task') { actions.open(card.task.channelId); push({kind: 'chat'}); push({kind: 'task', channelId: card.task.channelId, taskId: card.task.id}); return; }
     const targetId = card.kind === 'automation' ? automationTargetChannel(card.automation, channels ?? []) : card.channel.id;
     if (!targetId) return;
     actions.open(targetId);
     push({kind: 'chat'});
-  }, [actions, channels, push]);
+  };
   /** A model at the effort last chosen for it, as on the desktop. */
-  const withEffort = useCallback((seat: Seat): Seat => ({...seat, effort: latestRef.current.efforts[effortKey(seat)] ?? seat.effort}), []);
+  const withEffort = (seat: Seat): Seat => ({...seat, effort: settings.efforts[effortKey(seat)] ?? seat.effort});
   /** The open direct chat's effort and Fast; the effort is kept as where a new direct chat with its model starts. */
-  const setEffort = useCallback((change: {effort?: string; fast?: boolean}) => {
-    const dm = latestRef.current.channel;
-    if (dm?.kind !== 'dm' || !dm.model) return;
-    actions.setEffort(dm.id, change);
-    if (change.effort && change.effort !== DEFAULT) actions.setSettings({efforts: {...latestRef.current.efforts, [effortKey(dm.model)]: change.effort}});
-  }, [actions]);
+  const setEffort = (change: {effort?: string; fast?: boolean}) => {
+    if (channel?.kind !== 'dm' || !channel.model) return;
+    actions.setEffort(channel.id, change);
+    if (change.effort && change.effort !== DEFAULT) actions.setSettings({efforts: {...settings.efforts, [effortKey(channel.model)]: change.effort}});
+  };
   /** Another model for the open direct chat: switches this chat before its first message, or starts a new direct chat after it. */
-  const pickModel = useCallback((seat: Seat) => {
-    const dm = latestRef.current.channel;
-    if (dm?.kind !== 'dm') return;
+  const pickModel = (seat: Seat) => {
+    if (channel?.kind !== 'dm') return;
     const next = withEffort(seat);
-    const started = (latestRef.current.chats.get(dm.id)?.messages.length ?? 0) > 0 || dm.repliedAt !== null;
-    if (started) void actions.newDirectChat(dm.projectId, next);
-    else actions.setModel(dm.id, next);
-  }, [actions, withEffort]);
-  const openModelPicker = useCallback((props: ModelSelectProps) => {
-    push({kind: 'model', props});
-  }, [push]);
-  const projectMenu = useCallback((target: Project) => {
+    const started = (api.chats.get(channel.id)?.messages.length ?? 0) > 0 || channel.repliedAt !== null;
+    if (started) void actions.newDirectChat(channel.projectId, next);
+    else actions.setModel(channel.id, next);
+  };
+  const openModelPicker = (props: ModelSelectProps) => push({kind: 'model', props});
+  const projectMenu = (target: Project) => {
     ActionSheetIOS.showActionSheetWithOptions(
       {title: target.name, options: ['Rename…', 'Remove…', 'Cancel'], destructiveButtonIndex: 1, cancelButtonIndex: 2},
       index => {
@@ -483,11 +477,10 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
         }
       },
     );
-  }, [actions]);
-  const chatMenu = useCallback((target: Channel) => {
-    const archiveLabel = target.archived ? 'Unarchive' : 'Archive';
+  };
+  const chatMenu = (target: Channel) => {
     ActionSheetIOS.showActionSheetWithOptions(
-      {title: target.name, options: ['Rename…', archiveLabel, 'Delete…', 'Cancel'], destructiveButtonIndex: 2, cancelButtonIndex: 3},
+      {title: target.name, options: ['Rename…', target.archived ? 'Unarchive' : 'Archive', 'Delete…', 'Cancel'], destructiveButtonIndex: 2, cancelButtonIndex: 3},
       index => {
         if (index === 0) {
           Alert.prompt('Rename chat', undefined, [
@@ -495,7 +488,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
             {text: 'Rename', onPress: (name?: string) => { const trimmed = (name ?? '').trim(); if (trimmed) actions.renameChannel(target.id, trimmed); }},
           ], 'plain-text', target.name);
         } else if (index === 1) {
-          actions.archiveChats([target.id], !target.archived);
+          void actions.archiveChats([target.id], !target.archived);
         } else if (index === 2) {
           Alert.alert(`Delete "${target.name}"?`, undefined, [
             {text: 'Cancel', style: 'cancel'},
@@ -504,35 +497,21 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
         }
       },
     );
-  }, [actions]);
-  const createProject = useCallback((name: string, folder: string | null) => {
-    pendingCreateRef.current = {prevChannelId: latestRef.current.channel?.id ?? null};
+  };
+  const withPending = (work: Promise<unknown>) => {
     setPendingChat(count => count + 1);
-    void actions.createProject({name, folder, extraFolders: [], seed: newSeed(), picture: null}).finally(() => {
-      setPendingChat(count => Math.max(0, count - 1));
-    });
-  }, [actions]);
-  const startTeamChat = useCallback((projectId: string) => {
-    setPendingChat(count => count + 1);
+    void work.finally(() => setPendingChat(count => Math.max(0, count - 1)));
+  };
+  const createProject = (name: string, folder: string | null) => {
+    pendingCreateRef.current = {prevChannelId: channel?.id ?? null};
+    withPending(actions.createProject({name, folder, extraFolders: [], seed: newSeed(), picture: null}));
+  };
+  const startTeamChat = (projectId: string) => { push({kind: 'chat'}); withPending(actions.newChat(projectId)); };
+  const startDirectChat = (projectId: string, seat?: Seat) => {
     push({kind: 'chat'});
-    void actions.newChat(projectId).finally(() => {
-      setPendingChat(count => Math.max(0, count - 1));
-    });
-  }, [actions, push]);
-  const startDirectChat = useCallback((projectId: string, seat?: Seat) => {
-    setPendingChat(count => count + 1);
-    push({kind: 'chat'});
-    void actions.newDirectChat(projectId, seat ? withEffort(seat) : undefined).finally(() => {
-      setPendingChat(count => Math.max(0, count - 1));
-    });
-  }, [actions, push, withEffort]);
-  const steps = useMemo<StepsSource>(() => ({
-    load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
-    listen: actions.onStep,
-    cached: (runId, handle) => actions.cachedSteps(runId, handle, channel?.id),
-    cache: (runId, handle, list, hasMore) => actions.cacheSteps({runId, handle}, {steps: list, hasMore}, channel?.id),
-    watch: target => actions.watchSteps(target, channel?.id),
-  }), [actions, channel?.id, api.reloads]);
+    withPending(actions.newDirectChat(projectId, seat ? withEffort(seat) : undefined));
+  };
+  const steps = usePerChat(channel?.id ?? '', chatId => stepsOf(actions, chatId), [actions, api.reloads]);
 
   if (state.kind === 'unpaired' || state.kind === 'failed') {
     return <View style={[styles.center, styles.padded]}>
@@ -554,84 +533,12 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     </View>;
   }
 
-  const render = (screen: Screen): React.ReactNode => {
-    if (screen.kind === 'board') {
-      return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
-    }
-    if (screen.kind === 'project') {
-      const target = projects?.find(item => item.id === screen.projectId);
-      if (!target) return <MissingFallback />;
-      return <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
-        onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
-        onArchived={() => push({kind: 'archived', projectId: target.id})}
-        onNewChat={() => startTeamChat(target.id)}
-        onOpenDmModel={seat => push({kind: 'dmChats', projectId: target.id, seat})}
-        onManageDms={() => push({kind: 'settings'})}
-        onChatMenu={chatMenu} />;
-    }
-    if (screen.kind === 'dmChats') {
-      const target = projects?.find(item => item.id === screen.projectId);
-      if (!target) return <MissingFallback />;
-      return <DmChats project={target} seat={screen.seat} channels={channels} providers={providers}
-        onOpen={openChannel} onNew={() => startDirectChat(target.id, screen.seat)} onChatMenu={chatMenu} />;
-    }
-    if (screen.kind === 'notes') {
-      const target = projects?.find(item => item.id === screen.projectId);
-      return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
-    }
-    if (screen.kind === 'archived') {
-      return <ArchivedScreen
-        channels={channels ?? []}
-        projects={projects ?? []}
-        openProjectId={screen.projectId}
-        onOpen={openChannel}
-        onUnarchive={target => actions.archiveChats([target.id], false)}
-        onDelete={target => actions.removeChats([target.id])}
-      />;
-    }
-    if (screen.kind === 'newProject') return <NewProjectScreen projects={projects ?? []} channels={channels ?? []} onCreate={createProject} />;
-    if (screen.kind === 'limits') return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;
-    if (screen.kind === 'model') return <ModelSelectScreen {...screen.props} providers={providers} />;
-    if (screen.kind === 'pair') return <Pair back onLink={onLink} error={error} />;
-    if (screen.kind === 'settings') {
-      return <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} providers={providers}
-        connected={state.kind === 'ready'} prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename}
-        onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})}
-        onAddDmModel={() => openModelPicker({
-          title: 'Add a model',
-          providers,
-          value: null,
-          tuning: false,
-          onPick: seat => {
-            const listed = dmModels(settings.dmModels, providers);
-            if (!listed.some(item => item.provider === seat.provider && item.model === seat.model)) {
-              actions.setSettings({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
-            }
-          },
-        })} />;
-    }
-    if (screen.kind === 'team') {
-      const target = channels?.find(item => item.id === screen.channelId);
-      if (!target) return <MissingFallback />;
-      const globalTeam = snapshot?.team;
-      return <TeamScreen channel={target} providers={providers} messages={api.chats.get(target.id)?.messages} tasks={api.tasksById[target.id]}
-        activity={api.chats.get(target.id)?.activity} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
-        access={globalTeam?.access ?? target.team?.access ?? 'auto'}
-        onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
-        onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
-        onOpenTask={taskId => push({kind: 'task', channelId: target.id, taskId})} />;
-    }
-    if (screen.kind === 'task') {
-      const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
-      const owner = channels?.find(item => item.id === screen.channelId);
-      if (!task) return <MissingFallback />;
-      return <TaskScreen task={task} messages={api.chats.get(screen.channelId)?.messages} agents={owner?.team?.agents ?? snapshot?.team.agents ?? []}
-        providers={providers} onDiff={() => actions.taskDiff(screen.channelId, screen.taskId)} />;
-    }
+  const renderChat = (): React.ReactNode => {
     if (!channel) return <MissingFallback />;
+    const chat = api.chats.get(channel.id);
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
-      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={api.chats.get(channel.id)?.messages} tasks={api.tasksById[channel.id]} activity={api.chats.get(channel.id)?.activity}
-      loading={api.chats.get(channel.id)?.loading === 'chat'} hasMoreEarlier={api.chats.get(channel.id)?.hasMore ?? false} loadingEarlier={api.chats.get(channel.id)?.loading === 'earlier'}
+      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={chat?.messages} tasks={api.tasksById[channel.id]} activity={chat?.activity}
+      loading={chat?.loading === 'chat'} hasMoreEarlier={chat?.hasMore ?? false} loadingEarlier={chat?.loading === 'earlier'}
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
@@ -642,18 +549,88 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
       onOpenTeam={channel.kind === 'channel' ? () => push({kind: 'team', channelId: channel.id}) : undefined}
       onPickModel={channel.kind === 'dm' ? pickModel : undefined}
       onPickModelScreen={channel.kind === 'dm' && channel.model ? () => openModelPicker({
-        title: 'Model',
-        providers,
-        value: channel.model,
-        current: channel.model,
-        tuning: false,
-        onPick: pickModel,
+        title: 'Model', providers, value: channel.model, current: channel.model, tuning: false, onPick: pickModel,
       }) : undefined}
       onEffort={channel.kind === 'dm' ? setEffort : undefined}
       onNewChat={() => {
         if (channel.kind === 'dm') void actions.newDirectChat(channel.projectId);
         else void actions.newChat(channel.projectId);
       }} />;
+  };
+
+  const renderSettings = () => (
+    <PhoneSettings computer={computer} pairing={pairing} state={state} settings={snapshot ? settings : null} providers={providers}
+      connected={state.kind === 'ready'} prefs={prefs} onPrefs={onPrefs} onSet={actions.setSettings} onRename={onRename}
+      onUnpair={() => { link.close(); onRemove(); }} onLimits={() => push({kind: 'limits'})}
+      onAddDmModel={() => openModelPicker({
+        title: 'Add a model',
+        providers,
+        value: null,
+        tuning: false,
+        onPick: seat => {
+          const listed = dmModels(settings.dmModels, providers);
+          if (!listed.some(item => item.provider === seat.provider && item.model === seat.model)) {
+            actions.setSettings({dmModels: [...listed, {...seat, effort: 'default', fast: false}]});
+          }
+        },
+      })} />
+  );
+
+  const renderTeam = (channelId: string) => {
+    const target = channels?.find(item => item.id === channelId);
+    if (!target) return <MissingFallback />;
+    const globalTeam = snapshot?.team;
+    return <TeamScreen channel={target} providers={providers} messages={api.chats.get(target.id)?.messages} tasks={api.tasksById[target.id]}
+      activity={api.chats.get(target.id)?.activity} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
+      access={globalTeam?.access ?? target.team?.access ?? 'auto'}
+      onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
+      onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
+      onOpenTask={taskId => push({kind: 'task', channelId: target.id, taskId})} />;
+  };
+
+  const renderTask = (channelId: string, taskId: string) => {
+    const taskList = channelId in api.tasksById ? api.tasksById[channelId] : undefined;
+    const task = taskList?.find(item => item.id === taskId);
+    const owner = channels?.find(item => item.id === channelId);
+    if (!task) return <MissingFallback />;
+    return <TaskScreen task={task} messages={api.chats.get(channelId)?.messages} agents={owner?.team?.agents ?? snapshot?.team.agents ?? []}
+      providers={providers} onDiff={() => actions.taskDiff(channelId, taskId)} />;
+  };
+
+  const render = (screen: Screen): React.ReactNode => {
+    switch (screen.kind) {
+      case 'chat': return renderChat();
+      case 'board': return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
+      case 'project': {
+        const target = projects?.find(item => item.id === screen.projectId);
+        return target ? <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
+          onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
+          onArchived={() => push({kind: 'archived', projectId: target.id})}
+          onNewChat={() => startTeamChat(target.id)}
+          onOpenDmModel={seat => push({kind: 'dmChats', projectId: target.id, seat})}
+          onManageDms={() => push({kind: 'settings'})} onChatMenu={chatMenu} /> : <MissingFallback />;
+      }
+      case 'dmChats': {
+        const target = projects?.find(item => item.id === screen.projectId);
+        return target ? <DmChats project={target} seat={screen.seat} channels={channels} providers={providers}
+          onOpen={openChannel} onNew={() => startDirectChat(target.id, screen.seat)} onChatMenu={chatMenu} /> : <MissingFallback />;
+      }
+      case 'notes': {
+        const target = projects?.find(item => item.id === screen.projectId);
+        return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
+      }
+      case 'archived':
+        return <ArchivedScreen channels={channels ?? []} projects={projects ?? []} openProjectId={screen.projectId}
+          onOpen={openChannel} onUnarchive={target => actions.archiveChats([target.id], false)}
+          onDelete={target => actions.removeChats([target.id])} />;
+      case 'newProject': return <NewProjectScreen projects={projects ?? []} channels={channels ?? []} onCreate={createProject} />;
+      case 'limits': return <LimitsScreen providers={providers} onAskLimits={actions.askLimits} />;
+      case 'model': return <ModelSelectScreen {...screen.props} providers={providers} />;
+      case 'pair': return <Pair back onLink={onLink} error={error} />;
+      case 'settings': return renderSettings();
+      case 'team': return renderTeam(screen.channelId);
+      case 'task': return renderTask(screen.channelId, screen.taskId);
+    }
   };
 
   const home = <Home title={computer} projects={projects} channels={channels} providers={providers} boardDot={!!channels && summary(channels) === 'waiting'}

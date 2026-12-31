@@ -41,7 +41,10 @@ export class Assembler {
     if (flag === 0) return null;
     const out = new Uint8Array(this.size);
     let at = 0;
-    for (const part of this.parts) { out.set(part, at); at += part.length; }
+    for (const part of this.parts) {
+      out.set(part, at);
+      at += part.length;
+    }
     this.parts = [];
     this.size = 0;
     return out;

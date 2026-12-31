@@ -31,39 +31,17 @@ import {DEFAULT_PANEL_WIDTH, ThreadsPanel, type PanelView} from './ThreadsPanel'
 import type {Actions, EngineApi} from './useEngine';
 import {directChat, type DirectChat, type Moves, type Now} from './windowMoves';
 import type {ChangeUi} from './windowUi';
+import {stepsOf, usePerChat} from './perChat';
 import type {StepsSource} from './Work';
 import type {homeDictation} from './dictating';
 
 const ROSTER: PanelView = {kind: 'roster'};
-
-/** What `make` made for a chat, the same each time the chat is open until `deps` change: what is drawn from it stays. */
-function usePerChat<T>(id: string, make: (id: string) => T, deps: React.DependencyList): T {
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const made = useMemo(() => new Map<string, T>(), deps);
-  const known = made.get(id);
-  if (known !== undefined) return known;
-  const fresh = make(id);
-  made.set(id, fresh);
-  return fresh;
-}
 
 /** `value`, as the very same objects wherever it says what it said when last drawn. */
 export function useKept<T>(value: T): T {
   const last = useRef(value);
   last.current = kept(last.current, value);
   return last.current;
-}
-
-/** Where the steps of one chat's agents come from. */
-function stepsOf(actions: Actions, channelId: string): StepsSource {
-  return {
-    channelId,
-    load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channelId),
-    listen: actions.onStep,
-    cached: (runId, handle) => actions.cachedSteps(runId, handle, channelId),
-    cache: (runId, handle, steps, hasMore) => actions.cacheSteps({runId, handle}, {steps, hasMore}, channelId),
-    watch: target => actions.watchSteps(target, channelId),
-  };
 }
 
 function limitOf(channel: Channel, line: string | null, {setAutoContinue, continueChat}: Actions, may: Now['may']): ChatLimit | null {
