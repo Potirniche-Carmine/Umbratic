@@ -32,19 +32,18 @@ import { DurableObject } from "cloudflare:workers";
 
 /**
  * What the object keeps of one socket, with the socket (serializeAttachment), so it outlives hibernation.
- * @typedef {object} Att
- * @property {string} id The pairing.
- * @property {Role} role
- * @property {string | null} nonce The challenge's nonce until it is answered; null after. A socket gets one try.
- * @property {boolean} proved
- * @property {boolean} gone Closed by the room, or replaced by a newer socket of its device: its own close is not news.
- * @property {number} at When it was accepted, to find the oldest waiting one.
- * @property {number} n Frames counted on this socket and not yet written to storage.
- * @property {number} phoneAt On the phone's socket: its last frame, or when it joined.
- * @property {number} told On the computer's socket: the pace it was last told, 0 for none yet.
+ * @typedef {{ kind: "waiting", nonce: string, at: number }
+ *   | { kind: "verifying" }
+ *   | { kind: "joined", phoneAt: number, told: number }
+ *   | { kind: "gone" }} ConnState
+ * @typedef {{ id: string, role: Role, n: number, state: ConnState }} Att
+ * @typedef {{ ws: WebSocket, att: Att }} Sock
+ * @typedef {{ kind: "hello", signature: string } | { kind: "binary", data: ArrayBuffer } | { kind: "invalid" }} ClientFrame
+ * @typedef {{ type: "challenge", nonce: string }
+ *   | { type: "joined", peer: boolean, limits: typeof LIMITS, framesLeft: number }
+ *   | { type: "peer", here: boolean }
+ *   | { type: "pace", everyMs: number }} ServerMsg
  */
-
-/** @typedef {{ ws: WebSocket, att: Att }} Sock */
 
 /** The relay's version, in `GET /api/relay`. */
 const VERSION = "1";
@@ -117,7 +116,7 @@ class Refusal extends Error {
    * @param {number} status
    * @param {string} code
    * @param {string} message
-   * @param {Record<string, unknown>} [extra] Fields beside `error`.
+   * @param {Record<string, unknown>} [extra]
    */
   constructor(status, code, message, extra) {
     super(message);
@@ -150,6 +149,9 @@ async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+  const stub = () => env.RELAY.getByName("relay");
+  /** @param {Answer} a */
+  const reply = (a) => json(a.body, a.status);
 
   const shown = /^\/([0-9]{4}-[0-9]{4}-[0-9]{4})$/.exec(path);
   if (shown && method === "GET") return page(owners, shown[1]);
@@ -159,44 +161,39 @@ async function route(request, env) {
 
   if (path === "/api/relay" && method === "GET") {
     await signed(request, url, owners);
-    return answer(await relay(env).about());
+    return reply(await stub().about());
   }
   if (path === "/api/pairings" && method === "GET") {
     const { key } = await signed(request, url, owners);
-    return answer(await relay(env).listPairings(key));
+    return reply(await stub().listPairings(key));
   }
   if (path === "/api/pairings" && method === "POST") {
     const { key, body } = await signed(request, url, owners);
-    const json = parseJson(body);
-    const claimHash = fromBase64url(json.claimHash, 32);
+    const data = parseJson(body);
+    const claimHash = fromBase64url(data.claimHash, 32);
     if (!claimHash) throw new Refusal(400, "invalid", "claimHash must be 32 bytes in base64url.");
-    return answer(await relay(env).createPairing(key, base64url(claimHash), json.short === true));
+    return reply(await stub().createPairing(key, base64url(claimHash), data.short === true));
   }
   const one = /^\/api\/pairings\/([^/]+)$/.exec(path);
   if (one && method === "DELETE") {
     const { key } = await signed(request, url, owners);
     if (!PAIRING_ID_RE.test(one[1])) return errorResponse(404, "not_found", "No such pairing.");
-    return answer(await relay(env).removePairing(key, one[1]));
+    return reply(await stub().removePairing(key, one[1]));
   }
   const claim = /^\/api\/pairings\/([^/]+)\/claim$/.exec(path);
   if (claim && method === "POST") {
     const refused = "This pairing code is not valid. Show a new code on your computer.";
     if (!PAIRING_ID_RE.test(claim[1]) || !(await ours(env, claim[1]))) return errorResponse(404, "not_found", refused);
-    const json = parseJson(await readBody(request));
-    const secret = fromBase64url(json.claim, 32);
+    const data = parseJson(await readBody(request));
+    const secret = fromBase64url(data.claim, 32);
     if (!secret) return errorResponse(404, "not_found", refused);
-    const publicKey = fromBase64url(json.publicKey, 32);
+    const publicKey = fromBase64url(data.publicKey, 32);
     if (!publicKey) throw new Refusal(400, "invalid", "publicKey must be 32 bytes in base64url.");
-    const name = deviceName(json.name);
+    const name = deviceName(data.name);
     const claimHash = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", secret)));
-    return answer(await relay(env).claimPairing(owners, claim[1], claimHash, base64url(publicKey), name));
+    return reply(await stub().claimPairing(owners, claim[1], claimHash, base64url(publicKey), name));
   }
   return errorResponse(404, "not_found", "Not found.");
-}
-
-/** @param {Env} env */
-function relay(env) {
-  return env.RELAY.getByName("relay");
 }
 
 /**
@@ -214,9 +211,7 @@ async function ours(env, id) {
   const raw = fromBase64url(id, ID_RANDOM + ID_MARK) ?? fromBase64url(id, SHORT_ID_RANDOM + SHORT_ID_MARK);
   if (!raw) return false;
   const [randLen, markLen] = raw.length === ID_RANDOM + ID_MARK ? [ID_RANDOM, ID_MARK] : [SHORT_ID_RANDOM, SHORT_ID_MARK];
-  markKey ??= relay(env)
-    .markKey()
-    .then(importMarkKey);
+  markKey ??= env.RELAY.getByName("relay").markKey().then(importMarkKey);
   let key;
   try {
     key = await markKey;
@@ -263,8 +258,8 @@ async function signed(request, url, owners) {
   const unauthorized = () => new Refusal(401, "unauthorized", "This relay does not answer to this computer.");
   // Not a computer of Umbratic's asking: to anyone else there is nothing here.
   if (!m) throw new Refusal(404, "not_found", "Not found.");
-  if (!owners.includes(m[1])) throw unauthorized();
   const [, key, time, signature] = m;
+  if (!owners.includes(key)) throw unauthorized();
   const body = await readBody(request);
   const bodyHash = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", body)));
   const text = `umbratic-relay-api-v1\n${request.method}\n${url.pathname}${url.search}\n${time}\n${bodyHash}`;
@@ -290,7 +285,7 @@ async function openRoom(request, env, owners, id, role) {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return errorResponse(404, "not_found", "Not found.");
   if ((role !== "desktop" && role !== "phone") || !PAIRING_ID_RE.test(id)) return errorResponse(404, "not_found", "Not found.");
   if (!(await ours(env, id))) return errorResponse(404, "not_found", "Not found.");
-  return relay(env).fetch(
+  return env.RELAY.getByName("relay").fetch(
     new Request(`https://relay.internal/rooms/${id}?role=${role}`, { headers: { upgrade: "websocket", "x-owners": owners.join(",") } }),
   );
 }
@@ -340,11 +335,6 @@ async function code(key) {
   for (let i = 0; i < 5; i++) n = n * 256 + hash[i];
   const digits = String(n % 1e12).padStart(12, "0");
   return `${digits.slice(0, 4)}-${digits.slice(4, 8)}-${digits.slice(8)}`;
-}
-
-/** @param {Answer} a */
-function answer(a) {
-  return json(a.body, a.status);
 }
 
 /**
@@ -401,7 +391,6 @@ async function readBody(request) {
 }
 
 /**
- * A JSON object from a body.
  * @param {Uint8Array} body
  * @returns {Record<string, unknown>}
  */
@@ -554,11 +543,11 @@ export class Relay extends DurableObject {
     /** @type {Pairing | undefined} */
     const pairing = this.ctx.storage.kv.get(`pairing:${id}`);
     if (!pairing || !owners.includes(pairing.owner) || !sameText(pairing.claimHash, claimHash)) {
-      return refusal(404, "not_found", "This pairing code is not valid. Show a new code on your computer.");
+      return { status: 404, body: { error: { code: "not_found", message: "This pairing code is not valid. Show a new code on your computer." } } };
     }
     if (pairing.phoneKey === phoneKey) return { status: 200, body: {} };
-    if (pairing.phoneKey !== null) return refusal(409, "taken", "Another phone already used this pairing code.");
-    if (now >= pairing.expiresAt) return refusal(410, "expired", "This pairing code has expired. Show a new code on your computer.");
+    if (pairing.phoneKey !== null) return { status: 409, body: { error: { code: "taken", message: "Another phone already used this pairing code." } } };
+    if (now >= pairing.expiresAt) return { status: 410, body: { error: { code: "expired", message: "This pairing code has expired. Show a new code on your computer." } } };
     this.ctx.storage.kv.put(`pairing:${id}`, { ...pairing, phoneKey, phoneName: name, pairedAt: now });
     return { status: 200, body: {} };
   }
@@ -631,12 +620,9 @@ export class Relay extends DurableObject {
     /** @type {Pairing | undefined} */
     const pairing = this.ctx.storage.kv.get(`pairing:${id}`);
     if (!pairing || !owners.includes(pairing.owner)) {
-      if (!pairing && this.removedList().some((r) => r.id === id)) {
-        this.request(now);
-        return refuseSocket(CLOSE.removed);
-      }
       this.request(now);
-      return json({ error: { code: "not_found", message: "Not found." } }, 404);
+      if (!pairing && this.removedList().some((r) => r.id === id)) return refuseSocket(CLOSE.removed);
+      return errorResponse(404, "not_found", "Not found.");
     }
     if (role === "phone" && pairing.phoneKey === null) {
       // No phone claimed it yet: there is no key a phone could prove.
@@ -644,8 +630,8 @@ export class Relay extends DurableObject {
       return refuseSocket(CLOSE.notProved);
     }
     const waiting = this.sockets(id)
-      .filter((s) => !s.att.proved && !s.att.gone && s.ws.readyState === WebSocket.OPEN)
-      .sort((a, b) => a.att.at - b.att.at);
+      .flatMap((sock) => (sock.att.state.kind === "waiting" && sock.ws.readyState === WebSocket.OPEN ? [{ sock, at: sock.att.state.at }] : []))
+      .sort((a, b) => a.at - b.at);
     const pair = new WebSocketPair();
     const [client, server] = [pair[0], pair[1]];
     const nonce = base64url(crypto.getRandomValues(new Uint8Array(32)));
@@ -653,10 +639,10 @@ export class Relay extends DurableObject {
     // The request is counted on the new socket, written with the rest of its frames.
     this.frames += REQUEST_FRAMES;
     /** @type {Att} */
-    const att = { id, role, nonce, proved: false, gone: false, at: now, n: REQUEST_FRAMES, phoneAt: now, told: 0 };
+    const att = { id, role, n: REQUEST_FRAMES, state: { kind: "waiting", nonce, at: now } };
     server.serializeAttachment(att);
-    server.send(JSON.stringify({ type: "challenge", nonce }));
-    for (const s of waiting.slice(0, Math.max(0, waiting.length - MAX_WAITING + 1))) this.close(s, CLOSE.notProved);
+    sendMsg(server, { type: "challenge", nonce });
+    for (const { sock } of waiting.slice(0, Math.max(0, waiting.length - MAX_WAITING + 1))) this.close(sock, CLOSE.notProved);
     this.overLimit();
     this.settle();
     return new Response(null, { status: 101, webSocket: client });
@@ -675,12 +661,19 @@ export class Relay extends DurableObject {
     this.frames += 1;
     ws.serializeAttachment(att);
     const self = { ws, att };
-    if (!att.gone) {
-      if (!att.proved) {
-        await this.hello(self, message, now);
+    const frame = parseFrame(message);
+    switch (att.state.kind) {
+      case "waiting":
+        await this.hello(self, att.state.nonce, frame, now);
         return;
-      }
-      this.frame(self, message, now);
+      case "verifying":
+        this.close(self, CLOSE.notProved);
+        break;
+      case "joined":
+        this.onFrame(self, att.state, frame, now);
+        break;
+      case "gone":
+        break;
     }
     this.overLimit(self);
     this.settle();
@@ -711,10 +704,11 @@ export class Relay extends DurableObject {
    */
   left(ws) {
     const att = /** @type {Att | null} */ (ws.deserializeAttachment());
-    if (att && !att.gone) {
-      att.gone = true;
+    if (att && att.state.kind !== "gone") {
+      const wasJoined = att.state.kind === "joined";
+      att.state = { kind: "gone" };
       ws.serializeAttachment(att);
-      if (att.proved) this.tellPeerGone(att);
+      if (wasJoined) this.tellPeerGone(att);
     }
     this.closedOne = true;
     this.settle();
@@ -725,31 +719,22 @@ export class Relay extends DurableObject {
 
   /**
    * @param {Sock} self
-   * @param {string | ArrayBuffer} message
+   * @param {string} nonce
+   * @param {ClientFrame} frame
    * @param {number} now
    */
-  async hello({ ws, att }, message, now) {
-    const nonce = att.nonce;
+  async hello({ ws, att }, nonce, frame, now) {
     // The nonce is spent whatever the answer: a socket gets one try.
-    att.nonce = null;
+    att.state = { kind: "verifying" };
     ws.serializeAttachment(att);
-    let signature = null;
-    if (typeof message === "string" && message.length <= MAX_HELLO && nonce !== null) {
-      try {
-        const hello = JSON.parse(message);
-        if (hello?.type === "hello" && typeof hello.signature === "string") signature = hello.signature;
-      } catch {
-        // Not a hello.
-      }
-    }
     /** @type {Pairing | undefined} */
     const pairing = this.ctx.storage.kv.get(`pairing:${att.id}`);
     const key = att.role === "desktop" ? pairing?.owner : pairing?.phoneKey;
-    const ok = signature !== null && key && (await verify(key, signature, `umbratic-relay-v1\n${att.id}\n${att.role}\n${nonce}`));
+    const ok = frame.kind === "hello" && !!key && (await verify(key, frame.signature, `umbratic-relay-v1\n${att.id}\n${att.role}\n${nonce}`));
     // Read again after the wait: the socket may have been replaced, closed or counted meanwhile.
     const fresh = /** @type {Att} */ (ws.deserializeAttachment());
     const self = { ws, att: fresh };
-    if (fresh.gone) return this.settle();
+    if (fresh.state.kind !== "verifying") return this.settle();
     if (!ok) {
       this.close(self, CLOSE.notProved);
       return this.settle();
@@ -764,21 +749,15 @@ export class Relay extends DurableObject {
     }
     // A device that joins again takes the place of its earlier socket.
     for (const s of this.sockets(att.id)) {
-      if (s.ws !== ws && s.att.proved && !s.att.gone && s.att.role === att.role) this.close(s, CLOSE.elsewhere, "", false);
+      if (s.ws !== ws && s.att.state.kind === "joined" && s.att.role === att.role) this.close(s, CLOSE.elsewhere, "", false);
     }
-    fresh.proved = true;
-    fresh.phoneAt = now;
-    fresh.told = 0;
+    fresh.state = { kind: "joined", phoneAt: now, told: 0 };
     ws.serializeAttachment(fresh);
-    const peer = this.joined(att.id, other(att.role));
-    ws.send(
-      JSON.stringify({ type: "joined", peer: peer !== null, limits: LIMITS, framesLeft: Math.max(0, LIMITS.dailyFrames - this.frames) }),
-    );
+    const peer = this.joined(att.id, att.role === "phone" ? "desktop" : "phone");
+    sendMsg(ws, { type: "joined", peer: peer !== null, limits: LIMITS, framesLeft: Math.max(0, LIMITS.dailyFrames - this.frames) });
     if (peer) {
-      send(peer.ws, JSON.stringify({ type: "peer", here: true }));
-      const desktop = att.role === "desktop" ? self : peer;
-      const phone = att.role === "phone" ? self : peer;
-      this.pace(desktop, phone, now);
+      sendMsg(peer.ws, { type: "peer", here: true });
+      this.pace(att.role === "desktop" ? self : peer, att.role === "phone" ? self : peer, now);
     }
     this.overLimit(self);
     this.settle();
@@ -789,17 +768,18 @@ export class Relay extends DurableObject {
 
   /**
    * @param {Sock} self
-   * @param {string | ArrayBuffer} data
+   * @param {{ kind: "joined", phoneAt: number, told: number }} state
+   * @param {ClientFrame} frame
    * @param {number} now
    */
-  frame(self, data, now) {
+  onFrame(self, state, frame, now) {
     const { ws, att } = self;
-    if (typeof data === "string") {
+    if (frame.kind !== "binary") {
       // After joining, the only text a device sends is `ping`, which never reaches here.
       this.close(self, CLOSE.policy);
       return;
     }
-    if (data.byteLength > LIMITS.maxFrameBytes) {
+    if (frame.data.byteLength > LIMITS.maxFrameBytes) {
       this.close(self, CLOSE.tooLong);
       return;
     }
@@ -807,28 +787,28 @@ export class Relay extends DurableObject {
       this.close(self, CLOSE.limit);
       return;
     }
-    const peer = this.joined(att.id, other(att.role));
+    const peer = this.joined(att.id, att.role === "phone" ? "desktop" : "phone");
     if (!peer) {
       const told = this.absentToldAt.get(ws) ?? -Infinity;
       if (now - told >= ABSENT_NOTICE_MS) {
         this.absentToldAt.set(ws, now);
-        send(ws, JSON.stringify({ type: "peer", here: false }));
+        sendMsg(ws, { type: "peer", here: false });
       }
       return;
     }
     if (att.role === "phone") {
-      att.phoneAt = now;
+      state.phoneAt = now;
       ws.serializeAttachment(att);
-      send(peer.ws, data);
+      send(peer.ws, frame.data);
       this.pace(peer, self, now);
       return;
     }
-    if (now - peer.att.phoneAt >= LIMITS.pauseAfterSeconds * 1000) {
+    if (peer.att.state.kind === "joined" && now - peer.att.state.phoneAt >= LIMITS.pauseAfterSeconds * 1000) {
       // The phone has been idle too long: it is paused, and joins again when touched. The frame goes nowhere.
       this.close(peer, CLOSE.paused);
       return;
     }
-    send(peer.ws, data);
+    send(peer.ws, frame.data);
     this.pace(self, peer, now);
   }
 
@@ -840,14 +820,15 @@ export class Relay extends DurableObject {
    * @param {number} now
    */
   pace(desktop, phone, now) {
+    if (desktop.att.state.kind !== "joined" || phone.att.state.kind !== "joined") return;
     const f = this.frames;
     /** @type {number} */
     let everyMs = f < LIMITS.fastFrames ? LIMITS.fastEveryMs : f < LIMITS.slowFrames ? LIMITS.slowEveryMs : LIMITS.lastEveryMs;
-    if (now - phone.att.phoneAt >= LIMITS.idleAfterSeconds * 1000) everyMs = Math.max(everyMs, LIMITS.idleEveryMs);
-    if (desktop.att.told === everyMs) return;
-    desktop.att.told = everyMs;
+    if (now - phone.att.state.phoneAt >= LIMITS.idleAfterSeconds * 1000) everyMs = Math.max(everyMs, LIMITS.idleEveryMs);
+    if (desktop.att.state.told === everyMs) return;
+    desktop.att.state.told = everyMs;
     desktop.ws.serializeAttachment(desktop.att);
-    send(desktop.ws, JSON.stringify({ type: "pace", everyMs }));
+    sendMsg(desktop.ws, { type: "pace", everyMs });
   }
 
   /**
@@ -903,7 +884,7 @@ export class Relay extends DurableObject {
     const reason = JSON.stringify({ until: (this.day + 1) * DAY_MS });
     for (const s of this.sockets()) {
       const sock = self && s.ws === self.ws ? self : s;
-      if (sock.att.role === "phone" && sock.att.proved && !sock.att.gone) this.close(sock, CLOSE.limit, reason);
+      if (sock.att.role === "phone" && sock.att.state.kind === "joined") this.close(sock, CLOSE.limit, reason);
     }
   }
 
@@ -948,7 +929,7 @@ export class Relay extends DurableObject {
    * @returns {Sock | null}
    */
   joined(id, role) {
-    return this.sockets(id).find((s) => s.att.proved && !s.att.gone && s.att.role === role && s.ws.readyState === WebSocket.OPEN) ?? null;
+    return this.sockets(id).find((s) => s.att.state.kind === "joined" && s.att.role === role && s.ws.readyState === WebSocket.OPEN) ?? null;
   }
 
   /**
@@ -960,8 +941,8 @@ export class Relay extends DurableObject {
    * @param {boolean} [tellPeer]
    */
   close({ ws, att }, code, reason = "", tellPeer = true) {
-    const wasJoined = att.proved && !att.gone;
-    att.gone = true;
+    const wasJoined = att.state.kind === "joined";
+    att.state = { kind: "gone" };
     ws.serializeAttachment(att);
     try {
       ws.close(code, reason);
@@ -974,17 +955,28 @@ export class Relay extends DurableObject {
 
   /** @param {Att} att */
   tellPeerGone(att) {
-    const peer = this.joined(att.id, other(att.role));
-    if (peer) send(peer.ws, JSON.stringify({ type: "peer", here: false }));
+    const peer = this.joined(att.id, att.role === "phone" ? "desktop" : "phone");
+    if (peer) sendMsg(peer.ws, { type: "peer", here: false });
   }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Helpers
+// Protocol & crypto helpers
 
-/** @param {Role} role @returns {Role} */
-function other(role) {
-  return role === "phone" ? "desktop" : "phone";
+/**
+ * @param {string | ArrayBuffer} data
+ * @returns {ClientFrame}
+ */
+function parseFrame(data) {
+  if (typeof data !== "string") return { kind: "binary", data };
+  if (data.length > MAX_HELLO) return { kind: "invalid" };
+  try {
+    const v = JSON.parse(data);
+    if (v?.type === "hello" && typeof v.signature === "string") return { kind: "hello", signature: v.signature };
+  } catch {
+    // Not a hello.
+  }
+  return { kind: "invalid" };
 }
 
 /**
@@ -1000,6 +992,14 @@ function send(ws, data) {
 }
 
 /**
+ * @param {WebSocket} ws
+ * @param {ServerMsg} msg
+ */
+function sendMsg(ws, msg) {
+  send(ws, JSON.stringify(msg));
+}
+
+/**
  * A WebSocket accepted and closed at once with `code`, kept by no room.
  * @param {number} code
  */
@@ -1009,17 +1009,6 @@ function refuseSocket(code) {
   pair[1].close(code, "");
   return new Response(null, { status: 101, webSocket: pair[0] });
 }
-
-/**
- * @param {number} status
- * @param {string} code
- * @param {string} message
- * @returns {Answer}
- */
-function refusal(status, code, message) {
-  return { status, body: { error: { code, message } } };
-}
-
 
 /** @param {Uint8Array} raw */
 function importMarkKey(raw) {

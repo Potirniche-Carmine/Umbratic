@@ -8,9 +8,8 @@ import {chordOf, isModifierKey} from '../../../packages/app/src/shortcuts';
 const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
 function editing(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null;
-  if (!element || !element.tagName) return false;
-  return element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' || element.isContentEditable;
+  if (!(target instanceof HTMLElement)) return false;
+  return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable;
 }
 
 export function startBrowserShortcuts() {

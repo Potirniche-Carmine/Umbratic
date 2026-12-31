@@ -1,6 +1,4 @@
-// What a team says and does in the demo: one request's run, written out. The demo engine (`engine.ts`) plays it
-// beat by beat, the way the engine's turns arrive from the CLIs, so the interface draws it as it draws a real one.
-
+// Scripted runs for the website demo: `beats()` expands a Script into timestamped events that `engine.ts` plays.
 import type {Author, MessageImage, ProviderId, StepAct} from '../../../../packages/app/src/protocol';
 
 /** One thing an agent does in a turn, as a CLI says it: a tool it used, what a command printed, or words on the way.
@@ -8,18 +6,14 @@ import type {Author, MessageImage, ProviderId, StepAct} from '../../../../packag
  * the call a step of that sub-agent or what that command printed is under; `act`, what kind of thing a tool did, where its words do not say; `images`, the pictures a tool looked at,
  * each a `data:` URL as its path. */
 export type Did = {kind: 'tool' | 'output' | 'text'; body: string; detail?: string; call?: string; within?: string; act?: StepAct; images?: MessageImage[]};
-
 /** A subagent a DM's agent hands work to while it works, through Umbratic: who it is, what it is asked, what it does
  * and what it reports. */
 export type Helper = {author: Author; task: string; does: Did[]; says: string};
-
 /** One turn of an agent: what it does, then what it writes. */
 /** `shows` is the pictures its words show, each by the address they write. */
 export type Turn = {does: Did[]; says: string; shows?: MessageImage[]};
-
 /** What a task changed, as the unified diff of its commit. With `blocked`, git would not apply it: why. */
 export type Changes = {diff: string; blocked?: string};
-
 /** A review: the reviewer's turn and whether the work passed. */
 export type Review = Turn & {pass: boolean};
 
@@ -82,20 +76,23 @@ export type Beat =
 /** How long a step takes to show, by kind: long enough to read along, short enough to watch a whole run. */
 const PACE = {tool: 850, output: 380, text: 700};
 
-/** What the activity line says while an agent is on a step. */
-function note(did: Did): string | null {
-  return did.kind === 'tool' ? did.body : did.kind === 'text' ? 'Thinking' : null;
+function noteOf(did: Did): string | null {
+  if (did.kind === 'tool') return did.body;
+  return did.kind === 'text' ? 'Thinking' : null;
 }
 
+type TurnOpts = {handle: string; start: number; does: Did[]; first?: string; task?: string; slow?: number};
+
 /** A turn from `start`: each step and the note beside the agent, then `end` with what it wrote. */
-function turn(beats: Beat[], handle: string, start: number, does: Did[], first = 'Thinking', task?: string, slow = 1): number {
-  let at = start;
-  beats.push({at, type: 'busy', handle, note: first, task});
-  for (const did of does) {
+function turn(out: Beat[], opts: TurnOpts): number {
+  let at = opts.start;
+  const slow = opts.slow ?? 1;
+  out.push({at, type: 'busy', handle: opts.handle, note: opts.first ?? 'Thinking', task: opts.task});
+  for (const did of opts.does) {
     at += PACE[did.kind] * slow;
-    beats.push({at, type: 'step', handle, did, task});
-    const said = note(did);
-    if (said) beats.push({at: at + 1, type: 'busy', handle, note: said, task});
+    out.push({at, type: 'step', handle: opts.handle, did, task: opts.task});
+    const said = noteOf(did);
+    if (said) out.push({at: at + 1, type: 'busy', handle: opts.handle, note: said, task: opts.task});
   }
   return at + 600;
 }
@@ -113,29 +110,32 @@ export function titleOf(body: string): string {
  */
 export function beats(script: Script, workers: string[], reviewer: boolean): Beat[] {
   const out: Beat[] = [];
-  const wanted = Object.keys(script.tasks ?? {});
+  const tasks = script.tasks ?? {};
+  const wanted = Object.keys(tasks);
   const seat = (handle: string) => workers[Math.max(0, wanted.indexOf(handle)) % Math.max(1, workers.length)] ?? 'worker-1';
   const named = (words: string) => words
-    .replace(/@worker-(\d)/g, (_, n) => `@${seat(`worker-${n}`)}`)
-    .replace(/\bWorker (\d)\b/g, (_, n) => `Worker ${seat(`worker-${n}`).slice(7)}`);
+    .replace(/@worker-(\d)/g, (_, n: string) => `@${seat(`worker-${n}`)}`)
+    .replace(/\bWorker (\d)\b/g, (_, n: string) => `Worker ${seat(`worker-${n}`).slice(7)}`);
 
-  let at = turn(out, 'lead', 250, script.lead.does);
+  let at = turn(out, {handle: 'lead', start: 250, does: script.lead.does});
   (script.helpers ?? []).forEach((helper, index) => {
     const handle = `subagent-${index + 1}`;
     out.push({at, type: 'post', from: 'lead', to: [handle], kind: 'task', main: false, body: helper.task, verdict: null});
-    at = turn(out, handle, at + 200, helper.does, 'Reading the task');
+    at = turn(out, {handle, start: at + 200, does: helper.does, first: 'Reading the task'});
     out.push({at, type: 'post', from: handle, to: ['lead'], kind: 'report', main: false, body: helper.says, verdict: null, author: helper.author},
       {at, type: 'idle', handle});
     at += 400;
   });
   if (!wanted.length || !workers.length) {
-    out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(script.lead.says), verdict: null});
-    out.push({at, type: 'idle', handle: 'lead'}, {at, type: 'done'});
+    out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(script.lead.says), verdict: null},
+      {at, type: 'idle', handle: 'lead'}, {at, type: 'done'});
     return out;
   }
   // The lead starts its tasks during its turn, and answers the person as it ends: the rows hang under that answer.
-  wanted.forEach((key, index) => out.push({at: at - 300 + 40 * index, type: 'task', task: key, handle: seat(key),
-    title: script.titles?.[key] ?? titleOf(script.tasks![key]), body: named(script.tasks![key])}));
+  wanted.forEach((key, index) => {
+    const body = tasks[key];
+    out.push({at: at - 300 + 40 * index, type: 'task', task: key, handle: seat(key), title: script.titles?.[key] ?? titleOf(body), body: named(body)});
+  });
   out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(script.lead.says), verdict: null},
     {at: at + 1, type: 'idle', handle: 'lead'});
 
@@ -148,8 +148,8 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
     if (!turnOf) return;
     const who = seat(key);
     const start = Math.max(from, free.get(who) ?? 0);
-    const end = turn(out, who, start, turnOf.does.map(did => ({...did, body: named(did.body)})), index ? 'Reading the review' : 'Reading the task',
-      key, script.slow?.[key] ?? 1);
+    const end = turn(out, {handle: who, start, does: turnOf.does.map(did => ({...did, body: named(did.body)})),
+      first: index ? 'Reading the review' : 'Reading the task', task: key, slow: script.slow?.[key]});
     const moved = index ? undefined : script.moves?.[key];
     if (moved) out.push({at: Math.round((start + end) / 2), type: 'moved', task: key, ...moved});
     const paused = index ? undefined : script.pauses?.[key];
@@ -170,13 +170,15 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
   wanted.forEach((key, index) => work(key, 0, at + 500 + index * 380));
 
   let reviewerFree = 0;
-  while (reports.length) {
-    reports.sort((a, b) => a.at - b.at);
-    const report = reports.shift()!;
+  for (let report = reports.sort((a, b) => a.at - b.at).shift(); report; report = reports.sort((a, b) => a.at - b.at).shift()) {
     const review = script.reviews?.[report.key]?.[report.index];
-    if (!review) { out.push({at: report.at + 1, type: 'status', task: report.key, status: 'done', changes: script.changes?.[report.key]}); continue; }
+    if (!review) {
+      out.push({at: report.at + 1, type: 'status', task: report.key, status: 'done', changes: script.changes?.[report.key]});
+      continue;
+    }
     const start = Math.max(reviewerFree, report.at + 300);
-    const end = turn(out, 'reviewer', start, review.does.map(did => ({...did, body: named(did.body)})), `Checking ${named(`Worker ${report.key.slice(7)}`)}'s work`, report.key);
+    const end = turn(out, {handle: 'reviewer', start, does: review.does.map(did => ({...did, body: named(did.body)})),
+      first: `Checking ${named(`Worker ${report.key.slice(7)}`)}'s work`, task: report.key});
     out.push({at: end, type: 'post', from: 'reviewer', to: [seat(report.key)], kind: 'review', main: false, body: named(review.says),
       verdict: review.pass ? 'pass' : 'fail', task: report.key}, {at: end, type: 'idle', handle: 'reviewer', task: report.key});
     reviewerFree = end + 1;
@@ -188,7 +190,7 @@ export function beats(script: Script, workers: string[], reviewer: boolean): Bea
   // A task that waits on the person, or on a usage limit, holds the lead's answer until it is done.
   if (!script.waits?.length && !script.pauses) {
     const answer = script.answer ?? {does: [], says: 'Done.'};
-    at = turn(out, 'lead', last + 500, answer.does, 'Reading the results');
+    at = turn(out, {handle: 'lead', start: last + 500, does: answer.does, first: 'Reading the results'});
     out.push({at, type: 'post', from: 'lead', to: ['user'], kind: 'message', main: true, body: named(answer.says), verdict: null, images: answer.shows},
       {at, type: 'idle', handle: 'lead'});
     last = at;
@@ -202,12 +204,12 @@ export function followUp(handle: string, reply: string, reviewer: boolean): Beat
   const out: Beat[] = [];
   const task = 'reply';
   const quoted = reply.length > 60 ? `${reply.slice(0, 57).trimEnd()}…` : reply;
-  let at = turn(out, handle, 300, [tool('Reading the reply'), tool('Editing the change'), tool('Running npm test', 'npm test'), output('      Tests  54 passed (54)')],
-    'Reading your reply', task);
+  let at = turn(out, {handle, start: 300, first: 'Reading your reply', task,
+    does: [tool('Reading the reply'), tool('Editing the change'), tool('Running npm test', 'npm test'), output('      Tests  54 passed (54)')]});
   out.push({at, type: 'post', from: handle, to: ['lead'], kind: 'report', main: false, verdict: null, task,
     body: `Done as you said (“${quoted}”). All 54 tests pass.`}, {at, type: 'idle', handle, task});
   if (reviewer) {
-    at = turn(out, 'reviewer', at + 300, [tool('Reading the change')], 'Checking the work', task);
+    at = turn(out, {handle: 'reviewer', start: at + 300, does: [tool('Reading the change')], first: 'Checking the work', task});
     out.push({at, type: 'post', from: 'reviewer', to: [handle], kind: 'review', main: false, verdict: 'pass', task,
       body: 'Follows the reply, and the tests pass.\n\nVERDICT: PASS'}, {at, type: 'idle', handle: 'reviewer', task});
   }

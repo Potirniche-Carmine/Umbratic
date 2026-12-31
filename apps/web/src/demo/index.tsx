@@ -37,20 +37,18 @@ function holdFocus(root: HTMLElement) {
   const enter = () => { engaged = true; inside = true; };
   root.addEventListener('pointerdown', enter, true);
   root.addEventListener('focusin', enter, true);
-  document.addEventListener('pointerdown', event => { if (!root.contains(event.target as Node)) inside = false; }, true);
+  document.addEventListener('pointerdown', event => { if (!(event.target instanceof Node) || !root.contains(event.target)) inside = false; }, true);
 }
 
 /** The keyboard shortcuts, for the demo alone: a key goes to the interface only while the visitor is in it. */
 function listenKeys(root: HTMLElement) {
   setAppleKeys(mac);
-  const editing = (target: EventTarget | null) => {
-    const element = target as HTMLElement | null;
-    return !!element?.tagName && (element.tagName === 'INPUT' || element.tagName === 'TEXTAREA' || element.isContentEditable);
-  };
+  const editing = (target: EventTarget | null) =>
+    target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
   document.addEventListener('keydown', event => {
     const active = document.activeElement;
     const loose = active === document.body || active === null;
-    if (!(root.contains(event.target as Node) || (loose && inside))) return;
+    if (!((event.target instanceof Node && root.contains(event.target)) || (loose && inside))) return;
     if (event.key === 'Escape' && loose && pressEscape()) { event.preventDefault(); return; }
     if (event.isComposing || isModifierKey(event.key)) return;
     const chord = chordOf(event, mac);

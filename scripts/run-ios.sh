@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Development: starts Metro if it is not running, builds the Debug iPhone app, and opens it in the iOS Simulator
 # (the booted one, or SIMULATOR="<name>"). Pair it with a computer by a link: umbratic://pair?... in Safari on the
-# Simulator, or `xcrun simctl openurl booted "<link>"`. For a phone without a computer, see scripts/remote/mock-computer.mjs.
+# Simulator, or `xcrun simctl openurl booted "<link>"`.
 set -euo pipefail
 [[ "$(uname -s)" == Darwin ]] || { echo 'The iPhone app can only be run on macOS.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
