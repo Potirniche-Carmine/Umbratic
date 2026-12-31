@@ -1,4 +1,4 @@
-import React, {forwardRef, useCallback, useEffect, useMemo, useRef, useState, type ReactNode} from 'react';
+import React, {forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 import {Animated, Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type MouseEvent, type PressableProps, type StyleProp, type TextStyle, type ViewStyle} from 'react-native';
 import Svg, {Circle} from 'react-native-svg';
 import {CircleFill} from './Avatar';
@@ -175,6 +175,40 @@ export function IconButton({icon, label, onPress, size = 16, color, active, disa
     style={({hovered, pressed}) => [styles.iconButton, !disabled && (hovered || active) && {backgroundColor: colors.fill}, pressed && !disabled && {opacity: 0.72}, style]}>
     {({hovered}) => <Icon name={icon} color={disabled ? colors.faint : color ?? (active || hovered ? colors.text : colors.secondary)} size={size} />}
   </Hoverable>;
+}
+
+/** An icon that, when it turns into another, lets the new one grow into its place. */
+export function SwapIcon({name, color, size}: {name: IconName; color: string; size: number}) {
+  const reduce = useReducedMotion();
+  const grown = useRef(new Animated.Value(1)).current;
+  const was = useRef(name);
+  useLayoutEffect(() => {
+    if (was.current === name) return;
+    was.current = name;
+    if (reduce) return;
+    grown.setValue(0.5);
+    const growing = spring(grown, 1, SPRING.swap);
+    growing.start();
+    return () => growing.stop();
+  }, [name, grown, reduce]);
+  return <Animated.View style={{transform: [{scale: grown}]}}><Icon name={name} color={color} size={size} /></Animated.View>;
+}
+
+/** Copies on a press, and is a tick for a moment after it. */
+export function CopyButton({label, onCopy, style}: {label: string; onCopy: () => void; style?: StyleProp<ViewStyle>}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const done = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(done);
+  }, [copied]);
+  return <Tip text={copied ? 'Copied' : label}>
+    <Hoverable press={0.9} accessibilityRole="button" accessibilityLabel={copied ? 'Copied' : label} hitSlop={2} onPress={() => { onCopy(); setCopied(true); }}
+      style={({hovered, pressed}) => [styles.iconButton, (hovered || pressed) && {backgroundColor: colors.fill}, style]}>
+      {({hovered}) => <SwapIcon name={copied ? 'check' : 'copy'} color={copied || hovered ? colors.text : colors.secondary} size={15} />}
+    </Hoverable>
+  </Tip>;
 }
 
 /** A box that is ticked or not, with its label at the right. */

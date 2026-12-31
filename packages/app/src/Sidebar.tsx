@@ -161,7 +161,7 @@ function SectionHeader({title, first, children}: {title: string; first?: boolean
 export const Sidebar = memo(function Sidebar({
   project, channels, dms, currentId, width, providers, userName, newChatTip, settingsTip, settingsOpen, update, onUpdate,
   onResizeEnd, onOpen, onOpenDm, onDmSettings, onReorderDms, onNewChat, onRename, onMarkRead, onArchive, onDelete,
-  notesOpen, onNotes, artifactsOpen, onArtifacts, archivedOpen, onArchived, onEditProject, onMarkProjectRead, onRemoveProject,
+  notesOpen, onNotes, artifactsOpen, onArtifacts, archivedOpen, onArchived, onArchiveAll, onEditProject, onMarkProjectRead, onRemoveProject,
   onAskLimits, onOpenProvider, onProfile, onSettings, onMenu, environments, arriving, loading,
 }: {
   project: Project | null;
@@ -192,6 +192,8 @@ export const Sidebar = memo(function Sidebar({
   artifactsOpen?: boolean; onArtifacts?: (project: Project) => void;
   /** The Archived page (or an archived chat) is on screen, and what opens it. */
   archivedOpen?: boolean; onArchived?: () => void;
+  /** Asks first, then archives the project's chats. Not given when there are none to archive. */
+  onArchiveAll?: () => void;
   onEditProject?: (project: Project) => void;
   onMarkProjectRead?: (project: Project) => void;
   onRemoveProject?: (project: Project) => void;
@@ -214,8 +216,10 @@ export const Sidebar = memo(function Sidebar({
   const [projectMenu, setProjectMenu] = useState<Rect | null>(null);
   const [menu, setMenu] = useState<{channelId: string; anchor: Rect} | null>(null);
   const openChannelMenu = useCallback((channelId: string, anchor: Rect) => setMenu({channelId, anchor}), []);
+  const [archivedMenu, setArchivedMenu] = useState<Rect | null>(null);
   const [environmentMenu, setEnvironmentMenu] = useState<{id: string; anchor: Rect} | null>(null);
   const openEnvironmentMenu = useCallback((id: string, anchor: Rect) => setEnvironmentMenu({id, anchor}), []);
+  const openArchivedMenu = useCallback((_: string, anchor: Rect) => setArchivedMenu(anchor), []);
   const [showAllChats, setShowAllChats] = useState(false);
 
   const projectId = project?.id ?? null;
@@ -342,7 +346,8 @@ export const Sidebar = memo(function Sidebar({
   const projectMenuOpen = !!(project && !loading && projectMenu && hasProjectMenu);
   const chatMenuOpen = !!(shown && menu && (shown.archived ? (onArchive || onDelete) : (editable || readable(shown))));
   const environmentMenuOpen = !!(environments && shownEnvironment && environmentMenu);
-  const anyMenuOpen = projectMenuOpen || chatMenuOpen || environmentMenuOpen;
+  const archivedMenuOpen = !!(onArchiveAll && archivedMenu);
+  const anyMenuOpen = projectMenuOpen || chatMenuOpen || environmentMenuOpen || archivedMenuOpen;
   useEffect(() => { onMenu(anyMenuOpen); }, [anyMenuOpen, onMenu]);
   useEffect(() => () => onMenu(false), [onMenu]);
   useEffect(() => { if (projectMenu && !projectMenuOpen) setProjectMenu(null); }, [projectMenu, projectMenuOpen]);
@@ -390,7 +395,8 @@ export const Sidebar = memo(function Sidebar({
       </View> : project ? <>
       {onNotes ? <Row label="Notes" icon="notes" state={null} bold={false} selected={!!notesOpen} onPress={handleOpenNotes} /> : null}
       {onArtifacts ? <Row label="Artifacts" icon="shapes" state={null} bold={false} selected={!!artifactsOpen} onPress={handleOpenArtifacts} /> : null}
-      {onArchived ? <Row label="Archived" icon="archive" state={null} bold={false} selected={!!archivedOpen} onPress={onArchived} /> : null}
+      {onArchived ? <Row label="Archived" icon="archive" state={null} bold={false} selected={!!archivedOpen} open={archivedMenuOpen} onPress={onArchived}
+        channelId="archived" onOpenMenu={onArchiveAll ? openArchivedMenu : undefined} /> : null}
       <SectionHeader title="Chats" first={!onNotes && !onArtifacts && !onArchived}>
         {onNewChat ? <Tip text={newChatTip}><SideButton icon="plus" label="New chat" size={16} box={26} onPress={onNewChat} /></Tip> : null}
       </SectionHeader>
@@ -461,6 +467,10 @@ export const Sidebar = memo(function Sidebar({
         {onDelete && (onRename || readable(shown) || onArchive) ? <MenuRule /> : null}
         {onDelete ? <MenuRow label="Delete…" icon="trash" danger onPress={run(() => onDelete(shown))} /> : null}
       </>}
+    </Popover> : null}
+    {archivedMenuOpen && onArchiveAll ? <Popover anchor={rowMenu(archivedMenu, 190)} width={190} offset={0}
+      label="Options for Archived" onClose={() => setArchivedMenu(null)} style={styles.menu}>
+      <MenuRow label="Archive all chats…" icon="archive" onPress={() => { setArchivedMenu(null); onArchiveAll(); }} />
     </Popover> : null}
     {environmentMenuOpen && environments && shownEnvironment && environmentMenu ? <Popover anchor={rowMenu(environmentMenu.anchor, 190)} width={190} offset={0}
       label={`Options for ${shownEnvironment.name}`} onClose={() => setEnvironmentMenu(null)} style={styles.menu}>

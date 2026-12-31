@@ -3,7 +3,7 @@ import type {Artifact, ClaudeArtifact, ClaudeArtifacts, FileView, ProviderId} fr
 
 /** One row: a project's own has `artifact`, one of the Claude account `url` and `version`. */
 export type ArtifactItem = {
-  key: string; title: string; at: number; page: boolean; provider: ProviderId | null;
+  key: string; title: string; at: number; page: boolean; provider: ProviderId | null; kind?: string;
   artifact?: Artifact; url?: string; version?: string;
 };
 

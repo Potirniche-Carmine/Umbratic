@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationTargetChannel, chatAfter, chatModelName, fallbackChat, folderName, lastAt, projectChat, projectChats, projectDot} from '../../packages/app/src/projects.ts';
+import {archivable, automationTargetChannel, chatAfter, chatModelName, fallbackChat, folderName, lastAt, projectChat, projectChats, projectDot} from '../../packages/app/src/projects.ts';
 
 const provider = (id, name, models) => ({
   id, name, agent: name, cli: id, installed: true, version: '1.0.0', newer: null, signedIn: true,
@@ -154,4 +154,10 @@ test('automationTargetChannel opens lastChannelId when live, else falls back to 
   assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: undefined}, channels), 'team');
   assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-archived'}, channels), 'team');
   assert.equal(automationTargetChannel({channelId: 'team', lastChannelId: 'dm-gone'}, channels), 'team');
+});
+
+test('archiving all of a project leaves what is working, waiting or automated', () => {
+  const chats = [chat('idle', 'p1'), chat('busy', 'p1', {working: true}), chat('asks', 'p1', {waiting: 'question'}), chat('timed', 'p1'),
+    chat('gone', 'p1', {archived: true}), chat('other', 'p2'), direct('dm', 'p1', seat('claude', 'opus'))];
+  assert.deepEqual(archivable(chats, [{channelId: 'timed'}], 'p1'), ['idle', 'dm']);
 });

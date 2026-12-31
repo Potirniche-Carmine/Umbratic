@@ -1,6 +1,6 @@
-import React, {memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
-import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type StyleProp, type ViewStyle} from 'react-native';
-import {aimsAt, placeSubmenu, type Point, type Side, type Size} from './aim';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject} from 'react';
+import {Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type StyleProp, type ViewStyle} from 'react-native';
+import {aimsAt, placeMenu, placeSubmenu, type Point, type Side, type Size} from './aim';
 import {Appear} from './motion';
 import {themed, useTheme} from './theme';
 import {useEscape} from './escape';
@@ -57,17 +57,18 @@ export function PopoverSheet({anchor, width, above, left: placeLeft, offset = 8,
   const left = placeLeft
     ? Math.max(8, Math.min(ax - offset - clampedWidth, Math.max(8, viewport.width - clampedWidth - 8)))
     : Math.max(8, Math.min(ax, Math.max(8, viewport.width - clampedWidth - 8)));
+  const [height, setHeight] = useState(0);
+  const onLayout = useCallback((event: LayoutChangeEvent) => setHeight(Math.ceil(event.nativeEvent.layout.height)), []);
+  const {above: upward, ...placed} = placeMenu({y: ay, height: anchor.height}, height, viewport.height, !!above, offset);
   const place: ViewStyle = placeLeft
     ? {bottom: Math.max(8, Math.min(viewport.height - (ay + anchor.height), Math.max(8, viewport.height - 64))), left}
-    : above
-      ? {bottom: Math.max(8, Math.min(viewport.height - ay + offset, Math.max(8, viewport.height - 64))), left}
-      : {top: Math.max(8, Math.min(ay + anchor.height + offset, Math.max(8, viewport.height - 64))), left};
+    : {...placed, left};
   const originX = Math.max(12, Math.min(clampedWidth - 12, Math.round(ax + anchor.width / 2 - left)));
-  const origin = placeLeft ? '100% 100%' : `${originX}px ${above ? '100%' : '0%'}`;
+  const origin = placeLeft ? '100% 100%' : `${originX}px ${upward ? '100%' : '0%'}`;
   return <>
     {!passive && <Backdrop label="Close menu" onPress={onClose} onPressEvent={onBackdropPress} />}
-    <Appear pointerEvents={passive ? 'none' : 'auto'} origin={origin} offsetY={placeLeft ? 0 : above ? 4 : -4} instant={instant} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
-      {notch && !above && !placeLeft && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
+    <Appear pointerEvents={passive ? 'none' : 'auto'} origin={origin} offsetY={placeLeft ? 0 : upward ? 4 : -4} instant={instant} onLayout={onLayout} accessibilityRole="menu" accessibilityLabel={label} style={[styles.panel, place, {width: clampedWidth}, style]}>
+      {notch && !upward && !placeLeft && <View style={[styles.notch, {left: Math.max(12, Math.min(clampedWidth - 24, ax + anchor.width / 2 - left - 6))}]} />}
       {children}
     </Appear>
   </>;

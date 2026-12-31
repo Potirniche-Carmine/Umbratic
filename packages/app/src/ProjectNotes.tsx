@@ -1,10 +1,12 @@
 import React, {memo, useCallback, useEffect, useRef, useState} from 'react';
-import {Pressable, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
-import {Button, Hoverable, INSTANT_PRESS} from './controls';
+import {StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData} from 'react-native';
+import {Button, Hoverable} from './controls';
 import {FadingScroll} from './FadingScroll';
 import {HEADER_HEIGHT} from './Header';
-import {desktop, keyProps, noFocusRing, pressedKey, windows, type KeyInfo} from './host';
+import {desktop, keyProps, macos, noFocusRing, pressedKey, windows, type KeyInfo} from './host';
+import {Icon} from './Icon';
 import {Markdown} from './Markdown';
+import {Arrive} from './motion';
 import type {Project} from './protocol';
 import {notesCount, NOTES_MOST} from './tasks';
 import {themed, useTheme} from './theme';
@@ -75,25 +77,32 @@ export const ProjectNotes = memo(function ProjectNotes({project, onSave, error, 
   const keys = desktop ? keyProps([{key: 's', mod: true}], onKey)
     : {onKeyPress: (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => { if (onKey(pressedKey(event as never))) event.preventDefault(); }};
   const count = notesCount(text);
+  // Coming back from writing, the notes arrive; opened, they are simply there.
+  const [left, setLeft] = useState(false);
+  useEffect(() => { if (editing) setLeft(true); }, [editing]);
 
+  const empty = !text.trim();
   return <View style={styles.page}>
     <View style={styles.header}>
       <Text selectable={false} accessibilityRole="header" numberOfLines={1} style={styles.title}>Notes</Text>
-      {editing ? <Button label="Done" onPress={done} /> : text.trim() ? <Button label="Edit" onPress={edit} /> : null}
+      {editing && count ? <Text selectable={false} style={styles.count}>{count}</Text> : null}
+      {editing ? <Button label="Done" primary onPress={done} /> : !empty ? <Button label="Edit" icon="pencil" onPress={edit} /> : null}
     </View>
-    {editing ? <View style={[styles.column, styles.editor]}>
+    {editing ? <Arrive key="edit" fresh fills>
       <TextInput autoFocus multiline {...noFocusRing} value={text} maxLength={NOTES_MOST} textAlignVertical="top" onChangeText={change}
         placeholder={NOTES_HINT} placeholderTextColor={colors.placeholder} accessibilityLabel="Notes"
-        selectionColor={windows ? undefined : colors.selection} onBlur={save} {...keys} style={styles.input} />
-      {count ? <Text selectable={false} style={styles.count}>{count}</Text> : null}
-    </View> : !text.trim() ? <Pressable {...INSTANT_PRESS} accessibilityRole="button" accessibilityLabel="Write notes" onPress={edit}
-      style={({pressed}) => [styles.column, styles.empty, pressed && {opacity: 0.72}]}>
+        selectionColor={windows ? undefined : colors.selection} onBlur={save} {...keys} style={[styles.column, styles.input]} />
+    </Arrive> : empty ? <View style={styles.empty}>
+      <View style={styles.emptyIcon}><Icon name="notes" size={22} color={colors.secondary} /></View>
       <Text selectable={false} style={styles.hint}>{NOTES_HINT}</Text>
-    </Pressable> : <FadingScroll surface={colors.bg} onward="page" label="Scroll down" contentContainerStyle={styles.reading}>
-      <View style={styles.column}>
-        <Markdown body={text} />
-      </View>
-    </FadingScroll>}
+      <Button label="Write notes" onPress={edit} />
+    </View> : <Arrive key="read" fresh={left} fills>
+      <FadingScroll surface={colors.bg} onward="page" label="Scroll down" contentContainerStyle={styles.reading}>
+        <View style={styles.column}>
+          <Markdown body={text} />
+        </View>
+      </FadingScroll>
+    </Arrive>}
     {error ? <Hoverable accessibilityRole="alert" accessibilityLabel={error} onPress={onDismissError}
       style={({hovered, pressed}) => [styles.errorWrap, (hovered || pressed) && {opacity: 0.72}]}>
       <Text style={styles.error}>{error}</Text>
@@ -101,18 +110,22 @@ export const ProjectNotes = memo(function ProjectNotes({project, onSave, error, 
   </View>;
 });
 
+const TOP = 32;
 const useStyles = themed(colors => StyleSheet.create({
   page: {flex: 1, minWidth: 0, backgroundColor: colors.bg},
-  header: {height: HEADER_HEIGHT, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 20, paddingRight: 14,
+  header: {height: HEADER_HEIGHT, flexDirection: 'row', alignItems: 'center', gap: 12, paddingLeft: 20, paddingRight: 14,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline},
-  title: {fontSize: 15, fontWeight: '600', color: colors.text},
-  column: {width: '100%', maxWidth: 800, alignSelf: 'center', paddingHorizontal: 28},
-  reading: {paddingTop: 24, paddingBottom: 40},
-  empty: {flex: 1, paddingTop: 24},
-  hint: {fontSize: 15, lineHeight: 22, color: colors.placeholder},
-  editor: {flex: 1, minHeight: 0, paddingTop: 24, paddingBottom: 20, gap: 6},
-  input: {flex: 1, padding: 0, fontSize: 15, lineHeight: 22, color: colors.text, outlineWidth: 0},
-  count: {fontSize: 11.5, color: colors.muted, textAlign: 'right', fontVariant: ['tabular-nums']},
-  errorWrap: {alignSelf: 'center', maxWidth: 800, paddingHorizontal: 28, paddingVertical: 10},
+  title: {flex: 1, fontSize: 15, fontWeight: '600', color: colors.text},
+  count: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
+  // Read and written in the same column, so that Edit moves no text sideways.
+  column: {width: '100%', maxWidth: 720, alignSelf: 'center', paddingHorizontal: 28},
+  reading: {paddingTop: TOP, paddingBottom: 56},
+  // A Mac sets the caret and the placeholder by the font's own line, not by a line height.
+  input: {flex: 1, minHeight: 0, paddingTop: TOP, paddingBottom: 24, fontSize: 15, ...(macos ? {} : {lineHeight: 23}), color: colors.text, outlineWidth: 0},
+  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', gap: 14, padding: 28, paddingBottom: HEADER_HEIGHT + 28},
+  emptyIcon: {width: 48, height: 48, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  hint: {fontSize: 14, lineHeight: 20, color: colors.muted, textAlign: 'center'},
+  errorWrap: {alignSelf: 'center', maxWidth: 720, paddingHorizontal: 28, paddingVertical: 10},
   error: {fontSize: 13, color: colors.danger},
 }));

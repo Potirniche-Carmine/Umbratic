@@ -18,7 +18,7 @@ import {Connect} from './Connect';
 import {ConfirmDialog, PromptDialog} from './Dialog';
 import {homeDictation} from './dictating';
 import {dmLastChatKey, dmModels, modelChat, nextModelChat} from './dms';
-import {chatAfter, projectChat} from './projects';
+import {archivable, chatAfter, projectChat} from './projects';
 import {pressConfirm, pressEscape, useConfirmActive, useEscapeActive} from './escape';
 import {FileViewer} from './FileViewer';
 import {FolderBrowser, relativePath} from './FolderBrowser';
@@ -38,7 +38,7 @@ import {DURATION, EASE_OUT, NATIVE_DRIVER, Spin, useReducedMotion} from './motio
 import {addedFolders, withFolder} from './folders';
 import {FreshStart} from './FreshStart';
 import {PastChats} from './PastChats';
-import {PortalHost} from './Portal';
+import {PortalHost, type Rect} from './Portal';
 import {ProjectDialog} from './ProjectDialog';
 import {ProjectNotes} from './ProjectNotes';
 import {useLasting, useLinkState} from './remote/useLinkState';
@@ -74,6 +74,7 @@ type DialogState =
   | {kind: 'newProject'}
   | {kind: 'editProject' | 'removeProject'; project: Project}
   | {kind: 'renameChat' | 'deleteChat'; channel: Channel}
+  | {kind: 'archiveAll'; ids: string[]}
   | {kind: 'deleteArtifact'; artifact: Artifact}
   | {kind: 'profile'}
   | {kind: 'jump'}
@@ -734,6 +735,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const [fileRef, setFileRef] = useState<{channelId: string; path: string} | null>(null);
   /** A file shown as it was handed over, a skill's or an artifact's, and where it is on claude.ai. */
   const [skillFile, setSkillFile] = useState<FileView | null>(null);
+  /** The card an artifact was opened from. */
+  const [fileFrom, setFileFrom] = useState<Rect | undefined>(undefined);
   const [fileLink, setFileLink] = useState<string | undefined>(undefined);
   const [openSkillName, setOpenSkillName] = useState<string | null>(null);
   const [openBrowser, setOpenBrowser] = useState<BrowserSession | null>(null);
@@ -1065,8 +1068,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     setFileRef({channelId, path});
   }, [channelId]);
   const fileOpener = can('files.read') ? openFile : undefined;
-  const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setFileLink(undefined); setSkillFile(file); }, []);
-  const onOpenArtifact = useCallback((file: FileView, link?: string) => { setFileRef(null); setFileLink(link); setSkillFile(file); }, []);
+  const onOpenSkillFile = useCallback((file: FileView) => { setFileRef(null); setFileLink(undefined); setFileFrom(undefined); setSkillFile(file); }, []);
+  const onOpenArtifact = useCallback((file: FileView, link?: string, from?: Rect) => { setFileRef(null); setFileLink(link); setFileFrom(from); setSkillFile(file); }, []);
   const closeViewer = useCallback(() => { setFileRef(null); setSkillFile(null); }, []);
 
   const noChat = !!snapshot && !connect && !noProjects && (homeChosen || !channel);
@@ -1527,6 +1530,18 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     }
     void actions.archiveChats([item.id], archived);
   }, [channels, actions, can]);
+  const allChats = useMemo(() => (openProject ? archivable(channels ?? [], automations, openProject.id) : []), [channels, automations, openProject]);
+  const onArchiveAll = useCallback(() => setDialog({kind: 'archiveAll', ids: allChats}), [allChats]);
+  const onArchiveAllConfirm = useCallback((ids: string[]) => {
+    const active = channelRef.current;
+    if (!active || !ids.includes(active.id)) { void actions.archiveChats(ids, true); return; }
+    if (!can('channels.create')) { actions.goHome(); void actions.archiveChats(ids, true); return; }
+    // The new one first, so that no other page shows between them. An empty chat is its own new one.
+    void actions.newChat(active.projectId).then(id => {
+      const old = ids.filter(one => one !== id);
+      if (id && old.length) void actions.archiveChats(old, true);
+    });
+  }, [actions, can]);
   const onUnarchiveChat = useCallback((item: Channel) => { void actions.archiveChats([item.id], false); }, [actions]);
   const onDeleteChatConfirm = useCallback((item: Channel) => {
     const active = channelRef.current;
@@ -1907,6 +1922,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
           onArtifacts={can('artifacts.list') ? onArtifacts : undefined}
           archivedOpen={showArchived || !!(channel?.archived && !noChat)}
           onArchived={onArchived}
+          onArchiveAll={can('dms.archive') && allChats.length ? onArchiveAll : undefined}
           width={settings.sidebarWidth ?? SIDEBAR_WIDTH}
           providers={snapshot?.providers ?? EMPTY_PROVIDERS}
           userName={settings.userName}
@@ -2010,6 +2026,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     {dialog?.kind === 'addEnvironment' && environments && <AddEnvironmentDialog onAdd={environments.add} onAddServer={environments.addServer} resolveHost={environments.resolveHost} browse={environments.browse} onClose={close} />}
     {dialog?.kind === 'renameEnvironment' && environments && <PromptDialog title="Rename environment" initial={dialog.environment.name} confirm="Rename" onClose={close}
       onSubmit={name => environments.rename(dialog.environment.id, name)} />}
+    {dialog?.kind === 'archiveAll' && <ConfirmDialog title={dialog.ids.length === 1 ? 'Archive 1 chat?' : `Archive all ${dialog.ids.length} chats?`} confirm="Archive" onClose={close}
+      body="Chats that are working, waiting for you or have an automation stay." onConfirm={() => onArchiveAllConfirm(dialog.ids)} />}
     {dialog?.kind === 'deleteArtifact' && <ConfirmDialog title={`Delete ${dialog.artifact.title}?`} confirm="Delete" onClose={close}
       body="This cannot be undone." onConfirm={() => { actions.removeArtifact(dialog.artifact.projectId, dialog.artifact.id).catch(() => undefined); }} />}
     {dialog?.kind === 'removeEnvironment' && environments && <ConfirmDialog title={`Remove ${dialog.environment.name}?`} confirm="Remove" onClose={close}
@@ -2024,7 +2042,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
       onSave={canEditSkill ? actions.saveSkill : undefined}
       onRemove={canRemoveSkill ? actions.removeSkill : undefined}
       onClose={() => setOpenSkillName(null)} /> : null}
-    {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined} link={skillFile ? fileLink : undefined}
+    {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined} link={skillFile ? fileLink : undefined} from={skillFile ? fileFrom : undefined}
       load={actions.readFile} loadPage={actions.readPage} here={!away} onOpenFile={fileOpener} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
       watch={actions.watchBrowser} listen={actions.onBrowserFrame} onShown={actions.shownBrowserFrame} onClose={closeBrowser} />}

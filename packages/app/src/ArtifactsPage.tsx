@@ -7,9 +7,9 @@ import {Button, Hoverable, Segmented, Tip} from './controls';
 import {FadingScroll} from './FadingScroll';
 import {HEADER_HEIGHT} from './Header';
 import {hoverProps, openLink} from './host';
-import {Icon} from './Icon';
-import {EASE_OUT, NATIVE_DRIVER} from './motion';
-import {useViewport} from './Portal';
+import {Icon, type IconName} from './Icon';
+import {Appear, EASE_OUT, NATIVE_DRIVER, SPRING, useReducedMotion, useSpring} from './motion';
+import {measure, useViewport, type Rect} from './Portal';
 import type {Artifact, ClaudeArtifacts, FileView, Project} from './protocol';
 import {ProviderMark} from './ProviderMark';
 import {themed, useTheme} from './theme';
@@ -47,7 +47,7 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
   /** Claude Code is connected, so the account's artifacts can be asked for. */
   claude: boolean;
   paused: boolean;
-  onOpen: (file: FileView, link?: string) => void;
+  onOpen: (file: FileView, link?: string, from?: Rect) => void;
   /** Starts a chat to make one. */
   onNew?: () => void;
   onDelete: (artifact: Artifact) => void;
@@ -95,20 +95,20 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
     }, cause => { if (alive.current) setError(messageOf(cause)); });
   }, [shown, actions, kept, refresh]);
 
-  const openNow = (item: ArtifactItem) => {
+  const openNow = (item: ArtifactItem, from: Rect) => {
     if (opening) return;
     if (item.url && !item.page) { openLink(item.url); return; }
     const fileKey = artifactFileKey(item);
     const cached = kept.files.get(fileKey);
     if (cached) {
       setError(null);
-      onOpen(pageOf(cached, item.title), item.url);
+      onOpen(pageOf(cached, item.title), item.url, from);
       return;
     }
     setOpening(item.key);
     setError(null);
     kept.files.load(fileKey, () => (item.url ? actions.readClaudeArtifact(item.url, item.version!) : actions.readArtifact(item.artifact!.path))).then(
-      file => { if (alive.current) onOpen(pageOf(file, item.title), item.url); },
+      file => { if (alive.current) onOpen(pageOf(file, item.title), item.url, from); },
       cause => { if (alive.current) setError(messageOf(cause)); },
     ).finally(() => { if (alive.current) setOpening(null); });
   };
@@ -116,7 +116,7 @@ export const ArtifactsPage = memo(function ArtifactsPage({project, actions, clau
   // One function for as long as the page is there, so that opening one card draws only that card again.
   const latest = useRef(openNow);
   latest.current = openNow;
-  const open = useCallback((item: ArtifactItem) => latest.current(item), []);
+  const open = useCallback((item: ArtifactItem, from: Rect) => latest.current(item, from), []);
 
   const listed = shown === 'claude' ? account?.items : mine;
   const items = useMemo(() => newestFirst(listed ?? []), [listed]);
@@ -209,39 +209,56 @@ function usePreview(item: ArtifactItem, previews: Previews, actions: ArtifactAct
 
 const ArtifactCard = memo(function ArtifactCard({item, width, age, opening, previews, files, actions, onOpen, onDelete}: {
   item: ArtifactItem; width: number; age: string; opening: boolean; previews: Previews; files: ArtifactFileCache; actions: ArtifactActions;
-  onOpen: (item: ArtifactItem) => void; onDelete: (artifact: Artifact) => void;
+  onOpen: (item: ArtifactItem, from: Rect) => void; onDelete: (artifact: Artifact) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
   const [hovered, setHovered] = useState(false);
   const {picture, late, onError} = usePreview(item, previews, actions);
   const {artifact} = item;
+  const card = useRef<View>(null);
+  const still = useReducedMotion();
+  const lift = useSpring(hovered && !still ? 1 : 0, SPRING.lift);
+  const rise = useMemo(() => lift.interpolate({inputRange: [0, 1], outputRange: [0, -4]}), [lift]);
   const onHover = useCallback((next: boolean) => {
     setHovered(next);
     if (next && !item.url && item.artifact) {
       files.prefetch(artifactFileKey(item), () => actions.readArtifact(item.artifact!.path));
     }
   }, [item, files, actions]);
+  const away = !item.page;
   return <View {...hoverProps(onHover)} style={{width}}>
-    <Hoverable press={0.985} accessibilityRole="button" accessibilityLabel={`Open ${item.title}`} onPress={() => onOpen(item)} style={() => null}>
-      <View style={[styles.preview, {height: Math.round(width * 0.625)}, hovered && {borderColor: colors.faint}]}>
-        {picture ? <PreviewPicture uri={picture} fades={late} onError={onError} />
-          : picture === null ? <Icon name={item.page ? 'file' : 'external'} size={22} color={colors.faint} /> : null}
-        {opening ? <View style={styles.opening}><ActivityIndicator size="small" color={colors.text} /></View> : null}
-      </View>
+    <Hoverable press={0.975} accessibilityRole="button" accessibilityLabel={away ? `Open ${item.title} on claude.ai` : `Open ${item.title}`}
+      onPress={() => { measure(card).then(from => onOpen(item, from)); }} style={() => null}>
+      <Animated.View ref={card} collapsable={false} style={[styles.preview, hovered && styles.previewOver, {height: Math.round(width * 0.625), transform: [{translateY: rise}]}]}>
+        <View style={styles.inside}>
+          {picture ? <PreviewPicture uri={picture} fades={late} onError={onError} />
+            : picture === null ? <View style={styles.cover}>
+              <View style={styles.coverIcon}><Icon name={KIND_ICONS[item.kind ?? ''] ?? 'file'} size={20} color={colors.secondary} /></View>
+              {away && item.kind ? <Text selectable={false} style={styles.coverKind}>{item.kind}</Text> : null}
+            </View> : null}
+          {opening ? <View style={styles.opening}><ActivityIndicator size="small" color={colors.text} /></View> : null}
+        </View>
+      </Animated.View>
       <View style={styles.caption}>
         {item.provider ? <ProviderMark provider={item.provider} size={14} /> : null}
         <Text selectable={false} numberOfLines={1} style={styles.name}>{item.title}</Text>
         <Text selectable={false} style={styles.age}>{age}</Text>
       </View>
     </Hoverable>
-    {hovered && artifact ? <View style={styles.remove}>
-      <Tip text="Delete"><Hoverable press={0.92} accessibilityRole="button" accessibilityLabel={`Delete ${item.title}`} onPress={() => onDelete(artifact)}
-        style={({hovered: over}) => [styles.removeButton, over && {borderColor: colors.faint}]}>
-        {({hovered: over}) => <Icon name="trash" size={14} color={over ? colors.danger : colors.secondary} />}
-      </Hoverable></Tip>
-    </View> : null}
+    {/* Beside the card rather than in it, so a press on it is not also a press on the card. */}
+    {hovered && (artifact || away) ? <Animated.View pointerEvents={artifact ? 'box-none' : 'none'} style={[styles.corner, {transform: [{translateY: rise}]}]}>
+      <Appear origin="100% 0%" from={0.8}>
+        {artifact ? <Tip text="Delete"><Hoverable press={0.9} accessibilityRole="button" accessibilityLabel={`Delete ${item.title}`} onPress={() => onDelete(artifact)}
+          style={({hovered: over}) => [styles.cornerButton, over && {borderColor: colors.faint}]}>
+          {({hovered: over}) => <Icon name="trash" size={14} color={over ? colors.danger : colors.secondary} />}
+        </Hoverable></Tip> : <View style={styles.cornerButton}><Icon name="external" size={14} color={colors.secondary} /></View>}
+      </Appear>
+    </Animated.View> : null}
   </View>;
 });
+
+/** What stands for an artifact that is no page, by what claude.ai calls it. */
+const KIND_ICONS: Record<string, IconName> = {Design: 'shapes', Docs: 'notes'};
 
 /** A picture that came after its card fades in; one that was kept is simply there. */
 function PreviewPicture({uri, fades, onError}: {uri: string; fades: boolean; onError?: () => void}) {
@@ -268,14 +285,21 @@ const useStyles = themed(colors => StyleSheet.create({
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: HEADER_HEIGHT},
   hint: {fontSize: 14, color: colors.muted},
   error: {paddingTop: 14, paddingHorizontal: 28, fontSize: 13, color: colors.danger, textAlign: 'center'},
-  preview: {borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.panel, overflow: 'hidden',
-    alignItems: 'center', justifyContent: 'center'},
+  preview: {borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.panel,
+    shadowColor: colors.shadow, shadowOpacity: 0, shadowRadius: 18, shadowOffset: {width: 0, height: 10}},
+  previewOver: {borderColor: colors.faint, shadowOpacity: 0.14},
+  // Its corners are cut here: a view that hides what is past its edge shows no shadow on a Mac.
+  inside: {flex: 1, borderRadius: 11.5, overflow: 'hidden', alignItems: 'center', justifyContent: 'center'},
+  cover: {alignItems: 'center', gap: 9},
+  coverIcon: {width: 44, height: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.raised,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
+  coverKind: {fontSize: 12.5, color: colors.secondary},
   picture: {width: '100%', height: '100%'},
   opening: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.backdrop},
-  caption: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingTop: 9, paddingHorizontal: 2},
+  caption: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingTop: 10, paddingHorizontal: 2},
   name: {flex: 1, minWidth: 0, fontSize: 13.5, fontWeight: '500', color: colors.text},
   age: {fontSize: 12, color: colors.muted, fontVariant: ['tabular-nums']},
-  remove: {position: 'absolute', top: 8, right: 8},
-  removeButton: {width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.raised,
+  corner: {position: 'absolute', top: 8, right: 8},
+  cornerButton: {width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.raised,
     borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
 }));

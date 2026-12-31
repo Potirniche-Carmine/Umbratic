@@ -47,3 +47,20 @@ export function placeSubmenu(row: Box, size: Size, viewport: Size): {side: Side;
   const top = Math.max(MARGIN, Math.min(row.y - INSET, viewport.height - MARGIN - size.height));
   return {side, left, top};
 }
+
+/**
+ * Where a menu of `height` goes down the window, and whether it opens upward: on the side it was asked for while all
+ * of it fits there, else on the other when it fits there, else wherever the window shows the most of it. A height of
+ * 0, before the menu has been laid out, keeps the side it was asked for.
+ */
+export function placeMenu(anchor: {y: number; height: number}, height: number, windowHeight: number, above: boolean, offset: number): {top: number; above: boolean} | {bottom: number; above: boolean} {
+  const under = anchor.y + anchor.height + offset;
+  const over = anchor.y - offset;
+  const fitsUnder = under + height <= windowHeight - MARGIN;
+  const fitsOver = over - height >= MARGIN;
+  const upward = above ? fitsOver || !fitsUnder : !fitsUnder && fitsOver;
+  const most = Math.max(MARGIN, windowHeight - MARGIN - Math.max(height, 56));
+  return upward
+    ? {bottom: Math.max(MARGIN, Math.min(windowHeight - over, most)), above: true}
+    : {top: Math.max(MARGIN, Math.min(under, most)), above: false};
+}

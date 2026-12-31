@@ -36,6 +36,14 @@ export function projectChats(channels: Channel[], projectId: string): {chats: Ch
   return {chats: chats.sort(newest), direct: direct.sort(newest), archived: archived.sort(newest)};
 }
 
+/** The chats that archiving all of a project's takes: not one that is working, waits for the person or has an automation. */
+export function archivable(channels: Channel[], automations: Pick<Automation, 'channelId'>[], projectId: string): string[] {
+  const kept = new Set(automations.map(item => item.channelId));
+  return channels
+    .filter(item => item.projectId === projectId && !item.archived && !item.working && dot(item) !== 'waiting' && !kept.has(item.id))
+    .map(item => item.id);
+}
+
 /** The most pressing dot of a project's chats that are not archived: waiting, then unread, then working. */
 export function projectDot(channels: Channel[], projectId: string): Dot | null {
   let unread = false;

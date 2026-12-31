@@ -9,7 +9,7 @@ export const NATIVE_DRIVER = macos;
 export const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
 export const EASE_IN_OUT = Easing.bezier(0.77, 0, 0.175, 1);
 export const DURATION = {press: 80, tip: 100, menu: 110, modal: 140, exit: 90, settings: 0, environment: 160} as const;
-export const SPRING = {pressIn: 0.08, pressOut: 0.16, segment: 0.16, toggle: 0.16, popover: 0.13, modal: 0.16} as const;
+export const SPRING = {pressIn: 0.08, pressOut: 0.16, segment: 0.16, toggle: 0.16, popover: 0.13, modal: 0.16, swap: 0.28, lift: 0.26} as const;
 
 // Whether the person asked their computer for less motion: asked once, and heard of when it changes.
 let reduced = false;
@@ -111,7 +111,7 @@ export function Appear({origin, from = 0.96, offsetY = 0, response = SPRING.popo
   return <Animated.View {...rest} pointerEvents={exiting ? 'none' : rest.pointerEvents} style={[style, {opacity, ...(transform.length ? {transform} : null), transformOrigin: origin}]}>{children}</Animated.View>;
 }
 
-function ArriveAnimated({children}: {children: ReactNode}) {
+function ArriveAnimated({fills, children}: {fills?: boolean; children: ReactNode}) {
   const reduce = useReducedMotion();
   const shown = useRef(new Animated.Value(0)).current;
   useEffect(() => {
@@ -121,13 +121,13 @@ function ArriveAnimated({children}: {children: ReactNode}) {
     return () => arriving.stop();
   }, [shown]);
   const rise = reduce ? 0 : shown.interpolate({inputRange: [0, 1], outputRange: [3, 0]});
-  return <Animated.View style={reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}}>{children}</Animated.View>;
+  return <Animated.View style={[fills && {flex: 1, minHeight: 0}, reduce ? {opacity: shown} : {opacity: shown, transform: [{translateY: rise}]}]}>{children}</Animated.View>;
 }
 
-/** Something new in a list, as it arrives: a short fade, rising a few points into its place. */
-export function Arrive({fresh, children}: {fresh: boolean; children: ReactNode}) {
+/** Something new in a list, or a page that takes another's place (`fills`), as it arrives: a short fade, rising a few points into its place. */
+export function Arrive({fresh, fills, children}: {fresh: boolean; fills?: boolean; children: ReactNode}) {
   const moves = useRef(fresh).current;
-  return moves ? <ArriveAnimated>{children}</ArriveAnimated> : <>{children}</>;
+  return moves ? <ArriveAnimated fills={fills}>{children}</ArriveAnimated> : <>{children}</>;
 }
 
 /** Opacity-only fade for modal backdrops: enters in 110ms and exits in 80ms on the compositor. */

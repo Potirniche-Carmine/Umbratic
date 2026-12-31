@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {aimsAt, placeSubmenu} from '../../packages/app/src/aim.ts';
+import {aimsAt, placeMenu, placeSubmenu} from '../../packages/app/src/aim.ts';
 
 // A submenu to the right of a menu whose right edge is at x 300, from y 100 to 300.
 const right = {x: 304, y: 100, width: 180, height: 200};
@@ -55,4 +55,18 @@ test('it stays inside the window from top to bottom', () => {
   assert.equal(placeSubmenu(row, {width: 180, height: 120}, {width: 1000, height: 700}).top, 572);
   assert.equal(placeSubmenu({...row, y: 2}, {width: 180, height: 120}, {width: 1000, height: 700}).top, 8);
   assert.equal(placeSubmenu(row, {width: 180, height: 900}, {width: 1000, height: 700}).top, 8);
+});
+
+test('a menu opens on the side with room for all of it', () => {
+  const at = y => ({y, height: 0});
+  assert.deepEqual(placeMenu(at(100), 120, 700, false, 0), {top: 100, above: false});
+  // Low in the window: upward from the pointer.
+  assert.deepEqual(placeMenu(at(650), 120, 700, false, 0), {bottom: 50, above: true});
+  // Asked to open upward from near the top: downward.
+  assert.deepEqual(placeMenu({y: 60, height: 20}, 120, 700, true, 8), {top: 88, above: false});
+  // Room on neither side: all of it that fits, from the window's edge.
+  assert.deepEqual(placeMenu(at(100), 180, 200, false, 0), {top: 12, above: false});
+  assert.deepEqual(placeMenu(at(100), 400, 200, false, 0), {top: 8, above: false});
+  // Not laid out yet: on the side asked for.
+  assert.deepEqual(placeMenu(at(300), 0, 700, true, 8), {bottom: 408, above: true});
 });
