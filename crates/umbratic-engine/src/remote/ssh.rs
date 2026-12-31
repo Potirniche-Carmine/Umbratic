@@ -119,6 +119,9 @@ pub struct Servers {
     asks: Arc<Asks>,
 }
 
+type SshRun = (Target, HashSet<String>, bool);
+type AnswerSender = oneshot::Sender<Option<(String, bool)>>;
+
 /// The door `ssh` asks through, and what was asked and answered.
 struct Asks {
     events: broadcast::Sender<BroadcastEvent>,
@@ -126,9 +129,9 @@ struct Asks {
     door: OnceCell<(u16, String)>,
     /// Each `ssh` running, by the word in its environment: whose it is, what it asked so far, and whether the person
     /// cancelled, after which it is answered nothing more, at once.
-    runs: Mutex<HashMap<String, (Target, HashSet<String>, bool)>>,
+    runs: Mutex<HashMap<String, SshRun>>,
     /// The questions waiting for the person, by id: what they answered, and whether to remember it.
-    waiting: Mutex<HashMap<String, oneshot::Sender<Option<(String, bool)>>>>,
+    waiting: Mutex<HashMap<String, AnswerSender>>,
     /// The answers kept for each server, by environment id and question, until the person disconnects.
     kept: Mutex<HashMap<String, HashMap<String, String>>>,
     /// Those the person asked to remember.
@@ -263,11 +266,11 @@ fn rememberable(question: &str) -> bool {
 }
 
 impl Asks {
-    fn tell(&self, data: Value) {
+    fn tell(&self, data: &Value) {
         if self.events.receiver_count() == 0 {
             return;
         }
-        let _ = self.events.send(BroadcastEvent::new("serverprompt", &data));
+        let _ = self.events.send(BroadcastEvent::new("serverprompt", data));
     }
 
     /// The door, opened the first time it is needed, and the task answering at it.
@@ -358,11 +361,11 @@ impl Asks {
         held(&self.waiting).insert(id.clone(), send);
         let vault = self.vault.clone();
         let saves = secret && rememberable(question) && tokio::task::spawn_blocking(move || vault.works()).await.unwrap_or(false);
-        self.tell(json!({"id": id, "environment": target.id, "name": target.name, "prompt": question.trim(), "kind": kind(question), "again": again, "canSave": saves}));
+        self.tell(&json!({"id": id, "environment": target.id, "name": target.name, "prompt": question.trim(), "kind": kind(question), "again": again, "canSave": saves}));
         let answer = tokio::time::timeout(ANSWER_TIME, wait).await.ok().and_then(Result::ok).flatten();
         if held(&self.waiting).remove(&id).is_some() {
             // Not answered in time: the windows close the question.
-            self.tell(json!({"id": id, "closed": true}));
+            self.tell(&json!({"id": id, "closed": true}));
         }
         match answer {
             Some((answer, remember)) if secret => {
@@ -562,7 +565,7 @@ async fn setup_with(asks: &Arc<Asks>, target: &Target, program: &str, replace: b
         .map_err(|_| format!("{} took too long to answer.", host_name(destination)))?
         .map_err(|error| error.to_string())?;
     let said = String::from_utf8_lossy(&output.stderr);
-    let last = said.lines().map(str::trim).filter(|line| !line.is_empty()).last().unwrap_or_default();
+    let last = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default();
     if !output.status.success() {
         if run.cancelled() {
             return Err(cancelled(target));
@@ -620,7 +623,7 @@ async fn tunnel(asks: &Arc<Asks>, target: &Target, local: u16, remote: u16) -> R
             if run.cancelled() {
                 return Err(cancelled(target));
             }
-            let last = said.lines().map(str::trim).filter(|line| !line.is_empty()).last().unwrap_or("it closed");
+            let last = said.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or("it closed");
             return Err(format!("The SSH tunnel to {host} closed: {last}"));
         }
         if TcpStream::connect(("127.0.0.1", local)).await.is_ok() {

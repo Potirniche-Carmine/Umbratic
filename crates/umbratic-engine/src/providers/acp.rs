@@ -274,10 +274,10 @@ async fn negotiate_session<R: AsyncRead + Unpin>(
         if let Some((config_id, value_id)) = find_config_choice(&config_options, "model", &["model"], wanted_model, true) {
             if config_current_value(&config_options, &config_id).as_deref() != Some(value_id.as_str()) {
                 let id = call("session/set_config_option", json!({"sessionId": &session_id, "configId": config_id, "value": value_id}))?;
-                if let Ok(res) = wait_response(reader, line_buf, write_tx, id, launch.name).await {
-                    if let Some(updated) = res["configOptions"].as_array() {
-                        config_options = updated.clone();
-                    }
+                if let Some(updated) =
+                    wait_response(reader, line_buf, write_tx, id, launch.name).await.ok().and_then(|res| res["configOptions"].as_array().cloned())
+                {
+                    config_options = updated;
                 }
             }
         } else if let Some(models) = session_res.get("models").filter(|v| v.is_object()) {
@@ -402,26 +402,30 @@ async fn run_io<R: AsyncRead + Unpin>(
         if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
             if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
                 progress.apply(Event::Error(format_rpc_error(error)));
-            } else if let Some(result) = msg.get("result") {
+                prompt_done = true;
+                break;
+            }
+            if let Some(result) = msg.get("result") {
                 for ev in prompt_usage_events(result) {
                     progress.apply(ev);
                 }
                 let stop = result["stopReason"].as_str();
                 // Antigravity ends the whole turn, as if it were done, at the first thing it is not allowed. It keeps
                 // the session, so it is told what happened and goes on.
-                if !refused.is_empty() && matches!(stop, Some("end_turn" | "cancelled")) {
-                    if went_on < MAX_GO_ON {
-                        went_on += 1;
-                        prompt_id = next_id;
-                        next_id += 1;
-                        let text = go_on_without(&std::mem::take(&mut refused), launch.access);
-                        send_rpc(
-                            &write_tx,
-                            launch.name,
-                            &json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": {"sessionId": &session_id, "prompt": [{"type": "text", "text": text}]}}),
-                        )?;
-                        continue;
-                    }
+                let interrupted = !refused.is_empty() && matches!(stop, Some("end_turn" | "cancelled"));
+                if interrupted && went_on < MAX_GO_ON {
+                    went_on += 1;
+                    prompt_id = next_id;
+                    next_id += 1;
+                    let text = go_on_without(&std::mem::take(&mut refused), launch.access);
+                    send_rpc(
+                        &write_tx,
+                        launch.name,
+                        &json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": {"sessionId": &session_id, "prompt": [{"type": "text", "text": text}]}}),
+                    )?;
+                    continue;
+                }
+                if interrupted {
                     progress.apply(Event::Error(format!("It kept asking for what it is not allowed. The last was {}", refused.join(", "))));
                 }
                 match stop {
@@ -467,20 +471,17 @@ async fn run_io<R: AsyncRead + Unpin>(
                     }
                 }
                 for ev in acp_events(update, &mut tool_calls, &progress.folder) {
-                    if let Some(doing) = progress.apply(ev).map(gist) {
-                        if last_doing.as_deref() != Some(doing.as_str()) {
-                            last_doing = Some(doing.clone());
-                            heard(Heard::Doing(doing));
-                        }
+                    let Some(doing) = progress.apply(ev).map(gist) else { continue };
+                    if last_doing.as_deref() != Some(doing.as_str()) {
+                        last_doing = Some(doing.clone());
+                        heard(Heard::Doing(doing));
                     }
                 }
                 if emit_streams && is_msg_chunk {
-                    if let Some(text) = progress.text.as_deref() {
-                        let t = text.trim();
-                        if !t.is_empty() && text.len() != last_stream_len && last_stream_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
-                            (last_stream_at, last_stream_len) = (Some(std::time::Instant::now()), text.len());
-                            heard(Heard::Stream(t.to_owned()));
-                        }
+                    let text = progress.text.as_deref().unwrap_or_default();
+                    if !text.trim().is_empty() && text.len() != last_stream_len && last_stream_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                        (last_stream_at, last_stream_len) = (Some(std::time::Instant::now()), text.len());
+                        heard(Heard::Stream(text.trim().to_owned()));
                     }
                 } else if emit_streams && is_tool_call && last_stream_len > 0 {
                     (last_stream_len, last_stream_at) = (0, None);
@@ -503,13 +504,13 @@ async fn run_io<R: AsyncRead + Unpin>(
             }
             Some("_x.ai/session_notification") => {
                 let update = &msg["params"]["update"];
-                if update["sessionUpdate"].as_str() == Some("response_completed") {
-                    if let Some((tokens, cached)) = additive_usage(&update["usage"]) {
-                        progress.apply(Event::Usage { tokens, cached, window: None, fallback: false });
-                        if let Some(usage) = progress.usage.take() {
-                            heard(Heard::Usage(usage));
-                        }
-                    }
+                if update["sessionUpdate"].as_str() != Some("response_completed") {
+                    continue;
+                }
+                let Some((tokens, cached)) = additive_usage(&update["usage"]) else { continue };
+                progress.apply(Event::Usage { tokens, cached, window: None, fallback: false });
+                if let Some(usage) = progress.usage.take() {
+                    heard(Heard::Usage(usage));
                 }
             }
             _ => {}
@@ -851,8 +852,8 @@ impl PermCtx<'_> {
                 self.cancel_state.lock().unwrap_or_else(|p| p.into_inner()).pending_permissions.push(rpc_id.clone());
                 self.pending_perms.push(PendingPermission { rpc_id, options, rx, what: format!("{tool_label}: {}", clip(&detail, 400)) });
                 let shown = whole(&detail);
-                let always = acp_allow_rule(self.launch.name, &name, &kind, raw_input, &locations, &tool_label, &shown);
-                heard(Heard::Asks(Asked::by_acp(crate::link::fresh_token(), tool_label, shown, always, tx)));
+                let always = acp_allow_rule(self.launch.name, (&name, &kind), raw_input, &locations, (&tool_label, &shown));
+                heard(Heard::Asks(Box::new(Asked::by_acp(crate::link::fresh_token(), tool_label, shown, always, tx))));
                 Ok(None)
             }
         }

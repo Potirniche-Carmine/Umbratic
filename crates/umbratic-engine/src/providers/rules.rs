@@ -246,12 +246,10 @@ fn file_rule(raw_tool: &str, display_tool: &str, raw_path: &str, shown_detail: &
 /// Computes the "Always allow" rule for an ACP permission prompt from its raw fields, never from free-form titles.
 pub(crate) fn acp_allow_rule(
     provider_name: &str,
-    name: &str,
-    kind: &str,
+    (name, kind): (&str, &str),
     raw_input: &Value,
     locations: &[String],
-    display_tool: &str,
-    shown_detail: &str,
+    (display_tool, shown_detail): (&str, &str),
 ) -> Option<AllowRule> {
     let provider = match provider_name {
         "Antigravity" => "antigravity",
@@ -354,7 +352,7 @@ impl Asked {
     }
 
     /// Host-enforced approval for opening an app, or using an open one, via `umbratic_computer` in `Access::Auto`.
-    pub(crate) fn by_computer(id: String, tool: &str, app: AskApp, detail: String, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
+    pub(crate) fn by_computer(id: String, (tool, detail): (&str, String), app: AskApp, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
         Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), always, to: Answers::Hook(to) }
     }
 

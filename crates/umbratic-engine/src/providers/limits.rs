@@ -581,7 +581,7 @@ pub async fn account(id: ProviderId, paths: &Paths) -> (Option<Account>, Option<
         // It says how much is used, and nothing of whose account it is.
         ProviderId::Antigravity => {
             let said = paths
-                .run_cmd(&program, &["usage", "--json"], Some(&std::env::temp_dir()), &[], Some(QUICK), false)
+                .run_cmd((&program, &["usage", "--json"]), (Some(&std::env::temp_dir()), &[]), Some(QUICK), false)
                 .await
                 .ok()
                 .filter(|out| out.success)

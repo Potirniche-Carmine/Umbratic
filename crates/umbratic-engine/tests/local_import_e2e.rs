@@ -90,7 +90,7 @@ async fn turn(paths: &Paths, data: &Path, model: &str, folder: &Path, session: O
         computer: None,
         live: None,
         teammates: false,
-        apart: false,
+        replies: providers::Replies::Together,
         asks: false,
         sandbox: Some(Bounds { data, internet: false }),
     };

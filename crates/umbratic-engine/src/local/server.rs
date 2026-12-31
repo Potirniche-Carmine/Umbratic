@@ -405,7 +405,8 @@ pub(super) async fn start_and_wait(port: u16, spec: &StartSpec<'_>) -> Result<Pr
     let log = std::fs::File::create(&log_path).map_err(cannot)?;
     let errors = log.try_clone().map_err(cannot)?;
     let mut process =
-        providers::start_process(spec.program, spec.arguments, spec.environment, spec.cwd, Stdio::from(log), Stdio::from(errors)).map_err(cannot)?;
+        providers::start_process(spec.program, spec.arguments, spec.environment, spec.cwd, (Stdio::null(), Stdio::from(log), Stdio::from(errors)))
+            .map_err(cannot)?;
     if let Some(pid) = process.id() {
         let _ = std::fs::write(&record_path, json!({"pid": pid}).to_string());
     }

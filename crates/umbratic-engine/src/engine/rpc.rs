@@ -99,7 +99,7 @@ impl Engine {
     }
 
     /// Runs what reads or writes the disk off the threads that answer sockets.
-    async fn blocking<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&Arc<Engine>) -> Answer<T> + Send + 'static) -> Answer<T> {
+    pub(super) async fn blocking<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&Arc<Engine>) -> Answer<T> + Send + 'static) -> Answer<T> {
         let engine = self.clone();
         tokio::task::spawn_blocking(move || work(&engine)).await.map_err(|error| format!("Umbratic could not read or write its data: {error}."))?
     }

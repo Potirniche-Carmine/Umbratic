@@ -56,11 +56,8 @@ const FORMS: &str = "A schedule is {\"kind\":\"once\",\"at\":<ms>}, {\"kind\":\"
 /// Reads a schedule written by a person or a model, or says what is wrong with it.
 pub fn read(value: serde_json::Value) -> Result<Schedule, String> {
     // A model may write the object as a string of JSON.
-    let value = match value {
-        serde_json::Value::String(text) => serde_json::from_str(&text).map_err(|_| format!("That schedule cannot be read. {FORMS}"))?,
-        value => value,
-    };
-    let schedule: Schedule = serde_json::from_value(value).map_err(|_| format!("That schedule cannot be read. {FORMS}"))?;
+    let schedule: Schedule = if let serde_json::Value::String(text) = value { serde_json::from_str(&text) } else { serde_json::from_value(value) }
+        .map_err(|_| format!("That schedule cannot be read. {FORMS}"))?;
     schedule.checked()
 }
 
@@ -340,18 +337,16 @@ where
 
 /// Reads a model runner (`Seat`) written by a person or a model, or returns `None` for the channel's team.
 pub fn read_model(value: serde_json::Value) -> Result<Option<Seat>, String> {
-    let value = match value {
-        serde_json::Value::Null => return Ok(None),
-        serde_json::Value::String(text) if text.trim().is_empty() => return Ok(None),
-        serde_json::Value::String(text) => serde_json::from_str(&text)
-            .map_err(|_| "That model cannot be read. Use {\"provider\":\"claude\",\"model\":\"...\"} with an optional \"effort\".".to_owned())?,
-        value => value,
-    };
-    if value.is_null() {
-        return Ok(None);
+    let seat: Option<Seat> = if let serde_json::Value::String(text) = value {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&text)
+    } else {
+        serde_json::from_value(value)
     }
-    let mut seat: Seat = serde_json::from_value(value)
-        .map_err(|_| "That model cannot be read. Use {\"provider\":\"claude\",\"model\":\"...\"} with an optional \"effort\".".to_owned())?;
+    .map_err(|_| "That model cannot be read. Use {\"provider\":\"claude\",\"model\":\"...\"} with an optional \"effort\".".to_owned())?;
+    let Some(mut seat) = seat else { return Ok(None) };
     seat.model = seat.model.trim().to_owned();
     if seat.model.is_empty() {
         return Err("Choose a model id.".to_owned());

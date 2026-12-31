@@ -26,7 +26,8 @@ pub use server::Lease;
 
 use crate::gguf;
 use crate::model::{
-    LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId,
+    LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalRun, LocalState, LocalStep, LocalSupport, Model, Provider,
+    ProviderId,
 };
 use crate::providers;
 
@@ -134,8 +135,7 @@ impl ListCtx<'_> {
             total,
             step,
             error,
-            loaded,
-            in_use,
+            run: LocalRun { loaded, in_use },
             subagents: settings.and_then(|s| s.subagents).unwrap_or(true),
         }
     }

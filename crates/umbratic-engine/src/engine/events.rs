@@ -160,12 +160,18 @@ impl Engine {
         self.tell(name, data, About::Everyone, None);
     }
 
-    pub(super) fn emit_snapshot(&self, snapshot: &Snapshot) {
-        self.tell("snapshot", snapshot, About::Everyone, Some("snapshot".to_owned()));
+    pub(super) fn emit_snapshot(&self) -> Answer<Snapshot> {
+        let _publish = held(&self.publishing);
+        let snapshot = self.snapshot()?;
+        self.tell("snapshot", &snapshot, About::Everyone, Some("snapshot".to_owned()));
+        Ok(snapshot)
     }
 
-    pub(super) fn emit_channel(&self, channel: &Channel) {
-        self.tell("channel", channel, About::Everyone, Some(format!("channel\n{}", channel.id)));
+    pub(super) fn emit_channel(&self, id: &str) -> Answer<Channel> {
+        let _publish = held(&self.publishing);
+        let channel = self.single_channel(id)?;
+        self.tell("channel", &channel, About::Everyone, Some(format!("channel\n{id}")));
+        Ok(channel)
     }
 
     pub(super) fn emit_activity(&self, activity: &Activity) {

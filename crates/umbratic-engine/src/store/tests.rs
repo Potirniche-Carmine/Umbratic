@@ -1,6 +1,6 @@
 use super::schema::*;
 use super::*;
-use crate::model::{ImageAttachment, Landing, LandingStatus, Role, ANSWERS, USER};
+use crate::model::{ImageAttachment, Landing, Role, ANSWERS, USER};
 use crate::providers::Seen;
 
 /// The schema this build writes: the baseline and every migration after it.

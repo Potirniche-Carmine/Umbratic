@@ -32,7 +32,12 @@ case "$prompt" in
 esac
 if [ -f "$UMBRATIC_STAND_IN/$cli-limited" ]; then limited; exit 0; fi
 case "$prompt" in
-  *'): Pinned part'*) tool start_task '{"title":"Pinned part","prompt":"Read the notes.","writes":false}'; reply='Starting.' ;;
+  *'): Pinned part'*)
+    if [ -f "$UMBRATIC_STAND_IN/change-worker" ]; then
+      touch "$UMBRATIC_STAND_IN/lead-ready"
+      while [ -f "$UMBRATIC_STAND_IN/change-worker" ]; do sleep 0.05; done
+    fi
+    tool start_task '{"title":"Pinned part","prompt":"Read the notes.","writes":false}'; reply='Starting.' ;;
   *'): Lead limit check'*) reply='Answered after the pause.' ;;
   *'): Waiting message'*) reply='Answered on the new lead.' ;;
   *'): Follow up on new lead'*) reply='Answered on the new lead.' ;;
@@ -225,10 +230,14 @@ async fn whole_run() {
 
     // 1. A worker at its CLI's limit pauses on its own CLI, says until when, and goes on in a fresh session at the reset.
     let pinned = json!({"lead": null, "workers": [{"provider": "codex", "model": "gpt-stand-in", "effort": "default"}], "reviewer": null, "review": false, "access": "auto"});
-    ask(&engine, "team.set", pinned.clone()).await;
+    // Change worker-1 while the lead is already running with the original team.
+    std::fs::write(state.join("change-worker"), "").unwrap();
     std::fs::write(state.join("codex-limited"), "3").unwrap();
     let sent = seconds();
     ask(&engine, "send", json!({"channelId": general, "body": "Pinned part"})).await;
+    until(&engine, &general, "the lead starts", |_| state.join("lead-ready").exists()).await;
+    ask(&engine, "team.set", pinned.clone()).await;
+    std::fs::remove_file(state.join("change-worker")).unwrap();
     let opened = until(&engine, &general, "the task pauses", |opened| status(opened, "Pinned part") == "paused").await;
     let resumes = task(&opened, "Pinned part").unwrap()["resumesAt"].as_i64().unwrap();
     assert!((sent + 2) * 1000 <= resumes && resumes <= (seconds() + 4) * 1000, "{resumes}");

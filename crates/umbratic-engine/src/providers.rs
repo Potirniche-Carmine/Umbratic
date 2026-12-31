@@ -19,13 +19,14 @@ pub use browser::{
     browser_in_effect, browser_program, chromium_in, download_chromium, ensure_claude_mcp_config, installed_browsers, playwright_browsers,
     playwright_mcp_command, McpCommand, BROWSER_MCP_NAME, CHROMIUM_MEGABYTES,
 };
+pub(crate) use cli::limit_notice;
 pub use cli::{agent_name, context_window_for, goal, is_auth_error, later, sign_in_arguments, strip_ansi, takes_system, tells_limits, usage_limit, version_in};
 pub use events::{Did, Heard, Seen, TurnUsage, STEP_PICTURES, STEP_PICTURE_BYTES};
 pub use limits::{account, newest};
 pub use rules::{AllowRule, Asked};
 pub use run::{
-    bridge_binary, command_line, compact, detect, home, install, run, sign_out, signed_in, start_process, start_process_fed, stop_all, stop_left, update,
-    BridgeEnv, CompactReply, ComputerEnv, GitOutput, Paths, Process, Reply, Steering, Turn, Written, COMPUTER_MCP_NAME, UMBRATIC_MCP_NAME,
+    bridge_binary, command_line, compact, detect, home, install, run, sign_out, signed_in, start_process, stop_all, stop_left, update, BridgeEnv, CompactReply,
+    ComputerEnv, GitOutput, Paths, Process, Replies, Reply, Steering, Turn, Written, COMPUTER_MCP_NAME, UMBRATIC_MCP_NAME,
 };
 
 pub(crate) use cli::{act_of, cli, clip, clip_end, gist, hands_out_work, named_act, visible, whole};
@@ -646,7 +647,7 @@ pub(crate) mod tests {
         // Shell commands match across CLIs by exact raw command text, never by display name.
         let c_bash = claude("Bash", "Anything the agent wrote", json!({"command": "git push"})).always.unwrap();
         let x_bash = codex("Bash", json!({"command": "git push"})).always.unwrap();
-        let a_exec = acp_allow_rule("Antigravity", "run_command", "execute", &json!({"CommandLine": "git push"}), &[], "Command", "git push").unwrap();
+        let a_exec = acp_allow_rule("Antigravity", ("run_command", "execute"), &json!({"CommandLine": "git push"}), &[], ("Command", "git push")).unwrap();
         assert_eq!(c_bash.kind, "command");
         assert_eq!(c_bash.key, "git push");
         assert_eq!(c_bash.key, x_bash.key);
@@ -674,12 +675,10 @@ pub(crate) mod tests {
         let x_mcp = codex("mcp__notes__add", json!({"text": "a"})).always.unwrap();
         let a_mcp = acp_allow_rule(
             "Antigravity",
-            "call_mcp_tool",
-            "other",
+            ("call_mcp_tool", "other"),
             &json!({"ServerName": "notes", "ToolName": "add", "Arguments": {"text": "a"}}),
             &[],
-            "notes / add",
-            "a",
+            ("notes / add", "a"),
         )
         .unwrap();
         assert_eq!(c_mcp.kind, "tool");
@@ -704,15 +703,13 @@ pub(crate) mod tests {
         assert!(claude("Write", "Write", json!({"file_path": ""})).always.is_none());
         // Cut-short detail offers nothing.
         let long_cmd = "git push origin feature/very-long-branch-name";
-        assert!(acp_allow_rule("Antigravity", "run_command", "execute", &json!({"CommandLine": long_cmd}), &[], "Command", &cut(long_cmd, 15)).is_none());
+        assert!(acp_allow_rule("Antigravity", ("run_command", "execute"), &json!({"CommandLine": long_cmd}), &[], ("Command", &cut(long_cmd, 15))).is_none());
         assert!(acp_allow_rule(
             "Antigravity",
-            "edit_file",
-            "edit",
+            ("edit_file", "edit"),
             &json!({"path": "/work/very/long/path.rs"}),
             &["/work/very/long/path.rs".into()],
-            "Edit",
-            &cut("/work/very/long/path.rs", 10)
+            ("Edit", &cut("/work/very/long/path.rs", 10))
         )
         .is_none());
     }
@@ -946,7 +943,7 @@ cat > /dev/null
                 computer: None,
                 live: None,
                 teammates: false,
-                apart: false,
+                replies: Replies::Together,
                 asks: true,
                 sandbox: None,
             };
@@ -1007,7 +1004,7 @@ cat > /dev/null
             computer: None,
             live: None,
             teammates: false,
-            apart: false,
+            replies: Replies::Together,
             asks: true,
             sandbox: None,
         };
@@ -1547,12 +1544,26 @@ cat > /dev/null
     /// The errors each CLI ends a turn with at its usage limit, as their users have reported them; the formats of
     /// Antigravity's and Grok Build's are not published, so theirs are the quota and credit errors of their makers' APIs.
     #[test]
+    fn only_standalone_quota_notices_interrupt_successful_turns() {
+        let notice = "You've hit your 5-hour limit · resets 2:20pm (America/Los_Angeles)";
+        assert!(limit_notice(ProviderId::Claude, notice));
+        assert!(limit_notice(ProviderId::Grok, "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h26m26s."));
+        assert!(!limit_notice(ProviderId::Claude, &format!("User saw: {notice}")));
+        assert!(!limit_notice(ProviderId::Claude, &format!("{notice}\nI fixed this case.")));
+    }
+
+    #[test]
     fn usage_limits_told_apart() {
         let now = 1_765_800_000;
         let limit = |id, error: &str| usage_limit(id, error, now);
         assert_eq!(limit(ProviderId::Claude, "Claude Code could not finish its turn: Claude AI usage limit reached|1765810000"), Some(Some(1_765_810_000)));
         assert_eq!(limit(ProviderId::Claude, "5-hour limit reached ∙ resets 3pm"), Some(None));
-        assert_eq!(limit(ProviderId::Claude, "You've hit your limit · resets 3pm (Europe/London)"), Some(None));
+        assert_eq!(limit(ProviderId::Claude, "You've hit your limit · resets 3pm (Europe/London)"), Some(Some(1_765_810_800)));
+        assert_eq!(limit(ProviderId::Claude, "You've hit your 5-hour limit · resets 2:20pm (America/Los_Angeles)"), Some(Some(1_765_837_200)));
+        assert_eq!(
+            limit(ProviderId::Grok, "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h26m26s."),
+            Some(Some(now + 5186))
+        );
         assert_eq!(limit(ProviderId::Codex, "Codex could not finish its turn: usage limit reached"), Some(None));
         assert_eq!(
             limit(ProviderId::Codex, "You've hit your usage limit. Upgrade to Pro or try again in 1 day 2 hours 5 minutes."),
@@ -1698,7 +1709,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         };
@@ -1858,7 +1869,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         };
@@ -1911,7 +1922,7 @@ cat > /dev/null
             live: Some(&steering),
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         };
@@ -2117,7 +2128,7 @@ cat > /dev/null
     fn browser_mcp_arguments_and_config() {
         let dir = tempfile::tempdir().unwrap();
         let browser = browser_command(Browser::Chromium, &dir.path().join("chrome-headless-shell"), false);
-        let cfg = ensure_claude_mcp_config(dir.path(), Some(&browser), false, false).unwrap().unwrap();
+        let cfg = ensure_claude_mcp_config(dir.path(), Some(&browser), None, None).unwrap().unwrap();
         assert_eq!(cfg.file_name().unwrap(), "playwright-mcp.json");
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         let (expected_cmd, expected_args) = browser.clone();
@@ -2143,7 +2154,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         })
@@ -2169,7 +2180,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         })
@@ -2185,9 +2196,10 @@ cat > /dev/null
     #[test]
     fn direct_bridge_mcp_arguments_and_configs() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(ensure_claude_mcp_config(dir.path(), None, false, false).unwrap(), None);
+        assert_eq!(ensure_claude_mcp_config(dir.path(), None, None, None).unwrap(), None);
 
-        let bridge_only = ensure_claude_mcp_config(dir.path(), None, true, false).unwrap().unwrap();
+        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token", lead: false, allow_subagents: true });
+        let bridge_only = ensure_claude_mcp_config(dir.path(), None, bridge, None).unwrap().unwrap();
         assert_eq!(bridge_only.file_name().unwrap(), "umbratic-mcp.json");
         let raw_only = std::fs::read_to_string(&bridge_only).unwrap();
         assert!(!raw_only.contains(crate::mcp::ENV_TOKEN));
@@ -2197,14 +2209,13 @@ cat > /dev/null
         assert_eq!(parsed_only["mcpServers"][UMBRATIC_MCP_NAME]["args"], json!(["--mcp-bridge"]));
 
         let browser = browser_command(Browser::Chrome, Path::new(""), false);
-        let both = ensure_claude_mcp_config(dir.path(), Some(&browser), true, false).unwrap().unwrap();
+        let both = ensure_claude_mcp_config(dir.path(), Some(&browser), bridge, None).unwrap().unwrap();
         assert_eq!(both.file_name().unwrap(), "direct-mcp.json");
         let parsed_both: Value = serde_json::from_str(&std::fs::read_to_string(&both).unwrap()).unwrap();
         assert!(parsed_both["mcpServers"].get(BROWSER_MCP_NAME).is_some());
         assert!(parsed_both["mcpServers"].get(UMBRATIC_MCP_NAME).is_some());
 
         let folder = Path::new("/work");
-        let bridge = Some(BridgeEnv { port: 43210, token: "ephemeral-token", lead: false, allow_subagents: true });
         let claude = arguments(&Turn {
             provider: ProviderId::Claude,
             model: "m",
@@ -2223,7 +2234,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         })
@@ -2251,7 +2262,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         })
@@ -2294,7 +2305,7 @@ cat > /dev/null
                 live: None,
                 teammates: true,
                 system: None,
-                apart: false,
+                replies: Replies::Together,
                 asks: false,
                 sandbox: None,
             })
@@ -2333,7 +2344,7 @@ cat > /dev/null
                 live: None,
                 teammates: false,
                 system: None,
-                apart: false,
+                replies: Replies::Together,
                 asks: false,
                 sandbox: None,
             },
@@ -2367,7 +2378,7 @@ cat > /dev/null
                 live: None,
                 teammates: false,
                 system: None,
-                apart: false,
+                replies: Replies::Together,
                 asks: false,
                 sandbox: None,
             })
@@ -2403,7 +2414,7 @@ cat > /dev/null
                     live: None,
                     teammates: false,
                     system: None,
-                    apart: false,
+                    replies: Replies::Together,
                     asks: false,
                     sandbox: None,
                 },
@@ -2470,7 +2481,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         };
@@ -2591,7 +2602,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: false,
             sandbox: None,
         };
@@ -2611,8 +2622,7 @@ cat > /dev/null
 
         // Full is told nothing more; Auto may not reach outside its folder; Read is denied edits and commands too.
         // MCP servers are passed per session over ACP `mcpServers`, not inside OPENCODE_CONFIG_CONTENT.
-        let config =
-            |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).map(|text| serde_json::from_str::<Value>(&text).unwrap());
         assert_eq!(config(&turn(Access::Full, None), false, None), None);
         assert_eq!(
             config(&turn(Access::Auto, None), false, None),
@@ -2785,7 +2795,7 @@ cat > /dev/null
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: Replies::Together,
             asks: true,
             sandbox: None,
         };

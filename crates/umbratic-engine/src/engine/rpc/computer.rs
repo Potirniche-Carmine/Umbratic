@@ -96,9 +96,7 @@ impl Engine {
                 if updates == Some(true) {
                     self.look_for_updates(paths).await;
                 }
-                let snapshot = self.snapshot()?;
-                self.emit_snapshot(&snapshot);
-                reply(snapshot)
+                reply(self.emit_snapshot()?)
             }
             Providers::Install { provider } => reply(self.tend(provider, Busy::Installing)?),
             Providers::Update { provider } => reply(self.tend(provider, Busy::Updating)?),
@@ -122,7 +120,7 @@ impl Engine {
             Providers::Extensions { provider, refresh: Some(true) } => reply(self.extensions_refresh(provider, paths).await?),
             Providers::Extensions { provider, .. } => reply(self.extensions_cached(provider, paths).await?),
             Providers::Extend { provider, kind, action, name, target } => {
-                let changed = extensions::change(provider, paths, kind, action, &name, target.as_deref()).await;
+                let changed = extensions::change(provider, paths, (kind, action), &name, target.as_deref()).await;
                 held(&self.extensions).entry(provider).or_default().changes += 1;
                 changed?;
                 reply(self.list(provider, paths, true).await?)

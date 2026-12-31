@@ -101,6 +101,15 @@ export function pausedLine(channel: Pick<Channel, 'waiting' | 'pausedUntil' | 'p
   return `${until} · ${names(channel.pausedBy, providers)} ${channel.pausedBy.length === 1 ? 'limit' : 'limits'}`;
 }
 
+export type ChatLimit =
+  | {kind: 'paused'; line: string; auto: boolean; onAuto?: (on: boolean) => void}
+  | {kind: 'reset'; line: string; onContinue?: () => void};
+
+export function chatLimit(channel: Pick<Channel, 'waiting' | 'autoContinue'>, line: string | null, onAuto?: (on: boolean) => void, onContinue?: () => void): ChatLimit | null {
+  if (!line) return null;
+  return channel.waiting === 'limit' ? {kind: 'reset', line, onContinue} : {kind: 'paused', line, auto: channel.autoContinue, onAuto};
+}
+
 /** The next message to offer the person in the empty message box of a chat, once its agents are done and wait for
  * nothing but a message. */
 export function suggestedReply(channel: Pick<Channel, 'suggestion' | 'working' | 'pausedUntil' | 'asking' | 'waiting'>, on: boolean): string | null {

@@ -115,10 +115,10 @@ pub fn derive_pairing_id(raw_secret: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(id)
 }
 
-fn check_byte(head: &[u8; 19]) -> u8 {
+fn check_byte(bytes: &[u8; 20]) -> u8 {
     let mut hasher = Sha256::new();
     hasher.update(CHECK_DOMAIN);
-    hasher.update(head);
+    hasher.update(&bytes[..19]);
     hasher.finalize()[0]
 }
 
@@ -185,8 +185,7 @@ pub fn encode_tailscale(ip: Ipv4Addr, port: u16, raw_secret: &[u8; 14]) -> Optio
     bytes[2] = offset as u8;
     bytes[3..5].copy_from_slice(&port.to_be_bytes());
     bytes[5..19].copy_from_slice(raw_secret);
-    let head: &[u8; 19] = bytes[..19].try_into().unwrap();
-    bytes[19] = check_byte(head);
+    bytes[19] = check_byte(&bytes);
     Some(pack_words(&bytes))
 }
 
@@ -196,8 +195,7 @@ pub fn encode_relay(pairing_id_bytes: &[u8; 8], raw_secret: &[u8; 10]) -> String
     bytes[0] = KIND_RELAY << 6;
     bytes[1..9].copy_from_slice(pairing_id_bytes);
     bytes[9..19].copy_from_slice(raw_secret);
-    let head: &[u8; 19] = bytes[..19].try_into().unwrap();
-    bytes[19] = check_byte(head);
+    bytes[19] = check_byte(&bytes);
     pack_words(&bytes)
 }
 
@@ -210,16 +208,14 @@ pub fn encode_loopback(port: u16, raw_secret: &[u8; 14]) -> Option<String> {
     bytes[0] = KIND_LOOPBACK << 6;
     bytes[3..5].copy_from_slice(&port.to_be_bytes());
     bytes[5..19].copy_from_slice(raw_secret);
-    let head: &[u8; 19] = bytes[..19].try_into().unwrap();
-    bytes[19] = check_byte(head);
+    bytes[19] = check_byte(&bytes);
     Some(pack_words(&bytes))
 }
 
 /// Decodes a 16-word pairing phrase. Loopback phrases are accepted only when `debug` is true.
 pub fn decode(text: &str, debug: bool) -> Result<Decoded, String> {
     let bytes = unpack_words(text)?;
-    let head: &[u8; 19] = bytes[..19].try_into().unwrap();
-    if bytes[19] != check_byte(head) {
+    if bytes[19] != check_byte(&bytes) {
         return Err("That phrase does not check out. Make sure all 16 words are in order.".into());
     }
     match bytes[0] >> 6 {

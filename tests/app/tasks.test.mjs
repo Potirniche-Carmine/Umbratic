@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskOpen, taskThread,
+import {chatLimit, clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskOpen, taskThread,
   withAsking, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
@@ -128,6 +128,22 @@ test('a moved line names where the work went and until when the CLI it left is a
   const until = new Date(2026, 11, 15, 15, 40).getTime();
   assert.equal(movedLine(JSON.stringify({from: 'claude', to: 'codex', until}), clis, now), 'Moved to Codex: Claude Code is at its limit until 3:40 PM.');
   assert.equal(movedLine(JSON.stringify({from: 'codex', to: 'grok', until: null}), clis, now), 'Moved to Grok Build: Codex is at its limit.');
+});
+
+test('a busy chat offers automatic continuation during the pause and Continue after reset', () => {
+  const chat = {working: true, tasksPaused: true, autoContinue: true, waiting: null};
+  const tasks = [{status: 'paused', resumesAt: Date.now() + 60000}, {status: 'working'}];
+  const calls = [];
+  const control = () => chatLimit(chat, pausedLine(chat, [], tasks), on => calls.push(on), () => calls.push('continue'));
+  const paused = control();
+  assert.equal(paused.kind, 'paused');
+  assert.equal(paused.auto, true);
+  paused.onAuto(false);
+  chat.waiting = 'limit';
+  const reset = control();
+  assert.equal(reset.kind, 'reset');
+  reset.onContinue();
+  assert.deepEqual(calls, [false, 'continue']);
 });
 
 test('a chat paused only by its tasks, and one whose limit has reset, say so', () => {

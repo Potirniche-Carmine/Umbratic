@@ -5,7 +5,7 @@ import {answersAtOnce, answersOf, askDetail, askHead, askIsLong, askLine, askLin
 import {AppIcon} from '../AppIcon';
 import {useMoreBelow} from '../AskRow';
 import {Avatar} from '../Avatar';
-import {Chat, type ChatLimit} from '../Chat';
+import {Chat} from '../Chat';
 import {useGitActions} from '../GitActions';
 import {mono} from '../colors';
 import {Icon} from '../Icon';
@@ -14,7 +14,7 @@ import {Markdown, SelectableText} from '../Markdown';
 import type {Activity, Agent, AskQuestion, Asking, Automation, Channel, GitState, ImageAttachment, Message, Provider, Seat, Task} from '../protocol';
 import {groupRuns} from '../runs';
 import {joinSpeech} from '../speech';
-import {pausedLine, statusWord, suggestedReply, taskName, taskThread} from '../tasks';
+import {chatLimit, pausedLine, statusWord, suggestedReply, taskName, taskThread} from '../tasks';
 import {agentModelName, authorModelSummary, effortLabel, modelLabel, resolvedModel, roleLabel} from '../team';
 import {themed, useTheme} from '../theme';
 import type {StepsSource} from '../Work';
@@ -112,11 +112,8 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
     const task = [...tasks].reverse().find(item => item.handle === handle);
     if (task) onOpenTask(task.id);
   }, [tasks, onOpenTask]);
-  const limit = useMemo<ChatLimit | null>(() => {
-    const line = pausedLine(channel, providers, tasks);
-    return line ? {line, auto: channel.autoContinue, over: channel.waiting === 'limit',
-      onAuto: on => onAutoContinue(channel.id, on), onContinue: () => onContinue(channel.id)} : null;
-  }, [channel, providers, tasks, onAutoContinue, onContinue]);
+  const limit = useMemo(() => chatLimit(channel, pausedLine(channel, providers, tasks),
+    on => onAutoContinue(channel.id, on), () => onContinue(channel.id)), [channel, providers, tasks, onAutoContinue, onContinue]);
   const tuning = tuningOf(channel, providers, props);
   const rightButton = <>
     {props.onNewChat ? <GlyphButton name="plus" label={channel.kind === 'dm' ? 'New direct chat' : 'New chat'} onPress={props.onNewChat} /> : null}

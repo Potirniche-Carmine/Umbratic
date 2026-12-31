@@ -74,10 +74,7 @@ fn file_name(command: &str) -> String {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn data_url(mime: &str, bytes: &[u8]) -> String {
-    use base64::Engine as _;
-    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
-}
+use crate::artifacts::data_url;
 
 /// The program a command starts: a path as it is, a bare name from the search path. A path relative to a folder is not
 /// looked up.
@@ -107,7 +104,7 @@ mod system {
         let mut data = vec![absolute("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"))];
         let shared = std::env::var_os("XDG_DATA_DIRS").filter(|dirs| !dirs.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         data.extend(std::env::split_paths(&shared).filter(|path| path.is_absolute()));
-        find(&super::program(command)?, args, &data)
+        find(&program(command)?, args, &data)
     }
 
     /// The desktop entry in `data` that starts `program` with the first of `args`: of several, the one that says most.

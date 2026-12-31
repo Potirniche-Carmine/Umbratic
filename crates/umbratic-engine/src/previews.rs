@@ -9,17 +9,17 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::artifacts::{b64_decode, data_url, modified_nanos, write_atomic, Inflight};
 use crate::model::{Artifact, Browser, ClaudeArtifact, Theme};
 use crate::providers::{browser_program, chromium_in, playwright_browsers};
 
@@ -29,7 +29,6 @@ const WINDOW_HEIGHT: u32 = 800;
 const OUT_WIDTH: u32 = 640;
 const OUT_HEIGHT: u32 = 400;
 const MAX_CONCURRENT: usize = 2;
-/// How many pages of the Claude account are read ahead of being opened.
 const MAX_CLAUDE_WARM: usize = 12;
 const RENDER_LIMIT: Duration = Duration::from_secs(15);
 const CDP_START_LIMIT: Duration = Duration::from_secs(5);
@@ -47,71 +46,38 @@ struct FileStamp {
 impl FileStamp {
     fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
-        let modified_nanos = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_nanos());
-        Some(Self { size: meta.len(), modified_nanos })
+        Some(Self { size: meta.len(), modified_nanos: modified_nanos(&meta) })
     }
 }
 
 type RenderPayload = Arc<(Vec<u8>, &'static str)>;
-type RenderWaiter = watch::Receiver<Option<Option<RenderPayload>>>;
 
-struct InflightGuard<'a> {
-    map: &'a Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
-    key: (PathBuf, bool),
-    tx: Option<watch::Sender<Option<Option<RenderPayload>>>>,
-}
-
-impl<'a> InflightGuard<'a> {
-    fn finish(mut self, value: &Option<RenderPayload>) {
-        self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(value.clone()));
-        }
+fn kill_child_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: the child leads its own process group created by `plain_command`.
+        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     }
-}
-
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.key);
-            let _ = tx.send(Some(None));
-        }
-    }
+    let _ = child.start_kill();
 }
 
 /// Manages a small pool of persistent headless Chromium CDP processes for fast batch preview rendering.
+#[derive(Default)]
 struct BrowserPool {
     idle: Arc<tokio::sync::Mutex<Vec<PooledBrowser>>>,
     reaper_running: Arc<AtomicBool>,
 }
 
-impl Default for BrowserPool {
-    fn default() -> Self {
-        Self { idle: Arc::new(tokio::sync::Mutex::new(Vec::new())), reaper_running: Arc::new(AtomicBool::new(false)) }
-    }
-}
-
 impl BrowserPool {
     async fn render(&self, browser_path: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
-        let mut session = self.take(browser_path).await;
-        if session.is_none() {
-            session = PooledBrowser::spawn(browser_path).await;
-        }
-        let Some(mut browser) = session else {
-            return None;
+        let mut browser = match self.take(browser_path).await {
+            Some(b) => b,
+            None => PooledBrowser::spawn(browser_path).await?,
         };
-        match browser.capture(source, dark).await {
-            Some(bytes) => {
-                browser.last_used = Instant::now();
-                self.put_back(browser).await;
-                Some((bytes, "image/png"))
-            }
-            None => {
-                // Drop invalidates and cleans up the broken browser process + profile dir.
-                drop(browser);
-                None
-            }
-        }
+        let bytes = browser.capture(source, dark).await?;
+        browser.last_used = Instant::now();
+        self.put_back(browser).await;
+        Some((bytes, "image/png"))
     }
 
     async fn take(&self, browser_path: &Path) -> Option<PooledBrowser> {
@@ -120,7 +86,6 @@ impl BrowserPool {
             if browser.path == browser_path && browser.last_used.elapsed() < BROWSER_IDLE_TIMEOUT {
                 return Some(browser);
             }
-            drop(browser);
         }
         None
     }
@@ -129,25 +94,24 @@ impl BrowserPool {
         {
             let mut idle = self.idle.lock().await;
             if idle.len() >= MAX_CONCURRENT {
-                drop(browser);
                 return;
             }
             idle.push(browser);
         }
         if !self.reaper_running.swap(true, Ordering::AcqRel) {
-            let idle = self.idle.clone();
-            let running = self.reaper_running.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    let mut guard = idle.lock().await;
-                    guard.retain(|b| b.last_used.elapsed() < BROWSER_IDLE_TIMEOUT);
-                    if guard.is_empty() {
-                        running.store(false, Ordering::Release);
-                        break;
-                    }
-                }
-            });
+            tokio::spawn(reap_idle_browsers(self.idle.clone(), self.reaper_running.clone()));
+        }
+    }
+}
+
+async fn reap_idle_browsers(idle: Arc<tokio::sync::Mutex<Vec<PooledBrowser>>>, running: Arc<AtomicBool>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut guard = idle.lock().await;
+        guard.retain(|b| b.last_used.elapsed() < BROWSER_IDLE_TIMEOUT);
+        if guard.is_empty() {
+            running.store(false, Ordering::Release);
+            break;
         }
     }
 }
@@ -166,12 +130,7 @@ struct PooledBrowser {
 
 impl Drop for PooledBrowser {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            // SAFETY: the child leads its own process group created by `plain_command`.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-        }
-        let _ = self.child.start_kill();
+        kill_child_group(&mut self.child);
     }
 }
 
@@ -202,42 +161,17 @@ impl PooledBrowser {
 
         let mut child = command.spawn().ok()?;
         let stderr = child.stderr.take()?;
-
-        let ws_url = tokio::time::timeout(CDP_START_LIMIT, async {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some((_, after)) = line.split_once("DevTools listening on ") {
-                    let url = after.trim().to_owned();
-                    if url.starts_with("ws://127.0.0.1:") {
-                        return Some(url);
-                    }
-                }
-            }
-            None
-        })
-        .await
-        .ok()
-        .flatten();
+        let ws_url = tokio::time::timeout(CDP_START_LIMIT, read_devtools_ws_url(stderr)).await.ok().flatten();
 
         let Some(ws_url) = ws_url else {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            }
+            kill_child_group(&mut child);
             let _ = child.kill().await;
             return None;
         };
-
-        let (ws, _) = match tokio::time::timeout(CDP_START_LIMIT, tokio_tungstenite::connect_async(&ws_url)).await {
-            Ok(Ok(pair)) => pair,
-            _ => {
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-                }
-                let _ = child.kill().await;
-                return None;
-            }
+        let Ok(Ok((ws, _))) = tokio::time::timeout(CDP_START_LIMIT, tokio_tungstenite::connect_async(&ws_url)).await else {
+            kill_child_group(&mut child);
+            let _ = child.kill().await;
+            return None;
         };
 
         let mut pooled = Self {
@@ -251,44 +185,32 @@ impl PooledBrowser {
             next_id: 1,
             last_used: Instant::now(),
         };
-
-        // Reuse one persistent incognito page target inside this pooled browser so consecutive renders (and light/dark
-        // pairs of the same artifact) avoid spawning a fresh Chromium renderer process per screenshot.
-        let ctx_res = pooled.send_cmd(None, "Target.createBrowserContext", json!({})).await?;
-        let context_id = ctx_res.get("browserContextId")?.as_str()?.to_owned();
-        let target_res = pooled
+        let context_id = pooled.send_cmd(None, "Target.createBrowserContext", json!({})).await?.get("browserContextId")?.as_str()?.to_owned();
+        let target_id = pooled
             .send_cmd(
                 None,
                 "Target.createTarget",
-                json!({
-                    "url": "about:blank",
-                    "width": WINDOW_WIDTH,
-                    "height": WINDOW_HEIGHT,
-                    "browserContextId": context_id
-                }),
+                json!({ "url": "about:blank", "width": WINDOW_WIDTH, "height": WINDOW_HEIGHT, "browserContextId": context_id }),
             )
-            .await?;
-        let target_id = target_res.get("targetId")?.as_str()?.to_owned();
-        let attach_res = pooled.send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true })).await?;
-        let session_id = attach_res.get("sessionId")?.as_str()?.to_owned();
-        pooled.send_cmd(Some(&session_id), "Page.enable", json!({})).await?;
+            .await?
+            .get("targetId")?
+            .as_str()?
+            .to_owned();
+        let sid =
+            pooled.send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true })).await?.get("sessionId")?.as_str()?.to_owned();
+        pooled.send_cmd(Some(&sid), "Page.enable", json!({})).await?;
         pooled
             .send_cmd(
-                Some(&session_id),
+                Some(&sid),
                 "Emulation.setDeviceMetricsOverride",
-                json!({
-                    "width": WINDOW_WIDTH,
-                    "height": WINDOW_HEIGHT,
-                    "deviceScaleFactor": 1,
-                    "mobile": false
-                }),
+                json!({ "width": WINDOW_WIDTH, "height": WINDOW_HEIGHT, "deviceScaleFactor": 1, "mobile": false }),
             )
             .await?;
-        pooled.session_id = session_id;
+        pooled.session_id = sid;
         Some(pooled)
     }
 
-    async fn send_cmd(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Option<Value> {
+    async fn send_cdp(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Option<u64> {
         let id = self.next_id;
         self.next_id += 1;
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -297,17 +219,17 @@ impl PooledBrowser {
         }
         let text = serde_json::to_string(&msg).ok()?;
         tokio::time::timeout(CDP_CMD_LIMIT, self.ws.send(WsMessage::Text(text.into()))).await.ok()?.ok()?;
+        Some(id)
+    }
 
+    async fn send_cmd(&mut self, session_id: Option<&str>, method: &str, params: Value) -> Option<Value> {
+        let id = self.send_cdp(session_id, method, params).await?;
         tokio::time::timeout(CDP_CMD_LIMIT, async {
-            while let Some(frame) = self.ws.next().await {
-                let frame = frame.ok()?;
+            while let Some(Ok(frame)) = self.ws.next().await {
                 let WsMessage::Text(body) = frame else { continue };
                 let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
                 if value.get("id").and_then(Value::as_u64) == Some(id) {
-                    if value.get("error").is_some() {
-                        return None;
-                    }
-                    return Some(value.get("result").cloned().unwrap_or(Value::Null));
+                    return value.get("error").is_none().then(|| value.get("result").cloned().unwrap_or(Value::Null));
                 }
             }
             None
@@ -317,41 +239,12 @@ impl PooledBrowser {
         .flatten()
     }
 
-    /// Sends `Page.navigate` and waits for BOTH its command reply AND `Page.loadEventFired` in one loop so a fast
-    /// local `file://` load event that arrives before the RPC reply is never dropped.
     async fn navigate_and_wait_load(&mut self, url: &str) -> bool {
-        let id = self.next_id;
-        self.next_id += 1;
         let sid = self.session_id.clone();
-        let msg = json!({ "id": id, "sessionId": sid, "method": "Page.navigate", "params": { "url": url } });
-        let Ok(text) = serde_json::to_string(&msg) else { return false };
-        if tokio::time::timeout(CDP_CMD_LIMIT, self.ws.send(WsMessage::Text(text.into()))).await.ok().and_then(Result::ok).is_none() {
-            return false;
-        }
-        let mut got_reply = false;
-        let mut got_load = false;
-        let done = tokio::time::timeout(CDP_LOAD_LIMIT, async {
-            while let Some(Ok(frame)) = self.ws.next().await {
-                let WsMessage::Text(body) = frame else { continue };
-                let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
-                if value.get("id").and_then(Value::as_u64) == Some(id) {
-                    if value.get("error").is_some() {
-                        return false;
-                    }
-                    got_reply = true;
-                } else if value.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
-                    && value.get("sessionId").and_then(Value::as_str) == Some(self.session_id.as_str())
-                {
-                    got_load = true;
-                }
-                if got_reply && got_load {
-                    return true;
-                }
-            }
-            false
-        })
-        .await;
-        done.unwrap_or(got_reply)
+        let Some(id) = self.send_cdp(Some(&sid), "Page.navigate", json!({ "url": url })).await else { return false };
+        let (mut got_reply, mut got_load) = (false, false);
+        let fut = wait_for_cdp_load(&mut self.ws, id, &self.session_id, &mut got_reply, &mut got_load);
+        tokio::time::timeout(CDP_LOAD_LIMIT, fut).await.unwrap_or(got_reply)
     }
 
     async fn capture(&mut self, source: &Path, dark: bool) -> Option<Vec<u8>> {
@@ -360,91 +253,72 @@ impl PooledBrowser {
             self.send_cmd(
                 Some(&sid),
                 "Emulation.setEmulatedMedia",
-                json!({
-                    "features": [{
-                        "name": "prefers-color-scheme",
-                        "value": if dark { "dark" } else { "light" }
-                    }]
-                }),
+                json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] }),
             )
             .await?;
             self.last_dark = Some(dark);
         }
-
         let source_key = (source.to_path_buf(), FileStamp::of(source));
         if self.last_source.as_ref() != Some(&source_key) {
-            let url = file_url(source);
-            if !self.navigate_and_wait_load(&url).await {
+            if !self.navigate_and_wait_load(&file_url(source)).await {
                 self.last_source = None;
                 return None;
             }
             self.wait_for_paint(&sid).await;
             self.last_source = Some(source_key);
         }
-
         let shot = self
             .send_cmd(
                 Some(&sid),
                 "Page.captureScreenshot",
-                json!({
-                    "format": "png",
-                    "clip": {
-                        "x": 0,
-                        "y": 0,
-                        "width": WINDOW_WIDTH,
-                        "height": WINDOW_HEIGHT,
-                        "scale": 0.5
-                    }
-                }),
+                json!({ "format": "png", "clip": { "x": 0, "y": 0, "width": WINDOW_WIDTH, "height": WINDOW_HEIGHT, "scale": 0.5 } }),
             )
             .await?;
-        let encoded = shot.get("data")?.as_str()?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let bytes = b64_decode(shot.get("data")?.as_str()?)?;
         (!bytes.is_empty()).then_some(bytes)
     }
 
-    /// Waits briefly for inlined fonts, visible (including `loading="lazy"`) images, and a paint frame before
-    /// capturing, bounded so a broken or external resource can never stall the preview.
     async fn wait_for_paint(&mut self, sid: &str) {
-        let script = r#"Promise.race([
-            (async () => {
-                if (document.fonts && document.fonts.ready) {
-                    try { await document.fonts.ready; } catch {}
-                }
-                const imgs = Array.from(document.images || []);
-                for (const img of imgs) {
-                    if (img.loading === 'lazy') {
-                        const r = img.getBoundingClientRect();
-                        if (r.top < window.innerHeight && r.bottom > 0 && r.left < window.innerWidth && r.right > 0) {
-                            img.loading = 'eager';
-                        }
-                    }
-                }
-                await Promise.all(imgs.map(img => {
-                    const r = img.getBoundingClientRect();
-                    if (r.top >= window.innerHeight || r.bottom <= 0 || r.left >= window.innerWidth || r.right <= 0) {
-                        return Promise.resolve();
-                    }
-                    if (img.complete) {
-                        return img.naturalWidth > 0 && img.decode ? img.decode().catch(() => {}) : Promise.resolve();
-                    }
-                    return new Promise(res => {
-                        img.addEventListener('load', () => (img.decode ? img.decode().catch(() => {}).finally(res) : res()), { once: true });
-                        img.addEventListener('error', res, { once: true });
-                    });
-                }));
-                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-            })(),
-            new Promise(r => setTimeout(r, 2500))
-        ])"#;
+        let script = r#"Promise.race([(async()=>{if(document.fonts&&document.fonts.ready){try{await document.fonts.ready}catch{}}const imgs=Array.from(document.images||[]);for(const img of imgs){if(img.loading==='lazy'){const r=img.getBoundingClientRect();if(r.top<window.innerHeight&&r.bottom>0&&r.left<window.innerWidth&&r.right>0)img.loading='eager'}}await Promise.all(imgs.map(img=>{const r=img.getBoundingClientRect();if(r.top>=window.innerHeight||r.bottom<=0||r.left>=window.innerWidth||r.right<=0)return Promise.resolve();if(img.complete)return img.naturalWidth>0&&img.decode?img.decode().catch(()=>{}):Promise.resolve();return new Promise(res=>{img.addEventListener('load',()=>(img.decode?img.decode().catch(()=>{}).finally(res):res()),{once:true});img.addEventListener('error',res,{once:true})})}));await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))})(),new Promise(r=>setTimeout(r,2500))])"#;
         let _ = self.send_cmd(Some(sid), "Runtime.evaluate", json!({ "expression": script, "awaitPromise": true, "returnByValue": true })).await;
     }
+}
+
+async fn read_devtools_ws_url(stderr: tokio::process::ChildStderr) -> Option<String> {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(url) = line.split_once("DevTools listening on ").map(|(_, a)| a.trim()).filter(|u| u.starts_with("ws://127.0.0.1:")) {
+            return Some(url.to_owned());
+        }
+    }
+    None
+}
+
+async fn wait_for_cdp_load(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, id: u64, session_id: &str, got_reply: &mut bool, got_load: &mut bool) -> bool {
+    while let Some(Ok(frame)) = ws.next().await {
+        let WsMessage::Text(body) = frame else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&body) else { continue };
+        if value.get("id").and_then(Value::as_u64) == Some(id) {
+            if value.get("error").is_some() {
+                return false;
+            }
+            *got_reply = true;
+        } else if value.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
+            && value.get("sessionId").and_then(Value::as_str) == Some(session_id)
+        {
+            *got_load = true;
+        }
+        if *got_reply && *got_load {
+            return true;
+        }
+    }
+    false
 }
 
 /// Manages concurrent rendering, deduplication, and failure caching for artifact previews.
 pub struct Previews {
     limit: Arc<Semaphore>,
-    inflight: Mutex<HashMap<(PathBuf, bool), RenderWaiter>>,
+    inflight: Inflight<(PathBuf, bool), Option<RenderPayload>>,
     failed: Mutex<HashMap<(PathBuf, bool), FileStamp>>,
     pool: Arc<BrowserPool>,
 }
@@ -459,32 +333,26 @@ impl Previews {
     pub fn new() -> Self {
         Self {
             limit: Arc::new(Semaphore::new(MAX_CONCURRENT)),
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Inflight::default(),
             failed: Mutex::new(HashMap::new()),
             pool: Arc::new(BrowserPool::default()),
         }
     }
 
-    /// Returns a `data:` URL preview of `source` for the given theme, rendering and caching it if needed.
     pub async fn render(&self, data_dir: &Path, source: &Path, dark: bool) -> Option<String> {
         let (bytes, mime) = self.render_bytes(data_dir, source, dark).await?;
         Some(data_url(mime, &bytes))
     }
 
-    /// Returns raw `(bytes, mime)` preview of `source` for the given theme without base64 encoding.
     pub async fn render_bytes(&self, data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
-        let data_dir = data_dir.to_path_buf();
-        let pool = self.pool.clone();
+        let (data_dir, pool) = (data_dir.to_path_buf(), self.pool.clone());
         self.render_bytes_with(source, dark, move |path, is_dark| {
-            let data_dir = data_dir.clone();
-            let path = path.to_path_buf();
-            let pool = pool.clone();
+            let (data_dir, path, pool) = (data_dir.clone(), path.to_path_buf(), pool.clone());
             async move { render_source(&pool, &data_dir, &path, is_dark).await }
         })
         .await
     }
 
-    /// Same as `render`, using an injected renderer closure (used by tests).
     #[cfg(test)]
     async fn render_with<F, Fut>(&self, source: &Path, dark: bool, renderer: F) -> Option<String>
     where
@@ -508,65 +376,40 @@ impl Previews {
         if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || read_cached_bytes(&cache_src, dark, stamp)).await {
             return Some(cached);
         }
-        let key = (canonical_or_owned(source), dark);
-        if self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) == Some(&stamp) {
+        let key = (std::fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf()), dark);
+        if self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) == Some(&stamp) {
             return None;
         }
 
-        let (mut waiting, guard) = {
-            let mut inflight = self.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(rx) = inflight.get(&key) {
-                (Some(rx.clone()), None)
-            } else {
-                let (tx, rx) = watch::channel(None);
-                inflight.insert(key.clone(), rx);
-                (None, Some(InflightGuard { map: &self.inflight, key: key.clone(), tx: Some(tx) }))
-            }
-        };
-
-        if let Some(rx) = waiting.as_mut() {
-            loop {
-                if let Some(value) = rx.borrow().clone() {
-                    return value.map(|payload| (*payload).clone());
-                }
-                if rx.changed().await.is_err() {
-                    return None;
-                }
-            }
-        }
-
-        let guard = guard.expect("guard set when not waiting");
-        // Re-check cache after entering as leader.
-        let cache_src = source.to_path_buf();
-        let result: Option<RenderPayload> = if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || read_cached_bytes(&cache_src, dark, stamp)).await {
-            Some(Arc::new(cached))
-        } else {
-            let _permit = match self.limit.clone().acquire_owned().await {
-                Ok(permit) => permit,
-                Err(_) => {
-                    guard.finish(&None);
-                    return None;
-                }
-            };
-            match renderer(source, dark).await {
-                Some((bytes, mime)) => {
-                    let write_src = source.to_path_buf();
-                    let write_bytes = bytes.clone();
-                    let _ = tokio::task::spawn_blocking(move || write_cached(&write_src, dark, &write_bytes, mime)).await;
-                    Some(Arc::new((bytes, mime)))
-                }
-                None => {
-                    self.failed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, stamp);
-                    None
-                }
-            }
-        };
-        guard.finish(&result);
+        let result = self
+            .inflight
+            .run(
+                key.clone(),
+                || None,
+                || async {
+                    let cache_src = source.to_path_buf();
+                    if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || read_cached_bytes(&cache_src, dark, stamp)).await {
+                        return Some(Arc::new(cached));
+                    }
+                    let _permit = self.limit.clone().acquire_owned().await.ok()?;
+                    match renderer(source, dark).await {
+                        Some((bytes, mime)) => {
+                            let (write_src, write_bytes) = (source.to_path_buf(), bytes.clone());
+                            let _ = tokio::task::spawn_blocking(move || write_cached(&write_src, dark, &write_bytes, mime)).await;
+                            Some(Arc::new((bytes, mime)))
+                        }
+                        None => {
+                            self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, stamp);
+                            None
+                        }
+                    }
+                },
+            )
+            .await;
         result.map(|payload| (*payload).clone())
     }
 }
 
-/// Which theme flags (`dark`) to pre-render for a given app theme setting.
 pub fn themes_for(theme: Theme) -> &'static [bool] {
     match theme {
         Theme::Light => &[false],
@@ -575,7 +418,6 @@ pub fn themes_for(theme: Theme) -> &'static [bool] {
     }
 }
 
-/// Removes all `.preview-*` files in `folder`.
 pub fn clear(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
@@ -585,7 +427,6 @@ pub fn clear(folder: &Path) {
     }
 }
 
-/// Queues background preview renders for a single file across `themes`.
 pub fn warm_file(previews: Arc<Previews>, data_dir: PathBuf, path: PathBuf, themes: Vec<bool>) {
     tokio::spawn(async move {
         for dark in themes {
@@ -594,44 +435,26 @@ pub fn warm_file(previews: Arc<Previews>, data_dir: PathBuf, path: PathBuf, them
     });
 }
 
-/// Queues background preview renders for missing previews in a project's artifact list (newest first).
-/// Active theme (first in `themes`) is warmed before secondary themes, up to `MAX_CONCURRENT` at once.
 pub fn warm_project(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<Artifact>, themes: Vec<bool>) {
     tokio::spawn(async move {
-        let mut todo: Vec<(PathBuf, bool)> = Vec::new();
+        let mut todo = Vec::new();
         for &dark in &themes {
             for item in &items {
                 let path = PathBuf::from(&item.path);
-                if !supported(&path) {
-                    continue;
-                }
-                let Some(stamp) = FileStamp::of(&path) else { continue };
-                if !has_fresh_cache(&path, dark, stamp) {
+                if supported(&path) && FileStamp::of(&path).is_some_and(|s| find_fresh_cache(&path, dark, s).is_none()) {
                     todo.push((path, dark));
                 }
             }
         }
-        if todo.is_empty() {
-            return;
-        }
-        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
-        let mut tasks = Vec::with_capacity(todo.len());
-        for (path, dark) in todo {
-            let Ok(permit) = slots.clone().acquire_owned().await else { break };
-            let previews = previews.clone();
-            let data_dir = data_dir.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit;
-                let _ = previews.render_bytes(&data_dir, &path, dark).await;
-            }));
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
+        let (previews, data_dir) = (&previews, &data_dir);
+        futures_util::stream::iter(todo)
+            .for_each_concurrent(MAX_CONCURRENT, |(path, dark)| async move {
+                let _ = previews.render_bytes(data_dir, &path, dark).await;
+            })
+            .await;
     });
 }
 
-/// The web pages of the Claude account that are read ahead: the newest few, as each read takes a little of the plan.
 pub fn newest_pages(items: Vec<ClaudeArtifact>) -> Vec<ClaudeArtifact> {
     let mut pages: Vec<ClaudeArtifact> = items.into_iter().filter(|item| item.page).collect();
     pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -639,63 +462,39 @@ pub fn newest_pages(items: Vec<ClaudeArtifact>) -> Vec<ClaudeArtifact> {
     pages
 }
 
-/// Queues background fetches and preview renders for Claude account web-page artifacts after a refresh.
-/// Reads those of the newest pages not kept yet, two at a time, stopping at the first unreachable error.
 pub fn warm_claude<F, Fut>(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<ClaudeArtifact>, themes: Vec<bool>, read: F)
 where
     F: Fn(String, String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<PathBuf, String>> + Send + 'static,
 {
-    let read = Arc::new(read);
     tokio::spawn(async move {
         let mut todo = newest_pages(items);
         todo.retain(|item| !crate::artifacts::claude_has_version(&data_dir, &item.url, &item.updated_at));
-        if todo.is_empty() {
-            return;
-        }
-        let stopped = Arc::new(AtomicBool::new(false));
-        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
-        let mut tasks = Vec::with_capacity(todo.len());
-        for item in todo {
-            if stopped.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(permit) = slots.clone().acquire_owned().await else { break };
-            if stopped.load(Ordering::Acquire) {
-                break;
-            }
-            let previews = previews.clone();
-            let data_dir = data_dir.clone();
-            let themes = themes.clone();
-            let stopped = stopped.clone();
-            let read = read.clone();
-            tasks.push(tokio::spawn(async move {
-                let _permit = permit;
+        let stopped = AtomicBool::new(false);
+        let (previews, data_dir, themes, read, stopped) = (&previews, &data_dir, &themes, &read, &stopped);
+        futures_util::stream::iter(todo)
+            .for_each_concurrent(MAX_CONCURRENT, |item| async move {
                 if stopped.load(Ordering::Acquire) {
                     return;
                 }
-                match read(item.url.clone(), item.updated_at.clone()).await {
-                    Ok(file) => {
-                        for dark in themes {
-                            let _ = previews.render(&data_dir, &file, dark).await;
-                        }
-                    }
+                let file = match read(item.url.clone(), item.updated_at).await {
+                    Ok(file) => file,
                     Err(error) => {
                         crate::log_debug!("previews", "claude artifact prefetch failed for {}: {error}", item.url);
                         if crate::artifacts::is_claude_unreachable(&error) {
                             stopped.store(true, Ordering::Release);
                         }
+                        return;
                     }
+                };
+                for &dark in themes {
+                    let _ = previews.render(data_dir, &file, dark).await;
                 }
-            }));
-        }
-        for task in tasks {
-            let _ = task.await;
-        }
+            })
+            .await;
     });
 }
 
-/// Finds the headless browser executable to use: Chrome, then Edge, then Playwright's downloaded Chromium shell.
 pub fn find_browser() -> Option<PathBuf> {
     browser_program(Browser::Chrome).or_else(|| browser_program(Browser::Edge)).or_else(|| chromium_in(&playwright_browsers()))
 }
@@ -708,45 +507,15 @@ fn supported(path: &Path) -> bool {
     extension_of(path).is_some_and(|ext| matches!(ext.as_str(), "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf"))
 }
 
-fn canonical_or_owned(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn theme_name(dark: bool) -> &'static str {
-    if dark {
-        "dark"
-    } else {
-        "light"
-    }
-}
-
-fn cache_ext(mime: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => "png",
-    }
-}
-
 fn cache_path(source: &Path, dark: bool, ext: &str) -> PathBuf {
-    source.parent().unwrap_or_else(|| Path::new(".")).join(format!("{PREVIEW_PREFIX}{}.{ext}", theme_name(dark)))
+    source.parent().unwrap_or_else(|| Path::new(".")).join(format!("{PREVIEW_PREFIX}{}.{ext}", if dark { "dark" } else { "light" }))
 }
 
 fn find_fresh_cache(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<(PathBuf, &'static str)> {
-    for (ext, mime) in PREVIEW_EXTS {
+    PREVIEW_EXTS.into_iter().find_map(|(ext, mime)| {
         let candidate = cache_path(source, dark, ext);
-        if let Some(preview_stamp) = FileStamp::of(&candidate) {
-            if preview_stamp.modified_nanos >= source_stamp.modified_nanos {
-                return Some((candidate, mime));
-            }
-        }
-    }
-    None
-}
-
-fn has_fresh_cache(source: &Path, dark: bool, source_stamp: FileStamp) -> bool {
-    find_fresh_cache(source, dark, source_stamp).is_some()
+        FileStamp::of(&candidate).filter(|s| s.modified_nanos >= source_stamp.modified_nanos).map(|_| (candidate, mime))
+    })
 }
 
 fn read_cached_bytes(source: &Path, dark: bool, source_stamp: FileStamp) -> Option<(Vec<u8>, &'static str)> {
@@ -756,29 +525,14 @@ fn read_cached_bytes(source: &Path, dark: bool, source_stamp: FileStamp) -> Opti
 }
 
 fn write_cached(source: &Path, dark: bool, bytes: &[u8], mime: &str) {
-    let dest = cache_path(source, dark, cache_ext(mime));
-    let tmp = source.parent().unwrap_or_else(|| Path::new(".")).join(format!("{PREVIEW_PREFIX}{}.tmp", theme_name(dark)));
-    if std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &dest)).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-}
-
-fn data_url(media: &str, bytes: &[u8]) -> String {
-    format!("data:{media};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    let ext = PREVIEW_EXTS.iter().find(|(_, m)| *m == mime).map_or("png", |(e, _)| *e);
+    let _ = write_atomic(&cache_path(source, dark, ext), bytes);
 }
 
 fn decode_data_url(url: &str) -> Option<(Vec<u8>, &'static str)> {
-    let rest = url.strip_prefix("data:")?;
-    let (header, data) = rest.split_once(";base64,")?;
-    let mime = match header {
-        "image/png" => "image/png",
-        "image/jpeg" => "image/jpeg",
-        "image/webp" => "image/webp",
-        "image/gif" => "image/gif",
-        _ => return None,
-    };
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-    Some((bytes, mime))
+    let (header, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let (_, mime) = PREVIEW_EXTS.iter().find(|(_, m)| *m == header)?;
+    Some((b64_decode(data)?, *mime))
 }
 
 async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
@@ -805,12 +559,17 @@ async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark:
                 "gif" => "image/gif",
                 _ => "image/webp",
             };
-            tokio::task::spawn_blocking(move || render_image(&source, mime)).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                let bytes = std::fs::read(&source).ok()?;
+                Some(crate::images::thumbnail(&bytes, mime, OUT_WIDTH).unwrap_or((bytes, mime)))
+            })
+            .await
+            .ok()
+            .flatten()
         }
         "pdf" => {
             let size = std::fs::metadata(source).ok()?.len();
-            let cache = data_dir.join("documents");
-            match crate::documents::page(crate::documents::Kind::Pdf, source, size, &cache, 0, OUT_WIDTH).await {
+            match crate::documents::page(crate::documents::Kind::Pdf, source, size, &data_dir.join("documents"), (0, OUT_WIDTH)).await {
                 Ok(page) => decode_data_url(&page.url),
                 Err(error) => {
                     crate::log_debug!("previews", "pdf preview failed for {}: {error}", source.display());
@@ -822,30 +581,22 @@ async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark:
     }
 }
 
-fn render_image(source: &Path, mime: &'static str) -> Option<(Vec<u8>, &'static str)> {
-    let bytes = std::fs::read(source).ok()?;
-    if let Some(scaled) = crate::images::thumbnail(&bytes, mime, OUT_WIDTH) {
-        return Some(scaled);
-    }
-    Some((bytes, mime))
-}
-
 fn file_url(path: &Path) -> String {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    url_of(&path.to_string_lossy())
+    url_of(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy())
 }
 
-/// The address of a real path, also one as Windows gives it: `\\?\C:\…`, or `\\?\UNC\server\…` for a shared folder.
 fn url_of(path: &str) -> String {
     let text = match path.strip_prefix(r"\\?\UNC\") {
         Some(shared) => format!("//{shared}"),
         None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
     }
     .replace('\\', "/");
-    let mut url = String::from(match &text {
-        shared if shared.starts_with("//") => "file:",
-        rooted if rooted.starts_with('/') => "file://",
-        _ => "file:///",
+    let mut url = String::from(if text.starts_with("//") {
+        "file:"
+    } else if text.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
     });
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-_.~:".contains(&byte) {
@@ -858,7 +609,6 @@ fn url_of(path: &str) -> String {
 }
 
 fn browser_args(screenshot: &Path, user_data_dir: &Path, source: &Path, dark: bool) -> Vec<String> {
-    let scheme = if dark { "0" } else { "1" };
     vec![
         "--headless".to_owned(),
         format!("--screenshot={}", screenshot.display()),
@@ -872,7 +622,7 @@ fn browser_args(screenshot: &Path, user_data_dir: &Path, source: &Path, dark: bo
         "--disable-extensions".to_owned(),
         "--disable-sync".to_owned(),
         "--mute-audio".to_owned(),
-        format!("--blink-settings=preferredColorScheme={scheme}"),
+        format!("--blink-settings=preferredColorScheme={}", if dark { "0" } else { "1" }),
         format!("--user-data-dir={}", user_data_dir.display()),
         file_url(source),
     ]
@@ -902,23 +652,14 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Renders `source` using a headless Chromium-based browser, scaling the 1280x800 screenshot to 640x400 PNG.
 pub async fn render_browser(browser: &Path, source: &Path, dark: bool) -> Option<(Vec<u8>, &'static str)> {
     let scratch = ScratchDir::new()?;
-    let screenshot = scratch.path().join("preview.png");
-    let profile = scratch.path().join("profile");
+    let (screenshot, profile) = (scratch.path().join("preview.png"), scratch.path().join("profile"));
     let _ = std::fs::create_dir_all(&profile);
 
     let mut command = crate::providers::plain_command(browser);
     command.args(browser_args(&screenshot, &profile, source, dark));
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            crate::log_debug!("previews", "preview browser failed to start for {}: {error}", source.display());
-            return None;
-        }
-    };
+    let mut child = command.spawn().map_err(|e| crate::log_debug!("previews", "preview browser failed to start for {}: {e}", source.display())).ok()?;
     let status = match tokio::time::timeout(RENDER_LIMIT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
@@ -926,11 +667,7 @@ pub async fn render_browser(browser: &Path, source: &Path, dark: bool) -> Option
             return None;
         }
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child.id() {
-                // SAFETY: the child leads its own process group created above.
-                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-            }
+            kill_child_group(&mut child);
             let _ = child.kill().await;
             crate::log_debug!("previews", "preview browser timed out for {}", source.display());
             return None;
@@ -951,19 +688,15 @@ async fn render_qlmanage(source: &Path) -> Option<(Vec<u8>, &'static str)> {
     let mut command = crate::providers::plain_command(Path::new("/usr/bin/qlmanage"));
     command.args(["-t", "-s", "1280", "-o"]).arg(scratch.path()).arg(source);
     let mut child = command.spawn().ok()?;
-    let status = match tokio::time::timeout(RENDER_LIMIT, child.wait()).await {
-        Ok(Ok(status)) => status,
-        _ => {
-            let _ = child.kill().await;
-            crate::log_debug!("previews", "qlmanage preview failed or timed out for {}", source.display());
-            return None;
-        }
+    let Ok(Ok(status)) = tokio::time::timeout(RENDER_LIMIT, child.wait()).await else {
+        let _ = child.kill().await;
+        crate::log_debug!("previews", "qlmanage preview failed or timed out for {}", source.display());
+        return None;
     };
     if !status.success() {
         return None;
     }
-    let name = source.file_name()?.to_string_lossy();
-    let out = scratch.path().join(format!("{name}.png"));
+    let out = scratch.path().join(format!("{}.png", source.file_name()?.to_string_lossy()));
     let raw = std::fs::read(&out).ok()?;
     let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, true)).await.ok().flatten()?;
     Some((scaled, "image/png"))
@@ -981,9 +714,13 @@ mod tests {
 
     #[test]
     fn a_page_is_addressed_by_its_path_on_every_system() {
-        assert_eq!(url_of("/home/me/a page.html"), "file:///home/me/a%20page.html");
-        assert_eq!(url_of(r"\\?\C:\Users\me\page.html"), "file:///C:/Users/me/page.html");
-        assert_eq!(url_of(r"\\?\UNC\server\share\page.html"), "file://server/share/page.html");
+        for (input, expected) in [
+            ("/home/me/a page.html", "file:///home/me/a%20page.html"),
+            (r"\\?\C:\Users\me\page.html", "file:///C:/Users/me/page.html"),
+            (r"\\?\UNC\server\share\page.html", "file://server/share/page.html"),
+        ] {
+            assert_eq!(url_of(input), expected);
+        }
     }
 
     #[tokio::test]
@@ -994,7 +731,7 @@ mod tests {
         let src = work.join("page.html");
         std::fs::write(&src, "<h1>One</h1>").unwrap();
         let within = [work.clone()];
-        let saved = crate::artifacts::save(&data, "p1", "c1", None, "Page", &src, None, &within).unwrap();
+        let saved = crate::artifacts::save(&data, ("p1", "c1", None), ("Page", None), &src, &within).unwrap();
         let artifact_path = PathBuf::from(&saved.path);
         let folder = artifact_path.parent().unwrap().to_path_buf();
 
@@ -1016,23 +753,19 @@ mod tests {
         assert!(!crate::artifacts::holds(&data, &preview_file), "holds must refuse .preview-* files");
         assert_eq!(crate::artifacts::list(&data, "p1").len(), 1);
 
-        // Reused when still fresh.
         let second = previews.render_with(&artifact_path, false, make(calls.clone(), 2)).await.unwrap();
         assert_eq!(first, second);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Saving a new version removes old previews and triggers a fresh render.
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&src, "<h1>Two</h1>").unwrap();
-        let updated = crate::artifacts::save(&data, "p1", "c1", None, "Page", &src, Some(&saved.id), &within).unwrap();
-        let updated_path = PathBuf::from(&updated.path);
+        let updated = crate::artifacts::save(&data, ("p1", "c1", None), ("Page", Some(&saved.id)), &src, &within).unwrap();
         assert!(!preview_file.exists(), "saving a new version removes old previews");
 
-        let third = previews.render_with(&updated_path, false, make(calls.clone(), 3)).await.unwrap();
+        let third = previews.render_with(Path::new(&updated.path), false, make(calls.clone(), 3)).await.unwrap();
         assert_ne!(first, third);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        // Removing the artifact removes the preview too.
         crate::artifacts::remove(&data, "p1", &saved.id).unwrap();
         assert!(!preview_file.exists());
     }
@@ -1045,9 +778,7 @@ mod tests {
 
         let previews = Arc::new(Previews::new());
         let calls = Arc::new(AtomicUsize::new(0));
-        let (p1, p2) = (previews.clone(), previews.clone());
-        let (f1, f2) = (file.clone(), file.clone());
-        let (c1, c2) = (calls.clone(), calls.clone());
+        let (p1, p2, f1, f2, c1, c2) = (previews.clone(), previews.clone(), file.clone(), file.clone(), calls.clone(), calls.clone());
 
         let t1 = tokio::spawn(async move {
             p1.render_with(&f1, true, move |_path, _dark| async move {
@@ -1066,8 +797,7 @@ mod tests {
             .await
         });
 
-        let (r1, r2) = tokio::join!(t1, t2);
-        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
         assert!(r1.is_some());
         assert_eq!(r1, r2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1107,7 +837,6 @@ mod tests {
         let first = previews.render_with(&plain, false, make(calls.clone(), 1)).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Newer whole.html invalidates the preview made from plain.html by mtime even without clear().
         std::thread::sleep(Duration::from_millis(20));
         let whole = folder.join("v1.whole.html");
         std::fs::write(&whole, "<style>h1{color:red}</style><h1>Hi</h1>").unwrap();
@@ -1149,9 +878,8 @@ mod tests {
             "<!doctype html><html><head><style>body{margin:0;height:100vh;background:#ffffff;color:#111111}@media (prefers-color-scheme:dark){body{background:#10141c;color:#f3f4f6}}</style></head><body><h1>Preview</h1></body></html>",
         )
         .unwrap();
-        let light = render_browser(&browser, &html, false).await;
-        let dark = render_browser(&browser, &html, true).await;
-        let (Some((light_bytes, _)), Some((dark_bytes, _))) = (light, dark) else {
+        let (Some((light_bytes, _)), Some((dark_bytes, _))) = (render_browser(&browser, &html, false).await, render_browser(&browser, &html, true).await)
+        else {
             eprintln!("skipping real_browser_render_light_and_dark: browser sandbox unavailable in this environment");
             return;
         };

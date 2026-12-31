@@ -160,29 +160,36 @@ pub fn run() {
             engine.stop();
             let _ = std::fs::remove_file(&door);
         };
-        match event {
-            Event::UserEvent(Asked::Focus) => {
+        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
+            if tray.shown() && port.load(Ordering::SeqCst) != 0 {
+                Saved::write(&data, &window);
+                window.set_visible(false);
+            } else {
+                quit();
+                *control_flow = ControlFlow::Exit;
+            }
+            return;
+        }
+        let Event::UserEvent(asked) = event else { return };
+        match asked {
+            Asked::Focus => {
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
             }
-            Event::UserEvent(Asked::LookForTray) => {
+            Asked::LookForTray => {
                 if !tray.shown() && !window.is_visible() {
                     window.set_visible(true);
                 }
             }
-            Event::UserEvent(Asked::Answer(script)) => {
+            Asked::Answer(script) => {
                 let _ = webview.evaluate_script(&script);
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } if tray.shown() && port.load(Ordering::SeqCst) != 0 => {
-                Saved::write(&data, &window);
-                window.set_visible(false);
-            }
-            Event::UserEvent(Asked::Retry) => {
+            Asked::Retry => {
                 let (engine, proxy) = (engine.clone(), proxy.clone());
                 std::thread::spawn(move || proxy.send_event(Asked::Started(engine.start(0))).is_ok());
             }
-            Event::UserEvent(Asked::Started(result)) => {
+            Asked::Started(result) => {
                 let _ = match result {
                     Ok(answer) => {
                         port.store(answer.port, Ordering::SeqCst);
@@ -191,7 +198,7 @@ pub fn run() {
                     Err(error) => webview.load_html(&not_started(&error)),
                 };
             }
-            Event::UserEvent(end @ (Asked::Quit | Asked::Restart)) => {
+            end @ (Asked::Quit | Asked::Restart) => {
                 quit();
                 if matches!(end, Asked::Restart) {
                     // In this process's place, so what started Umbratic (a session's scope) still holds it.
@@ -200,11 +207,6 @@ pub fn run() {
                 }
                 *control_flow = ControlFlow::Exit;
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                quit();
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
         }
     });
 }

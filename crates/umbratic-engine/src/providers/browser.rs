@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use super::run::{bridge_binary, Paths, Running, COMPUTER_MCP_NAME, UMBRATIC_MCP_NAME};
+use super::run::{bridge_binary, BridgeEnv, ComputerEnv, Paths, Running, COMPUTER_MCP_NAME, UMBRATIC_MCP_NAME};
 use crate::model::Browser;
 
 /// The MCP server name Umbratic uses for managed Playwright browser access so it never collides with a user's own
@@ -249,8 +249,13 @@ pub async fn download_chromium(paths: &Paths, browsers: &Path, mut progress: imp
 
 /// Ensures a single Claude `--mcp-config` file exists inside Umbratic's data folder for the requested
 /// combination of Umbratic-managed MCP servers (browser, Direct/lead bridge, and/or background computer use).
-pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, umbratic: bool, computer: bool) -> Result<Option<PathBuf>, String> {
-    let filename = match (browser.is_some(), umbratic, computer) {
+pub fn ensure_claude_mcp_config(
+    data_dir: &Path,
+    browser: Option<&McpCommand>,
+    bridge: Option<BridgeEnv<'_>>,
+    computer: Option<ComputerEnv<'_>>,
+) -> Result<Option<PathBuf>, String> {
+    let filename = match (browser.is_some(), bridge.is_some(), computer.is_some()) {
         (false, false, false) => return Ok(None),
         (true, false, false) => "playwright-mcp.json",
         (false, true, false) => "umbratic-mcp.json",
@@ -265,10 +270,10 @@ pub fn ensure_claude_mcp_config(data_dir: &Path, browser: Option<&McpCommand>, u
     if let Some((command, args)) = browser {
         servers.insert(BROWSER_MCP_NAME.to_owned(), json!({ "command": command, "args": args }));
     }
-    if umbratic {
+    if bridge.is_some() {
         servers.insert(UMBRATIC_MCP_NAME.to_owned(), json!({ "command": bridge_binary()?, "args": ["--mcp-bridge"] }));
     }
-    if computer {
+    if computer.is_some() {
         servers.insert(COMPUTER_MCP_NAME.to_owned(), json!({ "command": bridge_binary()?, "args": ["--mcp-computer"] }));
     }
     let text = serde_json::to_string_pretty(&json!({ "mcpServers": Value::Object(servers) })).map_err(|e| e.to_string())?;

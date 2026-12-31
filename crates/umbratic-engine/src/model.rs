@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automations::Schedule;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderId {
     Claude,
@@ -129,6 +129,16 @@ pub struct LocalSupport {
     pub graphics: u64,
 }
 
+/// On the wire the server state is two flags, as read by older clients.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRun {
+    /// Its server is running: the model is in memory. One model is at a time.
+    pub loaded: bool,
+    /// A turn is using it now: it is not unloaded until that ends.
+    pub in_use: bool,
+}
+
 /// One model this computer can run, as offered: the same few on every computer, each served by its engine.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,10 +178,8 @@ pub struct LocalModel {
     pub step: Option<LocalStep>,
     /// Why its last download failed.
     pub error: Option<String>,
-    /// Its server is running: the model is in memory. One model is at a time.
-    pub loaded: bool,
-    /// A turn is using it now: it is not unloaded until that ends.
-    pub in_use: bool,
+    #[serde(flatten)]
+    pub run: LocalRun,
     /// Whether this local model is allowed to spawn subagents in direct messages (`LocalModelSettings::subagents`).
     pub subagents: bool,
 }
@@ -311,6 +319,28 @@ pub struct Limit {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderConnection {
+    /// Ready to run: signed in, or for OpenCode, listing any model.
+    pub signed_in: bool,
+    /// Ready to run on its maker's free hosted models alone: none of the person's own providers is connected in it,
+    /// which they may still do.
+    pub free_only: bool,
+    /// True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect.
+    pub was_connected: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilities {
+    pub can_sign_in: bool,
+    /// True when "providers.signOut" can sign it out; false for a CLI that signs out only inside its own interface.
+    pub can_sign_out: bool,
+    /// Whether the CLI reports its limits to other programs at all.
+    pub tells_limits: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Provider {
     pub id: ProviderId,
     pub name: String,
@@ -320,19 +350,13 @@ pub struct Provider {
     pub version: Option<String>,
     /// A newer version than the installed one, when the last look for updates found one.
     pub newer: Option<String>,
-    /// Ready to run: signed in, or for OpenCode, listing any model.
-    pub signed_in: bool,
-    /// Ready to run on its maker's free hosted models alone: none of the person's own providers is connected in it,
-    /// which they may still do.
-    pub free_only: bool,
-    /// True once this CLI has ever been connected on this computer, so a disconnected CLI stays easy to spot and reconnect.
-    pub was_connected: bool,
+    #[serde(flatten)]
+    pub connection: ProviderConnection,
     pub models: Vec<Model>,
     pub install: String,
     pub sign_in: String,
-    pub can_sign_in: bool,
-    /// True when "providers.signOut" can sign it out; false for a CLI that signs out only inside its own interface.
-    pub can_sign_out: bool,
+    #[serde(flatten)]
+    pub capabilities: ProviderCapabilities,
     /// Who it is signed in as, once the CLI has said. Asked for with the limits, and not kept.
     pub account: Option<Account>,
     /// Where its maker lets the person see and change their plan, as an address a browser opens.
@@ -346,8 +370,6 @@ pub struct Provider {
     pub error: Option<String>,
     /// The account's usage limits, shortest window first, as the CLI last reported them. Empty until it has.
     pub limits: Vec<Limit>,
-    /// Whether the CLI reports its limits to other programs at all.
-    pub tells_limits: bool,
     /// The command that keeps it working until a condition is met, written first in a message: "/goal". None for a CLI
     /// with none that works the way Umbratic runs it.
     pub goal: Option<String>,
@@ -744,6 +766,38 @@ pub struct AskOption {
     pub description: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pending {
+    pub working: bool,
+    /// The ids of the person's messages that wait for the lead's next turn, oldest first: written while it worked, and
+    /// not read as it went.
+    pub queued: Vec<String>,
+    /// The ids of the person's messages written to the lead's CLI as it works that it has not read yet.
+    pub sent: Vec<String>,
+    /// The ids of the person's messages written while the lead worked, in the run under way, that it has read.
+    pub read: Vec<String>,
+    /// Whether Send now can hand what is queued to the lead at once: its CLI reads as it works, or its turn under way
+    /// can end early and go on in the same session.
+    pub send_now: bool,
+    /// What an agent's CLI asks before it goes on, the oldest of what is asked: `channels.allow` answers it.
+    pub asking: Option<Asking>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPause {
+    /// Until when its lead is paused at a usage limit, in milliseconds since 1970.
+    pub paused_until: Option<i64>,
+    /// The CLIs whose limits paused it.
+    pub paused_by: Vec<ProviderId>,
+    /// Whether any task in this channel is paused at a usage limit (display-only; does not set `working`).
+    #[serde(default)]
+    pub tasks_paused: bool,
+    /// Whether what a usage limit paused in it goes on by itself once the limit resets.
+    pub auto_continue: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
@@ -764,39 +818,21 @@ pub struct Channel {
     pub team: Option<Team>,
     /// A DM works in a git worktree of its own instead of in the folder itself. A channel's team always does.
     pub worktree: bool,
-    pub working: bool,
-    /// The ids of the person's messages that wait for the lead's next turn, oldest first: written while it worked, and
-    /// not read as it went.
-    pub queued: Vec<String>,
-    /// The ids of the person's messages written to the lead's CLI as it works that it has not read yet.
-    pub sent: Vec<String>,
-    /// The ids of the person's messages written while the lead worked, in the run under way, that it has read.
-    pub read: Vec<String>,
-    /// Whether Send now can hand what is queued to the lead at once: its CLI reads as it works, or its turn under way
-    /// can end early and go on in the same session.
-    pub send_now: bool,
+    #[serde(flatten)]
+    pub pending: Pending,
     pub unread: u32,
     /// What the person has to answer before the team goes on. The person writing back clears it.
     pub waiting: Option<Waiting>,
     /// The line of the lead's reply that asks, while `waiting` is a question.
     pub question: Option<String>,
-    /// What an agent's CLI asks before it goes on, the oldest of what is asked: `channels.allow` answers it.
-    pub asking: Option<Asking>,
     /// When the lead last replied to the person, in milliseconds since 1970.
     pub replied_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
-    /// Until when its lead is paused at a usage limit, in milliseconds since 1970.
-    pub paused_until: Option<i64>,
-    /// The CLIs whose limits paused it.
-    pub paused_by: Vec<ProviderId>,
-    /// Whether any task in this channel is paused at a usage limit (display-only; does not set `working`).
-    #[serde(default)]
-    pub tasks_paused: bool,
-    /// Whether what a usage limit paused in it goes on by itself once the limit resets.
-    pub auto_continue: bool,
+    #[serde(flatten)]
+    pub pause: ChannelPause,
     /// The message the person would likely send next, as the lead's latest reply suggests it, until either writes again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
@@ -870,55 +906,45 @@ pub enum Browser {
     Edge,
 }
 
-/// Browser access through Playwright MCP, a switch for each CLI, and the browser they all use. Every CLI starts
-/// without it; the switch in Settings › Browser & computer turns it on or off for all of them at once.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct BrowserSettings {
-    pub claude: bool,
-    pub codex: bool,
-    pub antigravity: bool,
-    pub grok: bool,
-    pub opencode: bool,
-    /// The browser the person chose. None, or one no longer installed: Google Chrome if installed, else Microsoft
-    /// Edge, else Chromium.
-    pub chosen: Option<Browser>,
+/// Browser and computer access are granted separately, both per CLI. Omitted and new CLIs start blocked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ComputerSettings {
+    #[serde(deserialize_with = "provider_switches")]
+    pub enabled: BTreeMap<ProviderId, bool>,
 }
 
-impl BrowserSettings {
-    pub fn active_for(&self, id: ProviderId) -> bool {
-        match id {
-            ProviderId::Claude => self.claude,
-            ProviderId::Codex => self.codex,
-            ProviderId::Antigravity => self.antigravity,
-            ProviderId::Grok => self.grok,
-            ProviderId::OpenCode => self.opencode,
-        }
+impl Default for ComputerSettings {
+    fn default() -> Self {
+        Self { enabled: ProviderId::ALL.into_iter().map(|id| (id, false)).collect() }
     }
 }
 
-/// Computer use in isolated background windows, a switch for each CLI. Every CLI starts without it; the switch in
-/// Settings › Browser & computer turns it on or off for all of them at once.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ComputerSettings {
-    pub claude: bool,
-    pub codex: bool,
-    pub antigravity: bool,
-    pub grok: bool,
-    pub opencode: bool,
+fn provider_switches<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<ProviderId, bool>, D::Error> {
+    let mut access = ComputerSettings::default();
+    let switches = BTreeMap::<String, serde_json::Value>::deserialize(input)?;
+    for (id, on) in &mut access.enabled {
+        if let Some(value) = switches.get(id.as_str()) {
+            *on = bool::deserialize(value).map_err(serde::de::Error::custom)?;
+        }
+    }
+    Ok(access.enabled)
 }
 
 impl ComputerSettings {
     pub fn active_for(&self, id: ProviderId) -> bool {
-        match id {
-            ProviderId::Claude => self.claude,
-            ProviderId::Codex => self.codex,
-            ProviderId::Antigravity => self.antigravity,
-            ProviderId::Grok => self.grok,
-            ProviderId::OpenCode => self.opencode,
-        }
+        self.enabled.get(&id).copied().unwrap_or(false)
     }
+}
+
+/// Browser access through Playwright MCP and the browser all CLIs use.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BrowserSettings {
+    #[serde(flatten)]
+    pub access: ComputerSettings,
+    /// None, or one no longer installed: Google Chrome if installed, else Microsoft Edge, else Chromium.
+    pub chosen: Option<Browser>,
 }
 
 /// Who makes a big job, such as a video of several scenes or a site of several pages: set in Settings › Team.
@@ -934,23 +960,48 @@ pub enum BigJobs {
     Lead,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationEvents {
+    pub questions: bool,
+    pub tasks: bool,
+    pub automations: bool,
+}
+
+impl Default for NotificationEvents {
+    fn default() -> Self {
+        Self { questions: true, tasks: true, automations: true }
+    }
+}
+
 /// Which system notifications the desktop shows, set in Settings › Notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(default)]
 pub struct NotificationSettings {
-    /// What a lead or an agent asks the person.
-    pub questions: bool,
-    /// A task that waits on the person, is done or failed.
-    pub tasks: bool,
-    /// What an automation posts.
-    pub automations: bool,
-    /// Each notification plays the system's sound.
+    #[serde(flatten)]
+    pub events: NotificationEvents,
     pub sound: bool,
 }
 
 impl Default for NotificationSettings {
     fn default() -> Self {
-        NotificationSettings { questions: true, tasks: true, automations: true, sound: true }
+        Self { events: NotificationEvents::default(), sound: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ComposerSettings {
+    pub send_with_enter: bool,
+    /// The message box offers the person's likely next message (`Channel::suggestion`).
+    pub suggest_replies: bool,
+    /// What is written while the team works waits for the run's answer, instead of steering it.
+    pub queue_messages: bool,
+}
+
+impl Default for ComposerSettings {
+    fn default() -> Self {
+        Self { send_with_enter: true, suggest_replies: true, queue_messages: false }
     }
 }
 
@@ -959,7 +1010,8 @@ impl Default for NotificationSettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub theme: Theme,
-    pub send_with_enter: bool,
+    #[serde(flatten)]
+    pub composer: ComposerSettings,
     pub check_updates: bool,
     pub shortcuts: BTreeMap<String, Option<String>>,
     /// The person's display name for chat messages and their face at the foot of the rail. Blank shows "You".
@@ -972,8 +1024,6 @@ pub struct Settings {
     pub sidebar_width: Option<u32>,
     /// When to keep the computer and its screen on.
     pub keep_awake: KeepAwake,
-    /// The message box offers the person's likely next message (`Channel::suggestion`).
-    pub suggest_replies: bool,
     /// The Board shows the workers' tasks. Off, it shows only those that need the person.
     pub board_workers: bool,
     /// How far back the Board's Done goes, in hours: 12, 24 or 168.
@@ -986,8 +1036,6 @@ pub struct Settings {
     pub computer: ComputerSettings,
     /// Relative paths or patterns of small local ignored files (such as `.env`) copied into fresh worktrees.
     pub copy_ignored: Vec<String>,
-    /// What is written while the team works waits for the run's answer, instead of steering it.
-    pub queue_messages: bool,
     /// Who makes a big job in a chat with a team.
     pub big_jobs: BigJobs,
     /// The effort last chosen for a model in a DM, by `provider/model`: what a new chat with it starts at.
@@ -1039,35 +1087,43 @@ impl Settings {
 
     /// Says what is wrong with settings the interface sent, if anything is.
     pub fn check(&self) -> Result<(), String> {
+        let range = |val: Option<u32>, min, max, msg: &str| match val {
+            Some(w) if !(min..=max).contains(&w) => Err(msg.to_owned()),
+            _ => Ok(()),
+        };
         if self.user_name.chars().count() > Self::LONGEST_NAME {
             return Err(format!("Your name can be at most {} characters.", Self::LONGEST_NAME));
         }
-        if let Some(width) = self.composer_width {
-            if !(Self::MIN_COMPOSER_WIDTH..=Self::MAX_COMPOSER_WIDTH).contains(&width) {
-                return Err(format!("Message box width must be between {} and {} pixels.", Self::MIN_COMPOSER_WIDTH, Self::MAX_COMPOSER_WIDTH));
-            }
-        }
-        if let Some(width) = self.panel_width {
-            if !(Self::MIN_PANEL_WIDTH..=Self::MAX_PANEL_WIDTH).contains(&width) {
-                return Err(format!("Team panel width must be between {} and {} pixels.", Self::MIN_PANEL_WIDTH, Self::MAX_PANEL_WIDTH));
-            }
-        }
-        if let Some(width) = self.sidebar_width {
-            if !(Self::MIN_SIDEBAR_WIDTH..=Self::MAX_SIDEBAR_WIDTH).contains(&width) {
-                return Err(format!("The sidebar can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH));
-            }
-        }
+        range(
+            self.composer_width,
+            Self::MIN_COMPOSER_WIDTH,
+            Self::MAX_COMPOSER_WIDTH,
+            &format!("Message box width must be between {} and {} pixels.", Self::MIN_COMPOSER_WIDTH, Self::MAX_COMPOSER_WIDTH),
+        )?;
+        range(
+            self.panel_width,
+            Self::MIN_PANEL_WIDTH,
+            Self::MAX_PANEL_WIDTH,
+            &format!("Team panel width must be between {} and {} pixels.", Self::MIN_PANEL_WIDTH, Self::MAX_PANEL_WIDTH),
+        )?;
+        range(
+            self.sidebar_width,
+            Self::MIN_SIDEBAR_WIDTH,
+            Self::MAX_SIDEBAR_WIDTH,
+            &format!("The sidebar can be between {} and {} pixels wide.", Self::MIN_SIDEBAR_WIDTH, Self::MAX_SIDEBAR_WIDTH),
+        )?;
         if !matches!(self.board_hours, 12 | 24 | 168) {
             return Err("The Board can show the last 12 hours, 24 hours or 7 days.".to_owned());
         }
         if !matches!(self.auto_archive_hours, 0 | 24 | 48 | 72) {
             return Err("Chats can be archived after 24, 48 or 72 hours, or never.".to_owned());
         }
-        let fits = |text: &str| !text.is_empty() && text.len() <= Self::LONGEST_CHORD;
-        if self.shortcuts.len() > Self::MOST_SHORTCUTS || !self.shortcuts.iter().all(|(id, chord)| fits(id) && chord.as_deref().is_none_or(fits)) {
+        let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
+        if self.shortcuts.len() > Self::MOST_SHORTCUTS
+            || !self.shortcuts.iter().all(|(id, chord)| named(id, Self::LONGEST_CHORD) && chord.as_deref().is_none_or(|c| named(c, Self::LONGEST_CHORD)))
+        {
             return Err("Those shortcuts cannot be kept.".to_owned());
         }
-        let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
         if self.efforts.len() > Self::MOST_EFFORTS
             || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD))
         {
@@ -1114,7 +1170,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             theme: Theme::System,
-            send_with_enter: true,
+            composer: ComposerSettings::default(),
             check_updates: true,
             shortcuts: BTreeMap::new(),
             user_name: String::new(),
@@ -1122,14 +1178,12 @@ impl Default for Settings {
             panel_width: None,
             sidebar_width: None,
             keep_awake: KeepAwake::Off,
-            suggest_replies: true,
             board_workers: true,
             board_hours: 24,
             auto_archive_hours: 48,
             browser: BrowserSettings::default(),
             computer: ComputerSettings::default(),
             copy_ignored: vec![".env".to_owned(), ".env.local".to_owned(), ".env.development".to_owned()],
-            queue_messages: false,
             big_jobs: BigJobs::Workers,
             efforts: BTreeMap::new(),
             last_chats: BTreeMap::new(),
@@ -1169,6 +1223,17 @@ pub struct BrowserState {
 }
 
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Startup {
+    /// The data could not be read when the engine started: it was moved to `backups/` and Umbratic started afresh.
+    pub recovered: bool,
+    /// True once on the first launch of 0.5.1 over an earlier database with existing data, until the person continues
+    /// past the clean-slate disclaimer (`app.reset`).
+    pub fresh_start: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub providers: Vec<Provider>,
     /// The engine has looked for the CLIs since it started. Until then `providers` are those it found last time, and
@@ -1186,14 +1251,9 @@ pub struct Snapshot {
     pub dictation: bool,
     pub drafts: BTreeMap<String, String>,
     /// The ids of the channels with images kept in their unsent draft. The images are read with `channels.draftImages`.
-    #[serde(rename = "draftImages")]
     pub draft_images: Vec<String>,
-    /// The data could not be read when the engine started: it was moved to `backups/` and Umbratic started afresh.
-    pub recovered: bool,
-    /// True once on the first launch of 0.5.1 over an earlier database with existing data, until the person continues
-    /// past the clean-slate disclaimer (`app.reset`).
-    #[serde(rename = "freshStart")]
-    pub fresh_start: bool,
+    #[serde(flatten)]
+    pub startup: Startup,
     pub home: String,
     pub data: String,
     pub version: String,
@@ -1573,8 +1633,8 @@ pub struct DocumentView {
     pub message: Option<String>,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+fn is_zero<T: PartialEq + Default>(n: &T) -> bool {
+    *n == T::default()
 }
 
 /// A piece of a video, from the place asked, in base64. Empty past its end.
@@ -1601,7 +1661,7 @@ pub struct DocumentSection {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct DocumentBlock {
     pub kind: String,
-    #[serde(skip_serializing_if = "is_zero_level")]
+    #[serde(skip_serializing_if = "is_zero")]
     pub level: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -1609,10 +1669,6 @@ pub struct DocumentBlock {
     pub rows: Vec<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-}
-
-fn is_zero_level(n: &u32) -> bool {
-    *n == 0
 }
 
 /// One page as a PNG `data:` URL, with its size in pixels.
@@ -1831,6 +1887,26 @@ pub enum RemoteStatus {
 mod tests {
     use super::{KeepAwake, Settings};
     use serde_json::json;
+
+    #[test]
+    fn partial_settings_keep_the_flat_wire_and_defaults() {
+        let settings: Settings = serde_json::from_value(json!({
+            "browser": {"claude": true, "chosen": "edge"},
+            "computer": {"codex": true},
+            "queueMessages": true,
+            "notifications": {"questions": false}
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(&settings).unwrap();
+        assert_eq!(wire["browser"], json!({"claude": true, "codex": false, "antigravity": false, "opencode": false, "grok": false, "chosen": "edge"}));
+        assert_eq!(wire["computer"]["codex"], true);
+        assert_eq!(wire["computer"]["claude"], false);
+        assert_eq!(wire["notifications"], json!({"questions": false, "tasks": true, "automations": true, "sound": true}));
+        assert_eq!(wire["queueMessages"], true);
+        assert_eq!(wire["sendWithEnter"], true);
+        assert_eq!(wire["suggestReplies"], true);
+        assert_eq!(serde_json::from_value::<Settings>(wire).unwrap(), settings);
+    }
 
     #[test]
     fn keep_awake_reads_the_old_switch_and_the_new_choice() {

@@ -2,7 +2,6 @@ import React, {memo, useCallback, useMemo, useRef, useState, useEffect, type Ref
 import {StyleSheet, Text, View, type ViewStyle} from 'react-native';
 import {AskRow} from './AskRow';
 import type {ChangesActions} from './ChangesLine';
-import type {ChatLimit} from './Chat';
 import type {ChatLog} from './chatLog';
 import {Composer, type ComposerHandle} from './Composer';
 import {DiffView} from './DiffView';
@@ -23,7 +22,7 @@ import {RunningCard} from './RunningCard';
 import type {Run} from './runs';
 import {queuedMessagePreview} from './schedules';
 import {withShortcut} from './shortcuts';
-import {pausedLine, suggestedReply, taskThread} from './tasks';
+import {chatLimit, pausedLine, suggestedReply, taskThread} from './tasks';
 import {TaskThread} from './TaskThread';
 import {agentModelName, subagentsAtWork} from './team';
 import {themed} from './theme';
@@ -42,14 +41,6 @@ export function useKept<T>(value: T): T {
   const last = useRef(value);
   last.current = kept(last.current, value);
   return last.current;
-}
-
-function limitOf(channel: Channel, line: string | null, {setAutoContinue, continueChat}: Actions, may: Now['may']): ChatLimit | null {
-  return line === null ? null : {
-    line, auto: channel.autoContinue, over: channel.waiting === 'limit',
-    onAuto: may('channels.autoContinue', on => setAutoContinue(channel.id, on)),
-    onContinue: may('channels.continue', () => continueChat(channel.id)),
-  };
 }
 
 export type WorkspaceProps = {
@@ -141,7 +132,8 @@ export function Workspace(props: WorkspaceProps) {
   const browsers = useKept(api.browsers.filter(item => item.channelId === id));
   const computers = useKept(api.computers.filter(item => item.channelId === id));
   const pause = pausedLine(channel, providers, tasks);
-  const limit = useMemo(() => limitOf(channel, pause, actions, may), [channel, pause, actions, may]);
+  const limit = useMemo(() => chatLimit(channel, pause, may('channels.autoContinue', (on: boolean) => actions.setAutoContinue(id, on)),
+    may('channels.continue', () => actions.continueChat(id))), [channel, pause, actions, may, id]);
   const loaded = useMemo(() => loadedIn(props.loaded, {direct: !!dm, agents, messages, tasks}), [props.loaded, dm, agents, messages, tasks]);
   const openFile = may('files.read', moves.openFile);
 

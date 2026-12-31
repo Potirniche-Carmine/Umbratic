@@ -522,9 +522,14 @@ impl Local {
         .iter()
         .map(OsString::from)
         .collect();
-        let mut curl =
-            providers::start_process(&system_program("/usr/bin/curl", "curl.exe"), &args, &self.environment(None, true), None, Stdio::piped(), Stdio::piped())
-                .map_err(|e| failed(format!("{e}.")))?;
+        let mut curl = providers::start_process(
+            &system_program("/usr/bin/curl", "curl.exe"),
+            &args,
+            &self.environment(None, true),
+            None,
+            (Stdio::null(), Stdio::piped(), Stdio::piped()),
+        )
+        .map_err(|e| failed(format!("{e}.")))?;
         let complaints = read_tail(curl.child.stderr.take());
         let mut said = Vec::new();
         if let Some(mut output) = curl.child.stdout.take() {
@@ -588,9 +593,14 @@ impl Local {
         crate::store::remove_own_folder(&engines, &unpacking);
         std::fs::create_dir_all(&unpacking).map_err(|e| format!("The engine could not be unpacked: {e}."))?;
         let args: Vec<OsString> = vec!["-xf".into(), archive.clone().into(), "-C".into(), unpacking.clone().into()];
-        let mut tar =
-            providers::start_process(&system_program("/usr/bin/tar", "tar.exe"), &args, &self.environment(None, false), None, Stdio::null(), Stdio::piped())
-                .map_err(|e| format!("The engine could not be unpacked: {e}."))?;
+        let mut tar = providers::start_process(
+            &system_program("/usr/bin/tar", "tar.exe"),
+            &args,
+            &self.environment(None, false),
+            None,
+            (Stdio::null(), Stdio::null(), Stdio::piped()),
+        )
+        .map_err(|e| format!("The engine could not be unpacked: {e}."))?;
         let complaints = read_tail(tar.child.stderr.take());
         let status = tar.child.wait().await.map_err(|e| format!("The engine could not be unpacked: {e}."))?;
         tar.ended();
@@ -633,8 +643,7 @@ impl Local {
             &args,
             &self.environment(None, true),
             None,
-            Stdio::null(),
-            Stdio::piped(),
+            (Stdio::null(), Stdio::null(), Stdio::piped()),
         ) {
             Ok(c) => c,
             Err(e) => return Try::Done(Err(format!("The download could not be started: {e}."))),
@@ -704,8 +713,7 @@ impl Local {
             &args,
             &self.environment(Some(&home), true),
             Some(engine),
-            Stdio::piped(),
-            Stdio::piped(),
+            (Stdio::null(), Stdio::piped(), Stdio::piped()),
         )
         .map_err(|e| format!("Splash could not be started: {e}."))?;
         // So that a run of the engine that ends without stopping it leaves it to the next to stop (`tidy`).
@@ -787,9 +795,13 @@ impl Local {
     /// Whether Strata has an engine it can run on this computer (`components engine`), which reads only its files.
     async fn strata_engine_usable(&self, control: &Path, install: &Path) -> bool {
         let args: Vec<OsString> = ["strata.py", "components", "engine", "--output", "json"].iter().map(OsString::from).collect();
-        let Ok(mut asking) =
-            providers::start_process(&strata_python(control), &args, &self.strata_environment(install, false), Some(control), Stdio::piped(), Stdio::null())
-        else {
+        let Ok(mut asking) = providers::start_process(
+            &strata_python(control),
+            &args,
+            &self.strata_environment(install, false),
+            Some(control),
+            (Stdio::null(), Stdio::piped(), Stdio::null()),
+        ) else {
             return false;
         };
         let mut out = String::new();
@@ -817,8 +829,7 @@ impl Local {
             arguments,
             &self.strata_environment(install, true),
             Some(control),
-            Stdio::piped(),
-            Stdio::piped(),
+            (Stdio::null(), Stdio::piped(), Stdio::piped()),
         ) {
             Ok(s) => s,
             Err(e) => return Try::Done(Err(format!("Strata could not be started: {e}."))),

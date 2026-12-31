@@ -91,7 +91,7 @@ impl Run<'_> {
             computer: None,
             live: None,
             teammates: false,
-            apart: false,
+            replies: providers::Replies::Together,
             asks: false,
             sandbox: Some(Bounds { data: self.data, internet: self.internet }),
         };

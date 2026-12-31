@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::super::{
-    distinct_extra_folders, folder_at, held, named, Answer, EarlierMessagesResult, Engine, Item, OpenChannelResult, CURRENT, NEW_CHAT, SETTINGS, STILL_BUSY,
+    distinct_extra_folders, folder_at, held, named, Answer, Choice, EarlierMessagesResult, Engine, Item, OpenChannelResult, CURRENT, NEW_CHAT, SETTINGS,
+    STILL_BUSY,
 };
 use super::{reply, Reply};
 use crate::model::{Channel, ChannelKind, ImageAttachment, LandingAction, ProviderId, Seat, DEFAULT};
@@ -189,7 +190,14 @@ impl Engine {
             Channels::Compact { id } => reply(self.compact_channel(&id, self.ready().await).await?),
             Channels::Allow { channel_id, id, allow, always, answers } => {
                 self.ready().await;
-                reply(self.allow(&channel_id, &id, allow, always == Some(true), answers.as_ref())?)
+                let choice = if !allow {
+                    Choice::Deny
+                } else if always == Some(true) {
+                    Choice::Always
+                } else {
+                    Choice::Once
+                };
+                reply(self.allow(&channel_id, &id, choice, answers.as_ref())?)
             }
         }
     }
@@ -260,14 +268,7 @@ impl Engine {
                 self.tell_lead_later(&id, team::folders_updated(&extra));
             }
         }
-        self.told(&id)
-    }
-
-    /// A chat as it is after a change, told to every window too.
-    fn told(&self, id: &str) -> Answer<Channel> {
-        let chat = self.single_channel(id)?;
-        self.emit_channel(&chat);
-        Ok(chat)
+        self.emit_channel(&id)
     }
 
     pub(super) async fn answer_dms(self: &Arc<Self>, request: Dms) -> Reply {
@@ -278,7 +279,7 @@ impl Engine {
                 self.unbegun_direct(&id, "model")?;
                 let seat = self.asked_seat(seat)?.ok_or("Choose a model.")?;
                 self.store.set_channel_model(&id, &seat)?;
-                reply(self.told(&id)?)
+                reply(self.emit_channel(&id)?)
             }
             Dms::SetEffort { id, effort, fast } => {
                 let stored = self.store.channel(&id)?;
@@ -286,12 +287,12 @@ impl Engine {
                 seat.effort = effort.unwrap_or(seat.effort);
                 seat.fast = fast.unwrap_or(seat.fast);
                 self.store.set_channel_model(&id, &seat)?;
-                reply(self.told(&id)?)
+                reply(self.emit_channel(&id)?)
             }
             Dms::SetWorkspace { id, worktree } => {
                 self.unbegun_direct(&id, "workspace")?;
                 self.store.set_channel_worktree(&id, worktree)?;
-                reply(self.told(&id)?)
+                reply(self.emit_channel(&id)?)
             }
             Dms::Archive { ids } => reply(self.archive(&ids, true)?),
             Dms::Unarchive { ids } => reply(self.archive(&ids, false)?),
@@ -336,7 +337,7 @@ impl Engine {
         let (provider, model) = {
             let providers = held(&self.providers);
             // The first of those that share the best key.
-            let cli = providers.iter().filter(|cli| cli.signed_in).min_by_key(|cli| !cli.installed).ok_or("Sign in to a CLI first.")?;
+            let cli = providers.iter().filter(|cli| cli.connection.signed_in).min_by_key(|cli| !cli.installed).ok_or("Sign in to a CLI first.")?;
             let model = cli.models.iter().find(|model| model.default).or(cli.models.first());
             (cli.id, model.map_or_else(|| DEFAULT.to_owned(), |model| model.id.clone()))
         };

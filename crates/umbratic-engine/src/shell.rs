@@ -171,7 +171,7 @@ impl Shells {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
 
         let id = {
@@ -196,17 +196,8 @@ impl Shells {
         let run_id = id.clone();
 
         tokio::spawn(async move {
-            if let Some(mut pipe) = stdin_pipe {
-                tokio::spawn(async move {
-                    while let Some(chunk) = stdin_rx.recv().await {
-                        if pipe.write_all(chunk.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if pipe.flush().await.is_err() {
-                            break;
-                        }
-                    }
-                });
+            if let Some(pipe) = stdin_pipe {
+                tokio::spawn(forward_stdin(pipe, stdin_rx));
             }
 
             let out_task = stdout_pipe.map(|pipe| {
@@ -405,45 +396,44 @@ fn terminate_process_group(pid: Option<u32>, force: bool) {
     }
 }
 
-async fn pump<R: AsyncRead + Unpin>(mut reader: R, id: String, emit: Arc<dyn Fn(Value) + Send + Sync + 'static>) {
-    let mut buf = [0u8; CHUNK_BYTES];
-    let mut pending = Vec::<u8>::new();
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                pending.extend_from_slice(&buf[..n]);
-                let valid_len = match std::str::from_utf8(&pending) {
-                    Ok(_) => pending.len(),
-                    Err(err) => err.valid_up_to(),
-                };
-                if valid_len == 0 {
-                    // Wait for more bytes to complete a multi-byte UTF-8 sequence unless buffer is too large.
-                    if pending.len() > 64 {
-                        let lossy = String::from_utf8_lossy(&pending).into_owned();
-                        pending.clear();
-                        let clean = normalize_output(&lossy);
-                        if !clean.is_empty() {
-                            emit(json!({"id": id, "output": clean}));
-                        }
-                    }
-                    continue;
-                }
-                let text = std::str::from_utf8(&pending[..valid_len]).unwrap_or_default().to_owned();
-                pending.drain(..valid_len);
-                let clean = normalize_output(&text);
-                if !clean.is_empty() {
-                    emit(json!({"id": id, "output": clean}));
-                }
-            }
+async fn forward_stdin(mut pipe: tokio::process::ChildStdin, mut rx: mpsc::UnboundedReceiver<String>) {
+    while let Some(chunk) = rx.recv().await {
+        if pipe.write_all(chunk.as_bytes()).await.is_err() || pipe.flush().await.is_err() {
+            break;
         }
     }
-    if !pending.is_empty() {
-        let lossy = String::from_utf8_lossy(&pending).into_owned();
-        let clean = normalize_output(&lossy);
+}
+
+async fn pump<R: AsyncRead + Unpin>(mut reader: R, id: String, emit: Arc<dyn Fn(Value) + Send + Sync + 'static>) {
+    let (mut buf, mut pending) = ([0u8; CHUNK_BYTES], Vec::<u8>::new());
+    let emit_clean = |text: &str| {
+        let clean = normalize_output(text);
         if !clean.is_empty() {
             emit(json!({"id": id, "output": clean}));
         }
+    };
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..n]);
+        let valid_len = match std::str::from_utf8(&pending) {
+            Ok(_) => pending.len(),
+            Err(err) => err.valid_up_to(),
+        };
+        if valid_len == 0 {
+            if pending.len() > 64 {
+                emit_clean(&String::from_utf8_lossy(&pending));
+                pending.clear();
+            }
+            continue;
+        }
+        let text = std::str::from_utf8(&pending[..valid_len]).unwrap_or_default().to_owned();
+        pending.drain(..valid_len);
+        emit_clean(&text);
+    }
+    if !pending.is_empty() {
+        emit_clean(&String::from_utf8_lossy(&pending));
     }
 }
 
@@ -490,19 +480,15 @@ mod tests {
         let mut exit = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(val)) => {
-                    assert_eq!(val["id"].as_str(), Some(id.as_str()));
-                    if let Some(chunk) = val["output"].as_str() {
-                        output.push_str(chunk);
-                    }
-                    if val.get("exit").is_some() {
-                        exit = val["exit"].as_i64();
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => continue,
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await else { continue };
+            let Some(val) = msg else { break };
+            assert_eq!(val["id"].as_str(), Some(id.as_str()));
+            if let Some(chunk) = val["output"].as_str() {
+                output.push_str(chunk);
+            }
+            if val.get("exit").is_some() {
+                exit = val["exit"].as_i64();
+                break;
             }
         }
         assert!(output.contains("got:hello"), "unexpected output: {output:?}");
@@ -526,15 +512,11 @@ mod tests {
         let mut got_exit = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                Ok(Some(val)) => {
-                    if val.get("exit").is_some() {
-                        got_exit = true;
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(_) => continue,
+            let Ok(msg) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await else { continue };
+            let Some(val) = msg else { break };
+            if val.get("exit").is_some() {
+                got_exit = true;
+                break;
             }
         }
         assert!(got_exit, "expected exit event after stop");
@@ -556,15 +538,13 @@ mod tests {
         let mut grandchild_pid: Option<i32> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline && grandchild_pid.is_none() {
-            if let Ok(Some(val)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                if let Some(chunk) = val["output"].as_str() {
-                    output.push_str(chunk);
-                    if let Some(rest) = output.split("GC:").nth(1) {
-                        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if !digits.is_empty() && rest.len() > digits.len() {
-                            grandchild_pid = digits.parse::<i32>().ok();
-                        }
-                    }
+            let Ok(Some(val)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await else { continue };
+            let Some(chunk) = val["output"].as_str() else { continue };
+            output.push_str(chunk);
+            if let Some(rest) = output.split("GC:").nth(1) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && rest.len() > digits.len() {
+                    grandchild_pid = digits.parse::<i32>().ok();
                 }
             }
         }
@@ -574,11 +554,10 @@ mod tests {
         let mut got_exit = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(val)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-                if val.get("exit").is_some() {
-                    got_exit = true;
-                    break;
-                }
+            let Ok(Some(val)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await else { continue };
+            if val.get("exit").is_some() {
+                got_exit = true;
+                break;
             }
         }
         assert!(got_exit, "expected exit event after stop");

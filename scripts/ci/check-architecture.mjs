@@ -61,6 +61,8 @@ function renameRustIdent(name, renameAll, isVariant) {
 /** Parses all `#[derive(...Serialize|Deserialize...)] pub struct/enum` shapes from `model.rs`. */
 export function parseRustModel(source) {
   const structs = new Map();
+  const flattened = new Set();
+  const referenced = new Set();
   const enums = new Map();
   const lines = source.split('\n');
   let pendingAttrs = [];
@@ -100,21 +102,32 @@ export function parseRustModel(source) {
     if (kind === 'struct') {
       const fields = [];
       let fieldRename = null;
+      let flatten = false;
       let skip = false;
       for (const raw of bodyLines) {
         const line = raw.trim();
         if (line.startsWith('#[')) {
           const explicit = /rename\s*=\s*"([^"]+)"/.exec(line);
           if (explicit) fieldRename = explicit[1];
+          if (/\bflatten\b/.test(line)) flatten = true;
           if (/\bskip\b/.test(line)) skip = true;
           continue;
         }
         if (!line || line.startsWith('//')) continue;
         const field = /^pub\s+([a-zA-Z0-9_]+)\s*:/.exec(line);
         if (field) {
-          if (!skip) {
+          const nested = line.split(':')[1].trim().replace(/,$/, '');
+          if (flatten) {
+            if (!structs.has(nested)) throw new Error(`Declare flattened ${nested} above ${name}`);
+            fields.push(...structs.get(nested));
+            flattened.add(nested);
+          } else if (attrText.includes('transparent') && line.includes('BTreeMap<ProviderId, bool>')) {
+            fields.push(...enums.get('ProviderId'));
+          } else if (!skip) {
+            referenced.add(nested);
             fields.push(fieldRename ?? renameRustIdent(field[1], renameAll, false));
           }
+          flatten = false;
           fieldRename = null;
           skip = false;
         }
@@ -140,6 +153,7 @@ export function parseRustModel(source) {
       enums.set(name, variants);
     }
   }
+  for (const nested of flattened) if (!referenced.has(nested)) structs.delete(nested);
   return {structs, enums};
 }
 
@@ -245,12 +259,14 @@ function diffSets(label, left, right, leftName, rightName, errors) {
 
 export function checkContractParity(root = repositoryRoot) {
   const errors = [];
-  const rust = parseRustModel(read(root, 'crates/umbratic-engine/src/model.rs'));
+  const src = join(root, 'crates/umbratic-engine/src');
+  const rust = parseRustModel(read(src, 'model.rs'));
   const proto = parseTsProtocol(read(root, 'packages/app/src/protocol.ts'));
+  const engine = listFiles(join(src, 'engine'), file => file.endsWith('.rs')).map(file => readFileSync(file, 'utf8')).join('\n');
   const rpc = parseRustRpcAndEvents(
-    [...['chats', 'computer', 'files', 'workspace'].map(area => `engine/rpc/${area}`), 'remote', 'remote/environments'].map(file => read(root, `crates/umbratic-engine/src/${file}.rs`)).join('\n'),
-    ['engine', 'engine/events', 'engine/rpc/chats', 'engine/rpc/computer', 'engine/rpc/files', 'engine/rpc/workspace', 'remote/ssh'].map(file => read(root, `crates/umbratic-engine/src/${file}.rs`)).join('\n'),
-    read(root, 'crates/umbratic-engine/src/server/session.rs'),
+    [engine, read(src, 'remote.rs'), read(src, 'remote/environments.rs')].join('\n'),
+    [engine, read(src, 'engine.rs'), read(src, 'remote/ssh.rs')].join('\n'),
+    read(src, 'server/session.rs'),
   );
 
   for (const [name, rustFields] of rust.structs) {

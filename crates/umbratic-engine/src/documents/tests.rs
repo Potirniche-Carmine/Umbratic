@@ -64,12 +64,12 @@ async fn a_pdf_tells_its_pages_and_draws_one() {
     assert_eq!((view.kind.as_str(), view.page_total, view.pages.len()), ("pdf", 2, 2));
     assert_eq!((view.pages[0].width, view.pages[0].height), (200.0, 100.0));
 
-    let drawn = page(Kind::Pdf, &path, 1, folder.path(), 1, 400).await.unwrap();
+    let drawn = page(Kind::Pdf, &path, 1, folder.path(), (1, 400)).await.unwrap();
     assert_eq!((drawn.width, drawn.height), (400, 200));
     assert!(drawn.url.starts_with("data:image/png;base64,"));
-    assert!(page(Kind::Pdf, &path, 1, folder.path(), 2, 400).await.is_err());
+    assert!(page(Kind::Pdf, &path, 1, folder.path(), (2, 400)).await.is_err());
     // Widths are held to what is drawn.
-    assert_eq!(page(Kind::Pdf, &path, 1, folder.path(), 0, 1_000_000).await.unwrap().width, 2400);
+    assert_eq!(page(Kind::Pdf, &path, 1, folder.path(), (0, 1_000_000)).await.unwrap().width, 2400);
 }
 
 #[tokio::test]

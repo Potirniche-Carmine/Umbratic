@@ -60,7 +60,7 @@ impl Engine {
             Files::Page { channel_id, path, page, width } => {
                 let file = self.shown_file(&channel_id, &path).await?;
                 let kind = documents::kind(&file.path).ok_or("This file has no pages to show.")?;
-                reply(documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await?)
+                reply(documents::page(kind, &file.path, file.size, &self.documents_dir(), (page, width)).await?)
             }
             Files::Part { channel_id, path, offset } => {
                 let file = self.channel_file(&channel_id, &path).await?;
@@ -77,7 +77,7 @@ impl Engine {
                     return reply(Vec::<Found>::new());
                 }
                 let paths = self.ready().await;
-                reply(finder::find(paths, stored.folder.as_deref().map(Path::new), &extra, &query, kind, most.min(100)).await)
+                reply(finder::find(paths, (stored.folder.as_deref().map(Path::new), &extra), &query, kind, most.min(100)).await)
             }
         }
     }

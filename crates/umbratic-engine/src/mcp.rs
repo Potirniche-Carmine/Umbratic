@@ -580,11 +580,11 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
     let request: JsonRpcRequest = match serde_json::from_str(payload) {
         Ok(request) => request,
         Err(error) => {
-            return Some(json_error(Value::Null, -32700, &format!("Parse error: {error}")));
+            return Some(json_error(&Value::Null, -32700, &format!("Parse error: {error}")));
         }
     };
 
-    let Some(id) = request.id else {
+    let Some(id) = &request.id else {
         // Notifications (such as `notifications/initialized`) never receive a JSON-RPC response.
         return None;
     };
@@ -599,11 +599,11 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                 request.params.get("protocolVersion").and_then(Value::as_str).filter(|version| !version.is_empty()).unwrap_or(SUPPORTED_PROTOCOL_VERSION);
             let server_name = match config {
                 BridgeConfig::Ready { tools: Tools::Computer, .. } => COMPUTER_SERVER_NAME,
-                _ => SERVER_NAME,
+                BridgeConfig::Ready { tools: Tools::Lead | Tools::Dm | Tools::DmNoSubagents, .. } | BridgeConfig::Unavailable(_) => SERVER_NAME,
             };
             json_result(
                 id,
-                json!({
+                &json!({
                     "protocolVersion": version,
                     "capabilities": {
                         "tools": {}
@@ -615,7 +615,7 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                 }),
             )
         }
-        "ping" => json_result(id, json!({})),
+        "ping" => json_result(id, &json!({})),
         "tools/list" => {
             let tools = match config {
                 BridgeConfig::Ready { tools: Tools::Dm, .. } => dm_tools(true),
@@ -624,12 +624,12 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
                 BridgeConfig::Ready { tools: Tools::Computer, .. } => computer_tools(),
                 BridgeConfig::Unavailable(_) => json!([]),
             };
-            json_result(id, json!({ "tools": tools }))
+            json_result(id, &json!({ "tools": tools }))
         }
         "tools/call" => match serde_json::from_value::<CallToolParams>(request.params) {
             Ok(params) => {
                 let result = call_tool(params, config, conn).await;
-                json_result(id, result)
+                json_result(id, &result)
             }
             Err(error) => json_error(id, -32602, &format!("Invalid tools/call parameters: {error}")),
         },
@@ -639,7 +639,7 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
     Some(response)
 }
 
-fn json_result(id: Value, result: Value) -> Value {
+fn json_result(id: &Value, result: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -647,7 +647,7 @@ fn json_result(id: Value, result: Value) -> Value {
     })
 }
 
-fn json_error(id: Value, code: i64, message: &str) -> Value {
+fn json_error(id: &Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -655,18 +655,6 @@ fn json_error(id: Value, code: i64, message: &str) -> Value {
             "code": code,
             "message": message,
         }
-    })
-}
-
-fn tool_result(text: String, is_error: bool) -> Value {
-    json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text,
-            }
-        ],
-        "isError": is_error,
     })
 }
 
@@ -1190,17 +1178,21 @@ fn text_arg(arguments: &Value, key: &str) -> Option<String> {
     match &arguments[key] {
         Value::String(text) => Some(text.trim().to_owned()),
         Value::Number(number) => Some(number.to_string()),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
 /// The skills a tool call names: a list, or one name alone.
 fn names(skills: &Value) -> Vec<String> {
-    match skills {
-        Value::Array(names) => names.iter().filter_map(Value::as_str).map(|name| name.trim().to_owned()).filter(|name| !name.is_empty()).collect(),
-        Value::String(name) if !name.trim().is_empty() => vec![name.trim().to_owned()],
-        _ => Vec::new(),
-    }
+    skills
+        .as_array()
+        .map_or(std::slice::from_ref(skills), Vec::as_slice)
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The request a lead's tool call makes of the engine, or what is wrong with it.
@@ -1225,15 +1217,9 @@ fn lead_request(name: &str, arguments: &Value, token: &str) -> Result<BridgeRequ
             token,
             title: needs("title")?,
             prompt: needs("prompt")?,
-            schedule: match &arguments["schedule"] {
-                Value::Null => return Err("`schedule` needs `schedule`.".to_owned()),
-                schedule => schedule.clone(),
-            },
+            schedule: arguments.get("schedule").filter(|s| !s.is_null()).ok_or("`schedule` needs `schedule`.")?.clone(),
             skills: names(&arguments["skills"]),
-            model: match &arguments["model"] {
-                Value::Null => None,
-                model => Some(model.clone()),
-            },
+            model: arguments.get("model").filter(|m| !m.is_null()).cloned(),
         },
         "unschedule" => BridgeRequest::Unschedule { token, id: needs("id")? },
         "list_schedules" => BridgeRequest::ListSchedules { token },
@@ -1385,85 +1371,58 @@ fn computer_request(name: &str, arguments: &Value, token: &str) -> Result<Bridge
 }
 
 async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Option<BridgeConn>) -> Value {
-    let BridgeConfig::Ready { port, token, tools } = config else {
-        let BridgeConfig::Unavailable(message) = config else {
-            return tool_result("Umbratic bridge is unavailable.".to_owned(), true);
-        };
-        return tool_result(message.clone(), true);
+    let (port, token, tools) = match config {
+        BridgeConfig::Ready { port, token, tools } => (*port, token, *tools),
+        BridgeConfig::Unavailable(message) => return tool_response(BridgeResponse::err(message)),
     };
+    let response = match tool_request(params, tools, token) {
+        Ok(request) => forward_to_engine(port, &request, conn).await,
+        Err(error) => Err(error),
+    };
+    tool_response(response.unwrap_or_else(BridgeResponse::err))
+}
 
-    if *tools == Tools::Computer {
-        return match computer_request(&params.name, &params.arguments, token) {
-            Ok(request) => match forward_to_engine(*port, &request, conn).await {
-                Ok(response) => tool_response(response),
-                Err(error) => tool_result(error, true),
-            },
-            Err(error) => tool_result(error, true),
-        };
+fn tool_request(params: CallToolParams, tools: Tools, token: &str) -> Result<BridgeRequest, String> {
+    if tools == Tools::Computer {
+        return computer_request(&params.name, &params.arguments, token);
     }
-
-    if let Some(peer_req) = peer_request(&params.name, &params.arguments, token) {
-        return match peer_req {
-            Ok(request) => match forward_to_engine(*port, &request, conn).await {
-                Ok(response) => tool_result(response.text, !response.ok),
-                Err(error) => tool_result(error, true),
-            },
-            Err(error) => tool_result(error, true),
-        };
+    if let Some(request) = peer_request(&params.name, &params.arguments, token) {
+        return request;
     }
-
     if params.name == "umbratic_name_chat" {
-        let request = match text_arg(&params.arguments, "title") {
-            Some(title) if !title.is_empty() => BridgeRequest::NameChat { token: token.clone(), title },
-            _ => return tool_result("`umbratic_name_chat` needs `title`.".to_owned(), true),
-        };
-        return match forward_to_engine(*port, &request, conn).await {
-            Ok(response) => tool_result(response.text, !response.ok),
-            Err(error) => tool_result(error, true),
-        };
+        let title = text_arg(&params.arguments, "title").filter(|s| !s.is_empty()).ok_or("`umbratic_name_chat` needs `title`.")?;
+        return Ok(BridgeRequest::NameChat { token: token.to_owned(), title });
     }
-
-    if *tools == Tools::Lead {
-        return match lead_request(&params.name, &params.arguments, token) {
-            Ok(request) => match forward_to_engine(*port, &request, conn).await {
-                Ok(response) => tool_result(response.text, !response.ok),
-                Err(error) => tool_result(error, true),
-            },
-            Err(error) => tool_result(error, true),
-        };
+    if tools == Tools::Lead {
+        return lead_request(&params.name, &params.arguments, token);
     }
-    let request = match params.name.as_str() {
-        "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.clone() },
+    Ok(match params.name.as_str() {
+        "umbratic_list_providers" => BridgeRequest::ListProviders { token: token.to_owned() },
         "umbratic_spawn_agents" => {
-            if *tools == Tools::DmNoSubagents {
-                return tool_result("Subagent spawning is disabled for this local model in Settings › Local models.".to_owned(), true);
+            if tools == Tools::DmNoSubagents {
+                return Err("Subagent spawning is disabled for this local model in Settings › Local models.".to_owned());
             }
             let parsed: SpawnAgentsArgs = match serde_json::from_value(params.arguments) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    return tool_result(format!("Invalid arguments for umbratic_spawn_agents: {error}"), true);
+                    return Err(format!("Invalid arguments for umbratic_spawn_agents: {error}"));
                 }
             };
             if parsed.agents.is_empty() {
-                return tool_result("`agents` must contain at least one subagent.".to_owned(), true);
+                return Err("`agents` must contain at least one subagent.".to_owned());
             }
             if parsed.agents.len() > MAX_AGENTS_PER_CALL {
-                return tool_result(format!("At most {MAX_AGENTS_PER_CALL} subagents can be spawned per call."), true);
+                return Err(format!("At most {MAX_AGENTS_PER_CALL} subagents can be spawned per call."));
             }
             if parsed.agents.iter().any(|agent| agent.prompt.trim().is_empty()) {
-                return tool_result("Every subagent must include a non-empty `prompt`.".to_owned(), true);
+                return Err("Every subagent must include a non-empty `prompt`.".to_owned());
             }
-            BridgeRequest::SpawnAgents { token: token.clone(), agents: parsed.agents }
+            BridgeRequest::SpawnAgents { token: token.to_owned(), agents: parsed.agents }
         }
         other => {
-            return tool_result(format!("Unknown Umbratic tool `{other}`."), true);
+            return Err(format!("Unknown Umbratic tool `{other}`."));
         }
-    };
-
-    match forward_to_engine(*port, &request, conn).await {
-        Ok(response) => tool_result(response.text, !response.ok),
-        Err(error) => tool_result(error, true),
-    }
+    })
 }
 
 async fn send_on_conn(conn: &mut BridgeConn, line: &[u8]) -> Result<BridgeResponse, String> {

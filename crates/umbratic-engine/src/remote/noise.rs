@@ -153,10 +153,8 @@ impl FinishingPhrase {
 pub fn initiate(
     kind: u8,
     pairing_id: &str,
-    private: &[u8; 32],
-    computer: &[u8; 32],
-    psk: Option<&[u8; 32]>,
-    ephemeral: Option<&[u8; 32]>,
+    (private, computer): (&[u8; 32], &[u8; 32]),
+    (psk, ephemeral): (Option<&[u8; 32]>, Option<&[u8; 32]>),
     payload: &[u8],
 ) -> Result<(Vec<u8>, Initiating), String> {
     let pattern = if kind == HELLO_PAIRING { PAIRING } else { SESSION };
@@ -201,10 +199,12 @@ pub struct InitiatingPhrase {
     state: HandshakeState,
 }
 
+pub type PhraseReply = ([u8; 32], Vec<u8>, Vec<u8>, Channel);
+
 impl InitiatingPhrase {
     /// Reads message 2 (`PHRASE_REPLY`), writes message 3 (`PHRASE_FINISH`), and returns the computer's static key,
     /// message 2 payload, message 3 frame, and opened transport channel.
-    pub fn finish(mut self, reply_frame: &[u8], finish_payload: &[u8]) -> Result<([u8; 32], Vec<u8>, Vec<u8>, Channel), String> {
+    pub fn finish(mut self, reply_frame: &[u8], finish_payload: &[u8]) -> Result<PhraseReply, String> {
         let (&kind, message) = reply_frame.split_first().ok_or("empty frame")?;
         if kind != PHRASE_REPLY {
             return Err(format!("frame of kind {kind}, not a phrase reply"));
@@ -374,7 +374,7 @@ mod tests {
     /// A pairing handshake, then a session: both ends hold the same session, and only the computer's key opens it.
     fn pair() -> (Channel, Channel) {
         let (computer, phone, secret) = ([7u8; 32], [9u8; 32], [3u8; 32]);
-        let (hello, phone_side) = initiate(HELLO_PAIRING, "room", &phone, &public_key(&computer), Some(&secret), None, b"{\"v\":1}").unwrap();
+        let (hello, phone_side) = initiate(HELLO_PAIRING, "room", (&phone, &public_key(&computer)), (Some(&secret), None), b"{\"v\":1}").unwrap();
         let answering = answer(hello[0], &hello[1..], "room", &computer, Some(&secret)).unwrap();
         assert_eq!(answering.phone, public_key(&phone));
         assert_eq!(answering.payload, b"{\"v\":1}");
@@ -469,13 +469,13 @@ mod tests {
         let (computer, phone, secret) = ([7u8; 32], [9u8; 32], [3u8; 32]);
         // Message 1 of the pairing pattern reads without the psk (it enters in message 2), but the phone that lacks
         // the secret cannot read message 2, and the computer's first chunk is never opened.
-        let (hello, phone_side) = initiate(HELLO_PAIRING, "room", &phone, &public_key(&computer), Some(&[4u8; 32]), None, b"{}").unwrap();
+        let (hello, phone_side) = initiate(HELLO_PAIRING, "room", (&phone, &public_key(&computer)), (Some(&[4u8; 32]), None), b"{}").unwrap();
         let answering = answer(HELLO_PAIRING, &hello[1..], "room", &computer, Some(&secret)).unwrap();
         let (reply, _) = answering.reply(b"{}").unwrap();
         assert!(phone_side.finish(&reply).is_err());
         // The wrong kind for the pattern, and another room's prologue, do not read.
         assert!(answer(HELLO_SESSION, &hello[1..], "room", &computer, Some(&secret)).is_none());
-        let (hello, _) = initiate(HELLO_SESSION, "room", &phone, &public_key(&computer), None, None, b"{}").unwrap();
+        let (hello, _) = initiate(HELLO_SESSION, "room", (&phone, &public_key(&computer)), (None, None), b"{}").unwrap();
         assert!(answer(HELLO_SESSION, &hello[1..], "other", &computer, None).is_none());
         assert!(answer(HELLO_SESSION, &hello[1..], "room", &[8u8; 32], None).is_none());
         assert!(answer(HELLO_SESSION, &hello[1..], "room", &computer, None).is_some());
@@ -531,7 +531,7 @@ mod tests {
             let prologue = prologue(pairing_id);
             let hello = br#"{"v":1,"name":"Ada's iPhone"}"#;
             let answer = br#"{"v":1,"name":"Ada's Mac","version":"0.3.0"}"#;
-            let (frame1, phone) = initiate(kind, pairing_id, &phone_static, &public_key(&computer_static), psk, Some(&phone_ephemeral), hello).unwrap();
+            let (frame1, phone) = initiate(kind, pairing_id, (&phone_static, &public_key(&computer_static)), (psk, Some(&phone_ephemeral)), hello).unwrap();
             let mut responder = builder(pattern, &prologue, &computer_static, psk.map(|p| (2, p)))
                 .unwrap()
                 .fixed_ephemeral_key_for_testing_only(&computer_ephemeral)

@@ -114,8 +114,8 @@ impl Engine {
             let _ = child.wait();
             return Err("Umbratic's engine did not start.".to_owned());
         };
-        *self.input.lock().unwrap() = child.stdin.take();
-        *self.running.lock().unwrap() = Some(child);
+        *self.input.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = child.stdin.take();
+        *self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(child);
         Ok(answer)
     }
 
@@ -124,7 +124,7 @@ impl Engine {
         let mut stops: Vec<Instant> = Vec::new();
         loop {
             loop {
-                let mut running = self.running.lock().unwrap();
+                let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 match running.as_mut().map(Child::try_wait) {
                     Some(Ok(None)) => {}
                     _ => {
@@ -154,10 +154,10 @@ impl Engine {
     /// Stops the engine and waits for it, at most a few seconds: closing its input lets it save and end by itself.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        self.input.lock().unwrap().take();
+        self.input.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let mut running = self.running.lock().unwrap();
+            let mut running = self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(child) = running.as_mut() else { return };
             if !matches!(child.try_wait(), Ok(None)) {
                 running.take();

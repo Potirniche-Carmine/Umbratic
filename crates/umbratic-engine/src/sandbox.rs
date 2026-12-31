@@ -385,13 +385,14 @@ pub(crate) fn repository(folder: &Path) -> Option<PathBuf> {
     let own = at.join(named.lines().find_map(|line| line.strip_prefix("gitdir:"))?.trim());
     let shared = std::fs::read_to_string(own.join("commondir")).map(|shared| own.join(shared.trim())).unwrap_or(own);
     let mut history = PathBuf::new();
+    use std::path::Component;
     for part in shared.components() {
         match part {
-            std::path::Component::ParentDir => {
+            Component::ParentDir => {
                 history.pop();
             }
-            std::path::Component::CurDir => {}
-            part => history.push(part),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => history.push(part),
         }
     }
     Some(history)

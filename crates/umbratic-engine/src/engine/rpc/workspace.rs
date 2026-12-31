@@ -202,7 +202,7 @@ impl Engine {
             }
             Alone::Send(said) => {
                 self.ready().await;
-                reply(self.send(&said.channel_id, &said.body, &said.images.unwrap_or_default(), said.thread_id.as_deref(), said.queue)?)
+                reply(self.send(&said.channel_id, (&said.body, &said.images.unwrap_or_default()), said.thread_id.as_deref(), said.queue)?)
             }
             Alone::Stop { channel_id, task_id } => {
                 self.ready().await;

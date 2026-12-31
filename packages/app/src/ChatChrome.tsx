@@ -11,7 +11,7 @@ import {NATIVE_DRIVER, useReducedMotion} from './motion';
 import type {Automation, Landing, LandingAction, Message, Task} from './protocol';
 import {peerOf} from './runs';
 import {scheduledLine} from './schedules';
-import {taskStatusLabel} from './tasks';
+import {type ChatLimit, taskStatusLabel} from './tasks';
 import {themed, useTheme} from './theme';
 
 /** The chat's column: spacious across desktop screens while staying comfortable to read. */
@@ -22,10 +22,6 @@ export const FACE = 28;
 /** From the column's edge to where the words start: the face and the space after it. */
 export const GUTTER = FACE + 10;
 export const THREAD = 40;
-
-/** What a usage limit holds in a chat: the line that says so, whether it goes on by itself at the reset, and, once the
- * limit has reset without it, what has it go on. */
-export type ChatLimit = {line: string; auto: boolean; over: boolean; onAuto?: (on: boolean) => void; onContinue?: () => void};
 
 /** Shared window-focus-aware lifecycle helper for background animations and timers. */
 function createFocusDriver(sync: (active: boolean) => void, onWake?: () => void) {
@@ -173,9 +169,9 @@ export const Line = memo(function Line({text, live, paused, onPress}: {text: str
 export const LimitFoot = memo(function LimitFoot({limit}: {limit: ChatLimit}) {
   const styles = useStyles();
   let control: React.ReactNode = null;
-  if (limit.over && limit.onContinue) control = <Button label="Continue" onPress={limit.onContinue} style={styles.limitContinue} />;
-  else if (!limit.over && limit.onAuto) {
-    control = <Checkbox label="Continue when the limit resets" value={limit.auto} onChange={limit.onAuto} style={styles.limitAuto} />;
+  if (limit.kind === 'reset' && limit.onContinue) control = <Button label="Continue" onPress={limit.onContinue} style={styles.limitContinue} />;
+  else if (limit.kind === 'paused' && limit.onAuto) {
+    control = <Checkbox label="Continue when limits reset" value={limit.auto} onChange={limit.onAuto} style={styles.limitAuto} />;
   }
   return <><Line text={limit.line} />{control}</>;
 });

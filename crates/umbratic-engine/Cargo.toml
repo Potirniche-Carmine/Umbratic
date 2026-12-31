@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
+chrono-tz = { version = "0.10", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 cpal = "0.18"
 axum = { version = "0.8", default-features = false, features = ["http1", "query", "tokio", "ws"] }
@@ -51,7 +52,6 @@ keyring = { version = "3.6", features = ["async-secret-service", "tokio", "crypt
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-chrono-tz = { version = "0.10", default-features = false }
 tempfile = "3"
 
 [[bench]]

@@ -472,7 +472,7 @@ impl Phone {
     /// Message 1, sent: the state that reads message 2.
     async fn hello(&mut self, kind: u8, psk: Option<&[u8; 32]>) -> (Vec<u8>, noise::Initiating) {
         let (frame, state) =
-            noise::initiate(kind, &self.pairing, &self.session, &self.computer, psk, None, br#"{"v":1,"name":"Test iPhone","batch":true}"#).unwrap();
+            noise::initiate(kind, &self.pairing, (&self.session, &self.computer), (psk, None), br#"{"v":1,"name":"Test iPhone","batch":true}"#).unwrap();
         self.socket.as_mut().unwrap().send(Message::Binary(frame.clone().into())).await.unwrap();
         (frame, state)
     }

@@ -119,7 +119,7 @@ async fn run(script: &str, within: std::time::Duration) -> Option<i32> {
     use std::process::Stdio;
     let arguments: Vec<OsString> = ["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded(script)].into_iter().map(OsString::from).collect();
     let environment: Vec<(String, OsString)> = KEPT.into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
-    let mut running = match crate::providers::start_process_fed(&powershell(), &arguments, &environment, None, Stdio::null(), Stdio::null(), Stdio::null()) {
+    let mut running = match crate::providers::start_process(&powershell(), &arguments, &environment, None, (Stdio::null(), Stdio::null(), Stdio::null())) {
         Ok(running) => running,
         Err(error) => {
             crate::log_warn!("remote", "PowerShell could not be started for Windows Firewall: {error}");

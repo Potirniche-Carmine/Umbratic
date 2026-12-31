@@ -120,7 +120,7 @@ async fn turn(paths: &Paths, model: &str, folder: &std::path::Path, access: Acce
         computer: None,
         live: None,
         teammates: false,
-        apart: false,
+        replies: providers::Replies::Together,
         asks: false,
         sandbox: None,
     };

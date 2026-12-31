@@ -158,10 +158,8 @@ impl Paths {
     /// ONE command runner with optional working directory, env overrides, stderr capture, process-group cleanup, and timeout.
     pub(crate) async fn run_cmd(
         &self,
-        program: &Path,
-        args: &[&str],
-        dir: Option<&Path>,
-        envs: &[(&str, &str)],
+        (program, args): (&Path, &[&str]),
+        (dir, envs): (Option<&Path>, &[(&str, &str)]),
         limit: Option<Duration>,
         capture_stderr: bool,
     ) -> Result<GitOutput, RunError> {
@@ -199,7 +197,7 @@ impl Paths {
 
     /// Runs a short command to its end: whether it succeeded, and what it printed.
     pub(crate) async fn output(&self, program: &Path, arguments: &[&str], limit: Duration) -> Option<(bool, String)> {
-        let out = self.run_cmd(program, arguments, None, &[("NO_COLOR", "1")], Some(limit), false).await.ok()?;
+        let out = self.run_cmd((program, arguments), (None, &[("NO_COLOR", "1")]), Some(limit), false).await.ok()?;
         Some((out.success, out.stdout))
     }
 
@@ -217,7 +215,7 @@ impl Paths {
     pub async fn git_with_timeout(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<GitOutput, String> {
         let program = self.find("git").ok_or_else(|| "Git is not installed on this computer.".to_owned())?;
         const ENV: [(&str, &str); 4] = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", ""), ("GCM_INTERACTIVE", "never"), ("LC_ALL", "C")];
-        self.run_cmd(&program, args, Some(dir), &ENV, Some(limit), true).await.map_err(|err| match err {
+        self.run_cmd((&program, args), (Some(dir), &ENV), Some(limit), true).await.map_err(|err| match err {
             RunError::Timeout => "Git took too long to finish.".to_owned(),
             RunError::Io(e) => format!("Git could not run: {e}."),
         })
@@ -229,7 +227,7 @@ impl Paths {
         let program = self.find("gh")?;
         const ENV: [(&str, &str); 5] =
             [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GH_SPINNER_DISABLED", "1"), ("NO_COLOR", "1"), ("GIT_TERMINAL_PROMPT", "0")];
-        self.run_cmd(&program, args, Some(dir), &ENV, Some(limit), true).await.ok()
+        self.run_cmd((&program, args), (Some(dir), &ENV), Some(limit), true).await.ok()
     }
 
     /// Looks for commands only in `directories`, for tests that put stand-ins there.
@@ -459,27 +457,13 @@ pub struct Process {
 }
 
 /// Starts one of the local models' programs (`Process`).
+/// Secrets such as the relay token go through stdin, never the process arguments.
 pub fn start_process(
     program: &Path,
     arguments: &[OsString],
     env: &[(String, OsString)],
     folder: Option<&Path>,
-    output: Stdio,
-    errors: Stdio,
-) -> std::io::Result<Process> {
-    start_process_fed(program, arguments, env, folder, Stdio::null(), output, errors)
-}
-
-/// Starts one of the engine's own programs (`Process`) with what it reads given as `input`: what must stay out of its
-/// arguments, which every account of the computer can see, goes there (`remote/relay.rs`).
-pub fn start_process_fed(
-    program: &Path,
-    arguments: &[OsString],
-    env: &[(String, OsString)],
-    folder: Option<&Path>,
-    input: Stdio,
-    output: Stdio,
-    errors: Stdio,
+    (input, output, errors): (Stdio, Stdio, Stdio),
 ) -> std::io::Result<Process> {
     let mut cmd = Command::new(program);
     cmd.args(arguments).env_clear().envs(env.iter().map(|(k, v)| (k, v))).stdin(input).stdout(output).stderr(errors).kill_on_drop(true);
@@ -572,7 +556,7 @@ pub(crate) fn replied(replies: &[Option<Value>], at: usize) -> Option<&Value> {
 /// Runs a command that changes what is installed to its end, in its own process group, so stopping it takes
 /// everything it started with it. When it fails, the end of what it printed is why.
 async fn tend(paths: &Paths, program: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
-    let out = paths.run_cmd(program, args, None, envs, Some(SLOW), true).await.map_err(|e| match e {
+    let out = paths.run_cmd((program, args), (None, envs), Some(SLOW), true).await.map_err(|e| match e {
         RunError::Timeout => "it took too long.".to_owned(),
         RunError::Io(e) => format!("it could not be started: {e}."),
     })?;
@@ -644,14 +628,15 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         installed: false,
         version: None,
         newer: None,
-        signed_in: false,
-        free_only: false,
-        was_connected: false,
+        connection: crate::model::ProviderConnection { signed_in: false, free_only: false, was_connected: false },
         models: Vec::new(),
         install: row.install().to_owned(),
         sign_in: row.sign_in.to_owned(),
-        can_sign_in: row.sign_in_spec.supported(),
-        can_sign_out: row.sign_out_args.is_some(),
+        capabilities: crate::model::ProviderCapabilities {
+            can_sign_in: row.sign_in_spec.supported(),
+            can_sign_out: row.sign_out_args.is_some(),
+            tells_limits: tells_limits(id),
+        },
         account: None,
         plan_link: row.plan.map(str::to_owned),
         busy: None,
@@ -660,7 +645,6 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         sign_in_code: None,
         error: None,
         limits: Vec::new(),
-        tells_limits: tells_limits(id),
         goal: goal(id).map(str::to_owned),
         limited_until: None,
     };
@@ -695,8 +679,8 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
     // only when it is, and Grok Build says so above its list. OpenCode needs no sign-in: installed, it is ready, and
     // until it lists a provider of the person's it is offered one.
     let open = id == ProviderId::OpenCode;
-    provider.signed_in = authed.unwrap_or_else(|| open || listed.is_some());
-    (provider.models, provider.free_only) = listed.unwrap_or((Vec::new(), open));
+    provider.connection.signed_in = authed.unwrap_or_else(|| open || listed.is_some());
+    (provider.models, provider.connection.free_only) = listed.unwrap_or((Vec::new(), open));
     crate::local::list_in(&mut provider);
     provider
 }
@@ -744,6 +728,12 @@ pub fn bridge_binary() -> Result<String, String> {
     exe.to_str().map(str::to_owned).ok_or_else(|| "umbratic-engine path is not valid UTF-8.".to_owned())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Replies {
+    Together,
+    Apart,
+}
+
 /// One turn of one agent.
 #[derive(Clone, Copy)]
 pub struct Turn<'a> {
@@ -783,7 +773,7 @@ pub struct Turn<'a> {
     /// Whether each answer of a turn that answers more than once is told by itself (`Heard::Said`) as it is given:
     /// a CLI that answers and works on, for a command it left in the background or for what the person wrote
     /// meanwhile, then reads as it does in its own app. Without it the answers are one reply, in their order.
-    pub apart: bool,
+    pub replies: Replies,
     /// What an OpenCode turn's sandbox, and the folders OpenCode keeps for local models, are made from (`sandbox.rs`).
     /// None runs it without either.
     pub sandbox: Option<crate::sandbox::Bounds<'a>>,
@@ -1335,7 +1325,7 @@ pub(crate) fn grok_config(own: Option<&str>) -> String {
 /// Umbratic's tools are allowed by name (the MCP servers themselves are passed per session over ACP `mcpServers`). Only
 /// on Full access may it reach outside its folder. A turn on a local model is told the model's server (`local.rs`).
 /// OpenCode 2 and OpenCode 1 write each in their own shape. None when there is nothing to tell.
-pub(crate) fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crate::local::Lease>) -> Result<Option<String>, String> {
+pub(crate) fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: Option<&crate::local::Lease>) -> Option<String> {
     let mut rules: Vec<(&str, &str)> = Vec::new();
     if turn.access == Access::Read {
         rules.extend([("edit", "deny"), (if v1 { "bash" } else { "shell" }, "deny")]);
@@ -1351,7 +1341,7 @@ pub(crate) fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: O
         rules.push((&tools, "allow"));
     }
     if rules.is_empty() && local.is_none() {
-        return Ok(None);
+        return None;
     }
     let mut cfg = own.and_then(|s| serde_json::from_str::<Value>(s).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     if let Some(local) = local {
@@ -1382,7 +1372,7 @@ pub(crate) fn opencode_config(turn: &Turn, v1: bool, own: Option<&str>, local: O
             }
         }
     }
-    Ok(Some(cfg.to_string()))
+    Some(cfg.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,7 +1507,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
         return Err(format!("The folder {} is not there.", turn.folder.display()));
     }
     if row.uses_acp() {
-        return Box::pin(run_acp_turn(paths, &program, turn, allow_empty_reply, heard, started)).await;
+        return Box::pin(run_acp_turn((paths, &program), turn, allow_empty_reply, heard, started)).await;
     }
     let (args, stdin_payload) = arguments(&turn)?;
     let mut cmd = turn_command(paths, &program, turn.provider);
@@ -1578,7 +1568,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
     let (mut line_buf, mut pending_did) = (Vec::with_capacity(4096), Vec::<Did>::new());
     // `rollout` is the file a Codex turn's session is kept in, once found.
     let (mut last_doing, mut reported_session, mut rollout) = (None::<String>, None::<String>, None::<PathBuf>);
-    // `said_apart`: an answer of this turn was told by itself already (`Turn::apart`).
+    // `said_apart`: an answer of this turn was told by itself already (`Turn::replies`).
     // `whole_line`: false when a hook question or grace timer interrupted mid-line.
     let (mut said_apart, mut whole_line, mut grace_armed) = (false, true, false);
     // Brief grace window after background tasks clear around a turn boundary so Claude can start its relay turn
@@ -1632,7 +1622,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
                             Some(allow) => {
                                 asked.answer(allow, None);
                             }
-                            None => heard(Heard::Asks(asked)),
+                            None => heard(Heard::Asks(Box::new(asked))),
                         },
                         // A question of another kind is one Umbratic has no answer to, and says so: the CLI does not wait.
                         None => {
@@ -1681,7 +1671,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
         // An answer the turn goes on after is told now, after the steps that led to it. The newest one is kept for
         // the reply unless the CLI reads on, for a command it left in the background: then nothing may follow it
         // for a long while, and the person reads it meanwhile.
-        if turn.apart {
+        if turn.replies == Replies::Apart {
             let said = progress.apart(live.is_some_and(Steering::reads_on));
             if !said.is_empty() {
                 if !pending_did.is_empty() {
@@ -1723,7 +1713,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
     }
     let answers: Vec<String> = progress.answers.iter().filter(|a| progress.untold(a)).cloned().collect();
     // With its answers told apart, the reply is the one not told yet; with all of them told, it is nothing more.
-    if turn.apart && (said_apart || !progress.answers.is_empty()) {
+    if turn.replies == Replies::Apart && (said_apart || !progress.answers.is_empty()) {
         return Ok(Reply { text: answers.join("\n\n"), answers, session: progress.session, speed: None });
     }
     match progress.text {
@@ -1740,8 +1730,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
 }
 
 async fn run_acp_turn(
-    paths: &Paths,
-    program: &Path,
+    (paths, program): (&Paths, &Path),
     turn: Turn<'_>,
     allow_empty_reply: bool,
     mut heard: impl FnMut(Heard),
@@ -1805,7 +1794,7 @@ async fn run_acp_turn(
         }
         if turn.provider == ProviderId::OpenCode {
             let own = std::env::var(OPENCODE_CONFIG_CONTENT).ok();
-            if let Some(cfg) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref())? {
+            if let Some(cfg) = opencode_config(&turn, OPENCODE_V1.load(Ordering::Relaxed), own.as_deref(), lease.as_ref()) {
                 cmd.env(OPENCODE_CONFIG_CONTENT, cfg);
             }
             // On a local model OpenCode asks nothing of anyone: not even the list of models it would otherwise fetch.
@@ -1845,11 +1834,8 @@ async fn run_acp_turn(
 /// accept slash commands in `stream-json`.
 pub async fn compact(
     paths: &Paths,
-    provider: ProviderId,
-    model: &str,
-    effort: &str,
-    access: Access,
-    folder: &Path,
+    (provider, model, effort): (ProviderId, &str, &str),
+    (access, folder): (Access, &Path),
     session: &str,
     sandbox: Option<crate::sandbox::Bounds<'_>>,
 ) -> Result<CompactReply, String> {
@@ -1876,7 +1862,7 @@ pub async fn compact(
         live: None,
         teammates: false,
         system: None,
-        apart: false,
+        replies: Replies::Together,
         asks: false,
         sandbox,
     };
@@ -1930,17 +1916,17 @@ async fn compact_codex(paths: &Paths, program: &Path, folder: &Path, session: &s
     let talk = async {
         for req in &reqs {
             stdin.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-            if let Some(id) = req.get("id").filter(|v| !v.is_null()) {
-                loop {
-                    let line = lines.next_line().await.map_err(|e| e.to_string())?.ok_or_else(|| "Codex closed before compacting.".to_owned())?;
-                    let Ok(reply) = serde_json::from_str::<Value>(&line) else { continue };
-                    if reply.get("id") == Some(id) {
-                        if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
-                            return Err(format!("Codex could not compact: {}", err["message"].as_str().unwrap_or("compaction failed")));
-                        }
-                        break;
-                    }
+            let Some(id) = req.get("id").filter(|v| !v.is_null()) else { continue };
+            loop {
+                let line = lines.next_line().await.map_err(|e| e.to_string())?.ok_or_else(|| "Codex closed before compacting.".to_owned())?;
+                let Ok(reply) = serde_json::from_str::<Value>(&line) else { continue };
+                if reply.get("id") != Some(id) {
+                    continue;
                 }
+                if let Some(err) = reply.get("error").filter(|v| !v.is_null()) {
+                    return Err(format!("Codex could not compact: {}", err["message"].as_str().unwrap_or("compaction failed")));
+                }
+                break;
             }
         }
         // Wait for compaction turn completion notification.

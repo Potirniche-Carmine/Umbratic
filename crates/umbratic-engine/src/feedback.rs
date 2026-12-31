@@ -92,7 +92,7 @@ async fn os_name() -> String {
             ["SystemRoot", "windir"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
         let arguments: Vec<OsString> = vec![OsString::from("-productVersion")];
         if let Ok(mut process) =
-            crate::providers::start_process(&PathBuf::from("/usr/bin/sw_vers"), &arguments, &environment, None, Stdio::piped(), Stdio::null())
+            crate::providers::start_process(&PathBuf::from("/usr/bin/sw_vers"), &arguments, &environment, None, (Stdio::null(), Stdio::piped(), Stdio::null()))
         {
             let mut out = Vec::new();
             if let Some(mut stdout) = process.child.stdout.take() {
@@ -212,7 +212,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         // The home folder as the engine finds it: HOME, or USERPROFILE on Windows.
         let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else { return };
-        let path = std::path::Path::new(&home).join("Projects").join("x");
+        let path = Path::new(&home).join("Projects").join("x");
         std::fs::write(folder.path().join("engine.log"), format!("WARN could not read {}\n", path.display())).unwrap();
         let text = crate::logging::tail(folder.path(), 1000);
         assert!(text.contains("~"), "{text}");

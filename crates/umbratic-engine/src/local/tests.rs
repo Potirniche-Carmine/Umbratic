@@ -804,32 +804,35 @@ async fn one_server_at_a_time() {
     assert!(alive(b_pid) && port != 0);
 
     // The list says which model is loaded and whether a turn uses it, and one in use is not unloaded.
-    assert!(state(&local, "b").loaded && state(&local, "b").in_use && !state(&local, "a").loaded);
+    let active = serde_json::to_value(state(&local, "b")).unwrap();
+    assert_eq!(active["loaded"], true);
+    assert_eq!(active["inUse"], true);
+    assert!(active.get("run").is_none() && !state(&local, "a").run.loaded);
     assert!(local.unload("b").await.unwrap_err().contains("is answering"));
     assert!(local.unload_engine().await.unwrap_err().contains("is answering"));
     assert!(alive(b_pid));
 
     // Idle, it stops.
     drop(lease);
-    assert!(state(&local, "b").loaded && !state(&local, "b").in_use);
+    assert!(state(&local, "b").run.loaded && !state(&local, "b").run.in_use);
     until("the idle stop", || local.serving().is_none()).await;
     until("the server to end", || !alive(b_pid)).await;
-    assert!(!root.join(SERVER).exists() && !state(&local, "b").loaded);
+    assert!(!root.join(SERVER).exists() && !state(&local, "b").run.loaded);
 
     // Unloaded as asked, it stops at once; one that is not loaded is left as it is.
     drop(local.lease("a", |_: &str| {}).await.unwrap());
     let a_again = started(&log)[2]["pid"].as_u64().unwrap() as u32;
     local.unload("b").await.unwrap();
-    assert!(state(&local, "a").loaded && alive(a_again));
+    assert!(state(&local, "a").run.loaded && alive(a_again));
     local.unload("a").await.unwrap();
-    assert!(local.serving().is_none() && !state(&local, "a").loaded && !alive(a_again) && !root.join(SERVER).exists());
+    assert!(local.serving().is_none() && !state(&local, "a").run.loaded && !alive(a_again) && !root.join(SERVER).exists());
 
     // Unloading the inference engine stops whichever model is loaded without naming its id.
     drop(local.lease("a", |_: &str| {}).await.unwrap());
     let a_third = started(&log)[3]["pid"].as_u64().unwrap() as u32;
-    assert!(state(&local, "a").loaded && alive(a_third));
+    assert!(state(&local, "a").run.loaded && alive(a_third));
     local.unload_engine().await.unwrap();
-    assert!(local.serving().is_none() && !state(&local, "a").loaded && !alive(a_third) && !root.join(SERVER).exists());
+    assert!(local.serving().is_none() && !state(&local, "a").run.loaded && !alive(a_third) && !root.join(SERVER).exists());
 }
 
 /// Splash downloads a model by starting as it would serve it, online, into the model's own HOME; it is stopped as it
@@ -1159,14 +1162,11 @@ fn ready_models_join_opencodes_own() {
         installed: true,
         version: None,
         newer: None,
-        signed_in: false,
-        free_only: false,
-        was_connected: false,
+        connection: ProviderConnection { signed_in: false, free_only: false, was_connected: false },
         models: Vec::new(),
         install: String::new(),
         sign_in: String::new(),
-        can_sign_in: false,
-        can_sign_out: false,
+        capabilities: ProviderCapabilities { can_sign_in: false, can_sign_out: false, tells_limits: false },
         account: None,
         plan_link: None,
         busy: None,
@@ -1175,7 +1175,6 @@ fn ready_models_join_opencodes_own() {
         sign_in_code: None,
         error: None,
         limits: Vec::new(),
-        tells_limits: false,
         goal: None,
         limited_until: None,
     };

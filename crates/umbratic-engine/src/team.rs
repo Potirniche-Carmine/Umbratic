@@ -462,26 +462,25 @@ pub fn with_sandbox(brief: String, sandbox: Option<Sandboxed>) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TaskFolder<'a> {
+    Read(&'a str),
+    Worktree(&'a str),
+    Shared(&'a str),
+}
+
 /// What a worker is told at the start of its task. Ordered static-first (shared rules → skills) and
 /// variable-last (handle, worktree path, task prompt) so local KV caches and provider prompt caches share the prefix
 /// across parallel and consecutive worker tasks.
-#[allow(clippy::too_many_arguments)]
-pub fn worker_brief(
-    handle: &str,
-    folder: &str,
-    extra_folders: &[String],
-    worktree: bool,
-    writes: bool,
-    notes: &str,
-    prompt: &str,
-    skills: &[SkillText],
-) -> String {
-    let place = if !writes {
-        format!("You work in {folder}. Read and research without editing anything.")
-    } else if worktree {
-        format!("You work in {folder}, a worktree of your own. Commit nothing: {LEAD} brings your work in when the task is done.")
-    } else {
-        format!("You work in {folder}. Others may be working in this folder at the same time, so keep to the files of your task.")
+pub fn worker_brief(handle: &str, folder: TaskFolder<'_>, extra_folders: &[String], notes: &str, (prompt, skills): (&str, &[SkillText])) -> String {
+    let place = match folder {
+        TaskFolder::Read(folder) => format!("You work in {folder}. Read and research without editing anything."),
+        TaskFolder::Worktree(folder) => {
+            format!("You work in {folder}, a worktree of your own. Commit nothing: {LEAD} brings your work in when the task is done.")
+        }
+        TaskFolder::Shared(folder) => {
+            format!("You work in {folder}. Others may be working in this folder at the same time, so keep to the files of your task.")
+        }
     };
     let place = format!("{place}{}", also_folders(extra_folders));
     let notes = project_notes(notes);
@@ -544,16 +543,8 @@ pub const PICTURES: &str =
      Show a video the same way: MP4, MOV and WebM up to 64 MB play when the person presses them.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
-pub fn direct_brief(
-    folder: &str,
-    extra_folders: &[String],
-    person: &str,
-    connected_providers: &[&str],
-    self_provider: &str,
-    self_model: &str,
-    allow_subagents: bool,
-) -> String {
-    let delegation = if allow_subagents {
+pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connected: Option<&[&str]>, (self_provider, self_model): (&str, &str)) -> String {
+    let delegation = if let Some(connected_providers) = connected {
         let providers_note = if connected_providers.is_empty() {
             "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
         } else {
@@ -861,7 +852,7 @@ pub fn asks_lead(report: &str) -> bool {
     let Some(after_q) = rest.get(..8).filter(|prefix| prefix.eq_ignore_ascii_case("QUESTION")).map(|_| &rest[8..]) else {
         return false;
     };
-    after_q.trim_start_matches(|letter: char| matches!(letter, '*' | '_' | '`' | ' ')).starts_with(':')
+    after_q.trim_start_matches(['*', '_', '`', ' ']).starts_with(':')
 }
 
 /// What the lead says in the chat when the person stops the team. The person stopped it, so it waits on nobody.
@@ -871,9 +862,15 @@ pub const STOPPED: &str = "Stopped before the team finished.";
 /// the run.
 pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
     match kind {
-        MessageKind::Error if body != STOPPED => Some(Waiting::Stopped),
-        MessageKind::Message if asks_person(body) => Some(Waiting::Question),
-        _ => None,
+        MessageKind::Error => (body != STOPPED).then_some(Waiting::Stopped),
+        MessageKind::Message => asks_person(body).then_some(Waiting::Question),
+        MessageKind::Task
+        | MessageKind::Report
+        | MessageKind::Review
+        | MessageKind::Moved
+        | MessageKind::Skill
+        | MessageKind::Automation
+        | MessageKind::Scheduled => None,
     }
 }
 
@@ -909,7 +906,7 @@ pub fn pictures(body: &str) -> Vec<String> {
             let after = here
                 .strip_prefix(if linked { "[" } else { "![" })
                 .and_then(|label| label.split_once("]("))
-                .filter(|(label, _)| !label.contains(']') && !(linked && label.contains('[')));
+                .filter(|(label, _)| !(label.contains(']') || linked && label.contains('[')));
             let Some((_, target)) = after else {
                 rest = &here[1..];
                 continue;
@@ -1161,8 +1158,8 @@ mod tests {
         });
         let read = [
             lead.clone(),
-            worker_brief("worker-1", "/work/project", &[], true, true, "", "Build the parser.", &[]),
-            worker_brief("worker-2", "/work/project", &[], false, false, "", "Read the docs.", &[]),
+            worker_brief("worker-1", TaskFolder::Worktree("/work/project"), &[], "", ("Build the parser.", &[])),
+            worker_brief("worker-2", TaskFolder::Read("/work/project"), &[], "", ("Read the docs.", &[])),
             reviewer_brief("/work/project", &[]),
             completion_review_prompt("Add export.", " 1 file changed", "+pub fn export() {}", 2),
             completion_rework_prompt("Missing test.\nVERDICT: FAIL", "worker-1", &named_task("3", "Export")),
@@ -1191,14 +1188,14 @@ mod tests {
         assert!(lead.contains("When Carmine asks you to remember how to do something"), "{lead}");
         // It designs and judges; workers build what it designed.
         assert!(lead.contains(LEAD_DESIGNS) && lead.contains(WITH_WORKERS), "{lead}");
-        assert!(worker_brief("worker-1", "/work", &[], false, true, "", "Task.", &[]).contains("lead's design is decided"));
+        assert!(worker_brief("worker-1", TaskFolder::Shared("/work"), &[], "", ("Task.", &[])).contains("lead's design is decided"));
         for tool in ["start_task", "message_task", "finish_task", "stop_task", "read_skill", "save_skill"] {
             assert!(lead.contains(tool), "`{tool}` is not in the lead's brief:\n{lead}");
         }
         assert!(!lead.contains("update_notes"), "lead should not have update_notes:\n{lead}");
         // Static shared prefix comes before per-worker handle/folder so KV caches share it across workers.
-        let w1 = worker_brief("worker-1", "/work/wt-1", &[], true, true, "", "Task A.", &[]);
-        let w2 = worker_brief("worker-2", "/work/wt-2", &[], true, true, "", "Task B.", &[]);
+        let w1 = worker_brief("worker-1", TaskFolder::Worktree("/work/wt-1"), &[], "", ("Task A.", &[]));
+        let w2 = worker_brief("worker-2", TaskFolder::Worktree("/work/wt-2"), &[], "", ("Task B.", &[]));
         let prefix_end = w1.find("Your handle is ").unwrap();
         assert_eq!(&w1[..prefix_end], &w2[..prefix_end]);
     }
@@ -1365,7 +1362,7 @@ mod tests {
             notes: "",
             big_jobs: BigJobs::Ask,
         });
-        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
+        let worker = worker_brief("worker-1", TaskFolder::Worktree("/work/wt"), &[], "", ("Build it.", &[]));
         let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
             for banned in ["temporary git worktrees", "temporary per-worker branches", "IMPORTANT", "MUST", "double-check", "(recommended)"] {
@@ -1468,20 +1465,20 @@ mod tests {
             big_jobs: BigJobs::Ask,
         });
         assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
-        let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
+        let worker = worker_brief("worker-1", TaskFolder::Worktree("/work/wt"), &extra, "", ("Build it.", &[]));
         assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
         assert!(reviewer_brief("/work", &extra).contains(line));
         assert!(reviewer_brief("/work", &extra[..1]).contains("The folder /work/docs is part of the job too."));
         assert!(!reviewer_brief("/work", &[]).contains("part of the job"));
-        assert!(direct_brief("/work", &extra, "Carmine", &[], "claude", "opus", true).contains(&format!("in the folder /work. {line}")));
-        assert!(!direct_brief("/work", &[], "Carmine", &[], "claude", "opus", true).contains("part of the job"));
+        assert!(direct_brief("/work", &extra, "Carmine", Some(&[]), ("claude", "opus")).contains(&format!("in the folder /work. {line}")));
+        assert!(!direct_brief("/work", &[], "Carmine", Some(&[]), ("claude", "opus")).contains("part of the job"));
     }
 
     /// A worker given skills reads each one's instructions under its task; a lead's brief lists at most 40 skills.
     #[test]
     fn skills_go_under_the_task_and_into_the_leads_brief() {
         let given = [SkillText { name: "triage-bug".to_owned(), description: "Triage a bug.".to_owned(), body: "Reproduce it first.\n".to_owned() }];
-        let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Fix the crash.", &given);
+        let worker = worker_brief("worker-1", TaskFolder::Worktree("/work/wt"), &[], "", ("Fix the crash.", &given));
         assert!(worker.contains("Follow the skill triage-bug:\nReproduce it first."), "{worker}");
         assert!(worker.ends_with("Task:\nFix the crash."), "{worker}");
         assert!(worker.find("Follow the skill triage-bug:").unwrap() < worker.find("Your handle is worker-1.").unwrap(), "{worker}");
@@ -1522,9 +1519,9 @@ mod tests {
     fn briefs_tell_of_the_browser_only_when_it_is_on() {
         assert!(BROWSER.contains(crate::providers::BROWSER_MCP_NAME));
         for brief in [
-            direct_brief("/work", &[], "Carmine", &[], "claude", "claude-fable-5-2", true),
+            direct_brief("/work", &[], "Carmine", Some(&[]), ("claude", "claude-fable-5-2")),
             subagent_brief("subagent-1", "/work", false),
-            worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
+            worker_brief("worker-1", TaskFolder::Worktree("/work"), &[], "", ("Fix it.", &[])),
             reviewer_brief("/work", &[]),
             lead_brief(&LeadBrief {
                 person: "Carmine",
@@ -1549,11 +1546,11 @@ mod tests {
 
     #[test]
     fn direct_and_subagent_briefs_describe_mcp_without_banned_words() {
-        let direct = direct_brief("/work/project", &[], "Carmine", &["claude", "grok"], "claude", "claude-fable-5-2", true);
+        let direct = direct_brief("/work/project", &[], "Carmine", Some(&["claude", "grok"]), ("claude", "claude-fable-5-2"));
         assert!(direct.contains("umbratic_spawn_agents"));
         assert!(direct.contains("claude-fable-5-2"));
         assert!(direct.contains("omit `provider`, `model` and `effort`"));
-        let disabled = direct_brief("/work/project", &[], "Carmine", &["opencode"], "opencode", "local/qwen4-35b-a3b", false);
+        let disabled = direct_brief("/work/project", &[], "Carmine", None, ("opencode", "local/qwen4-35b-a3b"));
         assert!(!disabled.contains("umbratic_spawn_agents"));
         assert!(disabled.contains("disabled"));
         assert!(direct.contains("umbratic_list_providers"));
@@ -1615,9 +1612,9 @@ mod tests {
 
     #[test]
     fn a_projects_notes_are_told_in_each_brief_and_kept_apart_from_the_team() {
-        let worker = worker_brief("worker-1", "/work", &[], false, true, " Ships Fridays.\n", "Fix it.", &[]);
+        let worker = worker_brief("worker-1", TaskFolder::Shared("/work"), &[], " Ships Fridays.\n", ("Fix it.", &[]));
         assert!(worker.contains("Follow them:\nShips Fridays.\n\nYour handle is worker-1."), "{worker}");
-        assert!(!worker_brief("worker-1", "/work", &[], false, true, "", "Fix it.", &[]).contains("notes"));
+        assert!(!worker_brief("worker-1", TaskFolder::Shared("/work"), &[], "", ("Fix it.", &[])).contains("notes"));
         assert_eq!(split_heard(&heard("The team.", "Ships Fridays.\n")), ("The team.", "Ships Fridays."));
         assert_eq!((heard("The team.", " ").as_str(), split_heard("The team.")), ("The team.", ("The team.", "")));
     }

@@ -2,7 +2,7 @@ import React, {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, u
 import {ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {
   CHAT_WIDTH, FACE, GUTTER, LandingCard, LimitFoot, Line, ModelLine, PeerLine, Pulse,
-  ScheduledLine, TaskStatusMark, TEXT_WIDTH, THREAD, useNow, type ChatLimit,
+  ScheduledLine, TaskStatusMark, TEXT_WIDTH, THREAD, useNow,
 } from './ChatChrome';
 import {agentDisplayName, buildThreads, ChatMessage, LeadWork, NO_SUBAGENTS, NOBODY, type Block, type Receipt, type Thread} from './ChatRows';
 import {Button} from './controls';
@@ -15,14 +15,14 @@ import type {Activity, Agent, Automation, Landing, LandingAction, Message, Provi
 import {AnsweredQuestions} from './QuestionCard';
 import type {Run} from './runs';
 import {automationRun} from './schedules';
-import {placeTasks} from './tasks';
+import {type ChatLimit, placeTasks} from './tasks';
 import {authorModelName} from './team';
 import {themed} from './theme';
 import type {ImagePreview} from './Thumb';
 import {TITLE_HEIGHT} from './TitleBar';
 import type {StepsSource} from './Work';
 
-export {CHAT_WIDTH, Pulse, TaskStatusMark, useNow, type ChatLimit};
+export {CHAT_WIDTH, Pulse, TaskStatusMark, useNow};
 
 /** Long chats open with the newest threads mounted and reveal earlier ones on demand to keep DOM & RAM lean. */
 const INITIAL_THREADS = 10;
@@ -397,7 +397,7 @@ export const Chat = memo(function Chat({
       })}
       {win.bottomSpacer > 0 ? <View style={{height: win.bottomSpacer}} /> : null}
       {nextModel ? <ModelLine name={nextModel} last /> : null}
-      {limit && !working ? <View style={styles.steps}><LimitFoot limit={limit} /></View> : null}
+      {limit ? <View style={styles.steps}><LimitFoot limit={limit} /></View> : null}
     </View>
     {preview ? <ImageLightbox uri={preview.uri} suggestedName={preview.suggestedName} thumbUri={preview.thumbUri} initialSize={preview.initialSize}
       loadFull={preview.loadFull} onClose={() => setPreview(null)} /> : null}

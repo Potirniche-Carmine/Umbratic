@@ -51,9 +51,9 @@ pub(crate) struct ExtSpec {
     pub switches_plugins: bool,
     pub switches_connectors: bool,
     /// Claude Code then says how it went in one line of JSON.
-    pub plugin_json_flag: bool,
+    pub plugin_flags: &'static [&'static str],
     /// Grok Build asks whether the plugin is trusted, and nobody is there to answer: pressing Install was the answer.
-    pub plugin_trust_flag: bool,
+    pub install_flags: &'static [&'static str],
     pub mcp_add_http_prefix: &'static [&'static str],
     pub mcp_add_http_url_flag: Option<&'static str>,
     pub mcp_add_stdio_prefix: &'static [&'static str],
@@ -174,7 +174,7 @@ const CLAUDE: Cli = Cli {
     transport: Transport::StreamJson,
     default_window: 1_000_000,
     // "Claude AI usage limit reached|1765900800", "5-hour limit reached ∙ resets 3pm", "You've hit your limit · resets 3pm".
-    limit_phrases: &["usage limit", "limit reached", "hit your limit", "reached your limit", "out of extra usage"],
+    limit_phrases: &["usage limit", "limit reached", "hit your limit", "limit · resets ", "reached your limit", "out of extra usage"],
     tells_limits: true,
     takes_system: true,
     live_steering: true,
@@ -185,8 +185,8 @@ const CLAUDE: Cli = Cli {
         remove: "uninstall",
         switches_plugins: true,
         switches_connectors: false,
-        plugin_json_flag: true,
-        plugin_trust_flag: false,
+        plugin_flags: &["--json"],
+        install_flags: &[],
         mcp_add_http_prefix: &["mcp", "add", "--scope", "user", "--transport", "http"],
         mcp_add_http_url_flag: None,
         mcp_add_stdio_prefix: &["mcp", "add", "--scope", "user"],
@@ -227,8 +227,8 @@ const CODEX: Cli = Cli {
         remove: "remove",
         switches_plugins: false,
         switches_connectors: false,
-        plugin_json_flag: false,
-        plugin_trust_flag: false,
+        plugin_flags: &[],
+        install_flags: &[],
         mcp_add_http_prefix: &["mcp", "add"],
         mcp_add_http_url_flag: Some("--url"),
         mcp_add_stdio_prefix: &["mcp", "add"],
@@ -270,8 +270,8 @@ const ANTIGRAVITY: Cli = Cli {
         remove: "uninstall",
         switches_plugins: true,
         switches_connectors: true,
-        plugin_json_flag: false,
-        plugin_trust_flag: false,
+        plugin_flags: &[],
+        install_flags: &[],
         mcp_add_http_prefix: &["mcp", "add", "-t", "http"],
         mcp_add_http_url_flag: None,
         mcp_add_stdio_prefix: &["mcp", "add", "-t", "stdio"],
@@ -300,7 +300,7 @@ const GROK: Cli = Cli {
     transport: Transport::Acp(AcpModes { read: &["plan"], auto: &["auto", "default"], full: &["bypassPermissions", "auto", "default"] }),
     default_window: 500_000,
     // Its "too many requests" reaches a turn only once it has tried again `GROK_RATE_LIMIT_ATTEMPTS` times.
-    limit_phrases: &["usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
+    limit_phrases: &["individual quota reached", "usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
     tells_limits: true,
     takes_system: true,
     live_steering: false,
@@ -313,8 +313,8 @@ const GROK: Cli = Cli {
         remove: "uninstall",
         switches_plugins: true,
         switches_connectors: false,
-        plugin_json_flag: false,
-        plugin_trust_flag: true,
+        plugin_flags: &[],
+        install_flags: &["--trust"],
         mcp_add_http_prefix: &["mcp", "add", "--transport", "http"],
         mcp_add_http_url_flag: None,
         mcp_add_stdio_prefix: &["mcp", "add"],
@@ -360,8 +360,8 @@ const OPENCODE: Cli = Cli {
         remove: "",
         switches_plugins: false,
         switches_connectors: false,
-        plugin_json_flag: false,
-        plugin_trust_flag: false,
+        plugin_flags: &[],
+        install_flags: &[],
         mcp_add_http_prefix: &[],
         mcp_add_http_url_flag: None,
         mcp_add_stdio_prefix: &[],
@@ -462,12 +462,40 @@ pub fn is_auth_error(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+pub(crate) fn limit_notice(id: ProviderId, reply: &str) -> bool {
+    let text = reply.trim();
+    if text.contains('\n') {
+        return false;
+    }
+    match id {
+        ProviderId::Claude => text.starts_with("You've hit your ") && text.contains("limit · resets "),
+        ProviderId::Grok => text.trim_start_matches(['⚠', '️', ' ']).starts_with("Individual quota reached.") && text.contains("Resets in "),
+        ProviderId::Antigravity | ProviderId::Codex | ProviderId::OpenCode => false,
+    }
+}
+
 /// Whether a turn's error says the account is at its usage limit, and, when it says, when the limit resets, in seconds
 /// since 1970: `Some(None)` is a limit with no time given. Each CLI says it its own way, and only the phrases known to
 /// mean a limit of the account count: a passing hiccup of the service is not one.
 pub fn usage_limit(id: ProviderId, error: &str, now: i64) -> Option<Option<i64>> {
-    let lower = strip_ansi(error).to_ascii_lowercase();
-    cli(id).limit_phrases.iter().any(|phrase| lower.contains(phrase)).then(|| reset_in(&lower, now))
+    let clean = strip_ansi(error);
+    let lower = clean.to_ascii_lowercase();
+    cli(id).limit_phrases.iter().any(|phrase| lower.contains(phrase)).then(|| reset_in(&lower, now).or_else(|| reset_clock(&clean, now)))
+}
+
+// The CLI prints the account's local clock and IANA zone, which can differ from the engine's.
+fn reset_clock(message: &str, now: i64) -> Option<i64> {
+    let (time, zone) = message.split_once("resets ")?.1.trim().strip_suffix(')')?.split_once(" (")?;
+    let zone = zone.parse::<chrono_tz::Tz>().ok()?;
+    let time = chrono::NaiveTime::parse_from_str(time, "%I:%M%p")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(&time.replace("pm", ":00pm").replace("am", ":00am"), "%I:%M%p"))
+        .ok()?;
+    let today = chrono::DateTime::from_timestamp(now, 0)?.with_timezone(&zone).date_naive();
+    [today, today.succ_opt()?]
+        .into_iter()
+        .filter_map(|day| day.and_time(time).and_local_timezone(zone).earliest())
+        .map(|at| at.timestamp())
+        .find(|at| *at > now)
 }
 
 /// When a limit error says its limit resets: a time in seconds since 1970 within the next month, such as Claude Code's
@@ -487,7 +515,15 @@ pub(crate) fn reset_in(lower: &str, now: i64) -> Option<i64> {
     }
     let after = ["try again in ", "retry in ", "resets in ", "reset in ", "again in "].iter().find_map(|cue| lower.split_once(cue).map(|(_, rest)| rest))?;
     let mut wait = 0;
-    let mut words = after.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty() && *w != "and");
+    // Some CLIs join the units ("1h26m26s").
+    let spaced = after.chars().fold(String::new(), |mut out, c| {
+        if c.is_ascii_digit() && out.ends_with(char::is_alphabetic) {
+            out.push(' ');
+        }
+        out.push(c);
+        out
+    });
+    let mut words = spaced.split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty() && *w != "and");
     while let Some(word) = words.next() {
         let (count, unit) = match word.find(|c: char| !c.is_ascii_digit()) {
             Some(0) => break,
@@ -502,9 +538,9 @@ pub(crate) fn reset_in(lower: &str, now: i64) -> Option<i64> {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             _ => break,
         };
-        wait += count * seconds;
+        wait = i64::checked_add(wait, count.checked_mul(seconds)?)?;
     }
-    (wait > 0).then_some(now + wait)
+    now.checked_add(wait).filter(|at| wait > 0 && soon(*at))
 }
 
 /// The seconds since 1970 of an ISO-8601 timestamp ("2026-12-07T00:00:00Z", with optional fractional seconds/offset).

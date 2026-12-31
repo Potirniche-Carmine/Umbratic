@@ -160,45 +160,37 @@ async fn run(key: Result<Key, String>, data: PathBuf) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-async fn wait_stdin_closed() {
-    use tokio::io::unix::AsyncFd;
+fn nonblocking_stdin() -> Option<tokio::io::unix::AsyncFd<std::os::fd::RawFd>> {
     // Wait on pipe stdin directly via epoll/kqueue instead of occupying a blocking thread pool worker.
     let flags = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) };
-    if flags >= 0 && unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0 {
-        // SAFETY: `STDIN_FILENO` stays valid and open for the lifetime of this task and nothing else reads or closes it.
-        if let Ok(fd) = unsafe { AsyncFd::register_with_interest(libc::STDIN_FILENO, tokio::io::Interest::READABLE) } {
-            let mut buf = [0u8; 256];
-            loop {
-                let Ok(mut guard) = fd.readable().await else { return };
-                loop {
-                    let read = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
-                    if read == 0 {
-                        return;
-                    }
-                    if read < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::WouldBlock {
-                            guard.clear_ready();
-                            break;
-                        }
-                        if err.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return;
-                    }
+    if flags < 0 || unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return None;
+    }
+    // SAFETY: `STDIN_FILENO` stays valid and open for the lifetime of this task and nothing else reads or closes it.
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(libc::STDIN_FILENO, tokio::io::Interest::READABLE) }.ok()
+}
+
+async fn wait_stdin_closed() {
+    let mut ignored = [0u8; 256];
+    #[cfg(unix)]
+    if let Some(fd) = nonblocking_stdin() {
+        loop {
+            let Ok(mut guard) = fd.readable().await else { return };
+            let read = unsafe { libc::read(libc::STDIN_FILENO, ignored.as_mut_ptr().cast(), ignored.len()) };
+            if read == 0 {
+                return;
+            }
+            if read < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    guard.clear_ready();
+                } else if err.kind() != std::io::ErrorKind::Interrupted {
+                    return;
                 }
             }
         }
     }
     let mut stdin = tokio::io::stdin();
-    let mut ignored = [0u8; 256];
-    while matches!(stdin.read(&mut ignored).await, Ok(read) if read > 0) {}
-}
-
-#[cfg(not(unix))]
-async fn wait_stdin_closed() {
-    let mut stdin = tokio::io::stdin();
-    let mut ignored = [0u8; 256];
     while matches!(stdin.read(&mut ignored).await, Ok(read) if read > 0) {}
 }
 

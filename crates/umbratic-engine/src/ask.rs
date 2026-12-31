@@ -112,7 +112,7 @@ async fn asked(stream: TcpStream, word: String, to: mpsc::UnboundedSender<Heard>
     let (answer, answered) = oneshot::channel();
     let Some(asked) = Asked::by_codex(&event, answer) else { return };
     let id = asked.id.clone();
-    if to.send(Heard::Asks(asked)).is_err() {
+    if to.send(Heard::Asks(Box::new(asked))).is_err() {
         return;
     }
     tokio::select! {

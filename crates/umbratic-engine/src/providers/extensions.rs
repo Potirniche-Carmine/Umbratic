@@ -62,7 +62,7 @@ fn clean_ansi(text: String) -> String {
 /// Runs in its own process group on Unix so a timeout cleans up any child git/network helpers instead of leaving locks behind.
 async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Duration>) -> Result<Said, String> {
     let dir = home();
-    match paths.run_cmd(program, arguments, Some(&dir), &[("NO_COLOR", "1")], limit, true).await {
+    match paths.run_cmd((program, arguments), (Some(&dir), &[("NO_COLOR", "1")]), limit, true).await {
         Ok(out) => Ok(Said { ok: out.success, out: clean_ansi(out.stdout), err: clean_ansi(out.stderr) }),
         Err(RunError::Timeout) => Err("it did not answer in time.".to_owned()),
         Err(RunError::Io(e)) => Err(format!("it could not be started: {e}.")),
@@ -1073,34 +1073,34 @@ fn normalized_link(text: &str, allow_owner_repo: bool) -> Option<String> {
         .or_else(|| allow_owner_repo.then(|| repository_str(t)).flatten())
 }
 
+fn small_text(file: &Path) -> Option<String> {
+    let m = std::fs::metadata(file).ok()?;
+    if !m.is_file() || m.len() > 1 << 20 {
+        return None;
+    }
+    std::fs::read_to_string(file).ok()
+}
+
 /// Checks `start` and up to 2 parent directories for a `.git/config` `[remote "origin"]` URL.
 fn git_remote_link(start: &Path) -> Option<String> {
-    let mut dir = Some(start);
-    for _ in 0..3 {
-        let current = dir?;
-        let config = current.join(".git/config");
-        if std::fs::metadata(&config).ok().is_some_and(|m| m.is_file() && m.len() <= (1 << 20)) {
-            if let Ok(text) = std::fs::read_to_string(&config) {
-                let mut in_origin = false;
-                for raw in text.lines() {
-                    let line = raw.trim();
-                    if line.starts_with('[') && line.ends_with(']') {
-                        in_origin = line[1..line.len() - 1]
-                            .trim()
-                            .split_once(char::is_whitespace)
-                            .is_some_and(|(s, sub)| s.eq_ignore_ascii_case("remote") && sub.trim() == "\"origin\"");
-                    } else if let Some((k, v)) = in_origin.then(|| line.split_once('=')).flatten() {
-                        let url = v.trim().trim_matches('"');
-                        if k.trim().eq_ignore_ascii_case("url") && !url.is_empty() {
-                            if let Some(found) = normalized_link(url, false) {
-                                return Some(found);
-                            }
-                        }
-                    }
+    for dir in start.ancestors().take(3) {
+        let Some(text) = small_text(&dir.join(".git/config")) else { continue };
+        let mut in_origin = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') && line.ends_with(']') {
+                in_origin = line[1..line.len() - 1]
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(s, sub)| s.eq_ignore_ascii_case("remote") && sub.trim() == "\"origin\"");
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if in_origin && key.trim().eq_ignore_ascii_case("url") {
+                if let Some(found) = normalized_link(value.trim().trim_matches('"'), false) {
+                    return Some(found);
                 }
             }
         }
-        dir = current.parent();
     }
     None
 }
@@ -1154,7 +1154,7 @@ impl SkillScan {
         }
     }
 
-    fn gather(&mut self, folder: &Path, deeper: usize, prefix: &str, commands: bool, plugin: Option<&PluginFolder>) {
+    fn gather(&mut self, folder: &Path, deeper: usize, command_prefix: Option<&str>, plugin: Option<&PluginFolder>) {
         let Ok(entries) = std::fs::read_dir(folder) else { return };
         let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
         entries.sort_by_key(|e| e.file_name());
@@ -1167,38 +1167,35 @@ impl SkillScan {
                 continue;
             }
             let path = entry.path();
-            if !commands {
+            let Some(prefix) = command_prefix else {
                 if !path.is_dir() {
                     continue;
                 }
+
                 let file = path.join("SKILL.md");
-                if std::fs::metadata(&file).ok().is_some_and(|m| m.is_file() && m.len() <= (1 << 20)) {
-                    if let Ok(text) = std::fs::read_to_string(&file) {
-                        let s = skill_in_inner(&text, &name, Some(&file), self.include_content, Some(self));
-                        self.push(s, plugin);
-                        continue;
-                    }
+                if let Some(text) = small_text(&file) {
+                    let skill = skill_in_inner(&text, &name, Some(&file), self.include_content, Some(self));
+                    self.push(skill, plugin);
+                } else if deeper > 0 {
+                    // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
+                    self.gather(&path, deeper - 1, None, plugin);
                 }
-                // A folder of skills in the folder: the ones a CLI brings, or the ones synced from an account.
-                if deeper > 0 {
-                    self.gather(&path, deeper - 1, "", false, plugin);
-                }
-            } else if path.is_dir() {
-                if deeper > 0 {
-                    let next = if prefix.is_empty() { name } else { format!("{prefix}:{name}") };
-                    self.gather(&path, deeper - 1, &next, true, plugin);
-                }
-            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md"))
-                && std::fs::metadata(&path).ok().is_some_and(|m| m.is_file() && m.len() <= (1 << 20))
-            {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
-                    let fallback = if prefix.is_empty() { stem.to_owned() } else { format!("{prefix}:{stem}") };
-                    let mut s = skill_in_inner(&text, &fallback, Some(&path), self.include_content, Some(self));
-                    s.kind = Some("command".to_owned());
-                    self.push(s, plugin);
-                }
+                continue;
+            };
+            let qualified = |leaf: &str| if prefix.is_empty() { leaf.to_owned() } else { format!("{prefix}:{leaf}") };
+            if path.is_dir() {
+                let Some(depth) = deeper.checked_sub(1) else { continue };
+                self.gather(&path, depth, Some(&qualified(&name)), plugin);
+                continue;
             }
+            if !path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                continue;
+            }
+            let Some(text) = small_text(&path) else { continue };
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
+            let mut s = skill_in_inner(&text, &qualified(stem), Some(&path), self.include_content, Some(self));
+            s.kind = Some("command".to_owned());
+            self.push(s, plugin);
         }
     }
 }
@@ -1212,14 +1209,14 @@ fn discover_skills(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugi
 fn discover_skills_inner(skill_folders: &[PathBuf], command_folders: &[PathBuf], plugin_folders: &[PluginFolder], include_content: bool) -> Vec<Skill> {
     let mut scan = SkillScan { include_content, git_cache: HashMap::new(), skills: Vec::new(), seen: HashSet::new() };
     for f in skill_folders {
-        scan.gather(f, 1, "", false, None);
+        scan.gather(f, 1, None, None);
     }
     for f in command_folders {
-        scan.gather(f, 1, "", true, None);
+        scan.gather(f, 1, Some(""), None);
     }
     for p in plugin_folders {
-        scan.gather(&p.folder.join("skills"), 1, "", false, Some(p));
-        scan.gather(&p.folder.join("commands"), 1, "", true, Some(p));
+        scan.gather(&p.folder.join("skills"), 1, None, Some(p));
+        scan.gather(&p.folder.join("commands"), 1, Some(""), Some(p));
     }
     scan.skills.sort_by(|a, b| (a.name.to_lowercase(), a.kind.as_deref()).cmp(&(b.name.to_lowercase(), b.kind.as_deref())));
     scan.skills
@@ -1243,58 +1240,54 @@ fn skill_in_inner(text: &str, folder: &str, path: Option<&Path>, include_content
     let (head, body) = split_frontmatter(text);
     let (mut name, mut description) = (None, None);
     let (mut authors, mut links): ([Option<String>; 4], [Option<String>; 5]) = Default::default();
-    if let Some(head) = head {
-        let lines: Vec<&str> = head.lines().collect();
-        let mut at = 0;
-        while at < lines.len() {
-            let line = lines[at];
-            at += 1;
-            let Some((key, raw_val)) = line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])) else { continue };
-            let (key, raw_trimmed) = (key.trim(), raw_val.trim());
-            let (mut nested, mut value) = (Vec::new(), raw_trimmed.to_owned());
-            // A value written on the lines under its key.
-            if matches!(raw_trimmed, "" | ">" | "|" | ">-" | "|-" | ">+" | "|+") {
-                value.clear();
-                while at < lines.len() && (lines[at].starts_with([' ', '\t']) || lines[at].trim().is_empty()) {
-                    let sub = lines[at].trim();
-                    if !sub.is_empty() {
-                        nested.push(sub);
-                        value.push_str(sub);
-                        value.push(' ');
-                    }
-                    at += 1;
+    let lines: Vec<&str> = head.unwrap_or_default().lines().collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
+        let Some((key, raw_val)) = line.split_once(':').filter(|_| !line.starts_with([' ', '\t'])) else { continue };
+        let (key, raw_trimmed) = (key.trim(), raw_val.trim());
+        let (mut nested, mut value) = (Vec::new(), raw_trimmed.to_owned());
+        // A value written on the lines under its key.
+        if matches!(raw_trimmed, "" | ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            value.clear();
+            while at < lines.len() && (lines[at].starts_with([' ', '\t']) || lines[at].trim().is_empty()) {
+                let sub = lines[at].trim();
+                if !sub.is_empty() {
+                    nested.push(sub);
+                    value.push_str(sub);
+                    value.push(' ');
                 }
+                at += 1;
             }
-            let value = strip_quotes(&value);
-            let sub = |keys: &[&str]| {
-                raw_trimmed
-                    .is_empty()
-                    .then(|| {
-                        nested.iter().find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            keys.contains(&k.trim()).then(|| strip_quotes(v)).filter(|v| !v.is_empty()).map(str::to_owned)
-                        })
-                    })
-                    .flatten()
-            };
-            if key == "name" && !value.is_empty() {
-                name = Some(clip(value, 80));
-            } else if key == "description" && !value.is_empty() {
-                description = Some(about(value));
-            } else if let Some(idx) = ["author", "developer", "creator", "owner"].iter().position(|k| *k == key) {
-                let v = sub(&["name"]).unwrap_or_else(|| value.to_owned());
-                if !v.is_empty() {
-                    authors[idx] = Some(clip(&v, 80));
-                }
-            } else if let Some((idx, (_, nested_ok, owner_repo))) =
-                [("homepage", false, false), ("repository", true, true), ("source", true, true), ("url", false, false), ("github", false, true)]
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (k, _, _))| *k == key)
-            {
-                let v = if *nested_ok { sub(&["url", "repo"]).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() };
-                links[idx] = normalized_link(&v, *owner_repo);
+        }
+        let value = strip_quotes(&value);
+        let sub = |keys: &[&str]| {
+            if !raw_trimmed.is_empty() {
+                return None;
             }
+            nested.iter().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                keys.contains(&k.trim()).then(|| strip_quotes(v)).filter(|v| !v.is_empty()).map(str::to_owned)
+            })
+        };
+        if key == "name" && !value.is_empty() {
+            name = Some(clip(value, 80));
+        } else if key == "description" && !value.is_empty() {
+            description = Some(about(value));
+        } else if let Some(idx) = ["author", "developer", "creator", "owner"].iter().position(|k| *k == key) {
+            let v = sub(&["name"]).unwrap_or_else(|| value.to_owned());
+            if !v.is_empty() {
+                authors[idx] = Some(clip(&v, 80));
+            }
+        } else if let Some((idx, (_, nested_ok, owner_repo))) =
+            [("homepage", false, false), ("repository", true, true), ("source", true, true), ("url", false, false), ("github", false, true)]
+                .iter()
+                .enumerate()
+                .find(|(_, (k, _, _))| *k == key)
+        {
+            let v = if *nested_ok { sub(&["url", "repo"]).unwrap_or_else(|| value.to_owned()) } else { value.to_owned() };
+            links[idx] = normalized_link(&v, *owner_repo);
         }
     }
     let link = links.into_iter().flatten().next().or_else(|| {
@@ -1386,11 +1379,9 @@ fn arguments(id: ProviderId, kind: ExtensionKind, action: ExtensionAction, name:
                 Enable | Disable => return Err(cannot()),
             };
             let mut args = line(&["plugin", verb, name]);
-            if ext.plugin_json_flag {
-                args.push("--json".to_owned());
-            }
-            if ext.plugin_trust_flag && action == Install {
-                args.push("--trust".to_owned());
+            args.extend(ext.plugin_flags.iter().map(|s| (*s).to_owned()));
+            if action == Install {
+                args.extend(ext.install_flags.iter().map(|s| (*s).to_owned()));
             }
             Ok(args)
         }
@@ -1445,7 +1436,7 @@ fn outcome(said: &Said) -> Result<(), String> {
 
 /// Makes one change with the CLI's own command: a plugin installed, removed or switched, a connector added, removed
 /// or switched. `name` is the plugin or the connector.
-pub async fn change(id: ProviderId, paths: &Paths, kind: ExtensionKind, action: ExtensionAction, name: &str, target: Option<&str>) -> Result<(), String> {
+pub async fn change(id: ProviderId, paths: &Paths, (kind, action): (ExtensionKind, ExtensionAction), name: &str, target: Option<&str>) -> Result<(), String> {
     let row = cli(id);
     let program = paths.find(row.cli).ok_or_else(|| format!("{} is not installed.", row.name))?;
     let args = arguments(id, kind, action, name, target)?;

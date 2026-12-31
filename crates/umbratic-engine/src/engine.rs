@@ -7,40 +7,70 @@
 //! inbox. Finishing a task brings its work into the channel's branch and, with a reviewer on the team, has it checked.
 //! A DM's agent works alone, and spawns subagents over the same bridge.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, Notify};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt};
+use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinHandle;
 
-use crate::automations::{self, Schedule};
 use crate::documents;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind,
-    ComputerSettings, ContextUsage, Extensions, FileView, GitState, ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage,
-    MessageKind, Project, Provider, ProviderId, Role, Seat, Seating, Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team,
-    TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD, REVIEWER, USER,
+    Access, Activity, Agent, Author, BrowserSettings, Channel, ChannelKind, ComputerSettings, ContextUsage, FileView, ImageAttachment, Landing, LandingAction,
+    LandingStatus, Message, MessageImage, MessageKind, Provider, ProviderId, Role, Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus,
+    TaskStatus, Team, Verdict, DEFAULT, LEAD, REVIEWER, USER,
 };
-use crate::providers::{self, extensions, strip_ansi, Heard, McpCommand, Paths, Steering, Turn, TurnUsage};
+use crate::providers::{self, Heard, McpCommand, Paths, Steering, Turn};
 use crate::seating;
 use crate::skills;
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
 use crate::team;
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
 
+mod approvals;
+mod archives;
+mod automations;
+mod chats;
+mod clis;
 mod events;
+mod landing;
+mod limits;
 mod rpc;
+mod runs;
+mod tasks;
+mod turns;
+
+mod sign_in;
+mod snapshot;
+mod start;
+mod steps;
+mod workspace_files;
+
+#[cfg(test)]
+use runs::written;
+use runs::{split_waiting, Context, Item, Run};
+use tasks::{ActiveReview, Worker};
+use turns::Asks;
 
 pub use events::{event_line, stream_line, stream_subject, About, BroadcastEvent, LogTarget, StepWatch, StreamUpdate, Words};
+
+#[cfg(test)]
+use approvals::answered_line;
+use clis::{Jobs, Kept};
+#[cfg(test)]
+use sign_in::{sign_in_signals, SignInSignal};
+use snapshot::KeptContext;
+use steps::StepWriter;
+use workspace_files::{browse, find_file, WorkspaceFile};
+#[cfg(test)]
+use workspace_files::{read_file, strip_line_suffix, MAX_FILE_BYTES};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
@@ -55,9 +85,6 @@ const AUTOMATIONS_NAP: Duration = Duration::from_secs(60);
 /// The tool named when an agent asks to use an app that is already open; the interface words the question by it.
 const USE_APP: &str = "Use app";
 
-/// How long the scheduler leaves an automation whose next time could not be saved.
-const AUTOMATIONS_RETRY: Duration = Duration::from_secs(5);
-
 /// Waits until `clock` says `at`, in milliseconds since 1970, looking at it at least every `nap`: a sleep does not
 /// count the time the computer itself is asleep.
 async fn until(at: i64, nap: Duration, clock: impl Fn() -> i64) {
@@ -67,18 +94,6 @@ async fn until(at: i64, nap: Duration, clock: impl Fn() -> i64) {
 }
 /// What a DM is called until its first message names it.
 const NEW_CHAT: &str = "New chat";
-/// How often the engine looks for newer versions of the CLIs while it runs, after the look as it starts.
-const LOOK_FOR_UPDATES: Duration = Duration::from_secs(10 * 60 * 60);
-/// How often the engine refreshes each CLI's plugins, connectors and skills in the background.
-const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60 * 60);
-/// How quickly a transient plugin listing error is retried instead of staying cached for `REFRESH_EVERY`.
-const ERROR_RETRY_EVERY: Duration = Duration::from_secs(30);
-/// Minimum interval between manual extensions refreshes for one CLI.
-const REFRESH_COOLDOWN: Duration = Duration::from_secs(8);
-/// How long a fast extensions load waits for slow remote MCP connector probes before returning plugins and skills first.
-const CONNECTORS_GRACE: Duration = Duration::from_millis(250);
-/// The least time between two askings of one CLI for its limits.
-const ASK_LIMITS: Duration = Duration::from_secs(60);
 /// How often the reviewer checks one task: after the second check it is finished with what is still open.
 const REVIEW_ROUNDS: u32 = 2;
 /// The longest prompt a task may be given, in characters (sized for self-contained context packs).
@@ -114,30 +129,17 @@ struct BoardResult {
     tasks: Vec<Task>,
 }
 
-/// Lead context-window tracking held in memory per channel, tagged with the lead's provider and model so switching
-/// seats resets stale token counts cleanly.
-#[derive(Clone)]
-struct KeptContext {
-    provider: ProviderId,
-    model: String,
-    usage: ContextUsage,
-}
-
-/// Queue entry processed sequentially on `Engine`'s dedicated step-writer thread.
-enum StepJob {
-    Batch(Vec<crate::store::QueuedStep>),
-    FlushAsync(tokio::sync::oneshot::Sender<()>),
-    FlushSync(Arc<(Mutex<bool>, Condvar)>),
-}
-
-#[derive(Default)]
-struct StepQueue {
-    items: VecDeque<StepJob>,
-    closed: bool,
-}
-
 /// What time it is, in milliseconds since 1970: the system's clock, or a test's.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+type PendingAsk = (String, String, providers::Asked);
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Deny,
+    Once,
+    Always,
+}
 
 pub struct Engine {
     /// The data folder: the one place Umbratic keeps anything.
@@ -154,6 +156,8 @@ pub struct Engine {
     /// The newest version of each CLI, as its maker last said.
     newest: Mutex<HashMap<ProviderId, String>>,
     events: broadcast::Sender<BroadcastEvent>,
+    /// Read and publish together so a slow startup snapshot cannot overwrite a later team change.
+    publishing: Mutex<()>,
     /// Active `steps.watch` subscriptions across connected WebSocket windows.
     step_watchers: events::StepWatchers,
     /// The run of each channel whose lead, or DM's agent, is at work.
@@ -166,7 +170,7 @@ pub struct Engine {
     team_changed: Notify,
     /// What the agents' CLIs ask the person before they go on, by channel, oldest first: who asks, by handle and by
     /// name, and the question.
-    asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
+    asks: Mutex<HashMap<String, Vec<PendingAsk>>>,
     /// Kept "Always allow" rules, loaded once from SQLite and written through, newest first.
     approvals: Mutex<Vec<crate::store::StoredApproval>>,
     /// What a channel's lead reads in its next turn, of what happened while it was not at work.
@@ -242,10 +246,8 @@ pub struct Engine {
     servers: crate::remote::ssh::Servers,
     /// Last value written to `engine.working` in the data folder so we only touch disk when busy/idle flips.
     working_marked: AtomicBool,
-    /// FIFO coalescing queue for persisting agent steps off the Tokio runtime.
-    step_queue: Arc<(Mutex<StepQueue>, Condvar)>,
-    /// Number of enqueued steps not yet committed and emitted (lets `flush_steps` short-circuit when idle).
-    pending_steps: AtomicUsize,
+    /// Dedicated background writer coalescing agent steps into SQLite WAL transactions.
+    steps: StepWriter,
     /// Latest live streaming text per `(channel_id, handle)` so switching to a streaming chat can replay it.
     streams: Mutex<HashMap<(String, String), String>>,
     /// Monotonic sequence for deferred `current` channel updates so rapid switches never overwrite the newest channel.
@@ -254,171 +256,10 @@ pub struct Engine {
     archived_opened: Mutex<HashMap<String, i64>>,
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.step_queue;
-        let mut queue = lock.lock().unwrap_or_else(|p| p.into_inner());
-        queue.closed = true;
-        cvar.notify_all();
-    }
-}
-
-/// What a CLI last listed beyond its own tools, asked for behind the windows so that its page has it at once.
-#[derive(Default)]
-struct Kept {
-    /// What its page shows, and every plugin its marketplaces offer, for a search to look through.
-    listed: Option<extensions::Listed>,
-    /// When `listed` was last populated.
-    listed_at: Option<Instant>,
-    /// When the CLI last brought its marketplaces up to date.
-    refreshed: Option<Instant>,
-    /// When a manual refresh was last triggered.
-    manual_at: Option<Instant>,
-    /// It is being asked again behind its page.
-    asking: bool,
-    /// Notified when an in-flight `asking` finishes so callers coalesce instead of spawning duplicate CLI scans.
-    done: Arc<Notify>,
-    /// How many changes were made to it. What was asked before the last of them is out of date.
-    changes: u64,
-}
-
-/// Clears `asking` and wakes coalesced waiters even if an async extensions scan is cancelled or errors.
-struct AskingGuard<'a> {
-    extensions: &'a Mutex<HashMap<ProviderId, Kept>>,
-    id: ProviderId,
-    active: bool,
-}
-
-impl AskingGuard<'_> {
-    fn finish<R>(mut self, update: impl FnOnce(&mut Kept) -> R) -> R {
-        self.active = false;
-        let mut map = held(self.extensions);
-        let kept = map.entry(self.id).or_default();
-        let out = update(kept);
-        kept.asking = false;
-        kept.done.notify_waiters();
-        out
-    }
-}
-
-impl Drop for AskingGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut map = held(self.extensions);
-            let kept = map.entry(self.id).or_default();
-            kept.asking = false;
-            kept.done.notify_waiters();
-        }
-    }
-}
-
-/// What the engine is doing with each CLI: installing it, updating it, or waiting for its sign-in. One at a time.
-#[derive(Default)]
-struct Jobs {
-    running: HashMap<ProviderId, JoinHandle<()>>,
-    /// Stdin channels for active sign-in commands that ask for an authentication code.
-    sign_in_inputs: HashMap<ProviderId, mpsc::UnboundedSender<String>>,
-    /// How many jobs have started or ended for each CLI. A look at the CLIs that one started or ended during leaves
-    /// that CLI as the job shows it.
-    changes: HashMap<ProviderId, u64>,
-}
-
-impl Jobs {
-    fn busy(&self, id: ProviderId) -> bool {
-        self.running.get(&id).is_some_and(|job| !job.is_finished())
-    }
-
-    fn start(&mut self, id: ProviderId, job: JoinHandle<()>) {
-        *self.changes.entry(id).or_default() += 1;
-        self.running.insert(id, job);
-    }
-
-    fn end(&mut self, id: ProviderId) -> Option<JoinHandle<()>> {
-        *self.changes.entry(id).or_default() += 1;
-        self.sign_in_inputs.remove(&id);
-        self.running.remove(&id)
-    }
-}
-
 /// An agent of a channel: the channel's id and the agent's handle.
 type Member = (String, String);
 /// A task of a channel: the channel's id and the task's number.
 type TaskKey = (String, String);
-
-/// What reaches a lead for its next turn.
-struct Item {
-    /// As the lead reads it: in a DM what the person wrote, in a channel worded by `team`.
-    text: String,
-    images: Vec<MessageImage>,
-    /// Written by the person to the lead. A turn on nothing of the person's posts only what the person needs to hear.
-    person: bool,
-    /// The id of the person's message it is, while it waits for the lead's next turn.
-    message: Option<String>,
-    /// True when the person sent this message to steer (not queue) a turn that is being interrupted or drained.
-    steered: bool,
-    /// Optional oneshot channel waiting for this turn's final reply (from `umbratic_message_peer`).
-    peer_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
-    /// Chain of peer channel IDs that led to this turn, used to prevent cycles and bound hop depth.
-    peer_chain: Vec<String>,
-}
-
-impl Item {
-    fn plain(text: String, images: Vec<MessageImage>, person: bool, message: Option<String>) -> Self {
-        Self { text, images, person, message, steered: false, peer_reply: None, peer_chain: Vec::new() }
-    }
-
-    fn steered(text: String, images: Vec<MessageImage>, message: String) -> Self {
-        Self { text, images, person: true, message: Some(message), steered: true, peer_reply: None, peer_chain: Vec::new() }
-    }
-}
-
-/// What became of the person's messages written while a channel's lead worked: as `Channel` tells it.
-#[derive(Default)]
-struct Pending {
-    queued: Vec<String>,
-    sent: Vec<String>,
-    read: Vec<String>,
-    send_now: bool,
-    /// What an agent's CLI asks the person, the oldest of what is asked.
-    asking: Option<Asking>,
-}
-
-struct Run {
-    id: String,
-    task: JoinHandle<()>,
-    /// What reached the lead since its turn started, for its next turn.
-    waiting: Vec<Item>,
-    /// The lead's turn, while its CLI reads what the person writes as it goes.
-    live: Option<Arc<Steering>>,
-    /// What the person wrote to a Direct agent's subagent, by its handle, for the subagent's next turn. A handle is
-    /// here only while its subagent can still read what is put under it.
-    asked: HashMap<String, Vec<(String, Vec<MessageImage>)>>,
-    /// The tasks the lead started in its turn under way: their threads hang from what it says at the end of it.
-    started: Vec<String>,
-    /// The ids of the person's messages written while the lead worked that it has read since, oldest first.
-    read: Vec<String>,
-    /// Signals deterministic cancellation so Stop interrupts active turns promptly.
-    cancel: Arc<Notify>,
-    /// Ends the lead's turn under way, its CLI stopped, so that its next turn starts at once on what waits.
-    interrupt: Arc<Notify>,
-    /// The lead's turn under way goes on in a session its CLI keeps: ended early, its next turn goes on in it.
-    resumes: bool,
-    /// A steering message or Send now arrived before the first turn's session id was reported; interrupt as soon as it is.
-    interrupt_when_ready: bool,
-}
-
-/// A task's worker at work.
-struct Worker {
-    task: JoinHandle<()>,
-    /// What was written to it since its turn started, for its next turn in the same session.
-    queued: Vec<(String, Vec<MessageImage>)>,
-    cancel: Arc<Notify>,
-}
-
-struct ActiveReview {
-    task: JoinHandle<()>,
-    cancel: Arc<Notify>,
-}
 
 /// The most characters a project's notes may have: they go into every agent's brief.
 const MOST_NOTES: usize = 20_000;
@@ -505,48 +346,6 @@ fn window_allow_rule(described: &crate::apps::Described) -> Option<providers::Al
     })
 }
 
-/// What a run knows from its start: a team changed meanwhile applies to the next one.
-#[derive(Clone)]
-struct Context {
-    channel_id: String,
-    run_id: String,
-    folder: PathBuf,
-    /// The channel's folders besides `folder`, handed to every agent's CLI as they are.
-    extra_folders: Vec<String>,
-    team_cwd: PathBuf,
-    worktree: Option<ActiveWorktree>,
-    team: Vec<Agent>,
-    /// A DM: its one agent works alone, and spawns subagents over the MCP bridge.
-    direct: bool,
-    access: Access,
-    browser: BrowserSettings,
-    /// The command that starts the browser agents use, or None when it is not ready: no CLI gets browser access then.
-    browser_command: Option<McpCommand>,
-    computer: ComputerSettings,
-    copy_ignored: Vec<String>,
-    want_worktrees: bool,
-    channel_name: String,
-    /// The person's `@`-mention handle so the lead can address them directly.
-    person: String,
-    /// Ephemeral `(port, token)` for the MCP bridge of a DM's agent or a channel's lead, while it runs.
-    bridge: Option<(u16, String)>,
-    /// Agents on local models may use the internet.
-    internet: bool,
-}
-
-impl Context {
-    /// The command that starts the browser for `id`'s agents on `access`: None without browser access, before it is
-    /// ready, or in OpenCode's sandbox, where Playwright's server cannot start (npx may not write its cache there).
-    fn browser_for(&self, id: ProviderId, access: Access) -> Option<&McpCommand> {
-        self.browser_command.as_ref().filter(|_| self.browser.active_for(id) && !crate::sandbox::applies(id, access))
-    }
-
-    /// Whether `id`'s agents on `access` get background computer-use tools (`umbratic_computer`).
-    fn computer_for(&self, id: ProviderId, access: Access) -> bool {
-        access != Access::Read && self.computer.active_for(id) && !crate::sandbox::applies(id, access)
-    }
-}
-
 #[derive(Clone)]
 struct ComputerGrant {
     lease_id: String,
@@ -596,37 +395,6 @@ impl Drop for BridgeGrantGuard {
     }
 }
 
-impl Context {
-    fn agent(&self, handle: &str) -> Option<&Agent> {
-        self.team.iter().find(|agent| agent.handle == handle)
-    }
-}
-
-/// The run a task's thread and its agents' logs are kept under.
-fn task_run(id: &str) -> String {
-    format!("task-{id}")
-}
-
-/// What an agent's CLI asks, as the person is shown it.
-fn asking(agent: &str, asked: &providers::Asked) -> Asking {
-    let (tool, detail) = (providers::visible(&asked.tool), providers::visible(&asked.detail));
-    let app =
-        asked.app.clone().map(|app| AskApp { name: providers::visible(&app.name), icon: app.icon, command: app.command.map(|line| providers::visible(&line)) });
-    let always = asked.always.as_ref().map(|rule| providers::visible(&rule.label()));
-    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone(), app, always }
-}
-
-/// Whether a task is still to be finished (running, waiting, paused, queued, or being reviewed).
-fn unfinished(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused | TaskStatus::Queued | TaskStatus::Reviewing)
-}
-
-/// Whether a task currently holds a worker seat. Queued tasks have not claimed a seat yet, and Reviewing tasks have
-/// already released their worker seat so the next queued task can start immediately.
-fn occupies_seat(status: TaskStatus) -> bool {
-    matches!(status, TaskStatus::Working | TaskStatus::Waiting | TaskStatus::Paused)
-}
-
 type Answer<T = Value> = Result<T, String>;
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -635,19 +403,7 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The CLIs that are signed in, each with the models it lists.
 fn connected(providers: &[Provider]) -> Vec<seating::Connected<'_>> {
-    providers.iter().filter(|provider| provider.signed_in).map(|provider| seating::Connected { id: provider.id, models: &provider.models }).collect()
-}
-
-/// An agent of the team on another seat: its work moved to another CLI.
-fn on_seat(agent: &Agent, seat: &Seat) -> Agent {
-    Agent {
-        name: providers::agent_name(seat.provider),
-        provider: seat.provider,
-        model: seat.model.clone(),
-        effort: seat.effort.clone(),
-        fast: seat.fast,
-        ..agent.clone()
-    }
+    providers.iter().filter(|provider| provider.connection.signed_in).map(|provider| seating::Connected { id: provider.id, models: &provider.models }).collect()
 }
 
 /// A name the person gave, at most 80 characters.
@@ -712,5513 +468,7 @@ fn chat_title(title: &str) -> Option<String> {
     Some(title).filter(|title| !title.is_empty())
 }
 
-/// The quiet line that keeps the person's answers to an agent's questions in the chat (`ANSWERS`): each question
-/// with what they chose or wrote for it, in the order asked. Questions whose choices match signed-in model labels
-/// (e.g. `schedule_models` prompts) are marked `private: true` so handoffs never leak model names back to agents.
-/// None when no question has an answer.
-fn answered_line(questions: &[crate::model::AskQuestion], answers: &HashMap<String, String>, providers: &[Provider]) -> Option<String> {
-    let answered: Vec<Value> = questions
-        .iter()
-        .filter_map(|question| {
-            let answer = answers.get(&question.question).map(|answer| answer.trim()).filter(|answer| !answer.is_empty())?;
-            let private = is_model_choice_question(question, answer, providers);
-            let mut item = json!({"question": question.question, "answer": answer});
-            if private {
-                item["private"] = Value::Bool(true);
-            }
-            Some(item)
-        })
-        .collect();
-    (!answered.is_empty()).then(|| json!({"questions": answered}).to_string())
-}
-
-/// Whether an option label offers the channel's team, allowing suffixes like `"Team (recommended)"` or `"Team — default"`.
-fn is_team_option(label: &str) -> bool {
-    let lower = label.trim().to_lowercase();
-    lower == "team" || lower.strip_prefix("team").is_some_and(|rest| rest.starts_with(|c: char| !c.is_alphanumeric()))
-}
-
-/// Whether a question's choices or answer name a coding agent or model label (such as the question asked after
-/// `schedule_models`). Used to keep those answers out of future agent handoffs and peer reads while still showing
-/// them to the person.
-fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, providers: &[Provider]) -> bool {
-    let offers_team = question.options.iter().any(|opt| is_team_option(&opt.label));
-    if !offers_team {
-        return false;
-    }
-    let names_provider_or_model = |text: &str| {
-        let lower = text.trim().to_lowercase();
-        if lower.is_empty() {
-            return false;
-        }
-        providers.iter().any(|provider| {
-            let agent = provider.agent.to_lowercase();
-            let id = provider.id.as_str().to_lowercase();
-            (!agent.is_empty() && lower.contains(&agent))
-                || lower.split(|c: char| !c.is_alphanumeric()).any(|word| word == id)
-                || provider.models.iter().any(|model| {
-                    let label = model.label.trim().to_lowercase();
-                    let model_id = model.id.trim().to_lowercase();
-                    (!label.is_empty() && lower.contains(&label)) || (!model_id.is_empty() && model_id != "default" && lower.contains(&model_id))
-                })
-        })
-    };
-    question.options.iter().any(|opt| names_provider_or_model(&opt.label)) || names_provider_or_model(answer)
-}
-
 impl Engine {
-    /// Opens the data folder. `ask_shell` is for a start from an app, whose PATH is bare.
-    pub fn start(data: &Path, ask_shell: bool) -> Answer<Arc<Engine>> {
-        Self::start_with_clock(data, ask_shell, Arc::new(crate::store::now))
-    }
-
-    /// Opens the data folder, with automations run by `clock`.
-    pub fn start_with_clock(data: &Path, ask_shell: bool, clock: Clock) -> Answer<Arc<Engine>> {
-        std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
-        only_mine(data);
-        let _ = std::fs::write(data.join("engine.version"), format!("{}\n", env!("CARGO_PKG_VERSION")));
-        let store = Store::open(&data.join("umbratic.sqlite"))?;
-        let approvals = store.approvals()?;
-        let connected_providers: HashSet<ProviderId> = store.setting(CONNECTED_PROVIDERS)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-        let mut cached_providers: Vec<Provider> = store.setting(PROVIDERS_CACHE)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
-        for provider in &mut cached_providers {
-            provider.busy = None;
-            provider.link = None;
-            provider.needs_code = false;
-            provider.sign_in_code = None;
-            provider.error = None;
-        }
-        let events = broadcast::channel(4096).0;
-        let engine = Arc::new(Engine {
-            data_dir: data.to_path_buf(),
-            data_display: data.display().to_string(),
-            home: providers::home().display().to_string(),
-            store,
-            ask_shell,
-            paths: tokio::sync::OnceCell::new(),
-            providers: Mutex::new(cached_providers),
-            connected_providers: Mutex::new(connected_providers),
-            newest: Mutex::default(),
-            events: events.clone(),
-            step_watchers: Arc::new(Mutex::default()),
-            runs: Mutex::default(),
-            workers: Mutex::default(),
-            reviews: Mutex::default(),
-            team_changed: Notify::new(),
-            asks: Mutex::default(),
-            approvals: Mutex::new(approvals),
-            later: Mutex::default(),
-            asked_since: Mutex::default(),
-            baselines: Mutex::default(),
-            activity: Mutex::default(),
-            turns: Mutex::default(),
-            jobs: Mutex::default(),
-            asked: Mutex::default(),
-            extensions: Mutex::default(),
-            contexts: Mutex::default(),
-            observed_windows: Mutex::default(),
-            handoffs: Mutex::default(),
-            // Tests keep their browsers in their own data folder, so nothing they do reaches the person's cache.
-            playwright_browsers: if cfg!(test) { data.join("ms-playwright") } else { providers::playwright_browsers() },
-            browser_cache: Mutex::default(),
-            app_update: Mutex::default(),
-            chromium: Mutex::default(),
-            bridge_port: tokio::sync::OnceCell::new(),
-            bridge_grants: Mutex::default(),
-            computer_grants: Mutex::default(),
-            extension_locks: Mutex::default(),
-            merge_locks: Mutex::default(),
-            repo_locks: Mutex::default(),
-            clock,
-            automations_changed: Arc::new(Notify::new()),
-            firing: Mutex::new(()),
-            local: crate::local::Local::new(data.join("local"), crate::local::offered()),
-            dictation: crate::dictation::Dictation::default(),
-            fed: crate::dictation::Fed::default(),
-            browsers: crate::browser::Browsers::default(),
-            previews: Arc::new(crate::previews::Previews::new()),
-            computers: crate::computer::Computers::default(),
-            shells: crate::shell::Shells::default(),
-            remote: crate::remote::Remote::new(data),
-            environments: crate::remote::environments::Environments::new(data),
-            servers: crate::remote::ssh::Servers::new(events.clone()),
-            working_marked: AtomicBool::new(false),
-            step_queue: Arc::new((Mutex::new(StepQueue::default()), Condvar::new())),
-            pending_steps: AtomicUsize::new(0),
-            streams: Mutex::default(),
-            open_write_seq: AtomicU64::new(0),
-            archived_opened: Mutex::default(),
-        });
-        Self::spawn_step_writer(&engine);
-        engine.write_working_marker(engine.is_working());
-        let told_browsers = Arc::downgrade(&engine);
-        engine.browsers.when_changed(move |list| {
-            if let Some(engine) = told_browsers.upgrade() {
-                engine.browsers_changed(&list);
-            }
-        });
-        let told_frame = Arc::downgrade(&engine);
-        engine.browsers.when_frame(move |frame| {
-            if let Some(engine) = told_frame.upgrade() {
-                engine.emit_browser_frame(&frame);
-            }
-        });
-        let told_computers = Arc::downgrade(&engine);
-        engine.computers.when_changed(move |list| {
-            if let Some(engine) = told_computers.upgrade() {
-                engine.computers_changed(&list);
-            }
-        });
-        let told_computer_frame = Arc::downgrade(&engine);
-        engine.computers.when_frame(move |frame| {
-            if let Some(engine) = told_computer_frame.upgrade() {
-                engine.emit_computer_frame(&frame);
-            }
-        });
-        let told = Arc::downgrade(&engine);
-        engine.local.when_changed(move |ready_changed| {
-            if let Some(engine) = told.upgrade() {
-                engine.local_changed(ready_changed);
-            }
-        });
-        if let Ok(settings) = engine.settings() {
-            engine.local.configure(&settings.local_models);
-        }
-        crate::local::share(engine.local.clone());
-        // Warm CLI detection in the background immediately and push a fresh snapshot once live detection finishes;
-        // also resume anything that was paused at a usage limit when Umbratic closed.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let paused = engine.clone();
-            runtime.spawn(async move {
-                paused.ready().await;
-                paused.changed();
-                paused.wake_paused();
-            });
-            runtime.spawn(Self::keep_time(Arc::downgrade(&engine)));
-            engine.remote.attach(Arc::downgrade(&engine));
-        }
-        Ok(engine)
-    }
-
-    /// Removes orphaned image, worktree and scratch folders (among them the worktrees of a replaced database of an
-    /// earlier version) on a blocking thread, so deleting many folders never delays the address line the app waits
-    /// for. `main.rs` calls it once the engine listens and has printed that line. The sweep only takes folders last
-    /// changed before the store was opened, so a channel or run made meanwhile keeps its folders.
-    pub fn clean_up_in_background(self: &Arc<Self>) -> tokio::task::JoinHandle<usize> {
-        let engine = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let cleaned = engine.store.cleanup_orphans();
-            if cleaned > 0 {
-                crate::log_info!("engine", "removed {cleaned} orphaned attachment/worktree/scratch folder(s) after startup");
-            }
-            cleaned
-        })
-    }
-
-    /// Gives an install that starts afresh its first project, `Default`, without a folder, holding one empty chat
-    /// named `New chat`. Only the app's start (`main.rs`) asks, so engines started by tests begin empty; the store
-    /// makes it at most once, and only for a fresh database, so an install whose data was kept, or whose person
-    /// removed the project, gets none.
-    pub fn add_first_channel(&self) -> Answer<()> {
-        if let Some((project, chat)) = self.store.add_first_channel("Default", NEW_CHAT)? {
-            crate::log_info!("engine", "made the first project {} and chat {}", project.id, chat.id);
-        }
-        Ok(())
-    }
-
-    /// Reads raw bytes and MIME type of a stored image inside Umbratic's `images/` folder, optionally returning a
-    /// cached resized thumbnail for the loopback `/media` route.
-    pub(crate) fn read_image_bytes(&self, path: &str, max_px: Option<u32>) -> Answer<(Arc<Vec<u8>>, &'static str)> {
-        self.store.read_image_bytes(path, max_px)
-    }
-
-    /// Reads raw bytes and MIME type of an artifact preview inside Umbratic's `artifacts/` folder for the loopback `/preview` route.
-    pub async fn read_preview_bytes(&self, path: &str, dark: bool) -> Option<(Vec<u8>, &'static str)> {
-        let candidate = Path::new(path);
-        if !crate::artifacts::holds(&self.data_dir, candidate) {
-            return None;
-        }
-        self.previews.render_bytes(&self.data_dir, candidate, dark).await
-    }
-
-    /// Gracefully flushes queued agent steps, SQLite WAL, and runs `PRAGMA optimize` before process exit or update restart.
-    pub fn shutdown(&self) {
-        self.flush_steps_sync(Duration::from_secs(2));
-        {
-            let (lock, cvar) = &*self.step_queue;
-            let mut queue = lock.lock().unwrap_or_else(|p| p.into_inner());
-            queue.closed = true;
-            cvar.notify_all();
-        }
-        self.browsers.shutdown();
-        self.computers.shutdown();
-        self.shells.shutdown();
-        let _ = std::fs::remove_file(self.data_dir.join("engine.working"));
-        let _ = std::fs::remove_file(self.data_dir.join("engine.version"));
-        self.store.close_cleanly();
-    }
-
-    /// Whether any lead run, worker, or review is currently running in this engine.
-    pub fn is_working(&self) -> bool {
-        !held(&self.runs).is_empty() || !held(&self.workers).is_empty() || !held(&self.reviews).is_empty()
-    }
-
-    fn write_working_marker(&self, working: bool) {
-        self.working_marked.store(working, Ordering::Release);
-        let path = self.data_dir.join("engine.working");
-        if working {
-            let _ = std::fs::write(&path, "working\n");
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-
-    fn sync_working_marker(&self) {
-        let working = self.is_working();
-        if self.working_marked.swap(working, Ordering::AcqRel) != working {
-            self.write_working_marker(working);
-        }
-    }
-
-    fn spawn_step_writer(engine: &Arc<Self>) {
-        let weak = Arc::downgrade(engine);
-        let queue = Arc::clone(&engine.step_queue);
-        let _ = std::thread::Builder::new().name("umbratic-steps".to_owned()).spawn(move || {
-            let (lock, cvar) = &*queue;
-            loop {
-                let first = {
-                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    loop {
-                        if let Some(job) = guard.items.pop_front() {
-                            break Some(job);
-                        }
-                        if guard.closed {
-                            break None;
-                        }
-                        guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
-                    }
-                };
-                let Some(first) = first else { break };
-                let mut batch: Vec<crate::store::QueuedStep> = Vec::new();
-                let mut async_flushers: Vec<tokio::sync::oneshot::Sender<()>> = Vec::new();
-                let mut sync_flushers: Vec<Arc<(Mutex<bool>, Condvar)>> = Vec::new();
-                fn absorb(
-                    job: StepJob,
-                    batch: &mut Vec<crate::store::QueuedStep>,
-                    async_flushers: &mut Vec<tokio::sync::oneshot::Sender<()>>,
-                    sync_flushers: &mut Vec<Arc<(Mutex<bool>, Condvar)>>,
-                ) {
-                    match job {
-                        StepJob::Batch(mut items) => batch.append(&mut items),
-                        StepJob::FlushAsync(tx) => async_flushers.push(tx),
-                        StepJob::FlushSync(done) => sync_flushers.push(done),
-                    }
-                }
-                absorb(first, &mut batch, &mut async_flushers, &mut sync_flushers);
-                // Coalesce concurrent agent/subagent bursts over a brief window into one SQLite WAL transaction,
-                // unless a caller explicitly requested an immediate flush or the batch is already large.
-                if async_flushers.is_empty() && sync_flushers.is_empty() && batch.len() < 256 {
-                    let deadline = Instant::now() + Duration::from_millis(25);
-                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    loop {
-                        while batch.len() < 512 && async_flushers.is_empty() && sync_flushers.is_empty() {
-                            match guard.items.pop_front() {
-                                Some(job) => absorb(job, &mut batch, &mut async_flushers, &mut sync_flushers),
-                                None => break,
-                            }
-                        }
-                        if !async_flushers.is_empty() || !sync_flushers.is_empty() || batch.len() >= 256 || guard.closed {
-                            break;
-                        }
-                        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
-                        let (next, _) = cvar.wait_timeout(guard, remaining).unwrap_or_else(|p| p.into_inner());
-                        guard = next;
-                    }
-                } else {
-                    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    while batch.len() < 512 {
-                        match guard.items.pop_front() {
-                            Some(job) => absorb(job, &mut batch, &mut async_flushers, &mut sync_flushers),
-                            None => break,
-                        }
-                    }
-                }
-                let queued_count = batch.len();
-                if queued_count > 0 {
-                    if let Some(engine) = weak.upgrade() {
-                        let steps = engine.store.add_steps_multi(batch);
-                        for step in &steps {
-                            engine.emit_step(step);
-                        }
-                        engine.pending_steps.fetch_sub(queued_count, Ordering::AcqRel);
-                    } else {
-                        break;
-                    }
-                }
-                for tx in async_flushers {
-                    let _ = tx.send(());
-                }
-                for done in sync_flushers {
-                    let (m, cv) = &*done;
-                    *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
-                    cv.notify_all();
-                }
-            }
-        });
-    }
-
-    fn enqueue_steps(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, items: Vec<providers::Did>) {
-        if items.is_empty() {
-            return;
-        }
-        let at = crate::store::now();
-        let queued: Vec<crate::store::QueuedStep> = items
-            .into_iter()
-            .map(|did| crate::store::QueuedStep { channel_id: channel_id.to_owned(), run_id: run_id.to_owned(), handle: handle.to_owned(), after, at, did })
-            .collect();
-        let count = queued.len();
-        self.pending_steps.fetch_add(count, Ordering::AcqRel);
-        let (lock, cvar) = &*self.step_queue;
-        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.closed {
-            drop(guard);
-            self.pending_steps.fetch_sub(count, Ordering::AcqRel);
-            return;
-        }
-        guard.items.push_back(StepJob::Batch(queued));
-        cvar.notify_one();
-    }
-
-    async fn flush_steps(&self) {
-        if self.pending_steps.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let (lock, cvar) = &*self.step_queue;
-            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.closed {
-                return;
-            }
-            guard.items.push_back(StepJob::FlushAsync(tx));
-            cvar.notify_one();
-        }
-        let _ = rx.await;
-    }
-
-    fn flush_steps_sync(&self, timeout: Duration) {
-        if self.pending_steps.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        {
-            let (lock, cvar) = &*self.step_queue;
-            let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.closed {
-                return;
-            }
-            guard.items.push_back(StepJob::FlushSync(Arc::clone(&done)));
-            cvar.notify_one();
-        }
-        let (m, cv) = &*done;
-        let mut finished = m.lock().unwrap_or_else(|p| p.into_inner());
-        let deadline = Instant::now() + timeout;
-        while !*finished {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (next, _) = cv.wait_timeout(finished, remaining).unwrap_or_else(|p| p.into_inner());
-            finished = next;
-        }
-    }
-
-    /// Gently preloads each CLI's extensions and looks for newer versions in the background without competing with
-    /// initial app interactivity: staggers limit checks, waits briefly after launch, preloads local extension lists
-    /// one CLI at a time, and runs marketplace updates later at low priority.
-    pub async fn keep_looking_for_updates(self: Arc<Self>) {
-        let paths = self.ready().await;
-        // Stagger initial limit checks slightly so launching multiple CLI daemons does not spike CPU on frame 1.
-        for (index, id) in ProviderId::ALL.into_iter().enumerate() {
-            if index > 0 {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            self.ask_limits(id);
-        }
-        // Let the window settle briefly before starting background extension preloading.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut last_updates: Option<Instant> = None;
-        let mut first_pass = true;
-        loop {
-            let look = self.settings().is_ok_and(|settings| settings.check_updates);
-            // Pass 1 on startup reads each CLI's local list one at a time (without blocking on slow remote MCP
-            // health checks) so every Connections page opens immediately right after startup.
-            for id in ProviderId::ALL {
-                self.renew_one(id, !first_pass && look).await;
-                tokio::time::sleep(Duration::from_millis(if first_pass { 300 } else { 1500 })).await;
-            }
-            if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
-                self.look_for_updates(paths).await;
-                last_updates = Some(Instant::now());
-            }
-            if first_pass {
-                first_pass = false;
-                if look {
-                    // Bring marketplaces up to date in a calm second pass after startup has settled.
-                    tokio::time::sleep(Duration::from_secs(25)).await;
-                    for id in ProviderId::ALL {
-                        self.renew_one(id, true).await;
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                    }
-                }
-            }
-            tokio::time::sleep(REFRESH_EVERY).await;
-        }
-    }
-
-    /// Looks for the CLIs, once. It takes a moment, so the engine listens before it has looked, and what a
-    /// window asks meanwhile waits here: the first snapshot it gets is a true one.
-    pub async fn ready(&self) -> &Paths {
-        let look = || async {
-            let paths = Paths::resolve(self.ask_shell).await;
-            self.look_for_providers(&paths).await;
-            paths
-        };
-        self.paths.get_or_init(look).await
-    }
-
-    fn paths(&self) -> &Paths {
-        self.paths.get().expect("every request waits for `ready`")
-    }
-
-    fn merge_lock(&self, ws_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        held(&self.merge_locks).entry(ws_id.to_owned()).or_default().clone()
-    }
-
-    fn repo_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        held(&self.repo_locks).entry(key).or_default().clone()
-    }
-
-    async fn repo_lock_for_folder(&self, paths: &Paths, folder: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let root = if folder.is_dir() {
-            paths
-                .git(folder, &["rev-parse", "--show-toplevel"])
-                .await
-                .ok()
-                .filter(|out| out.success)
-                .map(|out| PathBuf::from(out.stdout.trim()))
-                .filter(|path| path.is_dir())
-        } else {
-            None
-        };
-        self.repo_lock(root.as_deref().unwrap_or(folder))
-    }
-
-    /// Remote control's state, to the windows on this computer.
-    pub(crate) fn tell_remote(&self, state: &crate::model::Remote) {
-        self.emit("remote", state);
-    }
-
-    fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
-        self.emit("browsers", &list);
-    }
-
-    fn computers_changed(&self, list: &[crate::model::ComputerSession]) {
-        self.emit("computers", &list);
-    }
-
-    fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
-        if let Some(&observed) = held(&self.observed_windows).get(&(provider, model.to_owned())) {
-            return observed;
-        }
-        let providers = held(&self.providers);
-        let catalog = providers.iter().find(|known| known.id == provider).map(|known| known.models.as_slice()).unwrap_or_default();
-        providers::context_window_for(provider, model, catalog)
-    }
-
-    fn remember_window(&self, provider: ProviderId, model: &str, window: u64) {
-        if window > 0 {
-            held(&self.observed_windows).insert((provider, model.to_owned()), window);
-        }
-    }
-
-    fn record_lead_usage(&self, channel_id: &str, lead: &Agent, reported: TurnUsage) {
-        if let Some(window) = reported.context_window.filter(|w| *w > 0) {
-            self.remember_window(lead.provider, &lead.model, window);
-        }
-        let fallback_window = self.context_window(lead.provider, &lead.model);
-        let updated = {
-            let mut map = held(&self.contexts);
-            let inserted = !map.contains_key(channel_id);
-            let entry = map.entry(channel_id.to_owned()).or_insert_with(|| KeptContext {
-                provider: lead.provider,
-                model: lead.model.clone(),
-                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
-            });
-            if entry.provider != lead.provider {
-                entry.provider = lead.provider;
-                entry.model = lead.model.clone();
-                entry.usage = ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true };
-            } else if entry.model != lead.model {
-                entry.model = lead.model.clone();
-                entry.usage.window = fallback_window;
-            }
-            let prev = entry.usage.clone();
-            if let Some(window) = reported.context_window.filter(|w| *w > 0) {
-                entry.usage.window = window;
-            } else if entry.usage.window == 0 {
-                entry.usage.window = fallback_window;
-            }
-            if reported.context_tokens > 0 {
-                entry.usage.used = reported.context_tokens;
-                entry.usage.cached = reported.cached_tokens;
-            }
-            entry.usage.has_session = true;
-            let same = prev.used == entry.usage.used
-                && prev.window == entry.usage.window
-                && prev.cached == entry.usage.cached
-                && prev.compacting == entry.usage.compacting
-                && prev.has_session == entry.usage.has_session;
-            (inserted || !same).then(|| entry.usage.clone())
-        };
-        if let Some(updated) = updated {
-            self.emit_context(channel_id, &updated);
-        }
-    }
-
-    /// The global team as the person set it on the members panel (served from the warm snapshot cache when available).
-    fn setup(&self) -> TeamSetup {
-        self.store.cached_team_setup(TEAM).map(|arc| (*arc).clone()).unwrap_or_default()
-    }
-
-    /// The global team as it works now.
-    fn global_team(setup: &TeamSetup, connected_list: &[seating::Connected<'_>]) -> Team {
-        let seating = seating::seated(setup, connected_list);
-        Team { agents: agents(&seating, providers::agent_name), access: seating.access }
-    }
-
-    /// The team a channel works with: its own setup (falling back to the global team) with global access, or the one
-    /// model a DM chats with.
-    fn team_of(stored: &StoredChannel, setup: &TeamSetup, connected_list: &[seating::Connected<'_>]) -> Team {
-        match stored.model.clone().filter(|_| stored.kind == ChannelKind::Dm) {
-            Some(lead) => {
-                let seating = Seating { lead, workers: Vec::new(), reviewer: None, access: setup.access };
-                Team { agents: agents(&seating, providers::agent_name), access: setup.access }
-            }
-            None => match &stored.team {
-                Some(own) => {
-                    let mut effective = own.clone();
-                    effective.access = setup.access;
-                    Self::global_team(&effective, connected_list)
-                }
-                None => Self::global_team(setup, connected_list),
-            },
-        }
-    }
-
-    fn fallback_window_for(provider: ProviderId, model: &str, providers: &[Provider], observed_windows: &HashMap<(ProviderId, String), u64>) -> u64 {
-        if !observed_windows.is_empty() {
-            if let Some(&w) = observed_windows.iter().find(|((p, m), _)| *p == provider && m == model).map(|(_, w)| w) {
-                return w;
-            }
-        }
-        let catalog = providers.iter().find(|known| known.id == provider).map(|known| known.models.as_slice()).unwrap_or_default();
-        providers::context_window_for(provider, model, catalog)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_channel_with_lead(
-        stored: &StoredChannel,
-        data: &crate::store::SnapshotData,
-        lead: Option<(ProviderId, &str, u64)>,
-        team: Option<Team>,
-        working: bool,
-        tasks_paused: Option<i64>,
-        pending: Pending,
-        handoffs: &HashMap<String, String>,
-        contexts: &HashMap<String, KeptContext>,
-    ) -> Channel {
-        let context = lead.map(|(lead_provider, lead_model, fallback_window)| {
-            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead_provider.as_str())) || handoffs.contains_key(&stored.id);
-            if let Some(kept) = contexts.get(&stored.id) {
-                if kept.provider == lead_provider {
-                    let mut usage = kept.usage.clone();
-                    if usage.window == 0 || kept.model != lead_model {
-                        usage.window = fallback_window;
-                    }
-                    usage.has_session = has_session || usage.has_session;
-                    return usage;
-                }
-            }
-            ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session }
-        });
-        let limit_over = !stored.auto_continue && stored.paused_until.into_iter().chain(tasks_paused).any(|until| until <= crate::store::now());
-        Channel {
-            id: stored.id.clone(),
-            project_id: stored.project_id.clone(),
-            kind: stored.kind,
-            name: stored.name.clone(),
-            folder: stored.folder.clone(),
-            extra_folders: stored.extra_folders.clone(),
-            model: stored.model.clone(),
-            team,
-            worktree: stored.worktree,
-            working,
-            queued: pending.queued,
-            sent: pending.sent,
-            read: pending.read,
-            send_now: pending.send_now,
-            unread: stored.unread,
-            // What a usage limit paused goes on by itself once it resets, and waits on no one until then; when it does not
-            // go on by itself, it waits for the person from then on.
-            waiting: if limit_over { Some(Waiting::Limit) } else { stored.waiting.filter(|_| stored.paused_until.is_none()) },
-            question: stored.question.clone().filter(|_| stored.waiting == Some(Waiting::Question) && stored.paused_until.is_none()),
-            asking: pending.asking,
-            replied_at: stored.replied_at,
-            context,
-            landing: stored.landing.clone(),
-            paused_until: stored.paused_until,
-            paused_by: stored.paused_by.clone(),
-            tasks_paused: tasks_paused.is_some(),
-            auto_continue: stored.auto_continue,
-            suggestion: stored.suggestion.clone(),
-            archived: stored.archived,
-            archived_at: stored.archived_at,
-            automation: stored.automation,
-            created_at: stored.created_at,
-        }
-    }
-
-    /// Whether anyone of a channel is at work: its lead, a task's worker, or a background review.
-    fn busy(&self, id: &str) -> bool {
-        // Workers and reviews first: one that ends wakes the lead before it lets go, so the channel is never seen idle
-        // in between.
-        let working = held(&self.workers).keys().any(|(channel, _)| channel == id) || held(&self.reviews).keys().any(|(channel, _)| channel == id);
-        working || held(&self.runs).contains_key(id)
-    }
-
-    fn pending_of(run: &Run) -> Pending {
-        let queued: Vec<String> = run.waiting.iter().filter(|item| !item.steered).filter_map(|item| item.message.clone()).collect();
-        let (mut sent, read) = run.live.as_ref().map(|live| live.written()).unwrap_or_default();
-        let live_unread = !sent.is_empty();
-        let interrupting = run.waiting.iter().any(|item| item.steered && item.message.is_some());
-        sent.extend(run.waiting.iter().filter(|item| item.steered).filter_map(|item| item.message.clone()));
-        let send_now = !queued.is_empty() || (live_unread && run.resumes && !interrupting);
-        Pending { queued, sent, read: run.read.iter().cloned().chain(read).collect(), send_now, asking: None }
-    }
-
-    /// What became of the person's messages written while each channel's lead worked, in the run under way.
-    fn pending(&self) -> HashMap<String, Pending> {
-        let mut pending: HashMap<String, Pending> = held(&self.runs).iter().map(|(id, run)| (id.clone(), Self::pending_of(run))).collect();
-        for (id, asks) in held(&self.asks).iter() {
-            pending.entry(id.clone()).or_default().asking = asks.first().map(|(_, agent, asked)| asking(agent, asked));
-        }
-        pending
-    }
-
-    fn rule_matches(&self, rule: &providers::AllowRule, project_id: Option<&str>) -> bool {
-        let wanted_project = if rule.project {
-            let Some(pid) = project_id else { return false };
-            Some(pid)
-        } else {
-            None
-        };
-        held(&self.approvals).iter().any(|kept| kept.kind == rule.kind && kept.key == rule.key && kept.project_id.as_deref() == wanted_project)
-    }
-
-    fn remember_approval(&self, rule: &providers::AllowRule, project_id: Option<&str>) -> Answer<()> {
-        let stored_project = if rule.project { Some(project_id.ok_or_else(|| "That project no longer exists.".to_owned())?) } else { None };
-        let all = self.store.add_approval(&rule.kind, &rule.key, stored_project, &rule.name, rule.detail.as_deref(), rule.icon.as_deref())?;
-        *held(&self.approvals) = all;
-        self.emit("approvals", &Value::Null);
-        Ok(())
-    }
-
-    fn approvals_list(&self) -> Answer<Vec<crate::model::Approval>> {
-        let projects: HashMap<String, String> = self.store.projects()?.into_iter().map(|p| (p.id, p.name)).collect();
-        let rows = held(&self.approvals).clone();
-        Ok(rows
-            .into_iter()
-            .map(|row| crate::model::Approval {
-                id: row.id,
-                kind: row.kind,
-                name: providers::visible(&row.name),
-                detail: row.detail.as_deref().map(providers::visible),
-                icon: row.icon,
-                project: row.project_id.as_deref().and_then(|pid| projects.get(pid).cloned()),
-            })
-            .collect())
-    }
-
-    fn remove_approval(&self, id: &str) -> Answer<Vec<crate::model::Approval>> {
-        let removed = self.store.remove_approval(id)?;
-        if removed {
-            held(&self.approvals).retain(|row| row.id != id);
-            self.emit("approvals", &Value::Null);
-        }
-        self.approvals_list()
-    }
-
-    /// A CLI asks the person whether it may use a tool, or questions of its own: shown over the message box until it is
-    /// answered.
-    fn asks_person(&self, channel_id: &str, agent: &Agent, asked: providers::Asked) {
-        self.asks_person_named(channel_id, &agent.handle, &agent.name, asked);
-    }
-
-    fn asks_person_named(&self, channel_id: &str, handle: &str, agent_name: &str, asked: providers::Asked) {
-        if let Some(rule) = asked.always.as_ref() {
-            let project_id = if rule.project { self.store.channel(channel_id).ok().map(|ch| ch.project_id) } else { None };
-            if self.rule_matches(rule, project_id.as_deref()) {
-                asked.answer(true, None);
-                return;
-            }
-        }
-        held(&self.asks).entry(channel_id.to_owned()).or_default().push((handle.to_owned(), agent_name.to_owned(), asked));
-        self.changed_channel(channel_id);
-    }
-
-    /// What an agent's CLI asked is over, unanswered: the question of this id, or with none all of the agent's,
-    /// whose turn ended.
-    fn unasked(&self, channel_id: &str, handle: &str, id: Option<&str>) {
-        let gone = {
-            let mut asks = held(&self.asks);
-            let Some(of_channel) = asks.get_mut(channel_id) else { return };
-            let before = of_channel.len();
-            of_channel.retain(|(asker, _, asked)| asker != handle || id.is_some_and(|id| asked.id != id));
-            let gone = of_channel.len() < before;
-            if of_channel.is_empty() {
-                asks.remove(channel_id);
-            }
-            gone
-        };
-        if gone {
-            self.changed_channel(channel_id);
-        }
-    }
-
-    /// The person's answer to what a CLI asked, with what they chose for its questions. One that is asked no longer is
-    /// answered already, or its turn is over. Answers to questions stay in the main chat, as a quiet line where the
-    /// questions were (`ANSWERS`).
-    fn allow(&self, channel_id: &str, id: &str, allow: bool, always: bool, answers: Option<&HashMap<String, String>>) -> Answer<()> {
-        let asked = {
-            let mut asks = held(&self.asks);
-            let Some(of_channel) = asks.get_mut(channel_id) else { return Ok(()) };
-            let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at));
-            if of_channel.is_empty() {
-                asks.remove(channel_id);
-            }
-            asked
-        };
-        let Some((handle, _, asked)) = asked else { return Ok(()) };
-        let mut keep_error: Option<String> = None;
-        let mut twins: Vec<(String, providers::Asked)> = Vec::new();
-        if allow && always {
-            if let Some(rule) = asked.always.clone() {
-                let project_id = if rule.project { self.store.channel(channel_id).ok().map(|ch| ch.project_id) } else { None };
-                match self.remember_approval(&rule, project_id.as_deref()) {
-                    Ok(()) => {
-                        let channel_projects: HashMap<String, String> = if rule.project {
-                            self.store.channels().unwrap_or_default().into_iter().map(|ch| (ch.id, ch.project_id)).collect()
-                        } else {
-                            HashMap::new()
-                        };
-                        let mut asks = held(&self.asks);
-                        let mut empty_channels = Vec::new();
-                        for (other_ch, queue) in asks.iter_mut() {
-                            if rule.project && channel_projects.get(other_ch).map(String::as_str) != project_id.as_deref() {
-                                continue;
-                            }
-                            let mut idx = 0;
-                            while idx < queue.len() {
-                                let matches = queue[idx]
-                                    .2
-                                    .always
-                                    .as_ref()
-                                    .is_some_and(|other| other.kind == rule.kind && other.key == rule.key && other.project == rule.project);
-                                if matches {
-                                    let (_, _, twin) = queue.remove(idx);
-                                    twins.push((other_ch.clone(), twin));
-                                } else {
-                                    idx += 1;
-                                }
-                            }
-                            if queue.is_empty() {
-                                empty_channels.push(other_ch.clone());
-                            }
-                        }
-                        for empty in empty_channels {
-                            asks.remove(&empty);
-                        }
-                    }
-                    Err(error) => keep_error = Some(error),
-                }
-            }
-        }
-        let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers, &held(&self.providers)));
-        if asked.answer(allow, answers) {
-            if let Some(body) = answered {
-                let run_id = held(&self.runs).get(channel_id).map_or_else(|| random_id(8), |run| run.id.clone());
-                let draft = Draft {
-                    channel_id,
-                    run_id: &run_id,
-                    from: ANSWERS,
-                    to: vec![handle],
-                    kind: MessageKind::Message,
-                    main: true,
-                    body: &body,
-                    images: Vec::new(),
-                    verdict: None,
-                    author: None,
-                    thread: None,
-                };
-                if let Ok(message) = self.store.post(draft) {
-                    self.emit("message", &message);
-                }
-            }
-        }
-        self.changed_channel(channel_id);
-        let mut twin_channels = HashSet::new();
-        for (other_ch, twin) in twins {
-            twin.answer(true, None);
-            if other_ch != channel_id {
-                twin_channels.insert(other_ch);
-            }
-        }
-        for other_ch in twin_channels {
-            self.changed_channel(&other_ch);
-        }
-        match keep_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    fn pending_for(&self, id: &str) -> Pending {
-        let mut pending = match held(&self.runs).get(id) {
-            Some(run) => Self::pending_of(run),
-            None => Pending::default(),
-        };
-        if let Some(asks) = held(&self.asks).get(id) {
-            pending.asking = asks.first().map(|(_, agent, asked)| asking(agent, asked));
-        }
-        pending
-    }
-
-    fn single_channel(&self, id: &str) -> Answer<Channel> {
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        let stored = data.channels.iter().find(|channel| channel.id == id).ok_or_else(|| "That channel no longer exists.".to_owned())?;
-        let working = self.busy(id);
-        let tasks_paused = data.paused_tasks.get(id).copied();
-        let pending = self.pending_for(id);
-        let providers = held(&self.providers);
-        let handoffs = held(&self.handoffs);
-        let contexts = held(&self.contexts);
-        let observed_windows = held(&self.observed_windows);
-        let dm_lead = stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm);
-        let lead = match dm_lead {
-            Some(seat) => Some((seat.provider, seat.model.as_str(), Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows))),
-            None => {
-                let channel_team = Self::team_of(stored, &data.team_setup, &connected(&providers));
-                let lead = channel_team
-                    .agents
-                    .first()
-                    .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-                return Ok(Self::build_channel_with_lead(
-                    stored,
-                    &data,
-                    lead,
-                    Some(channel_team.clone()),
-                    working,
-                    tasks_paused,
-                    pending,
-                    &handoffs,
-                    &contexts,
-                ));
-            }
-        };
-        Ok(Self::build_channel_with_lead(stored, &data, lead, None, working, tasks_paused, pending, &handoffs, &contexts))
-    }
-
-    fn snapshot(&self) -> Answer<Snapshot> {
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        let mut active: HashSet<String> = held(&self.runs).keys().cloned().collect();
-        active.extend(held(&self.workers).keys().map(|(channel, _)| channel.clone()));
-        active.extend(held(&self.reviews).keys().map(|(channel, _)| channel.clone()));
-        let paused_tasks = &data.paused_tasks;
-        let mut pending = self.pending();
-        let providers = held(&self.providers).clone();
-        let connected_list = connected(&providers);
-        let team = Self::global_team(&data.team_setup, &connected_list);
-        let handoffs = held(&self.handoffs);
-        let contexts = held(&self.contexts);
-        let observed_windows = held(&self.observed_windows);
-        let global_lead =
-            team.agents.first().map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-        let mut channels = Vec::with_capacity(data.channels.len());
-        let mut dm_windows: Vec<(ProviderId, &str, u64)> = Vec::new();
-        for stored in &data.channels {
-            if let Some(seat) = stored.model.as_ref().filter(|_| stored.kind == ChannelKind::Dm) {
-                let window = match dm_windows.iter().find(|(p, m, _)| *p == seat.provider && *m == seat.model.as_str()) {
-                    Some(&(_, _, w)) => w,
-                    None => {
-                        let w = Self::fallback_window_for(seat.provider, &seat.model, &providers, &observed_windows);
-                        dm_windows.push((seat.provider, seat.model.as_str(), w));
-                        w
-                    }
-                };
-                let lead = Some((seat.provider, seat.model.as_str(), window));
-                channels.push(Self::build_channel_with_lead(
-                    stored,
-                    &data,
-                    lead,
-                    None,
-                    active.contains(&stored.id),
-                    None,
-                    pending.remove(&stored.id).unwrap_or_default(),
-                    &handoffs,
-                    &contexts,
-                ));
-            } else if stored.team.is_some() {
-                let channel_team = Self::team_of(stored, &data.team_setup, &connected_list);
-                let lead = channel_team
-                    .agents
-                    .first()
-                    .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-                channels.push(Self::build_channel_with_lead(
-                    stored,
-                    &data,
-                    lead,
-                    Some(channel_team.clone()),
-                    active.contains(&stored.id),
-                    paused_tasks.get(&stored.id).copied(),
-                    pending.remove(&stored.id).unwrap_or_default(),
-                    &handoffs,
-                    &contexts,
-                ));
-            } else {
-                channels.push(Self::build_channel_with_lead(
-                    stored,
-                    &data,
-                    global_lead,
-                    Some(team.clone()),
-                    active.contains(&stored.id),
-                    paused_tasks.get(&stored.id).copied(),
-                    pending.remove(&stored.id).unwrap_or_default(),
-                    &handoffs,
-                    &contexts,
-                ));
-            }
-        }
-        drop(observed_windows);
-        drop(contexts);
-        drop(handoffs);
-        let current = data.current.as_ref().filter(|id| channels.iter().any(|channel| &channel.id == *id)).cloned();
-        let drafts: std::collections::BTreeMap<String, String> =
-            data.channels.iter().filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone()))).collect();
-        let draft_images: Vec<String> = data.channels.iter().filter(|ws| ws.draft_images).map(|ws| ws.id.clone()).collect();
-        let projects: Vec<Project> = data.projects.iter().map(|project| Project::from(project.as_ref())).collect();
-        Ok(Snapshot {
-            providers,
-            looked: self.paths.initialized(),
-            projects,
-            channels,
-            team,
-            current,
-            browser: self.browser_state(&data.settings.browser),
-            dictation: self.local.dictation_ready(),
-            settings: (*data.settings).clone(),
-            drafts,
-            draft_images,
-            recovered: self.store.recovered().is_some(),
-            fresh_start: data.fresh_start,
-            home: self.home.clone(),
-            data: self.data_display.clone(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        })
-    }
-
-    fn settings(&self) -> Answer<Settings> {
-        // Settings kept by a newer version that this one cannot read fall back to the shipped ones.
-        self.store.cached_settings(SETTINGS)
-    }
-
-    /// The saved theme read straight from SQLite on startup so the native host paints the right surface on frame 0.
-    pub fn initial_theme(&self) -> Theme {
-        self.settings().map(|settings| settings.theme).unwrap_or_default()
-    }
-
-    /// Cached disk probe for installed browsers and downloaded Chromium so `snapshot()` skips repeated filesystem scans.
-    fn cached_browsers(&self) -> (Vec<crate::model::Browser>, bool) {
-        let mut slot = held(&self.browser_cache);
-        if let Some((installed, downloaded)) = slot.as_ref() {
-            if *downloaded || !self.playwright_browsers.is_dir() {
-                return (installed.clone(), *downloaded);
-            }
-        }
-        let installed = providers::installed_browsers();
-        let downloaded = providers::chromium_in(&self.playwright_browsers).is_some();
-        *slot = Some((installed.clone(), downloaded));
-        (installed, downloaded)
-    }
-
-    /// The browser agents use, and whether Chromium is downloaded.
-    fn browser_state(&self, settings: &BrowserSettings) -> BrowserState {
-        let (installed, downloaded) = self.cached_browsers();
-        BrowserState {
-            current: providers::browser_in_effect(settings.chosen, &installed),
-            installed,
-            downloaded,
-            download: held(&self.chromium).clone(),
-            megabytes: providers::CHROMIUM_MEGABYTES,
-        }
-    }
-
-    /// The command that starts the browser agents use, or None while it is not ready: Chromium not downloaded.
-    fn browser_command(&self, settings: &BrowserSettings) -> Option<McpCommand> {
-        let (installed, _) = self.cached_browsers();
-        providers::playwright_mcp_command(providers::browser_in_effect(settings.chosen, &installed), &self.playwright_browsers)
-    }
-
-    /// Attaches a per-turn live-preview Playwright config when `base` is present, falling back to `base` unchanged
-    /// if a loopback port or temporary config folder cannot be created.
-    fn prepare_browser(&self, channel_id: &str, handle: &str, base: Option<&McpCommand>) -> Option<crate::browser::BrowserLease> {
-        self.browsers.prepare(&self.data_dir, channel_id, handle, base?, Arc::clone(&self.clock))
-    }
-
-    /// Creates a turn-scoped computer-use lease and loopback bearer token when Computer use is enabled for this turn.
-    async fn prepare_computer(
-        self: &Arc<Self>,
-        enabled: bool,
-        channel_id: &str,
-        agent: &Agent,
-        access: Access,
-        asks: bool,
-        cwd: &Path,
-    ) -> Option<ComputerGrantGuard> {
-        if !enabled || access == Access::Read {
-            return None;
-        }
-        let port = self.ensure_bridge_listener().await.ok()?;
-        let lease = self.computers.lease(&self.data_dir, channel_id, &agent.handle);
-        let token = crate::link::fresh_token();
-        held(&self.computer_grants).insert(
-            token.clone(),
-            ComputerGrant {
-                lease_id: lease.id().to_owned(),
-                channel_id: channel_id.to_owned(),
-                handle: agent.handle.clone(),
-                agent_name: agent.name.clone(),
-                access,
-                asks,
-                cwd: cwd.to_owned(),
-            },
-        );
-        Some(ComputerGrantGuard { engine: Arc::clone(self), token, port, _lease: lease })
-    }
-
-    /// Downloads Chromium, its progress and how it ended told in snapshots. One already under way goes on.
-    fn download_chromium(self: &Arc<Self>) {
-        {
-            let mut chromium = held(&self.chromium);
-            if chromium.progress.is_some() {
-                return;
-            }
-            *chromium = crate::model::Download { progress: Some(0), error: None };
-        }
-        self.changed();
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let paths = engine.ready().await;
-            let ended = providers::download_chromium(paths, &engine.playwright_browsers, |percent| {
-                held(&engine.chromium).progress = Some(percent);
-                engine.changed();
-            })
-            .await;
-            if let Err(why) = &ended {
-                crate::log_warn!("browser", "{why}");
-            }
-            *held(&engine.browser_cache) = None;
-            *held(&engine.chromium) = crate::model::Download { progress: None, error: ended.err() };
-            engine.changed();
-        });
-    }
-
-    /// Keeps the team for one channel (when `channel_id` is given) or the global default team (when omitted).
-    /// A run already under way takes the new seats for its next turn or task; a review under way follows at once.
-    fn set_team(&self, channel_id: Option<&str>, setup: &TeamSetup) -> Answer<Team> {
-        setup.check()?;
-        if let Some(id) = channel_id {
-            let stored = self.store.channel(id)?;
-            if stored.kind != ChannelKind::Channel {
-                return Err("Only a channel has a team.".to_owned());
-            }
-            let global_access = self.setup().access;
-            let mut kept = setup.clone();
-            kept.access = global_access;
-            self.store.set_channel_team(id, &kept)?;
-            self.team_changed.notify_waiters();
-            self.changed_channel(id);
-            return Ok(Self::global_team(&kept, &connected(&held(&self.providers))));
-        }
-        let raw = serde_json::to_string(setup).map_err(|error| error.to_string())?;
-        self.store.set_setting(TEAM, &raw)?;
-        self.team_changed.notify_waiters();
-        self.changed();
-        Ok(Self::global_team(setup, &connected(&held(&self.providers))))
-    }
-
-    /// Returns the channel's current team from the store, falling back to `context.team`.
-    fn fresh_team(&self, context: &Context) -> Vec<Agent> {
-        self.store.channel(&context.channel_id).ok().map(|stored| self.team_now(&stored).agents).unwrap_or_else(|| context.team.clone())
-    }
-
-    /// The channel's reviewer now, if it has one.
-    fn reviewer_now(&self, context: &Context) -> Option<Agent> {
-        self.fresh_team(context).into_iter().find(|agent| agent.role == Role::Reviewer)
-    }
-
-    /// Returns once the channel's reviewer is turned off or runs on another model than `reviewer`.
-    async fn reviewer_replaced(&self, context: &Context, reviewer: &Agent) {
-        loop {
-            let mut changed = std::pin::pin!(self.team_changed.notified());
-            changed.as_mut().enable();
-            if !self.reviewer_now(context).is_some_and(|now| now.provider == reviewer.provider && now.model == reviewer.model) {
-                return;
-            }
-            changed.await;
-        }
-    }
-
-    /// Tells every window what there is now.
-    fn changed(&self) {
-        self.sync_working_marker();
-        if self.events.receiver_count() == 0 {
-            return;
-        }
-        if let Ok(snapshot) = self.snapshot() {
-            self.emit_snapshot(&snapshot);
-        }
-    }
-
-    /// Pushes a lightweight single-channel update instead of broadcasting the entire snapshot.
-    fn changed_channel(&self, id: &str) {
-        self.sync_working_marker();
-        if self.events.receiver_count() == 0 {
-            return;
-        }
-        if let Ok(channel) = self.single_channel(id) {
-            self.emit_channel(&channel);
-        }
-    }
-
-    // ---- The CLIs
-
-    /// Fetches plugins and skills first while running connector health probes concurrently; if connectors finish
-    /// within `CONNECTORS_GRACE`, returns everything together, otherwise returns plugins/skills immediately and
-    /// streams connectors into the cache and UI as soon as the probe completes.
-    async fn fetch_extensions_fast(self: &Arc<Self>, id: ProviderId, paths: &Paths, refresh: bool, changes: u64) -> Answer<extensions::Listed> {
-        let engine_for_conn = self.clone();
-        let mut conn_task = tokio::spawn(async move { extensions::list_connectors(id, engine_for_conn.paths()).await });
-        let mut listed = extensions::list_plugins_and_skills(id, paths, refresh).await?;
-        if let Ok(joined) = tokio::time::timeout(CONNECTORS_GRACE, &mut conn_task).await {
-            if let Ok(Ok((connectors, connectors_error))) = joined {
-                listed.shown.connectors = connectors;
-                listed.shown.connectors_error = connectors_error;
-            }
-            return Ok(listed);
-        }
-        // Preserve previously known connectors while the slow MCP health check completes in the background.
-        if let Some(prev) = held(&self.extensions).get(&id).and_then(|kept| kept.listed.as_ref()) {
-            listed.shown.connectors = prev.shown.connectors.clone();
-            listed.shown.connectors_error = prev.shown.connectors_error.clone();
-        }
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let Ok(Ok((connectors, connectors_error))) = conn_task.await else { return };
-            let updated = {
-                let mut map = held(&engine.extensions);
-                let Some(kept) = map.get_mut(&id) else { return };
-                if kept.changes != changes {
-                    return;
-                }
-                let Some(listed) = kept.listed.as_mut() else { return };
-                if listed.shown.connectors == connectors && listed.shown.connectors_error == connectors_error {
-                    return;
-                }
-                listed.shown.connectors = connectors;
-                listed.shown.connectors_error = connectors_error;
-                listed.shown.clone()
-            };
-            engine.emit("extensions", &updated);
-        });
-        Ok(listed)
-    }
-
-    /// Returns cached extensions immediately when fresh, coalesces onto an in-flight startup preload,
-    /// or lists once while holding `asking = true` so concurrent callers never spawn duplicate CLI scans.
-    async fn extensions_cached(self: &Arc<Self>, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
-        enum Action {
-            Cached(Extensions, bool),
-            Wait(Arc<Notify>),
-            Fetch(u64),
-        }
-
-        loop {
-            let action = {
-                let mut map = held(&self.extensions);
-                let kept = map.entry(id).or_default();
-                if let Some(listed) = &kept.listed {
-                    let ttl = if listed.shown.plugins_error.is_some() { ERROR_RETRY_EVERY } else { REFRESH_EVERY };
-                    let stale = kept.listed_at.is_none_or(|when| when.elapsed() >= ttl);
-                    Action::Cached(listed.shown.clone(), stale)
-                } else if kept.asking {
-                    Action::Wait(kept.done.clone())
-                } else {
-                    kept.asking = true;
-                    Action::Fetch(kept.changes)
-                }
-            };
-            match action {
-                Action::Cached(shown, stale) => {
-                    if stale {
-                        self.renew(id, false);
-                    }
-                    return Ok(shown);
-                }
-                Action::Wait(done) => {
-                    let notified = done.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    let still_waiting = held(&self.extensions).get(&id).is_some_and(|kept| kept.listed.is_none() && kept.asking);
-                    if still_waiting {
-                        notified.await;
-                    }
-                }
-                Action::Fetch(changes) => {
-                    let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-                    let lock = held(&self.extension_locks).entry(id).or_default().clone();
-                    let _scan = lock.lock().await;
-                    let result = self.fetch_extensions_fast(id, paths, false, changes).await;
-                    let now = Instant::now();
-                    return match result {
-                        Ok(listed) => guard.finish(|kept| {
-                            let shown = listed.shown.clone();
-                            if kept.changes == changes {
-                                kept.listed = Some(listed);
-                                kept.listed_at = Some(now);
-                                Ok(shown)
-                            } else if let Some(newer) = &kept.listed {
-                                Ok(newer.shown.clone())
-                            } else {
-                                Ok(shown)
-                            }
-                        }),
-                        Err(error) => {
-                            guard.finish(|_| {});
-                            Err(error)
-                        }
-                    };
-                }
-            }
-        }
-    }
-
-    /// Refreshes a CLI's extensions (updating marketplaces), throttled by `REFRESH_COOLDOWN` when cached data exists.
-    async fn extensions_refresh(&self, id: ProviderId, paths: &Paths) -> Answer<Extensions> {
-        let (changes, claim_asking) = {
-            let mut map = held(&self.extensions);
-            let kept = map.entry(id).or_default();
-            if kept.manual_at.is_some_and(|when| when.elapsed() < REFRESH_COOLDOWN) {
-                if let Some(listed) = &kept.listed {
-                    return Ok(listed.shown.clone());
-                }
-            }
-            kept.manual_at = Some(Instant::now());
-            kept.changes += 1;
-            let claim = !std::mem::replace(&mut kept.asking, true);
-            (kept.changes, claim)
-        };
-        let guard = claim_asking.then(|| AskingGuard { extensions: &self.extensions, id, active: true });
-        let lock = held(&self.extension_locks).entry(id).or_default().clone();
-        let _scan = lock.lock().await;
-        let result = extensions::list(id, paths, true).await;
-        let now = Instant::now();
-        match result {
-            Ok(listed) => {
-                let mut shown = listed.shown.clone();
-                let mut emitted = false;
-                let update = |kept: &mut Kept| {
-                    if listed.shown.plugins_error.is_none() {
-                        kept.refreshed = Some(now);
-                    }
-                    if kept.changes == changes {
-                        // Never replace a previously valid plugin catalogue with an empty timeout error.
-                        let keep_prev = listed.shown.plugins_error.is_some()
-                            && listed.plugins.is_empty()
-                            && kept.listed.as_ref().is_some_and(|prev| prev.shown.plugins_error.is_none() && !prev.plugins.is_empty());
-                        if keep_prev {
-                            if let Some(prev) = kept.listed.as_ref() {
-                                shown = prev.shown.clone();
-                            }
-                        } else {
-                            kept.listed = Some(listed);
-                            kept.listed_at = Some(now);
-                            emitted = true;
-                        }
-                    }
-                };
-                if let Some(guard) = guard {
-                    guard.finish(update);
-                } else {
-                    let mut map = held(&self.extensions);
-                    let kept = map.entry(id).or_default();
-                    update(kept);
-                    if emitted {
-                        kept.done.notify_waiters();
-                    }
-                }
-                if emitted {
-                    self.emit("extensions", &shown);
-                }
-                Ok(shown)
-            }
-            Err(error) => {
-                if let Some(guard) = guard {
-                    guard.finish(|_| {});
-                }
-                Err(error)
-            }
-        }
-    }
-
-    /// Asks a CLI now for its plugins, connectors and skills as it has them, and answers with what is kept of it
-    /// then: what it lists after a change, and otherwise, for a page that nothing was listed for yet, what was
-    /// listed behind it meanwhile, if anything was.
-    async fn list(&self, id: ProviderId, paths: &Paths, changed: bool) -> Answer<Extensions> {
-        let lock = held(&self.extension_locks).entry(id).or_default().clone();
-        let _scan = lock.lock().await;
-        let listed = extensions::list(id, paths, false).await?;
-        let now = Instant::now();
-        let mut kept = held(&self.extensions);
-        let kept = kept.entry(id).or_default();
-        if changed || kept.listed.is_none() {
-            kept.listed = Some(listed);
-            kept.listed_at = Some(now);
-        }
-        Ok(kept.listed.as_ref().expect("just inserted").shown.clone())
-    }
-
-    /// Spawns a single background refresh for `id` when serving a stale cache entry.
-    fn renew(self: &Arc<Self>, id: ProviderId, refresh: bool) {
-        let engine = self.clone();
-        tokio::spawn(async move {
-            engine.renew_one(id, refresh).await;
-        });
-    }
-
-    /// Asks one CLI behind the windows sequentially, one asking at a time, and emits an `extensions` event.
-    /// With `refresh`, the CLI first brings its marketplaces up to date when it last did at least `REFRESH_EVERY`
-    /// ago. What it lists is dropped when a change was made meanwhile: that change was listed after it.
-    async fn renew_one(self: &Arc<Self>, id: ProviderId, refresh: bool) {
-        if !held(&self.providers).iter().any(|known| known.id == id && known.installed) {
-            return;
-        }
-        let (refresh, changes) = {
-            let mut kept = held(&self.extensions);
-            let kept = kept.entry(id).or_default();
-            let had_error = kept.listed.as_ref().is_some_and(|listed| listed.shown.plugins_error.is_some());
-            let ttl = if had_error { ERROR_RETRY_EVERY } else { REFRESH_EVERY };
-            if !refresh && kept.listed.is_some() && kept.listed_at.is_some_and(|when| when.elapsed() < ttl) {
-                return;
-            }
-            if refresh && !had_error && kept.refreshed.is_some_and(|when| when.elapsed() < REFRESH_EVERY) {
-                return;
-            }
-            if std::mem::replace(&mut kept.asking, true) {
-                return;
-            }
-            (refresh && kept.refreshed.is_none_or(|when| when.elapsed() >= REFRESH_EVERY), kept.changes)
-        };
-        let guard = AskingGuard { extensions: &self.extensions, id, active: true };
-        let lock = held(&self.extension_locks).entry(id).or_default().clone();
-        let _scan = lock.lock().await;
-        let listed = if refresh { extensions::list(id, self.paths(), true).await } else { self.fetch_extensions_fast(id, self.paths(), false, changes).await };
-        let now = Instant::now();
-        guard.finish(|kept| {
-            let Ok(listed) = listed else { return };
-            if refresh && listed.shown.plugins_error.is_none() {
-                kept.refreshed = Some(now);
-            }
-            if kept.changes == changes {
-                let keep_prev = listed.shown.plugins_error.is_some()
-                    && listed.plugins.is_empty()
-                    && kept.listed.as_ref().is_some_and(|prev| prev.shown.plugins_error.is_none() && !prev.plugins.is_empty());
-                if !keep_prev {
-                    self.emit("extensions", &listed.shown);
-                    kept.listed = Some(listed);
-                    kept.listed_at = Some(now);
-                }
-            }
-        });
-    }
-
-    // ---- Channels and DMs
-
-    /// The folder a channel works in: its own, or its scratch folder.
-    /// Where the file viewer keeps what it converts.
-    fn documents_dir(&self) -> PathBuf {
-        self.data_dir.join("tmp").join("documents")
-    }
-
-    /// The file `reference` names for a channel: in its team's worktree once it has one, else in its folder.
-    async fn channel_file(self: &Arc<Self>, channel: &str, reference: &str) -> Answer<WorkspaceFile> {
-        if let Some((path, name)) = self.store.kept_video(reference) {
-            let size = std::fs::metadata(&path).map_err(|_| format!("{name} could not be read."))?.len();
-            return Ok(WorkspaceFile { path, given: name.clone(), relative_path: name.clone(), name, size });
-        }
-        let stored = self.store.channel(channel)?;
-        let folder = self.folder_of(&stored);
-        if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
-            let paths = self.ready().await;
-            if let Some(team_cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await {
-                if let Ok(file) = find_file(&team_cwd, reference) {
-                    return Ok(file);
-                }
-            }
-        }
-        find_file(&folder, reference)
-            .or_else(|error| find_file(&self.store.automation_files(channel), reference).map_err(|_| error))
-            .or_else(|error| self.file_touched(channel, reference).ok_or(error))
-    }
-
-    /// A file outside a chat's folder that one of its agents read or changed there, such as an automation's own notes: the
-    /// only ones outside it the file viewer opens. A reply often gives just the name; the agent's steps have the path.
-    fn file_touched(&self, channel: &str, reference: &str) -> Option<WorkspaceFile> {
-        let cleaned = strip_line_suffix(reference).trim();
-        let wanted = cleaned.strip_prefix("~/").or_else(|| cleaned.strip_prefix("./")).unwrap_or(cleaned);
-        if wanted.is_empty() || Path::new(wanted).components().any(|part| part == std::path::Component::ParentDir) {
-            return None;
-        }
-        let path = self.store.files_touched(channel, wanted).ok()?.into_iter().find(|path| path.is_file())?;
-        find_file(path.parent()?, path.to_str()?).ok()
-    }
-
-    fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
-        stored.folder.as_ref().map_or_else(|| self.store.scratch(&stored.id), PathBuf::from)
-    }
-
-    /// The git branch a chat's model works on, for the buttons over the message box. None without a folder of the
-    /// person's, outside a repository, or before a chat in a worktree of its own has one; it then lands on the branch
-    /// the person's folder is on, as its landing card does.
-    async fn git_state(&self, id: &str, paths: &Paths) -> Answer<Option<GitState>> {
-        let stored = self.store.channel(id)?;
-        let Some(folder) = stored.folder.as_deref().map(PathBuf::from) else { return Ok(None) };
-        if !Self::isolated(&stored) {
-            return Ok(worktrees::git_state(paths, &folder, None).await);
-        }
-        let Some(cwd) = worktrees::existing_team_cwd(paths, &self.data_dir, &folder, id).await else { return Ok(None) };
-        let base = worktrees::folder_branch(paths, &folder).await.or(stored.base_branch);
-        Ok(worktrees::git_state(paths, &cwd, base).await)
-    }
-
-    /// The team a channel works with now.
-    fn team_now(&self, stored: &StoredChannel) -> Team {
-        Self::team_of(stored, &self.setup(), &connected(&held(&self.providers)))
-    }
-
-    /// Whether a channel's runs work in a git worktree of its own: a channel's team always, a DM when set to.
-    fn isolated(stored: &StoredChannel) -> bool {
-        stored.kind == ChannelKind::Channel || stored.worktree
-    }
-
-    /// Whether a stored chat is a DM with `model` of `provider`.
-    fn chats_with(stored: &StoredChannel, provider: ProviderId, model: &str) -> bool {
-        stored.kind == ChannelKind::Dm && stored.model.as_ref().is_some_and(|seat| seat.provider == provider && seat.model == model)
-    }
-
-    /// Stops a channel's run and removes the worktrees it had, with what the engine kept in memory for it.
-    async fn let_go(&self, stored: &StoredChannel, paths: &Paths) {
-        self.stop(&stored.id, false).await;
-        held(&self.contexts).remove(&stored.id);
-        held(&self.handoffs).remove(&stored.id);
-        held(&self.merge_locks).remove(&stored.id);
-        let folder = self.folder_of(stored);
-        let repo_lock = self.repo_lock_for_folder(paths, &folder).await;
-        let _repo = repo_lock.lock().await;
-        worktrees::cleanup_channel(paths, &self.data_dir, &folder, &stored.id, stored.branch.as_deref(), stored.base_branch.as_deref()).await;
-    }
-
-    /// Removes a channel completely (worktrees, in-memory state, DB rows, folders, and background page reclamation).
-    async fn remove_channel(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<bool> {
-        if let Ok(stored) = self.store.channel(id) {
-            self.let_go(&stored, paths).await;
-        }
-        held(&self.streams).retain(|(ch, _), _| ch != id);
-        held(&self.later).remove(id);
-        held(&self.asked_since).remove(id);
-        held(&self.archived_opened).remove(id);
-        let engine = self.clone();
-        let remove_id = id.to_owned();
-        let deleted = tokio::task::spawn_blocking(move || engine.store.remove_channel_fast(&remove_id))
-            .await
-            .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
-        self.changed();
-        // Its automations went with it.
-        self.automations_changed();
-        if deleted {
-            let engine = self.clone();
-            tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
-        }
-        Ok(deleted)
-    }
-
-    /// Archives the chats `ids` names, or brings them back, and tells each window of each one that changed.
-    /// Newly archived chats are packed off the async runtime.
-    fn archive(self: &Arc<Self>, ids: &[String], archived: bool) -> Answer<()> {
-        let changed = self.store.set_archived(ids, archived)?;
-        if archived && !changed.is_empty() {
-            for id in &changed {
-                held(&self.archived_opened).remove(id);
-            }
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let engine = self.clone();
-                // One whose agents still work is packed by a later sweep.
-                let to_pack: Vec<String> = changed.iter().filter(|id| !self.busy(id)).cloned().collect();
-                runtime.spawn_blocking(move || {
-                    let mut packed_any = false;
-                    for id in to_pack {
-                        if let Ok(true) = engine.store.pack_channel(&id) {
-                            packed_any = true;
-                        }
-                    }
-                    if packed_any {
-                        engine.store.reclaim_removed_channel();
-                    }
-                });
-            }
-        }
-        if changed.len() > 1 {
-            self.changed();
-        } else if let Some(id) = changed.first() {
-            self.changed_channel(id);
-        }
-        Ok(())
-    }
-
-    /// Runs the archive sweep once at wall-clock time `now_ms`:
-    /// 1. Auto-archives idle chats older than `settings.auto_archive_hours` (when non-zero), respecting all exemptions.
-    /// 2. Packs newly archived chats and re-packs opened archived chats idle for `ARCHIVE_REPACK_AFTER_MS`.
-    /// 3. Deletes chats archived for at least 30 days, unless they own an automation or have unlanded/indeterminate git work.
-    pub async fn sweep_archives(self: &Arc<Self>, now_ms: i64, paths: &Paths) -> Answer<(Vec<String>, Vec<String>, usize)> {
-        const HOUR_MS: i64 = 60 * 60 * 1000;
-        const DELETE_AFTER_MS: i64 = 30 * 24 * HOUR_MS;
-        const REPACK_AFTER_MS: i64 = HOUR_MS;
-
-        let auto_hours = self.settings()?.auto_archive_hours;
-        let current = self.store.setting(CURRENT)?;
-        let channels = self.store.channels()?;
-        let automations = self.store.automation_channel_ids()?;
-
-        // 1. Auto-archive idle active chats when enabled.
-        let mut to_archive = Vec::new();
-        if auto_hours > 0 {
-            let threshold_ms = i64::from(auto_hours) * HOUR_MS;
-            let latest_msgs = self.store.latest_message_times()?;
-            let open_tasks = self.store.open_task_channel_ids()?;
-            let asks = held(&self.asks).keys().cloned().collect::<HashSet<_>>();
-            let busy_with_queued: HashSet<String> = {
-                let mut set = HashSet::new();
-                for (id, run) in held(&self.runs).iter() {
-                    set.insert(id.clone());
-                    if !run.waiting.is_empty() {
-                        set.insert(id.clone());
-                    }
-                }
-                for (ch, _) in held(&self.workers).keys() {
-                    set.insert(ch.clone());
-                }
-                for (ch, _) in held(&self.reviews).keys() {
-                    set.insert(ch.clone());
-                }
-                set
-            };
-            for ch in &channels {
-                if ch.archived {
-                    continue;
-                }
-                if busy_with_queued.contains(&ch.id)
-                    || ch.waiting.is_some()
-                    || asks.contains(&ch.id)
-                    || ch.paused_until.is_some()
-                    || open_tasks.contains(&ch.id)
-                    || ch.unread > 0
-                    || ch.draft.as_deref().is_some_and(|d| !d.trim().is_empty())
-                    || ch.draft_images
-                    || automations.contains(&ch.id)
-                    || current.as_deref() == Some(ch.id.as_str())
-                {
-                    continue;
-                }
-                let last_activity =
-                    latest_msgs.get(&ch.id).copied().unwrap_or(0).max(ch.replied_at.unwrap_or(0)).max(ch.created_at).max(ch.unarchived_at.unwrap_or(0));
-                if now_ms - last_activity >= threshold_ms {
-                    to_archive.push(ch.id.clone());
-                }
-            }
-        }
-        let archived = if to_archive.is_empty() {
-            Vec::new()
-        } else {
-            let changed = self.store.set_archived_at(&to_archive, true, now_ms)?;
-            for id in &changed {
-                held(&self.archived_opened).remove(id);
-            }
-            if changed.len() > 1 {
-                self.changed();
-            } else if let Some(id) = changed.first() {
-                self.changed_channel(id);
-            }
-            changed
-        };
-
-        // 2. Pack newly archived chats and re-pack opened archived chats that have not been opened recently.
-        let mut to_pack: Vec<String> = Vec::new();
-        {
-            let opened = held(&self.archived_opened);
-            for ch in &channels {
-                if !ch.archived && !archived.iter().any(|id| id == &ch.id) {
-                    continue;
-                }
-                if self.store.is_packed(&ch.id) || self.busy(&ch.id) || current.as_deref() == Some(ch.id.as_str()) {
-                    continue;
-                }
-                if let Some(&opened_at) = opened.get(&ch.id) {
-                    if now_ms - opened_at < REPACK_AFTER_MS {
-                        continue;
-                    }
-                }
-                to_pack.push(ch.id.clone());
-            }
-            for id in &archived {
-                if !to_pack.iter().any(|existing| existing == id) && !self.store.is_packed(id) {
-                    to_pack.push(id.clone());
-                }
-            }
-        }
-        let repacked = if to_pack.is_empty() {
-            0
-        } else {
-            let engine = self.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut count = 0usize;
-                for id in to_pack {
-                    match engine.store.pack_channel(&id) {
-                        Ok(true) => count += 1,
-                        Ok(false) => {}
-                        Err(e) => crate::log_warn!("engine", "could not pack archived chat {id}: {e}"),
-                    }
-                }
-                if count > 0 {
-                    engine.store.reclaim_removed_channel();
-                }
-                count
-            })
-            .await
-            .unwrap_or(0)
-        };
-
-        // 3. Delete chats archived for 30+ days (even when auto-archive is off), keeping any with automations or
-        //    unlanded/indeterminate git work.
-        let mut deleted = Vec::new();
-        for ch in channels {
-            if !ch.archived {
-                continue;
-            }
-            let Some(archived_at) = ch.archived_at else {
-                continue;
-            };
-            if now_ms - archived_at < DELETE_AFTER_MS {
-                continue;
-            }
-            // The chat on screen is not taken away while it is read.
-            if automations.contains(&ch.id) || self.busy(&ch.id) || current.as_deref() == Some(ch.id.as_str()) {
-                continue;
-            }
-            let folder = self.folder_of(&ch);
-            if worktrees::has_unlanded_work(paths, &self.data_dir, &folder, &ch.id, ch.branch.as_deref(), ch.base_branch.as_deref()).await {
-                continue;
-            }
-            // Recheck right before deleting that it is still archived, past its time, and owns no automation.
-            let Ok(fresh) = self.store.channel(&ch.id) else {
-                continue;
-            };
-            if self.busy(&ch.id) || !fresh.archived || fresh.archived_at.is_none_or(|at| now_ms - at < DELETE_AFTER_MS) {
-                continue;
-            }
-            if self.store.automation_channel_ids()?.contains(&ch.id) {
-                continue;
-            }
-            if self.remove_channel(&ch.id, paths).await? {
-                deleted.push(ch.id);
-            }
-        }
-
-        Ok((archived, deleted, repacked))
-    }
-
-    /// Background hourly sweep that archives idle chats, packs archived ones, and deletes those archived 30+ days.
-    /// Compares wall-clock times so it catches up promptly after the computer wakes from sleep.
-    pub async fn keep_sweeping_archives(self: Arc<Self>) {
-        const CHECK_EVERY: Duration = Duration::from_secs(60);
-        const INTERVAL_MS: i64 = 60 * 60 * 1000;
-        const INITIAL_DELAY: Duration = Duration::from_secs(30);
-
-        let paths = self.ready().await;
-        tokio::time::sleep(INITIAL_DELAY).await;
-        let mut last_sweep = crate::store::now();
-        if let Err(err) = self.sweep_archives(last_sweep, paths).await {
-            crate::log_warn!("engine", "initial archive sweep failed: {err}");
-        }
-        loop {
-            tokio::time::sleep(CHECK_EVERY).await;
-            let now_ms = crate::store::now();
-            if now_ms.saturating_sub(last_sweep) >= INTERVAL_MS {
-                last_sweep = now_ms;
-                if let Err(err) = self.sweep_archives(now_ms, paths).await {
-                    crate::log_warn!("engine", "archive sweep failed: {err}");
-                }
-            }
-        }
-    }
-
-    /// Removes a project and all its chats, letting go of each chat as `channels.remove` does.
-    async fn remove_project(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<()> {
-        let chats: Vec<StoredChannel> = self.store.channels()?.into_iter().filter(|ch| ch.project_id == id).collect();
-        for stored in &chats {
-            self.let_go(stored, paths).await;
-            held(&self.streams).retain(|(ch, _), _| ch != &stored.id);
-            held(&self.later).remove(&stored.id);
-            held(&self.asked_since).remove(&stored.id);
-        }
-        let engine = self.clone();
-        let project_id = id.to_owned();
-        let deleted = tokio::task::spawn_blocking(move || engine.store.remove_project_fast(&project_id))
-            .await
-            .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
-        let removed_approvals = {
-            let mut approvals = held(&self.approvals);
-            let before = approvals.len();
-            approvals.retain(|row| row.project_id.as_deref() != Some(id));
-            approvals.len() < before
-        };
-        if removed_approvals {
-            self.emit("approvals", &Value::Null);
-        }
-        self.changed();
-        self.automations_changed();
-        if deleted {
-            let engine = self.clone();
-            tokio::task::spawn_blocking(move || engine.store.reclaim_removed_channel());
-        }
-        Ok(())
-    }
-
-    /// Stops every active run, wipes the database, old data folders, skills and environments, vacuums SQLite, and
-    /// starts afresh with a `Default` project (no folder) and one empty chat.
-    async fn reset_all(self: &Arc<Self>, paths: &Paths) -> Answer<Project> {
-        let channels = self.store.channels().unwrap_or_default();
-        for stored in &channels {
-            self.let_go(stored, paths).await;
-        }
-        self.browsers.shutdown();
-        self.computers.shutdown();
-        held(&self.streams).clear();
-        held(&self.later).clear();
-        held(&self.asked_since).clear();
-        held(&self.contexts).clear();
-        held(&self.handoffs).clear();
-        held(&self.merge_locks).clear();
-        self.flush_steps_sync(Duration::from_secs(2));
-        let engine = self.clone();
-        let (project, _chat) = tokio::task::spawn_blocking(move || engine.store.reset_all("Default", NEW_CHAT, CURRENT))
-            .await
-            .unwrap_or_else(|e| Err(format!("Umbratic could not reset its data: {e}.")))?;
-        self.environments.clear();
-        self.emit("environments", &Vec::<crate::model::Environment>::new());
-        held(&self.approvals).clear();
-        self.emit("approvals", &Value::Null);
-        self.changed();
-        self.automations_changed();
-        self.skills_changed();
-        Ok(Project::from(&project))
-    }
-
-    /// Records any currently signed-in CLIs in SQLite (at most once per CLI) and stamps `was_connected` on each provider.
-    fn sync_connected_history(&self, providers: &mut [Provider]) {
-        let to_save = {
-            let mut set = held(&self.connected_providers);
-            let mut added = false;
-            for provider in providers.iter_mut() {
-                if provider.signed_in && set.insert(provider.id) {
-                    added = true;
-                }
-                provider.was_connected = provider.signed_in || set.contains(&provider.id);
-            }
-            if added {
-                let mut list: Vec<ProviderId> = set.iter().copied().collect();
-                list.sort_by_key(|id| id.as_str());
-                serde_json::to_string(&list).ok()
-            } else {
-                None
-            }
-        };
-        if let Some(serialized) = to_save {
-            let _ = self.store.set_setting(CONNECTED_PROVIDERS, &serialized);
-        }
-    }
-
-    async fn look_for_providers(&self, paths: &Paths) {
-        let changes = held(&self.jobs).changes.clone();
-        // Each on the heap: five of these futures side by side are more than a worker thread's stack holds in a debug build.
-        let found = join_all(ProviderId::ALL.map(|id| Box::pin(providers::detect(id, paths)))).await;
-        let jobs = held(&self.jobs);
-        let newest = held(&self.newest);
-        let mut known = held(&self.providers);
-        let mut next: Vec<Provider> = found
-            .into_iter()
-            .map(|mut found| {
-                if let Some(before) = known.iter().find(|before| before.id == found.id) {
-                    // A job at work on the CLI, or one that started or ended while it was looked at, shows what it found.
-                    if jobs.busy(found.id) || jobs.changes.get(&found.id) != changes.get(&found.id) {
-                        return before.clone();
-                    }
-                    // What went wrong stays said while nothing it was about has changed.
-                    if (before.installed, before.signed_in, &before.version) == (found.installed, found.signed_in, &found.version) {
-                        found.error = before.error.clone();
-                    }
-                    if found.signed_in {
-                        found.limits = before.limits.clone();
-                        found.account = before.account.clone();
-                        found.limited_until = before.limited_until;
-                    }
-                }
-                found.newer = newer(&found, &newest);
-                found
-            })
-            .collect();
-        self.sync_connected_history(&mut next);
-        let cacheable: Vec<Provider> = next
-            .iter()
-            .map(|p| {
-                let mut clean = p.clone();
-                clean.busy = None;
-                clean.link = None;
-                clean.needs_code = false;
-                clean.sign_in_code = None;
-                clean.error = None;
-                clean.limits.clear();
-                clean.limited_until = None;
-                clean
-            })
-            .collect();
-        *known = next;
-        drop(known);
-        drop(newest);
-        drop(jobs);
-        if let Ok(raw) = serde_json::to_string(&cacheable) {
-            let _ = self.store.set_setting(PROVIDERS_CACHE, &raw);
-        }
-    }
-
-    /// Asks each installed CLI's maker for its newest version, and shows which CLIs are behind.
-    async fn look_for_updates(&self, paths: &Paths) {
-        let installed: Vec<ProviderId> = held(&self.providers).iter().filter(|provider| provider.installed).map(|provider| provider.id).collect();
-        let said = join_all(installed.iter().map(|id| providers::newest(*id, paths))).await;
-        {
-            let mut newest = held(&self.newest);
-            newest.extend(installed.into_iter().zip(said).filter_map(|(id, version)| Some((id, version?))));
-            for known in held(&self.providers).iter_mut() {
-                known.newer = newer(known, &newest);
-            }
-        }
-        self.changed();
-    }
-
-    /// Replaces what is known of one CLI and tells the windows.
-    fn found(&self, mut provider: Provider) {
-        provider.newer = newer(&provider, &held(&self.newest));
-        self.sync_connected_history(std::slice::from_mut(&mut provider));
-        self.provider(provider.id, |known| {
-            if provider.signed_in {
-                provider.limits = std::mem::take(&mut known.limits);
-                provider.account = known.account.take();
-                provider.limited_until = known.limited_until;
-            }
-            *known = provider;
-        });
-    }
-
-    /// Keeps what a CLI said of its limits, shortest window first, and shows it. An answer to the asking is `whole`;
-    /// a turn says only the windows that moved, which join the ones known. A CLI that is signed out by now has none.
-    fn limits(&self, id: ProviderId, mut limits: Vec<Limit>, whole: bool) {
-        let Some(known) = held(&self.providers).iter().find(|known| known.id == id && known.signed_in).map(|known| known.limits.clone()) else { return };
-        if !whole {
-            limits.extend(
-                known
-                    .iter()
-                    .filter(|kept| limits.iter().all(|said| (said.minutes, said.label.as_deref()) != (kept.minutes, kept.label.as_deref())))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            );
-        }
-        limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
-        if known != limits {
-            self.provider(id, |known| known.limits = limits);
-        }
-    }
-
-    /// Asks a CLI for its account and its limits, at most once a minute: an asking that comes sooner waits for the
-    /// minute to pass, so what shows is never older than that after a turn.
-    fn ask_limits(self: &Arc<Self>, id: ProviderId) {
-        if !providers::tells_limits(id) || !held(&self.providers).iter().any(|known| known.id == id && known.signed_in) {
-            return;
-        }
-        let wait = {
-            let mut asked = held(&self.asked);
-            let (last, waiting) = asked.entry(id).or_default();
-            if std::mem::replace(waiting, true) {
-                return;
-            }
-            last.map_or(Duration::ZERO, |last| ASK_LIMITS.saturating_sub(last.elapsed()))
-        };
-        let engine = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            engine.read_limits(id).await;
-        });
-    }
-
-    /// Asks a CLI for its account and its limits now, and shows what it said.
-    async fn read_limits(&self, id: ProviderId) {
-        held(&self.asked).insert(id, (Some(Instant::now()), false));
-        let (account, limits) = providers::account(id, self.paths()).await;
-        let mut changed = false;
-        {
-            let mut providers = held(&self.providers);
-            if let Some(known) = providers.iter_mut().find(|known| known.id == id && known.signed_in) {
-                if let Some(mut next_limits) = limits {
-                    next_limits.sort_by(|a, b| (a.label.is_some(), a.minutes, a.label.as_deref()).cmp(&(b.label.is_some(), b.minutes, b.label.as_deref())));
-                    if known.limits != next_limits {
-                        known.limits = next_limits;
-                        changed = true;
-                    }
-                }
-                // A CLI that could not say this time is still signed in as it last said.
-                if account.is_some() && known.account != account {
-                    known.account = account;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.changed();
-        }
-    }
-
-    /// Tells the windows what a dictation wrote so far, or all of it and how it ended.
-    fn dictated(&self, dictated: &crate::model::Dictated) {
-        self.emit("dictation", dictated);
-    }
-
-    /// Tells the windows where the local models stand, and when one became ready or went, lists OpenCode's anew.
-    fn local_changed(&self, ready_changed: bool) {
-        self.emit("local", &self.local.list());
-        if ready_changed {
-            self.provider(ProviderId::OpenCode, crate::local::list_in);
-        }
-    }
-
-    fn provider(&self, id: ProviderId, change: impl FnOnce(&mut Provider)) {
-        if let Some(known) = held(&self.providers).iter_mut().find(|known| known.id == id) {
-            change(known);
-        }
-        self.changed();
-    }
-
-    /// Installs a CLI, brings it up to date or signs it out, then looks at it again. How it went shows on the CLI
-    /// itself.
-    fn tend(self: &Arc<Self>, id: ProviderId, busy: Busy) -> Answer<()> {
-        let mut jobs = held(&self.jobs);
-        if jobs.busy(id) {
-            return Err(STILL_BUSY.to_owned());
-        }
-        self.provider(id, |known| {
-            (known.busy, known.link, known.needs_code, known.sign_in_code, known.error) = (Some(busy), None, false, None, None);
-        });
-        let engine = self.clone();
-        let job = tokio::spawn(async move {
-            let paths = engine.paths();
-            let done = match busy {
-                Busy::Installing => providers::install(id, paths).await,
-                Busy::SigningOut => providers::sign_out(id, paths).await,
-                _ => providers::update(id, paths).await,
-            };
-            // An installer may have put the CLI in a place it has just added to the person's PATH.
-            paths.look_again().await;
-            let mut found = providers::detect(id, paths).await;
-            found.error = match done {
-                Err(why) => Some(why),
-                Ok(()) if !found.installed => Some(format!("The installer ended, but `{}` is still not on this computer.", found.cli)),
-                Ok(()) if busy == Busy::SigningOut && found.signed_in => Some(format!("{} says it is still signed in.", found.name)),
-                Ok(()) => None,
-            };
-            // Whoever signs in next is asked for at once, not when a minute has passed.
-            if busy == Busy::SigningOut {
-                held(&engine.asked).remove(&id);
-            }
-            held(&engine.jobs).end(id);
-            engine.found(found);
-        });
-        jobs.start(id, job);
-        Ok(())
-    }
-
-    /// Starts the CLI's own sign-in, which opens the browser, and waits for it to take.
-    fn sign_in(self: &Arc<Self>, id: ProviderId) -> Answer<()> {
-        // Held until the job is in the list, so the job cannot end before it is there.
-        let mut jobs = held(&self.jobs);
-        if jobs.busy(id) {
-            return Err(STILL_BUSY.to_owned());
-        }
-        let known = held(&self.providers).iter().find(|known| known.id == id).cloned().ok_or("Umbratic does not know that CLI.")?;
-        let (Some(arguments), Some(program)) = (providers::sign_in_arguments(id), self.paths().find(&known.cli)) else {
-            return Err(format!("Run `{}` in a terminal to sign in to {}.", known.sign_in, known.name));
-        };
-        let was_signed_in = known.signed_in;
-        let mut child = self.paths().spawn(&program, arguments).map_err(|error| format!("{} could not be started: {error}.", known.name))?;
-        let mut stdin = child.stdin.take();
-        let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
-        self.provider(id, |known| {
-            (known.busy, known.link, known.needs_code, known.sign_in_code, known.error) = (Some(Busy::SigningIn), None, false, None, None);
-        });
-        let engine = self.clone();
-        let sign_in = tokio::spawn(async move {
-            let (found, mut signals) = mpsc::unbounded_channel();
-            watch_sign_in(child.stdout.take(), found.clone());
-            watch_sign_in(child.stderr.take(), found);
-            let started = Instant::now();
-            let mut signals_open = true;
-            let mut codes_open = true;
-            // Device-code / interactive flows and Grok Build must run until the login process itself exits after browser
-            // confirmation; polling `signed_in` early would mistake stale credentials on disk for completion and kill
-            // the sign-in process before the person finishes confirming the code.
-            let allow_early_poll = id != ProviderId::Grok && !was_signed_in;
-            let mut saw_code = false;
-            let mut child_status: Option<std::process::ExitStatus> = None;
-            loop {
-                tokio::select! {
-                    exited = child.wait() => {
-                        child_status = exited.ok();
-                        break;
-                    }
-                    signal = signals.recv(), if signals_open => match signal {
-                        Some(SignInSignal::Link(link)) => engine.provider(id, |known| known.link = Some(link)),
-                        Some(SignInSignal::DeviceCode(code)) => {
-                            saw_code = true;
-                            engine.provider(id, |known| {
-                                known.sign_in_code = Some(code);
-                                known.needs_code = false;
-                            });
-                        }
-                        Some(SignInSignal::NeedsCode) => {
-                            saw_code = true;
-                            engine.provider(id, |known| {
-                                if known.sign_in_code.is_none() {
-                                    known.needs_code = true;
-                                }
-                            });
-                        }
-                        None => signals_open = false,
-                    },
-                    code = code_rx.recv(), if codes_open => match code {
-                        Some(code) => {
-                            if let Some(input) = stdin.as_mut() {
-                                let _ = input.write_all(format!("{code}\n").as_bytes()).await;
-                                let _ = input.flush().await;
-                            }
-                        }
-                        None => codes_open = false,
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                        if started.elapsed() > Duration::from_secs(600) {
-                            break;
-                        }
-                        if allow_early_poll && !saw_code && providers::signed_in(id, engine.paths()).await {
-                            break;
-                        }
-                    }
-                }
-            }
-            drop(stdin);
-            drop(child);
-            let mut found = providers::detect(id, engine.paths()).await;
-            let failed_exit = child_status.is_some_and(|status| !status.success());
-            if failed_exit && (!was_signed_in || id == ProviderId::Grok || saw_code) {
-                if id == ProviderId::Grok && !was_signed_in {
-                    found.signed_in = false;
-                }
-                found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
-            } else if !found.signed_in {
-                found.error = Some(format!("The sign-in did not finish. Try again, or run `{}` in a terminal.", found.sign_in));
-            }
-            held(&engine.jobs).end(id);
-            engine.found(found);
-            engine.ask_limits(id);
-        });
-        jobs.sign_in_inputs.insert(id, code_tx);
-        jobs.start(id, sign_in);
-        Ok(())
-    }
-
-    /// Forwards an authentication code copied from the browser to a sign-in command's stdin without logging or storing it.
-    fn submit_code(&self, id: ProviderId, code: &str) -> Answer<()> {
-        let code = code.trim();
-        if code.is_empty() {
-            return Err("Paste the code from your browser.".to_owned());
-        }
-        let sender = held(&self.jobs).sign_in_inputs.get(&id).cloned().ok_or_else(|| "That sign-in is no longer waiting for a code.".to_owned())?;
-        sender.send(code.to_owned()).map_err(|_| "That sign-in is no longer waiting for a code.".to_owned())
-    }
-
-    // ---- Usage limits
-
-    /// Until when a CLI is at its usage limit, while it is.
-    fn limited_until(&self, id: ProviderId) -> Option<i64> {
-        let now = crate::store::now();
-        held(&self.providers).iter().find(|known| known.id == id).and_then(|known| known.limited_until).filter(|until| *until > now)
-    }
-
-    /// Whether a turn of `provider` that failed with `error` stopped at the account's usage limit: its CLI says so, or a
-    /// window of its limits is full. Then the CLI is at its limit until it resets (an hour when nothing says when), its
-    /// limits are asked again then, and that time is returned.
-    fn hit_limit(self: &Arc<Self>, provider: ProviderId, error: &str) -> Option<i64> {
-        let now = crate::store::now();
-        let said = providers::usage_limit(provider, error, now / 1000);
-        let full: Option<Option<i64>> = {
-            let providers = held(&self.providers);
-            let limits = providers.iter().find(|known| known.id == provider).map(|known| known.limits.clone()).unwrap_or_default();
-            let full: Vec<&Limit> = limits.iter().filter(|limit| limit.used >= 100.0).collect();
-            (!full.is_empty()).then(|| full.iter().filter_map(|limit| limit.resets_at).max())
-        };
-        if said.is_none() && full.is_none() {
-            return None;
-        }
-        let reset = said.flatten().or(full.flatten()).map(|seconds| seconds * 1000).filter(|at| *at > now);
-        let until = reset.unwrap_or(now + LIMIT_WAIT);
-        crate::log_info!("engine", "{} is at its usage limit until {until}", provider.as_str());
-        self.provider(provider, |known| known.limited_until = Some(known.limited_until.map_or(until, |was| was.max(until))));
-        self.wake_at(until);
-        Some(until)
-    }
-
-    /// Wakes the engine at `at`, in milliseconds since 1970, to go on with what waited for a limit to reset.
-    fn wake_at(self: &Arc<Self>, at: i64) {
-        let engine = self.clone();
-        tokio::spawn(async move {
-            until(at, AUTOMATIONS_NAP, crate::store::now).await;
-            engine.wake().await;
-        });
-    }
-
-    /// A limit reset: each CLI whose time is up has its limits asked again, and the tasks and leads paused until now go on.
-    async fn wake(self: &Arc<Self>) {
-        let now = crate::store::now();
-        let reset: Vec<ProviderId> = {
-            let mut providers = held(&self.providers);
-            let due = providers.iter_mut().filter(|known| known.limited_until.is_some_and(|until| until <= now));
-            due.map(|known| {
-                known.limited_until = None;
-                known.id
-            })
-            .collect()
-        };
-        join_all(reset.iter().map(|id| self.read_limits(*id))).await;
-        if !reset.is_empty() {
-            self.changed();
-        }
-        let paused_tasks = self.store.paused_task_channels().unwrap_or_default();
-        for stored in self.store.channels().unwrap_or_default() {
-            if stored.paused_until.into_iter().chain(paused_tasks.get(&stored.id).copied()).any(|until| until <= now) {
-                if stored.auto_continue {
-                    self.go_on(stored, now);
-                } else {
-                    // It waits for the person from now on (`Waiting::Limit`).
-                    self.changed_channel(&stored.id);
-                }
-            }
-        }
-    }
-
-    /// What a usage limit paused in a chat until `by` or before goes on: its tasks, then its lead.
-    fn go_on(self: &Arc<Self>, stored: StoredChannel, by: i64) {
-        for kept in self.store.paused_tasks().unwrap_or_default() {
-            if kept.task.channel_id == stored.id && kept.task.resumes_at.is_none_or(|at| at <= by) {
-                self.resume_task(kept);
-            }
-        }
-        if stored.paused_until.is_some_and(|until| until <= by) {
-            self.resume_lead(stored);
-        }
-    }
-
-    /// Schedules what was paused when the engine last closed: each at its own time, or at once when that has passed.
-    fn wake_paused(self: &Arc<Self>) {
-        let tasks = self.store.paused_tasks().unwrap_or_default().into_iter().filter_map(|kept| kept.task.resumes_at);
-        let channels = self.store.channels().unwrap_or_default().into_iter().filter_map(|stored| stored.paused_until);
-        let mut times: Vec<i64> = tasks.chain(channels).collect();
-        times.sort_unstable();
-        times.dedup();
-        for at in times {
-            self.wake_at(at);
-        }
-    }
-
-    /// What a worker on a task is told in a fresh session, on a CLI that has not seen the task: its brief, the thread
-    /// so far, and what is changed in its folder already.
-    async fn task_handoff(&self, context: &Context, kept: &StoredTask) -> String {
-        let (brief, stands) = self.task_so_far(context, kept).await;
-        team::carry_on(&brief, &stands)
-    }
-
-    /// A task's brief, and where it stands: the thread so far and what is changed in its folder already.
-    async fn task_so_far(&self, context: &Context, kept: &StoredTask) -> (String, String) {
-        let (cwd, _) = self.task_place(context, kept).await;
-        // A skill removed since the task started is left out.
-        let folder = self.skills_folder();
-        let given: Vec<SkillText> = kept.skills.iter().filter_map(|name| skills::get(&folder, name).ok()).collect();
-        let brief = team::worker_brief(
-            &kept.task.handle,
-            &cwd.display().to_string(),
-            &context.extra_folders,
-            kept.worktree.is_some(),
-            kept.task.writes,
-            &self.notes_for(&context.channel_id),
-            &kept.task.request,
-            &given,
-        );
-        let thread: Vec<Message> = self
-            .store
-            .thread_messages(&context.channel_id, &kept.task.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|message| !matches!(message.kind, MessageKind::Moved | MessageKind::Task))
-            .collect();
-        let mut stat = None;
-        if kept.task.writes {
-            let since: Vec<&str> = ["diff", "--stat"].into_iter().chain(kept.base.as_deref()).collect();
-            stat = self.paths().git(&cwd, &since).await.ok().filter(|out| out.success).map(|out| out.stdout);
-        }
-        let stat = stat.filter(|stat| !stat.trim().is_empty());
-        (brief, handoff::build_bounded_handoff(None, &thread, stat.as_deref()))
-    }
-
-    /// Pauses a task whose worker is at a usage limit, until `until`, and tells the lead.
-    fn pause_task(self: &Arc<Self>, kept: &StoredTask, until: i64) {
-        let channel_id = &kept.task.channel_id;
-        let _ = self.store.pause_task(channel_id, &kept.task.id, until);
-        self.task_changed(channel_id, &kept.task.id);
-        self.tell_lead_later(channel_id, team::task_paused(&kept.task.handle, &team::named_task(&kept.task.id, &kept.task.title)));
-        self.wake_at(until);
-        self.changed_channel(channel_id);
-    }
-
-    /// A paused task goes on: its worker, on the seat it has now, starts a fresh session from where the task stands.
-    fn resume_task(self: &Arc<Self>, kept: StoredTask) {
-        let (channel_id, id) = (kept.task.channel_id.clone(), kept.task.id.clone());
-        let Ok(Some(now)) = self.store.task(&channel_id, &id) else { return };
-        if now.task.status != TaskStatus::Paused || held(&self.workers).contains_key(&(channel_id.clone(), id.clone())) {
-            return;
-        }
-        let (Ok(stored), Ok(settings)) = (self.store.channel(&channel_id), self.settings()) else { return };
-        let _ = self.store.set_task_status(&channel_id, &id, TaskStatus::Working);
-        let _ = self.store.set_task_session(&channel_id, &id, None);
-        let folder = self.folder_of(&stored);
-        let context = self.context(stored, folder, &settings, task_run(&id));
-        // On the seat its handle has now: one on Auto is seated again by the limits as they are.
-        if let Some(agent) = context.agent(&now.task.handle) {
-            let _ = self.store.set_task_seat(&channel_id, &id, None, &Author::from(agent));
-        }
-        let Ok(Some(kept)) = self.store.task(&channel_id, &id) else { return };
-        let engine = self.clone();
-        tokio::spawn(async move {
-            let prompt = engine.task_handoff(&context, &kept).await;
-            engine.tell_worker(context, &kept, prompt, Vec::new(), true);
-        });
-    }
-
-    /// Pauses a channel's lead at its CLI's usage limit: what it was to read waits with the channel until
-    /// that limit resets.
-    fn pause_lead(self: &Arc<Self>, channel_id: &str, lead: ProviderId, until: i64, items: Vec<(String, bool)>) {
-        let Ok(stored) = self.store.channel(channel_id) else { return };
-        let mut waiting = stored.paused_items;
-        waiting.extend(items);
-        let _ = self.store.set_channel_paused(channel_id, Some(until), &[lead], &waiting);
-        self.wake_at(until);
-        self.changed_channel(channel_id);
-    }
-
-    /// A paused lead goes on with what it was to read.
-    fn resume_lead(self: &Arc<Self>, stored: StoredChannel) {
-        if stored.paused_until.is_none() {
-            return;
-        }
-        let _ = self.store.set_channel_paused(&stored.id, None, &[], &[]);
-        let items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
-        if items.is_empty() {
-            return self.changed_channel(&stored.id);
-        }
-        let channel_id = stored.id.clone();
-        let mut runs = held(&self.runs);
-        if let Some(run) = runs.get_mut(&channel_id) {
-            run.waiting.extend(items);
-            return;
-        }
-        let Ok(settings) = self.settings() else { return };
-        let folder = self.folder_of(&stored);
-        let run_id = self.run_to_go_on(&channel_id);
-        self.start_run(&mut runs, stored, folder, &settings, run_id, items);
-        drop(runs);
-        self.changed_channel(&channel_id);
-    }
-
-    // ---- A run
-
-    /// The person writes in a channel, or with `thread` in the thread of one of its tasks. While the lead is at work,
-    /// `queue` says whether the message waits for the lead's answer (`true`) or steers the lead as it works (`false`);
-    /// without it the `queueMessages` setting says.
-    fn send(self: &Arc<Self>, channel_id: &str, body: &str, attachments: &[ImageAttachment], thread: Option<&str>, queue: Option<bool>) -> Answer<Message> {
-        let body = body.trim();
-        if body.is_empty() && attachments.is_empty() {
-            return Err("There is nothing to send.".to_owned());
-        }
-        let mut stored = self.store.channel(channel_id)?;
-        if let Some(task_id) = thread {
-            return self.send_to_task(stored, task_id, body, attachments);
-        }
-        let settings = self.settings()?;
-        let images = self.store.save_images(channel_id, attachments)?;
-        // Writing in an archived chat brings it back.
-        if stored.archived {
-            self.store.set_archived(std::slice::from_ref(&stored.id), false)?;
-            self.changed_channel(channel_id);
-        }
-        // A chat begins with its first message, which names it: one opened and left empty a day ago is from now.
-        if self.store.newest(channel_id)? == 0 {
-            let name = if stored.name == NEW_CHAT { chat_name(body) } else { None };
-            self.store.begin_chat(channel_id, name.as_deref())?;
-            if let Some(name) = name {
-                stored.name = name;
-            }
-        }
-        let folder = self.folder_of(&stored);
-        if stored.folder.is_none() {
-            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-        }
-        let direct = stored.kind == ChannelKind::Dm;
-        // What the lead reads of it: a DM's agent the words themselves, a channel's lead who wrote them and where. A
-        // command of its CLI's goes as written, as the CLI takes it only first.
-        let text =
-            if direct || team::is_command(body) { body.to_owned() } else { team::from_person(&team::user_handle(&settings.user_name), &stored.name, body) };
-
-        let mut runs = held(&self.runs);
-        let message = match runs.get_mut(channel_id) {
-            // The lead is at work. What opens with the handle of a DM's subagent at work is for that subagent's next
-            // turn. Anything else is the lead's: its CLI reads it as its turn runs if it can, and otherwise it is
-            // what the lead reads next. With messages queued it is always next.
-            Some(run) => {
-                let mut draft = written(channel_id, &run.id, body, images.clone());
-                let subagent = team::addressed(body).filter(|handle| run.asked.contains_key(handle));
-                if let Some(handle) = &subagent {
-                    draft.to = vec![handle.clone()];
-                }
-                let message = self.store.post(draft)?;
-                match subagent.and_then(|handle| run.asked.get_mut(&handle)) {
-                    Some(inbox) => inbox.push((body.to_owned(), images)),
-                    None => {
-                        let want_queue = queue.unwrap_or(settings.queue_messages);
-                        let said = if direct { team::followup_prompt(&[body.to_owned()]) } else { text.clone() };
-                        let read = !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
-                        if !read {
-                            let item = if want_queue {
-                                Item::plain(text, images, true, Some(message.id.clone()))
-                            } else {
-                                Item::steered(text, images, message.id.clone())
-                            };
-                            run.waiting.push(item);
-                            // Steering on a CLI without live stdin intake interrupts the running turn as soon as its session can resume.
-                            if !want_queue {
-                                if run.resumes {
-                                    run.interrupt.notify_waiters();
-                                } else {
-                                    run.interrupt_when_ready = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                message
-            }
-            None => {
-                let run_id = random_id(8);
-                let message = self.store.post(written(channel_id, &run_id, body, images.clone()))?;
-                // Writing to a lead paused at a usage limit has it try again, with what it was to read.
-                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
-                if stored.paused_until.is_some() {
-                    self.store.set_channel_paused(channel_id, None, &[], &[])?;
-                }
-                items.push(Item::plain(text, images, true, None));
-                self.start_run(&mut runs, stored, folder, &settings, run_id, items);
-                message
-            }
-        };
-        drop(runs);
-        self.emit("message", &message);
-        self.changed_channel(channel_id);
-        Ok(message)
-    }
-
-    /// The person's messages that wait for the lead's next turn go to it now: written to its CLI, in order, while it
-    /// reads as it works; otherwise (or when steered messages are still unread on a live CLI) its turn under way ends
-    /// early and the next starts on them in the same session. Tasks' workers work on.
-    fn send_now(&self, channel_id: &str) -> Answer<()> {
-        let direct = self.store.channel(channel_id)?.kind == ChannelKind::Dm;
-        let mut runs = held(&self.runs);
-        let Some(run) = runs.get_mut(channel_id) else { return Ok(()) };
-        match run.live.clone() {
-            Some(live) => {
-                let had_waiting = run.waiting.iter().any(|item| item.message.is_some());
-                if had_waiting {
-                    let mut writing = true;
-                    let mut wrote_any = false;
-                    run.waiting.retain(|item| {
-                        let Some(id) = item.message.as_deref().filter(|_| writing) else { return true };
-                        let said = if direct { team::followup_prompt(std::slice::from_ref(&item.text)) } else { item.text.clone() };
-                        writing = live.write(id, &said, &item.text, &item.images);
-                        if writing {
-                            wrote_any = true;
-                        }
-                        !writing
-                    });
-                    if !wrote_any && run.resumes {
-                        run.interrupt.notify_waiters();
-                    }
-                } else if !live.written().0.is_empty() && run.resumes {
-                    // Unread steered messages are waiting in Claude's stdin: interrupt the current turn so
-                    // `Live::drop` moves them into `run.waiting` and the next turn starts on them immediately.
-                    run.interrupt.notify_waiters();
-                } else {
-                    return Ok(());
-                }
-            }
-            None => {
-                if !run.waiting.iter().any(|item| item.message.is_some()) {
-                    return Ok(());
-                }
-                if run.resumes {
-                    run.interrupt.notify_waiters();
-                } else {
-                    run.interrupt_when_ready = true;
-                }
-            }
-        }
-        drop(runs);
-        self.changed_channel(channel_id);
-        Ok(())
-    }
-
-    /// Removes one queued user message before the lead reads it, deletes its chat entry, and returns its original body
-    /// so the UI can optionally place it back in the composer for editing.
-    fn cancel_queued(&self, channel_id: &str, message_id: Option<&str>) -> Answer<Option<String>> {
-        let removed_id = {
-            let mut runs = held(&self.runs);
-            let Some(run) = runs.get_mut(channel_id) else { return Ok(None) };
-            let index = match message_id {
-                Some(wanted) => run.waiting.iter().position(|item| item.message.as_deref() == Some(wanted)),
-                None => run.waiting.iter().rposition(|item| item.message.is_some()),
-            };
-            let Some(index) = index else { return Ok(None) };
-            let removed = run.waiting.remove(index);
-            if !run.waiting.iter().any(|item| item.message.is_some()) {
-                run.interrupt_when_ready = false;
-            }
-            removed.message
-        };
-        let Some(id) = removed_id else { return Ok(None) };
-        let body = self.store.delete_message(channel_id, &id)?;
-        self.emit("messageremoved", &json!({"channelId": channel_id, "messageId": id}));
-        self.changed_channel(channel_id);
-        Ok(body)
-    }
-
-    /// The person writes in a task's thread: its worker reads it in its session, and the lead hears of it.
-    fn send_to_task(self: &Arc<Self>, stored: StoredChannel, task_id: &str, body: &str, attachments: &[ImageAttachment]) -> Answer<Message> {
-        let kept = self.task_to_go_on(&stored.id, task_id)?;
-        let settings = self.settings()?;
-        let person = team::user_handle(&settings.user_name);
-        let images = self.store.save_images(&stored.id, attachments)?;
-        let run_id = task_run(&kept.task.id);
-        let draft = Draft {
-            channel_id: &stored.id,
-            run_id: &run_id,
-            from: USER,
-            to: vec![kept.task.handle.clone()],
-            kind: MessageKind::Message,
-            main: false,
-            body,
-            images: images.clone(),
-            verdict: None,
-            author: None,
-            thread: Some(&kept.task.id),
-        };
-        let message = self.store.post(draft)?;
-        self.emit("message", &message);
-        self.task_changed(&stored.id, &kept.task.id);
-        let named = team::named_task(&kept.task.id, &kept.task.title);
-        let channel_id = stored.id.clone();
-        let folder = self.folder_of(&stored);
-        let context = self.context(stored, folder, &settings, run_id);
-        self.tell_worker(context, &kept, team::task_message(&person, body), images, false);
-        self.tell_lead(&channel_id, Item::plain(team::from_person_in_task(&person, &named, body), Vec::new(), false, None));
-        Ok(message)
-    }
-
-    /// Starts a channel's lead, or a DM's agent, on what reached it. Called with `runs` held, so the run is there
-    /// before it can end.
-    fn start_run(
-        self: &Arc<Self>,
-        runs: &mut HashMap<String, Run>,
-        stored: StoredChannel,
-        folder: PathBuf,
-        settings: &Settings,
-        run_id: String,
-        items: Vec<Item>,
-    ) {
-        let channel_id = stored.id.clone();
-        let context = self.context(stored, folder, settings, run_id.clone());
-        let (cancel, interrupt) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let task = tokio::spawn(self.clone().run(context, items, cancel.clone(), interrupt.clone()));
-        let run = Run {
-            id: run_id,
-            task,
-            waiting: Vec::new(),
-            live: None,
-            asked: HashMap::new(),
-            started: Vec::new(),
-            read: Vec::new(),
-            cancel,
-            interrupt,
-            resumes: false,
-            interrupt_when_ready: false,
-        };
-        runs.insert(channel_id, run);
-    }
-
-    /// The run a lead goes on with when no new request starts it: the one of the chat's newest message, so what it does
-    /// with its workers' reports stays with the request they are for.
-    fn run_to_go_on(&self, channel_id: &str) -> String {
-        self.store.newest_main_run(channel_id).ok().flatten().unwrap_or_else(|| random_id(8))
-    }
-
-    /// Puts what reached a channel's lead in its inbox, and starts the lead on it when it is not at work.
-    fn tell_lead(self: &Arc<Self>, channel_id: &str, item: Item) {
-        let mut runs = held(&self.runs);
-        if let Some(run) = runs.get_mut(channel_id) {
-            run.waiting.push(item);
-            return;
-        }
-        let (Ok(stored), Ok(settings)) = (self.store.channel(channel_id), self.settings()) else { return };
-        let folder = self.folder_of(&stored);
-        let run_id = self.run_to_go_on(channel_id);
-        self.start_run(&mut runs, stored, folder, &settings, run_id, vec![item]);
-        drop(runs);
-        self.changed_channel(channel_id);
-    }
-
-    /// Puts a line in a channel's lead's inbox without waking it: it reads it in its next turn.
-    fn tell_lead_later(&self, channel_id: &str, text: String) {
-        if let Some(run) = held(&self.runs).get_mut(channel_id) {
-            run.waiting.push(Item::plain(text, Vec::new(), false, None));
-            return;
-        }
-        held(&self.later).entry(channel_id.to_owned()).or_default().push(text);
-    }
-
-    /// What the lead told the person after the message `seq`.
-    fn told_since(&self, channel_id: &str, seq: i64) -> String {
-        let told = self.store.main_messages_between(channel_id, seq, i64::MAX, 50).unwrap_or_default();
-        told.into_iter()
-            .filter(|message| message.from == LEAD && message.kind == MessageKind::Message)
-            .map(|message| message.body)
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    }
-
-    /// What a run knows from its start: the team as it is now, and the settings it works by.
-    fn context(&self, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String) -> Arc<Context> {
-        let Team { agents: team, access } = self.team_now(&stored);
-        let mut extra_folders = stored.extra_folders.clone();
-        let kept = self.store.automation_files(&stored.id);
-        if kept.is_dir() {
-            extra_folders.push(kept.display().to_string());
-        }
-        Arc::new(Context {
-            direct: stored.kind == ChannelKind::Dm,
-            want_worktrees: Self::isolated(&stored),
-            channel_id: stored.id,
-            run_id,
-            team_cwd: folder.clone(),
-            folder,
-            extra_folders,
-            worktree: None,
-            team,
-            access,
-            browser: settings.browser.clone(),
-            browser_command: self.browser_command(&settings.browser),
-            computer: settings.computer.clone(),
-            copy_ignored: settings.copy_ignored.clone(),
-            channel_name: stored.name,
-            person: team::user_handle(&settings.user_name),
-            bridge: None,
-            internet: settings.local_internet,
-        })
-    }
-
-    /// Stops a channel's lead and every task of it. `say` leaves a line in the chat where the work was cut off.
-    async fn stop(&self, channel_id: &str, say: bool) {
-        let run = held(&self.runs).remove(channel_id);
-        let workers: Vec<Worker> = {
-            let mut workers = held(&self.workers);
-            let keys: Vec<TaskKey> = workers.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
-            keys.iter().filter_map(|key| workers.remove(key)).collect()
-        };
-        let reviews: Vec<ActiveReview> = {
-            let mut reviews = held(&self.reviews);
-            let keys: Vec<TaskKey> = reviews.keys().filter(|(channel, _)| channel == channel_id).cloned().collect();
-            keys.iter().filter_map(|key| reviews.remove(key)).collect()
-        };
-        let open: Vec<StoredTask> = self.store.tasks(channel_id).unwrap_or_default().into_iter().filter(|kept| unfinished(kept.task.status)).collect();
-        let paused = self.store.channel(channel_id).is_ok_and(|stored| stored.paused_until.is_some());
-        if paused {
-            let _ = self.store.set_channel_paused(channel_id, None, &[], &[]);
-        }
-        if run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
-            return;
-        }
-        let lead_author =
-            if say { self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.first().map(Author::from)) } else { None };
-        held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
-        let mut stopping: Vec<JoinHandle<()>> = Vec::new();
-        if let Some(run) = &run {
-            run.cancel.notify_waiters();
-        }
-        let run_id = run.as_ref().map(|run| run.id.clone()).unwrap_or_else(|| random_id(8));
-        if let Some(run) = run {
-            run.task.abort();
-            stopping.push(run.task);
-        }
-        for worker in workers {
-            worker.cancel.notify_waiters();
-            worker.task.abort();
-            stopping.push(worker.task);
-        }
-        for review in reviews {
-            review.cancel.notify_waiters();
-            review.task.abort();
-            stopping.push(review.task);
-        }
-        // Their turns end as they are dropped: each CLI is stopped and its agent shown as idle. Bound the wait so
-        // Stop can never hang the interface even if a subprocess takes a moment to unwind.
-        let _ = tokio::time::timeout(Duration::from_secs(3), join_all(stopping)).await;
-        let cleared: Vec<Activity> = {
-            let mut activity = held(&self.activity);
-            let mut removed = Vec::new();
-            activity.retain(|item| {
-                if item.channel_id == channel_id {
-                    removed.push(Activity {
-                        channel_id: item.channel_id.clone(),
-                        handle: item.handle.clone(),
-                        working: false,
-                        note: String::new(),
-                        author: None,
-                        speed: None,
-                    });
-                    false
-                } else {
-                    true
-                }
-            });
-            removed
-        };
-        for idle in cleared {
-            self.emit_activity(&idle);
-        }
-        for kept in &open {
-            self.end_task(kept, TaskStatus::Stopped);
-        }
-        if let Some(author) = lead_author {
-            let draft = Draft {
-                channel_id,
-                run_id: &run_id,
-                from: LEAD,
-                to: vec![USER.to_owned()],
-                kind: MessageKind::Error,
-                main: true,
-                body: team::STOPPED,
-                images: Vec::new(),
-                verdict: None,
-                author: Some(author),
-                thread: None,
-            };
-            if let Ok(message) = self.store.post(draft) {
-                self.emit("message", &message);
-            }
-        }
-        self.changed_channel(channel_id);
-    }
-
-    /// Ends a run, unless something reached the lead meanwhile: then that is what it reads next.
-    fn finish(self: &Arc<Self>, channel_id: &str) -> Vec<Item> {
-        let (waiting, finished) = {
-            let mut runs = held(&self.runs);
-            let waiting = match runs.get_mut(channel_id) {
-                Some(run) => {
-                    let waiting = std::mem::take(&mut run.waiting);
-                    run.interrupt_when_ready = false;
-                    run.read.extend(waiting.iter().filter_map(|item| item.message.clone()));
-                    waiting
-                }
-                None => Vec::new(),
-            };
-            let finished = if waiting.is_empty() { runs.remove(channel_id) } else { None };
-            (waiting, finished)
-        };
-        if waiting.is_empty() {
-            held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
-            let engine = self.clone();
-            let ch = channel_id.to_owned();
-            let keep_run = finished.map(|run| run.id);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    engine.flush_steps_sync(Duration::from_secs(2));
-                    let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
-                });
-            } else {
-                engine.flush_steps_sync(Duration::from_secs(2));
-                let _ = engine.store.prune_steps(&ch, keep_run.as_deref(), 4_000);
-            }
-        }
-        waiting
-    }
-
-    /// What the person wrote to a subagent since it last looked. With nothing there it stops listening: what is
-    /// written to it from then on is the lead's to read.
-    fn asked(&self, channel_id: &str, run_id: &str, handle: &str) -> Vec<(String, Vec<MessageImage>)> {
-        let mut runs = held(&self.runs);
-        let Some(run) = runs.get_mut(channel_id).filter(|run| run.id == run_id) else { return Vec::new() };
-        match run.asked.get_mut(handle) {
-            Some(inbox) if !inbox.is_empty() => std::mem::take(inbox),
-            _ => {
-                run.asked.remove(handle);
-                Vec::new()
-            }
-        }
-    }
-
-    fn has_waiting(&self, channel_id: &str) -> bool {
-        held(&self.runs).get(channel_id).is_some_and(|run| !run.waiting.is_empty())
-    }
-
-    /// Shows the landing card for what the channel's branch holds now, when `wt` changed since it was opened.
-    async fn finalize_run_landing(&self, channel_id: &str, run_id: &str, wt: &ActiveWorktree) {
-        let changed = worktrees::diff_since(self.paths(), &wt.team_dir, &wt.run_base_commit).await.ok().flatten().is_some();
-        if !changed {
-            return;
-        }
-        let Ok(summary) = worktrees::landing_summary(self.paths(), &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, run_id).await else {
-            return;
-        };
-        let _ = self.store.set_channel_landing(channel_id, summary.as_ref());
-    }
-
-    /// Acts on a DM's landing card: what its worktree's branch holds goes to the folder's branch, to its remote, or
-    /// stays apart. A channel's tasks land by themselves.
-    async fn land_channel(self: &Arc<Self>, id: &str, action: LandingAction, paths: &Paths) -> Answer<Channel> {
-        if held(&self.runs).contains_key(id) {
-            return Err("Wait for the team to finish before applying changes.".to_owned());
-        }
-        let stored = self.store.channel(id)?;
-        if stored.kind != ChannelKind::Dm {
-            return Err("A channel's changes land as each task is done.".to_owned());
-        }
-        let settings = self.settings()?;
-        let folder_path = self.folder_of(&stored);
-        let team_dir = worktrees::team_dir(&self.data_dir, id);
-        let repo_root = worktrees::inspect_repo(paths, &folder_path).await?.map(|info| info.root).unwrap_or_else(|| folder_path.clone());
-
-        let resolved = match stored.landing {
-            Some(landing) => Some(landing),
-            None => match (stored.branch.as_deref(), stored.base_branch.as_deref(), stored.base_commit.as_deref()) {
-                (Some(branch), Some(base_branch), Some(base_commit)) => {
-                    let now = worktrees::folder_branch(paths, &repo_root).await;
-                    worktrees::landing_summary(paths, &repo_root, branch, now.as_deref().unwrap_or(base_branch), base_commit, "").await?
-                }
-                _ => None,
-            },
-        };
-        let Some(mut landing) = resolved else {
-            return Err("There are no changes to apply for this channel.".to_owned());
-        };
-
-        let conflicts: Option<(Vec<String>, String)> = {
-            let merge_lock = self.merge_lock(id);
-            let _merge = merge_lock.lock().await;
-            if held(&self.runs).contains_key(id) {
-                return Err("Wait for the team to finish before applying changes.".to_owned());
-            }
-            let repo_lock = self.repo_lock(&repo_root);
-            let _repo = repo_lock.lock().await;
-            let branch = landing.branch.clone();
-            let base_branch = landing.base_branch.clone();
-            let message = format!("Merge {}", stored.name);
-            let apply = worktrees::Apply::Merge { branch: &branch, message: &message };
-            let base_refspec = format!("refs/heads/{base_branch}");
-
-            match action {
-                LandingAction::Keep => {
-                    landing.status = if landing.status == LandingStatus::PushBlocked { LandingStatus::AppliedLocal } else { LandingStatus::KeptSeparate };
-                    landing.error = None;
-                    None
-                }
-                LandingAction::Apply => {
-                    let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
-                    landing = Self::dm_applied(landing, applied, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
-                    None
-                }
-                LandingAction::Push => {
-                    let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &base_refspec, &base_branch).await?;
-                    landing = Self::dm_pushed(landing, pushed, false, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
-                    None
-                }
-                LandingAction::ApplyAndPush => {
-                    let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
-                    let label = worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await;
-                    landing = Self::dm_applied(landing, applied, label.clone());
-                    if landing.status == LandingStatus::AppliedLocal && label.is_some() {
-                        let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &base_refspec, &base_branch).await?;
-                        landing = Self::dm_pushed(landing, pushed, false, label);
-                    }
-                    None
-                }
-                LandingAction::PushBranch => {
-                    if team_dir.is_dir() && paths.git(&team_dir, &["rev-parse", "--is-inside-work-tree"]).await.is_ok_and(|out| out.success) {
-                        worktrees::snapshot_seat(paths, &team_dir, None, "umbratic: final edits", &settings.copy_ignored).await?;
-                    }
-                    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-                    let pushed = worktrees::push_branch_to_remote(paths, &repo_root, &base_branch, &refspec, &branch).await?;
-                    landing = Self::dm_pushed(landing, pushed, true, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
-                    None
-                }
-                LandingAction::ResolveConflicts => {
-                    // A folder that has moved to another branch is asked about again, before anything of the
-                    // branch the card named is merged into the agent's work.
-                    if let Some(asked) = worktrees::moved(paths, &repo_root, &landing).await {
-                        landing = asked;
-                        None
-                    } else {
-                        match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &base_branch, &settings.copy_ignored).await? {
-                            worktrees::ConflictPrep::Clean => {
-                                let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
-                                landing = Self::dm_applied(landing, applied, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
-                                None
-                            }
-                            worktrees::ConflictPrep::NeedsTeam { files } => Some((files, base_branch.clone())),
-                        }
-                    }
-                }
-            }
-        };
-
-        if let Some((files, base_branch)) = conflicts {
-            self.store.set_channel_landing(id, None)?;
-            self.changed_channel(id);
-            let prompt = format!(
-                "Applying our changes to `{base_branch}` hit merge conflicts in: {}.\n\n\
-                 `{base_branch}` has already been merged into this workspace with conflict markers in place. \
-                 Resolve every conflict cleanly in your workspace, verify tests or checks pass, and do not switch branches.",
-                files.join(", ")
-            );
-            let _ = self.send(id, &prompt, &[], None, None)?;
-            return self.single_channel(id);
-        }
-
-        // The branch of the folder the changes are for is kept with them: it may be another than the last run's.
-        if stored.base_branch.as_deref() != Some(landing.base_branch.as_str()) {
-            self.store.set_channel_git(id, &landing.branch, &landing.base_branch, stored.base_commit.as_deref().unwrap_or_default())?;
-        }
-        self.store.set_channel_landing(id, Some(&landing))?;
-        let channel = self.single_channel(id)?;
-        self.emit_channel(&channel);
-        Ok(channel)
-    }
-
-    /// A DM's card after Apply.
-    fn dm_applied(mut landing: Landing, applied: worktrees::Applied, remote_label: Option<String>) -> Landing {
-        landing.remote_label = remote_label;
-        match applied {
-            worktrees::Applied::Done { .. } | worktrees::Applied::Nothing => {
-                landing.status = LandingStatus::AppliedLocal;
-                landing.error = None;
-            }
-            worktrees::Applied::Moved { now } => return worktrees::asked_again(&landing, now),
-            worktrees::Applied::Stopped { reason, .. } => {
-                landing.status = LandingStatus::Conflict;
-                landing.error = Some(reason);
-            }
-        }
-        landing
-    }
-
-    /// A DM's card after an upload: of its folder's branch, or of its own branch on its own (`separate`).
-    fn dm_pushed(mut landing: Landing, pushed: worktrees::Pushed, separate: bool, remote_label: Option<String>) -> Landing {
-        landing.remote_label = remote_label;
-        match pushed {
-            worktrees::Pushed::Done => {
-                landing.status = if separate { LandingStatus::BranchPushed } else { LandingStatus::AppliedPushed };
-                landing.error = None;
-            }
-            worktrees::Pushed::NoRemote if separate => {
-                landing.remote_label = None;
-                landing.status = LandingStatus::PushBlocked;
-                landing.error = Some("This folder is not connected to an online repository yet.".to_owned());
-            }
-            worktrees::Pushed::NoRemote => {
-                landing.remote_label = None;
-                landing.status = LandingStatus::AppliedLocal;
-                landing.error = None;
-            }
-            worktrees::Pushed::Refused(error) => {
-                landing.status = LandingStatus::PushBlocked;
-                landing.error = Some(error);
-            }
-        }
-        landing
-    }
-
-    /// Snapshots uncommitted changes a DM's agent made in its worktree under `merge_lock` -> `turns[(ws_id, lead)]`.
-    async fn snapshot_team(&self, context: &Context) -> Answer<()> {
-        let Some(wt) = &context.worktree else {
-            return Ok(());
-        };
-        let merge_lock = self.merge_lock(&context.channel_id);
-        let _merge = merge_lock.lock().await;
-        let lead_turn = held(&self.turns).entry((context.channel_id.clone(), LEAD.to_owned())).or_default().clone();
-        let _lead = lead_turn.lock().await;
-        worktrees::snapshot_seat(self.paths(), &wt.team_dir, None, "umbratic: lead edits", &context.copy_ignored).await.map(|_| ())
-    }
-
-    /// The channel's worktree on its branch: made for `access` that writes, and only found for one that reads.
-    /// `None` for a folder that is not a git repository, or one whose channel has no branch yet to read.
-    async fn team_worktree(&self, context: &Context, access: Access) -> Answer<Option<ActiveWorktree>> {
-        let stored = self.store.channel(&context.channel_id)?;
-        let repo_lock = self.repo_lock_for_folder(self.paths(), &context.folder).await;
-        let _repo = repo_lock.lock().await;
-        worktrees::ensure_team_worktree(
-            self.paths(),
-            &self.store,
-            &self.data_dir,
-            &context.folder,
-            &context.channel_id,
-            &context.channel_name,
-            stored.branch.as_deref(),
-            stored.base_branch.as_deref(),
-            stored.base_commit.as_deref(),
-            access,
-            &context.copy_ignored,
-        )
-        .await
-    }
-
-    /// Starts the lead of a channel on a fresh session when its seat changed (another CLI or model).
-    fn fresh_lead(&self, context: &Context) {
-        let lead = &context.team[0];
-        let id = &context.channel_id;
-        let Ok(data) = self.store.snapshot_data(SETTINGS, CURRENT) else { return };
-        let Some(kept) = data.lead_sessions.get(id) else { return };
-        let other_cli = kept.iter().any(|provider| provider != lead.provider.as_str());
-        let other_model = self.store.session_info(id, LEAD, lead.provider).ok().flatten().is_some_and(|info| info.model != lead.model);
-        if !(other_cli || other_model) {
-            return;
-        }
-        let _ = self.store.clear_session(id, LEAD);
-        held(&self.handoffs).remove(id);
-        let usage = ContextUsage { used: 0, window: self.context_window(lead.provider, &lead.model), cached: 0, compacting: false, has_session: false };
-        held(&self.contexts).insert(id.clone(), KeptContext { provider: lead.provider, model: lead.model.clone(), usage: usage.clone() });
-        self.emit_context(id, &usage);
-    }
-
-    /// What a channel's lead is told at the start of a session: its role, its open tasks and the conversation so far.
-    fn lead_brief(&self, context: &Context, cwd: &Path) -> String {
-        let id = &context.channel_id;
-        let stored = self.store.channel(id).ok();
-        let boundary = stored.as_ref().map_or(0, |stored| stored.session_boundary_seq);
-        let newest = self.store.newest(id).unwrap_or(0);
-        let messages = self.store.main_messages_between(id, boundary, newest, 24).unwrap_or_default();
-        let recent = handoff::build_bounded_handoff(None, &messages, None);
-        let open_tasks: Vec<String> = self
-            .store
-            .tasks(id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|kept| unfinished(kept.task.status))
-            .map(|kept| {
-                let status = match kept.task.status {
-                    TaskStatus::Waiting => "waiting",
-                    TaskStatus::Paused => "paused at a usage limit",
-                    TaskStatus::Queued => "queued",
-                    TaskStatus::Reviewing => "reviewing",
-                    _ => "working",
-                };
-                format!("- {}: {}, {status}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle)
-            })
-            .collect();
-        team::lead_brief(&team::LeadBrief {
-            person: &context.person,
-            channel: &context.channel_name,
-            folder: &cwd.display().to_string(),
-            extra_folders: &context.extra_folders,
-            team: &context.team,
-            open_tasks: &open_tasks,
-            recent: &recent,
-            skills: &skills::list(&self.skills_folder()),
-            offline: &offline(&context.team, context.access, context.internet),
-            notes: &self.notes_for(id),
-            big_jobs: self.settings().map(|settings| settings.big_jobs).unwrap_or_default(),
-        })
-    }
-
-    /// The notes of the project a chat is in, as they are now.
-    fn notes_for(&self, channel_id: &str) -> String {
-        self.store.channel(channel_id).and_then(|stored| self.store.project(&stored.project_id)).map(|project| project.notes).unwrap_or_default()
-    }
-
-    /// The pictures a reply shows, each kept with it: files named from the folder the agent works in, or in full.
-    fn shown_in(&self, context: &Context, body: &str) -> Vec<MessageImage> {
-        let home = providers::home();
-        team::pictures(body)
-            .into_iter()
-            .take(MOST_SHOWN)
-            .filter_map(|address| {
-                let from_home = address.strip_prefix("~/").map(|rest| home.join(rest));
-                let mut places = from_home.into_iter().chain([&context.team_cwd, &context.folder].into_iter().map(|folder| folder.join(&address)));
-                let path = places.find(|path| path.is_file())?;
-                if crate::videos::is_video(&path) {
-                    return self.store.keep_video(&context.channel_id, &path, &address);
-                }
-                self.store.keep_shown(&context.channel_id, path, &address)
-            })
-            .collect()
-    }
-
-    /// What the person asked of a channel's lead that its tasks worked on, oldest first: what they wrote since the
-    /// lead's last message before the request (`asked_since`), follow-ups and automations' prompts among it. Not known
-    /// since Umbratic opened, it is what they wrote since the lead last spoke before their newest message. Where the lead
-    /// spoke after the request reached it, as when it was sent while the lead worked, it is their newest message.
-    fn requested(&self, channel_id: &str) -> Vec<String> {
-        let asked_at = self.store.latest_main_seq_before(channel_id, USER, i64::MAX).unwrap_or(0);
-        let newest = self.store.newest(channel_id).unwrap_or(0);
-        let cached_since = held(&self.asked_since).get(channel_id).copied();
-        let since = cached_since.unwrap_or_else(|| self.store.latest_main_seq_before(channel_id, LEAD, asked_at).unwrap_or(0));
-        let asked = |since: i64, upto: i64| -> Vec<String> {
-            self.store
-                .main_messages_between(channel_id, since, upto, 24)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|message| match message.kind {
-                    MessageKind::Message if message.from == USER => Some(message.body),
-                    MessageKind::Automation => serde_json::from_str::<Value>(&message.body).ok().and_then(|body| body["prompt"].as_str().map(str::to_owned)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let found = asked(since, newest);
-        if found.is_empty() {
-            asked(asked_at - 1, asked_at)
-        } else {
-            found
-        }
-    }
-
-    /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
-    /// nothing is left.
-    /// `interrupt` ends a turn early: the next one starts on what waits, in the same session.
-    async fn run(self: Arc<Self>, context: Arc<Context>, mut items: Vec<Item>, cancel: Arc<Notify>, interrupt: Arc<Notify>) {
-        // Ensure the active run entry is always cleared if this task exits or unwinds unexpectedly,
-        // so the channel can never stay permanently locked as `working: true`.
-        struct RunGuard {
-            engine: Arc<Engine>,
-            channel_id: String,
-            /// Which run it is: one that goes on with a request has the id of the one before it.
-            cancel: Arc<Notify>,
-        }
-        impl Drop for RunGuard {
-            fn drop(&mut self) {
-                let removed = {
-                    let mut runs = held(&self.engine.runs);
-                    if runs.get(&self.channel_id).is_some_and(|run| Arc::ptr_eq(&run.cancel, &self.cancel)) {
-                        runs.remove(&self.channel_id)
-                    } else {
-                        None
-                    }
-                };
-                if removed.is_some() {
-                    self.engine.changed_channel(&self.channel_id);
-                }
-            }
-        }
-        let _run_guard = RunGuard { engine: self.clone(), channel_id: context.channel_id.clone(), cancel: cancel.clone() };
-
-        // A channel lead works directly in the channel's folder (without forcing a separate team worktree), while DMs keep their isolated worktree when enabled.
-        let context = if context.direct && context.want_worktrees {
-            match self.team_worktree(&context, context.access).await {
-                Ok(Some(wt)) => Arc::new(Context { team_cwd: wt.team_cwd(), worktree: Some(wt), ..(*context).clone() }),
-                Ok(None) => context,
-                Err(error) => {
-                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                    let _ = self.finish(&context.channel_id);
-                    self.changed_channel(&context.channel_id);
-                    return;
-                }
-            }
-        } else {
-            context
-        };
-
-        let grant_peer_chain: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let bridge_guard: Option<BridgeGrantGuard>;
-        let mut context = match self.ensure_bridge_listener().await {
-            Ok(port) => {
-                let token = crate::link::fresh_token();
-                let next = Arc::new(Context { bridge: Some((port, token.clone())), ..(*context).clone() });
-                held(&self.bridge_grants).insert(
-                    token.clone(),
-                    BridgeGrant {
-                        context: next.clone(),
-                        cancel: cancel.clone(),
-                        subagent_seq: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                        peer_chain: grant_peer_chain.clone(),
-                    },
-                );
-                bridge_guard = Some(BridgeGrantGuard { engine: self.clone(), token });
-                next
-            }
-            Err(error) => {
-                self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                let _ = self.finish(&context.channel_id);
-                self.changed();
-                return;
-            }
-        };
-
-        let mut first = true;
-        loop {
-            let told = held(&self.later).remove(&context.channel_id).unwrap_or_default();
-            items.splice(0..0, told.into_iter().map(|text| Item::plain(text, Vec::new(), false, None)));
-            let person = items.iter().any(|item| item.person);
-            let pending: Vec<(String, bool)> = items.iter().map(|item| (item.text.clone(), item.person)).collect();
-            let mut peer_waiters: Vec<tokio::sync::oneshot::Sender<Result<String, String>>> = Vec::new();
-            let mut turn_chain: Vec<String> = Vec::new();
-            let mut raw_items: Vec<(String, Vec<MessageImage>)> = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(tx) = item.peer_reply {
-                    peer_waiters.push(tx);
-                }
-                for hop in item.peer_chain {
-                    if !turn_chain.contains(&hop) {
-                        turn_chain.push(hop);
-                    }
-                }
-                raw_items.push((item.text, item.images));
-            }
-            *held(&grant_peer_chain) = turn_chain;
-            let (texts, images) = split_waiting(raw_items);
-            let prompt = if context.direct {
-                if first {
-                    texts.join("\n\n")
-                } else {
-                    team::followup_prompt(&texts)
-                }
-            } else if person {
-                // Asked with no task open, it is new work: what the person writes from here on is what it is for.
-                let open = self.store.tasks(&context.channel_id).unwrap_or_default().iter().any(|kept| unfinished(kept.task.status));
-                if !open {
-                    let said = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).unwrap_or(0);
-                    held(&self.asked_since).insert(context.channel_id.clone(), said);
-                }
-                texts.join("\n\n")
-            } else {
-                let active_handles: HashSet<String> = held(&self.activity)
-                    .iter()
-                    .filter(|doing| doing.channel_id == context.channel_id && doing.working)
-                    .map(|doing| doing.handle.clone())
-                    .collect();
-                let still_working: Vec<String> = self
-                    .store
-                    .tasks(&context.channel_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|kept| {
-                        matches!(kept.task.status, TaskStatus::Paused | TaskStatus::Queued | TaskStatus::Reviewing)
-                            || (kept.task.status == TaskStatus::Working && active_handles.contains(&kept.task.handle))
-                    })
-                    .map(|kept| match kept.task.status {
-                        TaskStatus::Queued => format!("- {}: queued", team::named_task(&kept.task.id, &kept.task.title)),
-                        TaskStatus::Reviewing => format!("- {}: reviewing", team::named_task(&kept.task.id, &kept.task.title)),
-                        _ => format!("- {}: {}", team::named_task(&kept.task.id, &kept.task.title), kept.task.handle),
-                    })
-                    .collect();
-                let asked = if still_working.is_empty() { self.requested(&context.channel_id) } else { Vec::new() };
-                team::wake_prompt(&texts.join("\n\n"), &context.person, &still_working, &asked)
-            };
-            first = false;
-            let newest_before = self.store.newest(&context.channel_id).unwrap_or(0);
-            if !context.direct {
-                let team = self.fresh_team(&context);
-                if team != context.team {
-                    context = Arc::new(Context { team, ..(*context).clone() });
-                    if let Some(guard) = bridge_guard.as_ref() {
-                        if let Some(grant) = held(&self.bridge_grants).get_mut(&guard.token) {
-                            grant.context = context.clone();
-                        }
-                    }
-                }
-            }
-            let lead = context.team[0].clone();
-            // A channel's lead on a CLI at its limit waits for it without trying.
-            let waits = if context.direct { None } else { self.limited_until(lead.provider) };
-            let turned = match waits {
-                Some(_) => None,
-                None => {
-                    if !context.direct {
-                        self.fresh_lead(&context);
-                    }
-                    Some(tokio::select! {
-                        biased;
-                        _ = cancel.notified() => return,
-                        // Ended early, the turn says nothing: what it did is in its session.
-                        _ = interrupt.notified() => Ok(Turned::default()),
-                        turned = self.turn_in(&context, &context.team_cwd, &lead, &prompt, &images) => turned,
-                    })
-                }
-            };
-            let turned = match (turned, waits) {
-                (_, Some(until)) => {
-                    let mut waiting = pending;
-                    waiting.extend(self.finish(&context.channel_id).into_iter().map(|item| (item.text, item.person)));
-                    return self.pause_lead(&context.channel_id, lead.provider, until, waiting);
-                }
-                (Some(Err(error)), None) if !context.direct => match self.hit_limit(lead.provider, &error) {
-                    Some(until) => {
-                        let mut waiting = pending;
-                        waiting.extend(self.finish(&context.channel_id).into_iter().map(|item| (item.text, item.person)));
-                        return self.pause_lead(&context.channel_id, lead.provider, until, waiting);
-                    }
-                    None => Err(error),
-                },
-                (Some(turned), _) => turned,
-                (None, None) => return,
-            };
-            *held(&grant_peer_chain) = Vec::new();
-            match turned {
-                Ok(Turned { reply, speed, suggestion }) => {
-                    // With its answers told as they came, the reply may be empty: they are what the peer hears.
-                    if !peer_waiters.is_empty() {
-                        let answer = if reply.trim().is_empty() { self.told_since(&context.channel_id, newest_before) } else { reply.clone() };
-                        for tx in peer_waiters.drain(..) {
-                            let _ = tx.send(Ok(answer.clone()));
-                        }
-                    }
-                    if context.direct {
-                        let _ = self.snapshot_team(&context).await;
-                    }
-                    // A channel's lead says only what the person needs to hear: `NOTHING` is not shown.
-                    let spoken = if context.direct { reply.trim().to_owned() } else { team::spoken(&reply) };
-                    let said = if spoken.is_empty() {
-                        None
-                    } else {
-                        self.say_written(&context, LEAD, &[USER], MessageKind::Message, true, &spoken, None, false, speed)
-                    };
-                    if let (Some(said), Some(suggestion)) = (&said, &suggestion) {
-                        let _ = self.store.set_suggestion(&context.channel_id, said.seq, suggestion);
-                    }
-                    let started = held(&self.runs)
-                        .get_mut(&context.channel_id)
-                        .filter(|run| run.id == context.run_id)
-                        .map(|run| std::mem::take(&mut run.started))
-                        .unwrap_or_default();
-                    // The tasks it started hang under what it said last in this turn: its reply, or what it told the
-                    // person as it started them.
-                    let root = said
-                        .as_ref()
-                        .map(|said| said.seq)
-                        .or_else(|| self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).ok().filter(|seq| *seq > newest_before));
-                    if let Some(root) = root {
-                        for id in started {
-                            let _ = self.store.set_task_root(&context.channel_id, &id, root);
-                            self.task_changed(&context.channel_id, &id);
-                        }
-                    }
-                    let waits = team::waiting(MessageKind::Message, &reply).is_some();
-                    if let (true, false, Some(wt)) = (context.direct, waits || self.has_waiting(&context.channel_id), &context.worktree) {
-                        self.finalize_run_landing(&context.channel_id, &context.run_id, wt).await;
-                    }
-                }
-                Err(error) => {
-                    for tx in peer_waiters.drain(..) {
-                        let _ = tx.send(Err(error.clone()));
-                    }
-                    self.say_with_snapshot(&context, LEAD, &[USER], MessageKind::Error, true, &error, None, false);
-                }
-            }
-            items = self.finish(&context.channel_id);
-            if items.is_empty() {
-                return self.changed_channel(&context.channel_id);
-            }
-            self.changed_channel(&context.channel_id);
-        }
-    }
-
-    // ---- Skills
-
-    fn skills_folder(&self) -> PathBuf {
-        skills::folder(&self.data_dir)
-    }
-
-    /// Tells every window what saved skills there are now.
-    fn skills_changed(&self) {
-        let all = skills::list(&self.skills_folder());
-        self.emit("skills", &all);
-    }
-
-    /// The lead keeps a skill, in place of the one of its name if there is one, and the channel shows a quiet line
-    /// saying so.
-    fn lead_saves_skill(&self, context: &Context, name: &str, description: &str, body: &str) -> Answer<String> {
-        let saved = skills::save(&self.skills_folder(), name, description, body)?;
-        self.skills_changed();
-        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Skill, true, &saved.name, None, false);
-        Ok(format!("Saved skill {}.", saved.name))
-    }
-
-    /// The skills a task's worker is given, by name, each once. A name that is not a skill is refused, with the names
-    /// there are.
-    fn task_skills(&self, names: &[String]) -> Answer<Vec<SkillText>> {
-        let folder = self.skills_folder();
-        let mut out: Vec<SkillText> = Vec::new();
-        for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
-            if !out.iter().any(|skill| skill.name == name) {
-                out.push(skills::get(&folder, name)?);
-            }
-        }
-        Ok(out)
-    }
-
-    // ---- Automations
-
-    /// Tells every window what automations there are now, and has the one that runs them look again.
-    fn automations_changed(&self) {
-        if let Ok(all) = self.store.automations() {
-            self.emit("automations", &all);
-        }
-        self.automations_changed.notify_one();
-    }
-
-    /// Runs the automations as long as the engine is open: each when it is due, and then sleeps until the next one is,
-    /// or until they change. A run missed while the computer slept or Umbratic was closed runs once, as it opens again.
-    async fn keep_time(engine: std::sync::Weak<Engine>) {
-        let (changed, clock) = match engine.upgrade() {
-            Some(engine) => {
-                engine.ready().await;
-                (engine.automations_changed.clone(), engine.clock.clone())
-            }
-            None => return,
-        };
-        loop {
-            let next = {
-                let Some(engine) = engine.upgrade() else { return };
-                engine.run_due_automations();
-                engine.store.automations().unwrap_or_default().iter().filter(|kept| !kept.paused).map(|kept| kept.next_run).min()
-            };
-            // One still due is one whose next time could not be saved, as on a full disk.
-            let wait = next.map_or(AUTOMATIONS_NAP, |at| match u64::try_from(at - clock()) {
-                Ok(left) if left > 0 => Duration::from_millis(left).min(AUTOMATIONS_NAP),
-                _ => AUTOMATIONS_RETRY,
-            });
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = changed.notified() => {}
-            }
-        }
-    }
-
-    /// Runs every automation that is due and not paused.
-    fn run_due_automations(self: &Arc<Self>) {
-        let _one = held(&self.firing);
-        let now = (self.clock)();
-        let due = self.store.automations().unwrap_or_default().into_iter().filter(|kept| !kept.paused && kept.next_run <= now);
-        for automation in due {
-            let id = automation.id.clone();
-            if let Err(error) = self.run_automation(automation, true) {
-                crate::log_warn!("engine", "automation {id} could not run: {error}");
-            }
-        }
-    }
-
-    /// Returns whether `dm_id` is exclusively dedicated to `automation.id` (not shared with another automation and
-    /// not a personal chat that started with a user message or another automation's trigger).
-    fn is_dedicated_automation_dm(&self, automation: &Automation, dm_id: &str) -> bool {
-        let shared = self
-            .store
-            .automations()
-            .ok()
-            .is_some_and(|list| list.iter().any(|other| other.id != automation.id && other.last_channel_id.as_deref() == Some(dm_id)));
-        if shared {
-            return false;
-        }
-        let Ok(messages) = self.store.messages(dm_id) else {
-            return false;
-        };
-        let mut saw_first = false;
-        for message in messages.iter().filter(|message| message.main) {
-            if !saw_first {
-                saw_first = true;
-                if message.kind != MessageKind::Automation {
-                    return false;
-                }
-                let id = serde_json::from_str::<Value>(&message.body).ok().and_then(|value| value["id"].as_str().map(str::to_owned));
-                if id.as_deref() != Some(automation.id.as_str()) {
-                    return false;
-                }
-            } else if message.kind == MessageKind::Automation {
-                let id = serde_json::from_str::<Value>(&message.body).ok().and_then(|value| value["id"].as_str().map(str::to_owned));
-                if let Some(other_id) = id.filter(|value| !value.is_empty()) {
-                    if other_id != automation.id {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Reuses this automation's own dedicated direct chat when it still exists and matches `project_id`, `seat` and
-    /// `folder`, or creates a fresh dedicated direct chat in `project_id` named after the automation so scheduled runs
-    /// never collide with personal chats or with other automations.
-    fn ensure_automation_dm(&self, automation: &Automation, project_id: &str, seat: &Seat, folder: Option<&str>) -> Answer<Channel> {
-        if let Some(existing_id) = automation.last_channel_id.as_deref() {
-            if let Ok(existing) = self.store.channel(existing_id) {
-                if existing.kind == ChannelKind::Dm
-                    && existing.project_id == project_id
-                    && Self::chats_with(&existing, seat.provider, &seat.model)
-                    && existing.folder.as_deref() == folder
-                    && self.is_dedicated_automation_dm(automation, existing_id)
-                {
-                    let mut kept_seat = existing.model.clone().unwrap_or_else(|| Seat {
-                        provider: seat.provider,
-                        model: seat.model.clone(),
-                        effort: DEFAULT.to_owned(),
-                        fast: false,
-                    });
-                    let before = kept_seat.clone();
-                    if !seat.effort.is_empty() {
-                        kept_seat.effort = seat.effort.clone();
-                    }
-                    kept_seat.fast = seat.fast;
-                    if kept_seat != before {
-                        self.store.set_channel_model(&existing.id, &kept_seat)?;
-                    }
-                    return self.single_channel(&existing.id);
-                }
-            }
-        }
-        let effort = if !seat.effort.is_empty() {
-            seat.effort.clone()
-        } else {
-            self.settings()?.efforts.get(&format!("{}/{}", seat.provider.as_str(), seat.model)).cloned().unwrap_or_else(|| DEFAULT.to_owned())
-        };
-        let dm_seat = Seat { provider: seat.provider, model: seat.model.clone(), effort, fast: seat.fast };
-        let name = chat_name(&automation.title).unwrap_or_else(|| NEW_CHAT.to_owned());
-        let created = self.store.add_automation_chat(project_id, &name, folder, &dm_seat)?;
-        self.changed();
-        self.single_channel(&created.id)
-    }
-
-    /// Makes the folder a chat's automations keep their files in, so that the turn may write there. Returns its path.
-    fn make_automation_files(&self, channel_id: &str) -> Answer<String> {
-        let folder = self.store.automation_files(channel_id);
-        std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a folder for the automation's files: {error}."))?;
-        Ok(folder.display().to_string())
-    }
-
-    /// Deletes an automation, and the skills it follows that no other automation does. Returns those skills, or None when
-    /// there is no such automation.
-    fn delete_automation(&self, id: &str) -> Answer<Option<Vec<String>>> {
-        let Ok(automation) = self.store.automation(id) else { return Ok(None) };
-        self.store.remove_automation(id)?;
-        self.automations_changed();
-        let others = self.store.automations()?;
-        // The channel's folder for them goes with the last one when nothing was kept in it: `remove_dir` takes only an
-        // empty folder.
-        if !others.iter().any(|other| other.channel_id == automation.channel_id) {
-            let _ = std::fs::remove_dir(self.store.automation_files(&automation.channel_id));
-        }
-        let mut gone = Vec::new();
-        for skill in automation.skills.iter().filter(|skill| !others.iter().any(|other| other.skills.contains(skill))) {
-            if skills::remove(&self.skills_folder(), skill)? {
-                gone.push(skill.clone());
-            }
-        }
-        if !gone.is_empty() {
-            self.skills_changed();
-        }
-        Ok(Some(gone))
-    }
-
-    /// Runs an automation. Run on its schedule, its next run is the first after now, so runs it missed come to one, and
-    /// is saved before it starts: one that cannot start waits for its next time. A one-time one is gone once it ran, and
-    /// paused when it could not. What went wrong is said in its channel. Run by the person, its schedule stays as it is.
-    fn run_automation(self: &Arc<Self>, mut automation: Automation, scheduled: bool) -> Answer<()> {
-        let now = (self.clock)();
-        let once = matches!(automation.schedule, Schedule::Once { .. });
-        if scheduled {
-            match automations::next_run_after(&automation.schedule, now, Some(now)).filter(|_| !once) {
-                Some(next) => automation.next_run = next,
-                None => automation.paused = true,
-            }
-            self.store.put_automation(&automation)?;
-        }
-        let started = self.start_automation(&mut automation);
-        if started.is_ok() && once {
-            self.store.remove_automation(&automation.id)?;
-        } else {
-            if started.is_ok() {
-                automation.last_run = Some(now);
-            }
-            self.store.put_automation(&automation)?;
-        }
-        if let (Err(error), true) = (&started, scheduled) {
-            let after = if once { " It is paused." } else { "" };
-            let body = format!("The automation '{}' could not start: {error}{after}", automation.title);
-            if let Ok(message) = self.store.post(Draft {
-                channel_id: &automation.channel_id,
-                run_id: &random_id(8),
-                from: AUTOMATION,
-                to: vec![USER.to_owned()],
-                kind: MessageKind::Error,
-                main: true,
-                body: &body,
-                images: Vec::new(),
-                verdict: None,
-                author: None,
-                thread: None,
-            }) {
-                self.emit("message", &message);
-                self.changed_channel(&automation.channel_id);
-            }
-        }
-        self.automations_changed();
-        started
-    }
-
-    /// Runs an automation: when `model` is set and its CLI is available, opens or reuses that automation's own
-    /// dedicated DM with that seat in the channel's folder and sends the automation's prompt there using the normal
-    /// DM run path (trigger message, queueing when busy, Stop, Clear, steps, attribution). Otherwise sends the prompt
-    /// to the channel's lead as the person's would (posting a quiet notice in the channel if falling back from an
-    /// unavailable model).
-    fn start_automation(self: &Arc<Self>, automation: &mut Automation) -> Answer<()> {
-        let stored = self.store.channel(&automation.channel_id)?;
-        let (fallback_note, notice_line) = match &automation.model {
-            Some(seat) => {
-                let providers = held(&self.providers);
-                let provider = providers.iter().find(|provider| provider.id == seat.provider);
-                let available = providers.is_empty() || provider.is_some_and(|provider| provider.installed && provider.signed_in);
-                if available {
-                    (None, None)
-                } else {
-                    let label = provider
-                        .and_then(|provider| provider.models.iter().find(|model| model.id == seat.model).map(|model| model.label.as_str()))
-                        .unwrap_or(&seat.model);
-                    let reason = if provider.is_some_and(|provider| !provider.installed) { "isn't installed" } else { "isn't signed in" };
-                    (
-                        Some("The model chosen for this automation isn't available, so the team runs it.".to_owned()),
-                        Some(format!("{label} {reason}, so the team ran this.")),
-                    )
-                }
-            }
-            None => (None, None),
-        };
-        let mut body_json = json!({"id": automation.id, "title": automation.title, "prompt": automation.prompt, "skills": automation.skills});
-        if let Some(seat) = &automation.model {
-            body_json["model"] = serde_json::to_value(seat).unwrap_or(Value::Null);
-        }
-        let body = body_json.to_string();
-        if let Some(seat) = automation.model.clone().filter(|_| fallback_note.is_none()) {
-            let dm = self.ensure_automation_dm(automation, &stored.project_id, &seat, stored.folder.as_deref())?;
-            automation.last_channel_id = Some(dm.id.clone());
-            match self.task_skills(&automation.skills) {
-                Err(error) => {
-                    let run_id = random_id(8);
-                    if let Ok(message) = self.store.post(Draft {
-                        channel_id: &dm.id,
-                        run_id: &run_id,
-                        from: AUTOMATION,
-                        to: vec![USER.to_owned()],
-                        kind: MessageKind::Error,
-                        main: true,
-                        body: &error,
-                        images: Vec::new(),
-                        verdict: None,
-                        author: None,
-                        thread: None,
-                    }) {
-                        self.emit("message", &message);
-                        self.changed_channel(&dm.id);
-                    }
-                }
-                Ok(skills) => {
-                    let keep = self.make_automation_files(&dm.id)?;
-                    let prompt = team::automation_model_prompt(&automation.title, &stored.name, &automation.prompt, &skills, &keep);
-                    self.send_automation_to_dm(&dm.id, &automation.title, &body, &prompt)?;
-                }
-            }
-        } else {
-            automation.last_channel_id = None;
-            let prompt_text = match &fallback_note {
-                Some(note) => format!("{note}\n\n{}", automation.prompt),
-                None => automation.prompt.clone(),
-            };
-            let keep = self.make_automation_files(&stored.id)?;
-            let text = team::from_automation(&automation.title, &stored.name, &prompt_text, &automation.skills, &keep);
-            let item = Item::plain(text, Vec::new(), true, None);
-            let mut runs = held(&self.runs);
-            let run_id = runs.get(&stored.id).map_or_else(|| random_id(8), |run| run.id.clone());
-            let message = self.store.post(Draft {
-                channel_id: &automation.channel_id,
-                run_id: &run_id,
-                from: AUTOMATION,
-                to: vec![LEAD.to_owned()],
-                kind: MessageKind::Automation,
-                main: true,
-                body: &body,
-                images: Vec::new(),
-                verdict: None,
-                author: None,
-                thread: None,
-            })?;
-            let notice = notice_line.and_then(|text| {
-                self.store
-                    .post(Draft {
-                        channel_id: &automation.channel_id,
-                        run_id: &run_id,
-                        from: AUTOMATION,
-                        to: vec![USER.to_owned()],
-                        kind: MessageKind::Message,
-                        main: true,
-                        body: &text,
-                        images: Vec::new(),
-                        verdict: None,
-                        author: None,
-                        thread: None,
-                    })
-                    .ok()
-            });
-            match runs.get_mut(&stored.id) {
-                Some(run) => run.waiting.push(item),
-                // A lead paused at a usage limit reads it when it goes on.
-                None if stored.paused_until.is_some() => {
-                    let mut waiting = stored.paused_items.clone();
-                    waiting.push((item.text, true));
-                    self.store.set_channel_paused(&stored.id, stored.paused_until, &stored.paused_by, &waiting)?;
-                }
-                None => {
-                    let settings = self.settings()?;
-                    let folder = self.folder_of(&stored);
-                    if stored.folder.is_none() {
-                        std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-                    }
-                    self.start_run(&mut runs, stored, folder, &settings, run_id, vec![item]);
-                }
-            }
-            drop(runs);
-            self.emit("message", &message);
-            if let Some(notice) = notice {
-                self.emit("message", &notice);
-            }
-            self.changed_channel(&automation.channel_id);
-        }
-        Ok(())
-    }
-
-    /// Sends a single-model automation trigger and prompt into a DM using the normal DM run path: unarchives if
-    /// archived, names a new chat after the automation, posts a `MessageKind::Automation` trigger, and either queues
-    /// behind an active run or starts a new run.
-    fn send_automation_to_dm(self: &Arc<Self>, dm_id: &str, title: &str, trigger_body: &str, prompt_text: &str) -> Answer<()> {
-        let stored = self.store.channel(dm_id)?;
-        let settings = self.settings()?;
-        if stored.archived {
-            self.store.set_archived(std::slice::from_ref(&stored.id), false)?;
-            self.changed_channel(dm_id);
-        }
-        if self.store.newest(dm_id)? == 0 {
-            let name = if stored.name == NEW_CHAT { chat_name(title) } else { None };
-            self.store.begin_chat(dm_id, name.as_deref())?;
-        }
-        let folder = self.folder_of(&stored);
-        if stored.folder.is_none() {
-            std::fs::create_dir_all(&folder).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
-        }
-        let mut runs = held(&self.runs);
-        let message = match runs.get_mut(dm_id) {
-            Some(run) => {
-                let message = self.store.post(Draft {
-                    channel_id: dm_id,
-                    run_id: &run.id,
-                    from: AUTOMATION,
-                    to: vec![LEAD.to_owned()],
-                    kind: MessageKind::Automation,
-                    main: true,
-                    body: trigger_body,
-                    images: Vec::new(),
-                    verdict: None,
-                    author: None,
-                    thread: None,
-                })?;
-                run.waiting.push(Item::plain(prompt_text.to_owned(), Vec::new(), true, Some(message.id.clone())));
-                message
-            }
-            None => {
-                let run_id = random_id(8);
-                let message = self.store.post(Draft {
-                    channel_id: dm_id,
-                    run_id: &run_id,
-                    from: AUTOMATION,
-                    to: vec![LEAD.to_owned()],
-                    kind: MessageKind::Automation,
-                    main: true,
-                    body: trigger_body,
-                    images: Vec::new(),
-                    verdict: None,
-                    author: None,
-                    thread: None,
-                })?;
-                let mut items: Vec<Item> = stored.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
-                if stored.paused_until.is_some() {
-                    self.store.set_channel_paused(dm_id, None, &[], &[])?;
-                }
-                items.push(Item::plain(prompt_text.to_owned(), Vec::new(), true, None));
-                self.start_run(&mut runs, stored, folder, &settings, run_id, items);
-                message
-            }
-        };
-        drop(runs);
-        self.emit("message", &message);
-        self.changed_channel(dm_id);
-        Ok(())
-    }
-
-    /// Keeps a new automation of a channel, its next run worked out from now.
-    fn add_automation(&self, channel_id: &str, title: &str, prompt: &str, schedule: Schedule, skills: Vec<String>, model: Option<Seat>) -> Answer<Automation> {
-        let stored = self.store.channel(channel_id)?;
-        if stored.kind != ChannelKind::Channel {
-            return Err("Only a channel's lead runs automations.".to_owned());
-        }
-        let (title, prompt) = automations::check_words(title, prompt)?;
-        let schedule = schedule.checked()?;
-        let now = (self.clock)();
-        let next_run = automations::next_run(&schedule, now).ok_or_else(|| "That time has passed.".to_owned())?;
-        let automation = Automation {
-            id: random_id(4),
-            channel_id: channel_id.to_owned(),
-            title,
-            prompt,
-            schedule,
-            skills,
-            model,
-            last_channel_id: None,
-            next_run,
-            last_run: None,
-            paused: false,
-            created_at: now,
-        };
-        self.store.put_automation(&automation)?;
-        self.automations_changed();
-        Ok(automation)
-    }
-
-    /// The lead schedules work in its channel, with skills for its task, and the channel shows a quiet line saying
-    /// so. Says it back in words.
-    fn lead_schedules(&self, context: &Context, title: &str, prompt: &str, schedule: Value, skills: &[String], model: Option<Value>) -> Answer<String> {
-        let schedule = automations::read(schedule)?;
-        let model = model.map(automations::read_model).transpose()?.flatten();
-        let skills: Vec<String> = self.task_skills(skills)?.into_iter().map(|skill| skill.name).collect();
-        let automation = self.add_automation(&context.channel_id, title, prompt, schedule, skills, model)?;
-        let line = json!({"id": automation.id, "title": automation.title}).to_string();
-        self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Scheduled, true, &line, None, false);
-        Ok(format!("Scheduled {}.", automations::line(&automation)))
-    }
-
-    /// The lead removes one of its channel's automations.
-    fn lead_unschedules(&self, context: &Context, id: &str) -> Answer<String> {
-        let automation = self.store.automation(id).ok().filter(|kept| kept.channel_id == context.channel_id);
-        let automation = automation.ok_or_else(|| format!("There is no automation {id} in this channel."))?;
-        let skills = self.delete_automation(id)?.unwrap_or_default();
-        let also = if skills.is_empty() { String::new() } else { format!(" and its skills {}", skills.join(", ")) };
-        Ok(format!("Removed '{}'{also}.", automation.title))
-    }
-
-    /// Lists the automations of the lead's channel.
-    fn lead_lists_schedules(&self, context: &Context) -> Answer<String> {
-        let lines: Vec<String> = self
-            .store
-            .automations()?
-            .iter()
-            .filter(|kept| kept.channel_id == context.channel_id)
-            .map(|kept| format!("- {}", automations::line(kept)))
-            .collect();
-        Ok(if lines.is_empty() { "This channel has no automations.".to_owned() } else { lines.join("\n") })
-    }
-
-    /// The choices for who can run a scheduled automation: Team first, then each signed-in model's label and the
-    /// `provider`/`model` values to pass as `schedule`'s `model`.
-    fn lead_schedule_models(&self) -> Answer<String> {
-        let mut lines = vec!["- Team (omit `model`)".to_owned()];
-        for provider in held(&self.providers).iter().filter(|provider| provider.installed && provider.signed_in) {
-            for model in &provider.models {
-                lines.push(format!("- {} (provider: {}, model: {})", model.label, provider.id.as_str(), model.id));
-            }
-        }
-        Ok(lines.join("\n"))
-    }
-
-    // ---- Tasks
-
-    /// Shows a task as it is now.
-    fn task_changed(&self, channel_id: &str, id: &str) {
-        if self.events.receiver_count() == 0 {
-            return;
-        }
-        if let Ok(Some(kept)) = self.store.task(channel_id, id) {
-            self.emit("task", &kept.task);
-        }
-        self.changed_channel(channel_id);
-    }
-
-    /// A task that can still be worked on: one not done and not stopped.
-    fn task_to_go_on(&self, channel_id: &str, id: &str) -> Answer<StoredTask> {
-        let id = id.trim().trim_start_matches('#');
-        let kept = self.store.task(channel_id, id)?.ok_or_else(|| format!("There is no task {id} in this channel."))?;
-        if matches!(kept.task.status, TaskStatus::Done | TaskStatus::Stopped) {
-            return Err(format!("{} is over: start a new task for more.", team::named_task(&kept.task.id, &kept.task.title)));
-        }
-        Ok(kept)
-    }
-
-    /// Keeps a message in a task's thread and shows it.
-    #[allow(clippy::too_many_arguments)]
-    fn say_in_task(&self, kept: &StoredTask, from: &str, to: &str, kind: MessageKind, body: &str, verdict: Option<Verdict>, author: Option<Author>) {
-        let run_id = task_run(&kept.task.id);
-        let draft = Draft {
-            channel_id: &kept.task.channel_id,
-            run_id: &run_id,
-            from,
-            to: vec![to.to_owned()],
-            kind,
-            main: false,
-            body,
-            images: Vec::new(),
-            verdict,
-            author,
-            thread: Some(&kept.task.id),
-        };
-        if let Ok(message) = self.store.post(draft) {
-            self.emit("message", &message);
-            self.task_changed(&kept.task.channel_id, &kept.task.id);
-        }
-    }
-
-    /// Ends a task: its seat is free again, and what a writing one left in its seat's worktree goes with its next task.
-    fn end_task(&self, kept: &StoredTask, status: TaskStatus) {
-        let channel_id = &kept.task.channel_id;
-        if status != TaskStatus::Done && kept.task.writes && kept.worktree.is_some() {
-            let _ = self.store.set_seat_state(channel_id, &kept.task.handle, SeatState::Clean, None);
-        }
-        held(&self.baselines).remove(&(channel_id.clone(), kept.task.id.clone()));
-        let _ = self.store.set_task_status(channel_id, &kept.task.id, status);
-        self.task_changed(channel_id, &kept.task.id);
-    }
-
-    /// Where a task's worker works, and what it may do there.
-    async fn task_place(&self, context: &Context, kept: &StoredTask) -> (PathBuf, Access) {
-        if !kept.task.writes {
-            let cwd = if context.want_worktrees {
-                worktrees::existing_team_cwd(self.paths(), &self.data_dir, &context.folder, &context.channel_id).await
-            } else {
-                None
-            };
-            return (cwd.unwrap_or_else(|| context.folder.clone()), Access::Read);
-        }
-        (kept.worktree.as_ref().map_or_else(|| context.folder.clone(), PathBuf::from), context.access)
-    }
-
-    /// The lead starts a task: picks a free worker seat immediately, or enqueues the task when all seats are busy
-    /// (with `worker` omitted) so it dispatches automatically as soon as any worker finishes.
-    async fn start_task(
-        self: &Arc<Self>,
-        context: &Arc<Context>,
-        title: &str,
-        prompt: &str,
-        writes: bool,
-        worker: Option<&str>,
-        skill_names: &[String],
-    ) -> Answer<String> {
-        let title: String = title.trim().chars().take(80).collect::<String>().trim().to_owned();
-        let prompt = prompt.trim();
-        if title.is_empty() || prompt.is_empty() {
-            return Err("A task needs a title and a prompt.".to_owned());
-        }
-        let length = prompt.chars().count();
-        if length > MAX_TASK_PROMPT {
-            return Err(format!(
-                "That prompt is {length} characters, and a task's prompt can be at most {MAX_TASK_PROMPT}: keep the context pack focused on the files and lines needed."
-            ));
-        }
-        let team = self.fresh_team(context);
-        let workers: Vec<&Agent> = team.iter().filter(|agent| agent.role == Role::Worker).collect();
-        if workers.is_empty() {
-            return Err("This team has no workers, so it cannot start tasks.".to_owned());
-        }
-        if writes && context.access == Access::Read {
-            return Err("This team only reads, so a task cannot write.".to_owned());
-        }
-        let task_skills = self.task_skills(skill_names)?;
-        let skill_names: Vec<String> = task_skills.iter().map(|skill| skill.name.clone()).collect();
-        let tasks = self.store.tasks(&context.channel_id)?;
-        let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
-        let seat_busy = |handle: &str| open.iter().find(|kept| kept.task.handle == handle && occupies_seat(kept.task.status));
-        let named = |kept: &StoredTask| team::named_task(&kept.task.id, &kept.task.title);
-
-        let chosen = match worker.map(|name| name.trim().trim_start_matches('@').to_ascii_lowercase()) {
-            Some(name) => {
-                let Some(agent) = workers.iter().find(|agent| agent.handle == name) else {
-                    let handles: Vec<&str> = workers.iter().map(|agent| agent.handle.as_str()).collect();
-                    return Err(format!("There is no {name} on this team. Its workers are {}.", handles.join(", ")));
-                };
-                if let Some(kept) = seat_busy(&agent.handle) {
-                    return Err(format!("{name} is busy with {}.", named(kept)));
-                }
-                Some(*agent)
-            }
-            None => workers.iter().find(|agent| seat_busy(&agent.handle).is_none()).copied(),
-        };
-
-        let root = self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX)?;
-        let Some(agent) = chosen else {
-            // All worker seats are busy: enqueue automatically so the first worker to finish picks it up.
-            let queued_count = open.iter().filter(|kept| kept.task.status == TaskStatus::Queued).count();
-            let provisional = workers[queued_count % workers.len()];
-            let kept =
-                self.store.add_queued_task(&context.channel_id, &provisional.handle, &title, writes, prompt, &Author::from(provisional), root, &skill_names)?;
-            if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
-                run.started.push(kept.task.id.clone());
-            }
-            self.task_changed(&context.channel_id, &kept.task.id);
-            return Ok(format!("Queued {} (all workers busy; it will start automatically as soon as a worker is free).", named(&kept)));
-        };
-
-        // A writing task works in a worktree of its own, from the channel's branch. Without git, only one writing
-        // task modifies the folder at a time: queue overflow when `worker` is unset, or report when pinned.
-        let wt = if writes { self.team_worktree(context, context.access).await? } else { None };
-        if writes && wt.is_none() {
-            if let Some(existing) = open.iter().find(|kept| kept.task.writes && kept.task.status != TaskStatus::Queued) {
-                if worker.is_some() {
-                    return Err(format!(
-                        "{} is not a git repository, so one writing task works in it at a time, and {} is writing there now.",
-                        context.folder.display(),
-                        named(existing)
-                    ));
-                }
-                let kept = self.store.add_queued_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
-                if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
-                    run.started.push(kept.task.id.clone());
-                }
-                self.task_changed(&context.channel_id, &kept.task.id);
-                return Ok(format!("Queued {} (waiting for {} to finish writing in this non-git folder).", named(&kept), named(existing)));
-            }
-        }
-
-        let kept = self.store.add_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
-        if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
-            run.started.push(kept.task.id.clone());
-        }
-        if let Err(error) = self.launch_task(context, kept.clone(), agent, wt, &task_skills).await {
-            self.end_task(&kept, TaskStatus::Failed);
-            return Err(error);
-        }
-        Ok(format!("Started {} on {}.", named(&kept), agent.handle))
-    }
-
-    /// Prepares a task's worktree (if writing), posts its prompt to the task thread, and starts its worker turn.
-    async fn launch_task(
-        self: &Arc<Self>,
-        context: &Arc<Context>,
-        mut kept: StoredTask,
-        agent: &Agent,
-        wt: Option<ActiveWorktree>,
-        task_skills: &[SkillText],
-    ) -> Answer<()> {
-        let mut has_worktree = false;
-        if kept.task.writes {
-            if let Some(wt) = wt {
-                let dir = {
-                    let merge_lock = self.merge_lock(&context.channel_id);
-                    let _merge = merge_lock.lock().await;
-                    let repo_lock = self.repo_lock(&wt.repo_root);
-                    let _repo = repo_lock.lock().await;
-                    // What the lead or the person committed since the last task is there for this one to build on.
-                    worktrees::catch_up(self.paths(), &wt.team_dir, &format!("refs/heads/{}", wt.base_branch)).await;
-                    worktrees::prepare_worker_worktree(
-                        self.paths(),
-                        &self.store,
-                        &self.data_dir,
-                        &wt.repo_root,
-                        &wt.rel_prefix,
-                        &context.channel_id,
-                        &agent.handle,
-                        &wt.branch,
-                        &context.copy_ignored,
-                    )
-                    .await?
-                };
-                let head = self.paths().git(&dir, &["rev-parse", "HEAD"]).await?;
-                let cwd = wt.seat_cwd(&dir).display().to_string();
-                let base = head.stdout.trim().to_owned();
-                self.store.set_task_worktree(&context.channel_id, &kept.task.id, Some(&cwd), Some(&base))?;
-                (kept.worktree, kept.base) = (Some(cwd), Some(base));
-                has_worktree = true;
-            } else {
-                let baseline = worktrees::capture_direct_baseline(self.paths(), &context.folder).await;
-                held(&self.baselines).insert((context.channel_id.clone(), kept.task.id.clone()), baseline);
-            }
-        }
-        let lead_author = self.fresh_team(context).first().map(Author::from);
-        self.task_changed(&context.channel_id, &kept.task.id);
-        self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, &kept.task.request, None, lead_author);
-
-        let (cwd, _) = self.task_place(context, &kept).await;
-        let brief = team::worker_brief(
-            &agent.handle,
-            &cwd.display().to_string(),
-            &context.extra_folders,
-            has_worktree,
-            kept.task.writes,
-            &self.notes_for(&context.channel_id),
-            &kept.task.request,
-            task_skills,
-        );
-        self.tell_worker(context.clone(), &kept, brief, Vec::new(), true);
-        Ok(())
-    }
-
-    /// Dispatches any queued tasks in `context.channel_id` onto newly freed worker seats, FIFO.
-    async fn dispatch_queued(self: &Arc<Self>, context: &Arc<Context>) {
-        let team = self.fresh_team(context);
-        let workers: Vec<Agent> = team.iter().filter(|agent| agent.role == Role::Worker).cloned().collect();
-        if workers.is_empty() {
-            return;
-        }
-        loop {
-            let Ok(tasks) = self.store.tasks(&context.channel_id) else { return };
-            let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
-            let Some(free_agent) =
-                workers.iter().find(|agent| !open.iter().any(|kept| kept.task.handle == agent.handle && occupies_seat(kept.task.status))).cloned()
-            else {
-                return;
-            };
-            let queued: Vec<&StoredTask> = open.iter().copied().filter(|kept| kept.task.status == TaskStatus::Queued).collect();
-            if queued.is_empty() {
-                return;
-            }
-            let has_active_direct_writer = open.iter().any(|kept| kept.task.writes && kept.task.status != TaskStatus::Queued);
-            let mut next_pick = None;
-            let mut cached_wt: Option<Option<ActiveWorktree>> = None;
-            for candidate in queued {
-                if candidate.task.writes {
-                    let wt = match &cached_wt {
-                        Some(wt) => wt.clone(),
-                        None => {
-                            let resolved = self.team_worktree(context, context.access).await.ok().flatten();
-                            cached_wt = Some(resolved.clone());
-                            resolved
-                        }
-                    };
-                    if wt.is_none() && has_active_direct_writer {
-                        continue;
-                    }
-                    next_pick = Some((candidate.clone(), wt));
-                    break;
-                } else {
-                    next_pick = Some((candidate.clone(), None));
-                    break;
-                }
-            }
-            let Some((mut picked, wt)) = next_pick else { return };
-            let author = Author::from(&free_agent);
-            if self.store.assign_task_worker(&context.channel_id, &picked.task.id, &free_agent.handle, &author).is_err() {
-                return;
-            }
-            picked.task.handle = free_agent.handle.clone();
-            picked.task.author = author;
-            picked.task.status = TaskStatus::Working;
-            let task_skills = self.task_skills(&picked.skills).unwrap_or_default();
-            if let Err(error) = self.launch_task(context, picked.clone(), &free_agent, wt, &task_skills).await {
-                self.say_in_task(&picked, &free_agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&free_agent)));
-                self.end_task(&picked, TaskStatus::Failed);
-                self.tell_lead(
-                    &context.channel_id,
-                    Item::plain(
-                        team::worker_failed(&free_agent.handle, &team::named_task(&picked.task.id, &picked.task.title), &context.person),
-                        Vec::new(),
-                        false,
-                        None,
-                    ),
-                );
-            }
-        }
-    }
-
-    /// Gives a task's worker what was written to it: in the turn after the one under way, or in a turn of its own
-    /// in the task's session. `briefed` when the text holds the task's brief. True when it waits for the turn under way.
-    fn tell_worker(self: &Arc<Self>, context: Arc<Context>, kept: &StoredTask, text: String, images: Vec<MessageImage>, briefed: bool) -> bool {
-        let key = (kept.task.channel_id.clone(), kept.task.id.clone());
-        let mut workers = held(&self.workers);
-        if let Some(worker) = workers.get_mut(&key) {
-            worker.queued.push((text, images));
-            return true;
-        }
-        if kept.task.status != TaskStatus::Working {
-            let _ = self.store.set_task_status(&key.0, &key.1, TaskStatus::Working);
-        }
-        let cancel = Arc::new(Notify::new());
-        let task = tokio::spawn(self.clone().work(context, key.1.clone(), text, images, briefed, cancel.clone()));
-        workers.insert(key.clone(), Worker { task, queued: Vec::new(), cancel });
-        drop(workers);
-        self.task_changed(&key.0, &key.1);
-        self.changed_channel(&key.0);
-        false
-    }
-
-    /// A task's worker at work: a turn on what it was given, then one on what was written to it meanwhile, until
-    /// nothing is left. Its last reply is its report to the lead.
-    async fn work(
-        self: Arc<Self>,
-        context: Arc<Context>,
-        task_id: String,
-        mut prompt: String,
-        mut images: Vec<MessageImage>,
-        mut briefed: bool,
-        cancel: Arc<Notify>,
-    ) {
-        let channel_id = context.channel_id.clone();
-        let key = (channel_id.clone(), task_id.clone());
-        /// Frees the task's seat in `workers` however its work ends, unless another worker took the task since.
-        struct Done<'a> {
-            engine: &'a Engine,
-            key: &'a TaskKey,
-            cancel: &'a Arc<Notify>,
-        }
-        impl Done<'_> {
-            /// Frees it, unless written to meanwhile: then it takes what was written, for its next turn.
-            fn release(&self) -> Vec<(String, Vec<MessageImage>)> {
-                self.take(true)
-            }
-
-            /// What was written to it meanwhile, letting go of its seat only when `free` and nothing was.
-            fn take(&self, free: bool) -> Vec<(String, Vec<MessageImage>)> {
-                let mut workers = held(&self.engine.workers);
-                let Some(worker) = workers.get_mut(self.key).filter(|worker| Arc::ptr_eq(&worker.cancel, self.cancel)) else { return Vec::new() };
-                let queued = std::mem::take(&mut worker.queued);
-                if free && queued.is_empty() {
-                    workers.remove(self.key);
-                    drop(workers);
-                    self.engine.changed_channel(&self.key.0);
-                }
-                queued
-            }
-        }
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                while !self.release().is_empty() {}
-            }
-        }
-        let done = Done { engine: &self, key: &key, cancel: &cancel };
-        loop {
-            let Ok(Some(kept)) = self.store.task(&channel_id, &task_id) else { return };
-            let named = team::named_task(&kept.task.id, &kept.task.title);
-            let Some(mut agent) = context.agent(&kept.task.handle).cloned() else {
-                let error = format!("{} is no longer on the team.", kept.task.handle);
-                self.say_in_task(&kept, &kept.task.handle, LEAD, MessageKind::Error, &error, None, None);
-                self.end_task(&kept, TaskStatus::Failed);
-                self.tell_lead(&channel_id, Item::plain(team::worker_failed(&kept.task.handle, &named, &context.person), Vec::new(), false, None));
-                return;
-            };
-            if let Some(seat) = &kept.seat {
-                agent = on_seat(&agent, seat);
-            }
-            // A worker with no session of the task, as when its first turn failed, does not know what it was asked.
-            if !briefed && kept.session.as_deref().is_none_or(|session| !self.kept(&agent, session)) {
-                let (brief, stands) = self.task_so_far(&context, &kept).await;
-                prompt = team::start_over(&brief, &stands, &prompt);
-            }
-            let (cwd, access) = self.task_place(&context, &kept).await;
-            let turned = tokio::select! {
-                biased;
-                _ = cancel.notified() => return,
-                turned = self.task_turn(&context, &kept.task.id, &agent, &cwd, access, kept.session.as_deref(), &prompt, &images) => turned,
-            };
-            let reply = match turned {
-                Ok(reply) => reply,
-                Err(error) => {
-                    // At a usage limit the worker pauses on its own CLI until the limit resets.
-                    if let Some(until) = self.hit_limit(agent.provider, &error) {
-                        return self.pause_task(&kept, until);
-                    }
-                    self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&agent)));
-                    self.end_task(&kept, TaskStatus::Failed);
-                    self.dispatch_queued(&context).await;
-                    self.tell_lead(&channel_id, Item::plain(team::worker_failed(&agent.handle, &named, &context.person), Vec::new(), false, None));
-                    return;
-                }
-            };
-            if let Some(session) = reply.session.as_deref() {
-                let _ = self.store.set_task_session(&channel_id, &task_id, Some(session));
-            }
-            self.say_in_task(&kept, &agent.handle, LEAD, MessageKind::Report, &reply.text, None, Some(Author::from(&agent).at(reply.speed)));
-            // What was written to it meanwhile is its next turn. With nothing, its report wakes the lead and it waits
-            // on the lead until finished or written to again.
-            let mut queued = done.take(false);
-            if queued.is_empty() {
-                let asks = team::asks(&reply.text);
-                let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Waiting);
-                self.task_changed(&channel_id, &task_id);
-                self.tell_lead(&channel_id, Item::plain(team::worker_report(&agent.handle, &named, &reply.text, asks), Vec::new(), false, None));
-                queued = done.release();
-                if queued.is_empty() {
-                    return;
-                }
-                let _ = self.store.set_task_status(&channel_id, &task_id, TaskStatus::Working);
-                self.task_changed(&channel_id, &task_id);
-            }
-            let (texts, next_images) = split_waiting(queued);
-            (prompt, images, briefed) = (texts.join("\n\n"), next_images, false);
-        }
-    }
-
-    /// One turn of a task's worker, or of the reviewer checking it, kept in the task's log.
-    #[allow(clippy::too_many_arguments)]
-    async fn task_turn(
-        self: &Arc<Self>,
-        context: &Context,
-        task_id: &str,
-        agent: &Agent,
-        cwd: &Path,
-        access: Access,
-        session: Option<&str>,
-        prompt: &str,
-        images: &[MessageImage],
-    ) -> Answer<providers::Reply> {
-        let one_at_a_time = held(&self.turns).entry((context.channel_id.clone(), agent.handle.clone())).or_default().clone();
-        let _turn = one_at_a_time.lock().await;
-        let _working = Working::start(self, &context.channel_id, &agent.handle);
-        let session = session.filter(|session| self.kept(agent, session));
-        let (effort, fast) = self.takes(agent);
-        let base_browser = context.browser_for(agent.provider, access);
-        let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
-        let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, agent, access, true, cwd).await;
-        let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
-        let claude_mcp = if (browser.is_some() || computer.is_some()) && agent.provider == ProviderId::Claude {
-            let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            providers::ensure_claude_mcp_config(dir, browser, false, computer.is_some())?
-        } else {
-            None
-        };
-        // A fresh session opens with a worker's or the reviewer's brief: it hears of the browser & computer tools after it.
-        let writes = writable(cwd, &context.extra_folders, access);
-        let briefed = session.is_none().then(|| {
-            let b = team::with_computer(team::with_browser(prompt.to_owned(), browser.is_some()), computer.is_some());
-            team::with_sandbox(b, sandboxed(agent, access, &writes, context.internet))
-        });
-        let prompt = briefed.as_deref().unwrap_or(prompt);
-        let turn = Turn {
-            provider: agent.provider,
-            model: &agent.model,
-            effort,
-            fast,
-            access,
-            folder: cwd,
-            extra_folders: &context.extra_folders,
-            session,
-            prompt,
-            images,
-            browser,
-            browser_mcp_config: claude_mcp.as_deref(),
-            bridge: None,
-            computer,
-            live: None,
-            teammates: false,
-            system: None,
-            apart: false,
-            asks: true,
-            sandbox: Some(self.bounds(context)),
-        };
-        let never = Notify::new();
-        let reply = self.agent_turn(&context.channel_id, &task_run(task_id), agent, turn, &never).await;
-        // A session the CLI no longer has cannot be continued: retry fresh unless it hit auth or a usage limit.
-        let reply = match reply {
-            Err(error) if session.is_some() && !providers::is_auth_error(&error) && self.hit_limit(agent.provider, &error).is_none() => {
-                let fresh_prompt =
-                    team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet));
-                let fresh_turn = Turn { session: None, prompt: &fresh_prompt, ..turn };
-                self.agent_turn(&context.channel_id, &task_run(task_id), agent, fresh_turn, &never).await.map_err(|_| error)
-            }
-            other => other,
-        };
-        if let Err(error) = &reply {
-            self.recheck_signed_in(agent.provider, error);
-        }
-        reply
-    }
-
-    /// The lead finishes a task: merges a writing task's work into the channel's branch and frees its worker seat
-    /// immediately (auto-dispatching any queued task). If the team has a reviewer and there is a diff, review runs in
-    /// the background and notifies the lead when it completes; otherwise the task lands and completes immediately.
-    async fn finish_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str) -> Answer<String> {
-        let kept = self.task_to_go_on(&context.channel_id, task_id)?;
-        let (channel_id, handle) = (&context.channel_id, &kept.task.handle);
-        let named = team::named_task(&kept.task.id, &kept.task.title);
-        if kept.task.status == TaskStatus::Queued {
-            return Err(format!("{named} is still queued and has not started yet."));
-        }
-        if kept.task.status == TaskStatus::Reviewing {
-            return Err(format!("{named} is already being reviewed in the background."));
-        }
-        if held(&self.workers).contains_key(&(channel_id.clone(), kept.task.id.clone())) {
-            return Err(format!("{handle} is still working on {named}: finish it once it reports."));
-        }
-        let mut diff = None;
-        let mut merged: Option<ActiveWorktree> = None;
-        let mut brought = false;
-        if kept.task.writes {
-            match &kept.worktree {
-                Some(_) => {
-                    let wt = self.team_worktree(context, context.access).await?.ok_or_else(|| "The channel's worktree is gone.".to_owned())?;
-                    let dir = worktrees::seat_dir(&self.data_dir, channel_id, handle);
-                    let worker_ref = worktrees::seat_ref(channel_id, handle);
-                    let (outcome, before) = {
-                        let merge_lock = self.merge_lock(channel_id);
-                        let _merge = merge_lock.lock().await;
-                        let before = self.paths().git(&wt.team_dir, &["rev-parse", "HEAD"]).await?.stdout.trim().to_owned();
-                        worktrees::snapshot_seat(self.paths(), &dir, Some(&worker_ref), &format!("umbratic: {handle} work"), &context.copy_ignored).await?;
-                        (
-                            worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?,
-                            before,
-                        )
-                    };
-                    match outcome {
-                        MergeOutcome::Conflict { files } => {
-                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Dirty, None);
-                            let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
-                            self.task_changed(channel_id, &kept.task.id);
-                            return Err(format!(
-                                "Bringing in {named} hit merge conflicts in {}. {handle}'s worktree has the channel's work merged into it, with conflict markers. \
-                                 The task is waiting: ask {handle} with `message_task` to resolve them, then call `finish_task` again.",
-                                files.join(", ")
-                            ));
-                        }
-                        MergeOutcome::NoChanges => {
-                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Clean, None);
-                        }
-                        MergeOutcome::Merged { head } => {
-                            let _ = self.store.set_seat_state(channel_id, handle, SeatState::Clean, Some(&head));
-                            self.store.set_task_land_range(channel_id, &kept.task.id, &before, &head)?;
-                            brought = true;
-                        }
-                    }
-                    if let Some(base) = &kept.base {
-                        diff = worktrees::diff_since(self.paths(), &dir, base).await.ok().flatten();
-                    }
-                    merged = Some(wt);
-                }
-                None => {
-                    let baseline = held(&self.baselines).remove(&(channel_id.clone(), kept.task.id.clone()));
-                    if let Some(baseline) = baseline {
-                        diff = worktrees::direct_changes_since(self.paths(), &context.folder, &baseline).await.ok().flatten();
-                        held(&self.baselines).insert((channel_id.clone(), kept.task.id.clone()), baseline);
-                    }
-                }
-            }
-        }
-        let direct = if kept.worktree.is_none() { diff.clone() } else { None };
-        // A task whose changes git refused, with nothing new since, was reviewed already: it only lands again.
-        if kept.task.landing.as_ref().is_some_and(|landing| landing.status == TaskLandingStatus::Blocked) && !brought {
-            diff = None;
-        }
-
-        if let (Some(_), Some(diff)) = (self.reviewer_now(context), diff) {
-            let round = kept.reviews + 1;
-            let _ = self.store.set_task_reviews(channel_id, &kept.task.id, round);
-            let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Reviewing);
-            self.task_changed(channel_id, &kept.task.id);
-            let cwd = merged.as_ref().map_or_else(|| context.folder.clone(), ActiveWorktree::team_cwd);
-            let key = (channel_id.clone(), kept.task.id.clone());
-            let cancel = Arc::new(Notify::new());
-            let review_task = tokio::spawn(self.clone().run_review(context.clone(), kept.clone(), cwd, diff, direct, round, cancel.clone()));
-            held(&self.reviews).insert(key, ActiveReview { task: review_task, cancel });
-            self.changed_channel(channel_id);
-            self.dispatch_queued(context).await;
-            return Ok(format!("Merged {named} and sent its diff to {REVIEWER} in the background. {handle} is free for the next task."));
-        }
-
-        let mut said = format!("{named} is done.");
-        let mut work = None;
-        let landed = if kept.task.writes {
-            let fresh = self.store.task(channel_id, &kept.task.id)?.unwrap_or_else(|| kept.clone());
-            work.clone_from(&fresh.land_to);
-            self.land_task(channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await?
-        } else {
-            None
-        };
-        match &landed {
-            Some(landing) if landing.status == TaskLandingStatus::Blocked => {
-                let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
-                let reason = landing.error.clone().unwrap_or_default();
-                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person, work.as_deref())));
-            }
-            Some(landing) => {
-                self.end_task(&kept, TaskStatus::Done);
-                if let Some(commit) = &landing.commit {
-                    said.push_str(&format!("\n\n{}", team::applied(&landing.branch, commit)));
-                }
-            }
-            None => self.end_task(&kept, TaskStatus::Done),
-        }
-        self.changed_channel(channel_id);
-        self.dispatch_queued(context).await;
-        Ok(said)
-    }
-
-    /// Runs a task's review in the background while its worker seat is already free for queued work. Lands the task
-    /// on PASS (or final check) and wakes the lead with a concise verdict. A reviewer changed meanwhile starts the
-    /// check over; one turned off ends it, and the task lands unchecked.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_review(
-        self: Arc<Self>,
-        context: Arc<Context>,
-        kept: StoredTask,
-        cwd: PathBuf,
-        diff: worktrees::DiffReport,
-        direct: Option<worktrees::DiffReport>,
-        round: u32,
-        cancel: Arc<Notify>,
-    ) {
-        let channel_id = context.channel_id.clone();
-        let key = (channel_id.clone(), kept.task.id.clone());
-        let handle = kept.task.handle.clone();
-        let named = team::named_task(&kept.task.id, &kept.task.title);
-
-        struct ReviewGuard<'a> {
-            engine: &'a Engine,
-            key: &'a TaskKey,
-            cancel: &'a Arc<Notify>,
-        }
-        impl Drop for ReviewGuard<'_> {
-            fn drop(&mut self) {
-                let removed = {
-                    let mut reviews = held(&self.engine.reviews);
-                    if reviews.get(self.key).is_some_and(|entry| Arc::ptr_eq(&entry.cancel, self.cancel)) {
-                        reviews.remove(self.key);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if removed {
-                    self.engine.changed_channel(&self.key.0);
-                }
-            }
-        }
-        let _guard = ReviewGuard { engine: &self, key: &key, cancel: &cancel };
-
-        let prompt = format!(
-            "{}\n\n{}",
-            team::reviewer_brief(&cwd.display().to_string(), &context.extra_folders) + &team::project_notes(&self.notes_for(&context.channel_id)),
-            team::completion_review_prompt(&kept.task.request, &diff.stat, &diff.diff, round as usize)
-        );
-        let reviewed = loop {
-            let Some(reviewer) = self.reviewer_now(&context) else { break None };
-            tokio::select! {
-                biased;
-                _ = cancel.notified() => return,
-                _ = self.reviewer_replaced(&context, &reviewer) => {}
-                turned = self.task_turn(&context, &kept.task.id, &reviewer, &cwd, Access::Read, None, &prompt, &[]) => break Some((reviewer, turned)),
-            }
-        };
-
-        let mut said = match reviewed {
-            None => format!("{named} is done; {REVIEWER} was turned off before it had checked it."),
-            Some((reviewer, Ok(review))) => {
-                let verdict = team::verdict(&review.text);
-                self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Review, &review.text, Some(verdict), Some(Author::from(&reviewer).at(review.speed)));
-                if verdict == Verdict::Fail && round < REVIEW_ROUNDS {
-                    let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
-                    self.task_changed(&channel_id, &kept.task.id);
-                    self.dispatch_queued(&context).await;
-                    self.tell_lead(&channel_id, Item::plain(team::completion_rework_prompt(&review.text, &handle, &named), Vec::new(), false, None));
-                    return;
-                }
-                match verdict {
-                    // Keep the lead's context lean on PASS: full review prose stays in the task thread.
-                    Verdict::Pass => format!("PASS: {named} is done."),
-                    Verdict::Fail => format!("{named} is done after {round} checks, with what {REVIEWER} still found open:\n\n{}", review.text),
-                }
-            }
-            Some((reviewer, Err(error))) => {
-                self.say_in_task(&kept, REVIEWER, LEAD, MessageKind::Error, &error, None, Some(Author::from(&reviewer)));
-                format!("{named} is done; {REVIEWER} could not check it.")
-            }
-        };
-
-        let mut work = None;
-        let landed = if kept.task.writes {
-            let fresh = self.store.task(&channel_id, &kept.task.id).ok().flatten().unwrap_or_else(|| kept.clone());
-            work.clone_from(&fresh.land_to);
-            match self.land_task(&channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await {
-                Ok(landed) => landed,
-                Err(error) => {
-                    let blocked = match fresh.task.landing.clone() {
-                        Some(mut landing) => {
-                            landing.status = TaskLandingStatus::Blocked;
-                            landing.commit = None;
-                            landing.error = Some(error.clone());
-                            landing
-                        }
-                        None => TaskLanding {
-                            status: TaskLandingStatus::Blocked,
-                            branch: String::new(),
-                            commit: None,
-                            files_changed: 0,
-                            insertions: 0,
-                            deletions: 0,
-                            files: Vec::new(),
-                            remote_label: None,
-                            pr_url: None,
-                            error: Some(error.clone()),
-                        },
-                    };
-                    let _ = self.store.set_task_landing(&channel_id, &kept.task.id, Some(&blocked));
-                    let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
-                    said.push_str(&format!("\n\n{}", team::not_applied(&blocked.branch, &error, &context.person, fresh.land_to.as_deref())));
-                    self.task_changed(&channel_id, &kept.task.id);
-                    self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        match &landed {
-            Some(landing) if landing.status == TaskLandingStatus::Blocked => {
-                let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
-                let reason = landing.error.clone().unwrap_or_default();
-                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person, work.as_deref())));
-            }
-            Some(landing) => {
-                self.end_task(&kept, TaskStatus::Done);
-                if let Some(commit) = &landing.commit {
-                    said.push_str(&format!("\n\n{}", team::applied(&landing.branch, commit)));
-                }
-            }
-            None => self.end_task(&kept, TaskStatus::Done),
-        }
-        self.changed_channel(&channel_id);
-        self.dispatch_queued(&context).await;
-        self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
-    }
-
-    /// Lands a finished writing task's changes on the branch the person's folder is on, as one commit, and keeps where
-    /// they went. In a folder that is not a git repository they are there already: `direct` says what changed.
-    async fn land_task(
-        &self,
-        channel_id: &str,
-        folder: &Path,
-        copy_ignored: &[String],
-        kept: &StoredTask,
-        direct: Option<&worktrees::DiffReport>,
-    ) -> Answer<Option<TaskLanding>> {
-        let paths = self.paths();
-        let landing = match (&kept.land_from, &kept.land_to) {
-            (Some(from), Some(to)) => {
-                let Some(info) = worktrees::inspect_repo(paths, folder).await? else { return Ok(None) };
-                let team_dir = worktrees::team_dir(&self.data_dir, channel_id);
-                let applied = {
-                    let merge_lock = self.merge_lock(channel_id);
-                    let _merge = merge_lock.lock().await;
-                    let repo_lock = self.repo_lock(&info.root);
-                    let _repo = repo_lock.lock().await;
-                    let squash = worktrees::Apply::Squash { from, to, title: &kept.task.title };
-                    worktrees::apply_to_base(paths, &info.root, &team_dir, None, copy_ignored, squash).await?
-                };
-                let (branch, commit, error) = match applied {
-                    worktrees::Applied::Done { branch, commit } => (branch, Some(commit), None),
-                    worktrees::Applied::Nothing => return Ok(None),
-                    worktrees::Applied::Moved { now } => (now, None, Some("Your folder moved to another branch.".to_owned())),
-                    worktrees::Applied::Stopped { branch, reason } => (branch.unwrap_or_default(), None, Some(reason)),
-                };
-                let changed = match &commit {
-                    Some(commit) => worktrees::changed_between(paths, &info.root, &format!("{commit}^"), commit).await?,
-                    None => worktrees::changed_between(paths, &team_dir, from, to).await?,
-                };
-                TaskLanding {
-                    status: if commit.is_some() { TaskLandingStatus::Applied } else { TaskLandingStatus::Blocked },
-                    remote_label: worktrees::live_remote_place(paths, &info.root, Some(&branch)).await,
-                    branch,
-                    commit,
-                    files_changed: changed.files_changed,
-                    insertions: changed.insertions,
-                    deletions: changed.deletions,
-                    files: changed.files,
-                    pr_url: None,
-                    error,
-                }
-            }
-            _ => {
-                let Some(diff) = direct else { return Ok(None) };
-                let files = stat_files(&diff.stat);
-                TaskLanding {
-                    status: TaskLandingStatus::Applied,
-                    branch: String::new(),
-                    commit: None,
-                    files_changed: u32::try_from(files.len().max(diff.files_changed.min(1))).unwrap_or(u32::MAX),
-                    insertions: 0,
-                    deletions: 0,
-                    files: files.into_iter().take(TaskLanding::MOST_FILES).collect(),
-                    remote_label: None,
-                    pr_url: None,
-                    error: None,
-                }
-            }
-        };
-        self.store.set_task_landing(channel_id, &kept.task.id, Some(&landing))?;
-        Ok(Some(landing))
-    }
-
-    /// A task of a channel whose changes landed, with where they went.
-    fn landed_task(&self, channel_id: &str, task_id: &str) -> Answer<(StoredTask, TaskLanding)> {
-        let id = task_id.trim().trim_start_matches('#');
-        let kept = self.store.task(channel_id, id)?.ok_or_else(|| format!("There is no task {id} in this channel."))?;
-        let landing = kept.task.landing.clone().ok_or_else(|| format!("{} changed nothing.", team::named_task(&kept.task.id, &kept.task.title)))?;
-        Ok((kept, landing))
-    }
-
-    /// Keeps where a task's changes are now, and shows it.
-    fn keep_landing(&self, kept: &StoredTask, landing: &TaskLanding) -> Answer<Task> {
-        self.store.set_task_landing(&kept.task.channel_id, &kept.task.id, Some(landing))?;
-        self.task_changed(&kept.task.channel_id, &kept.task.id);
-        Ok(self.store.task(&kept.task.channel_id, &kept.task.id)?.map_or_else(|| kept.task.clone(), |fresh| fresh.task))
-    }
-
-    /// The git repository the person's folder of a channel is in, for what is done to a task's landed commit.
-    async fn landing_repo(&self, channel_id: &str, landing: &TaskLanding) -> Answer<(PathBuf, String)> {
-        let commit = landing.commit.clone().ok_or_else(|| "These changes are in a folder that is not a git repository.".to_owned())?;
-        let stored = self.store.channel(channel_id)?;
-        let folder = self.folder_of(&stored);
-        let info = worktrees::inspect_repo(self.paths(), &folder).await?.ok_or_else(|| format!("{} is not a git repository any more.", folder.display()))?;
-        Ok((info.root, commit))
-    }
-
-    /// Lands a task whose changes git refused, once the person has seen to what stood in the way.
-    async fn apply_task(self: &Arc<Self>, channel_id: &str, task_id: &str) -> Answer<Task> {
-        let (kept, landing) = self.landed_task(channel_id, task_id)?;
-        if landing.status != TaskLandingStatus::Blocked {
-            return Err(format!("{} is applied already.", team::named_task(&kept.task.id, &kept.task.title)));
-        }
-        if held(&self.workers).contains_key(&(channel_id.to_owned(), kept.task.id.clone())) {
-            return Err(format!("{} is working on it again: its changes land once it is done.", kept.task.handle));
-        }
-        let stored = self.store.channel(channel_id)?;
-        let folder = self.folder_of(&stored);
-        let settings = self.settings()?;
-        let landed = self.land_task(channel_id, &folder, &settings.copy_ignored, &kept, None).await?;
-        let named = team::named_task(&kept.task.id, &kept.task.title);
-        match &landed {
-            Some(landing) if landing.status == TaskLandingStatus::Blocked => self.task_changed(channel_id, &kept.task.id),
-            _ => {
-                if landed.is_none() {
-                    self.store.set_task_landing(channel_id, &kept.task.id, None)?;
-                }
-                self.end_task(&kept, TaskStatus::Done);
-                if let Some(TaskLanding { branch, commit: Some(commit), .. }) = &landed {
-                    let person = team::user_handle(&settings.user_name);
-                    self.tell_lead_later(channel_id, team::person_applied(&person, &named, branch, commit));
-                }
-                self.changed_channel(channel_id);
-            }
-        }
-        Ok(self.store.task(channel_id, &kept.task.id)?.map_or(kept.task, |fresh| fresh.task))
-    }
-
-    /// Takes a task's landed commit off the folder's branch again.
-    async fn undo_task(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
-        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
-        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
-            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
-        }
-        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
-        let undone = {
-            let merge_lock = self.merge_lock(channel_id);
-            let _merge = merge_lock.lock().await;
-            let repo_lock = self.repo_lock(&root);
-            let _repo = repo_lock.lock().await;
-            worktrees::undo_landing(self.paths(), &root, &worktrees::team_dir(&self.data_dir, channel_id), &landing.branch, &commit).await?
-        };
-        match undone {
-            Ok(()) => {
-                landing.status = TaskLandingStatus::Undone;
-                landing.error = None;
-                let person = team::user_handle(&self.settings()?.user_name);
-                self.tell_lead_later(channel_id, team::person_undid(&person, &team::named_task(&kept.task.id, &kept.task.title), &landing.branch));
-            }
-            Err(reason) => landing.error = Some(reason),
-        }
-        self.keep_landing(&kept, &landing)
-    }
-
-    /// Pushes the folder's branch, with a task's landed commit on it, to its remote.
-    async fn push_task(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
-        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
-        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
-            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
-        }
-        let (root, _) = self.landing_repo(channel_id, &landing).await?;
-        let branch = landing.branch.clone();
-        let pushed = {
-            let repo_lock = self.repo_lock(&root);
-            let _repo = repo_lock.lock().await;
-            worktrees::push_branch_to_remote(self.paths(), &root, &branch, &format!("refs/heads/{branch}"), &branch).await?
-        };
-        landing.remote_label = worktrees::live_remote_place(self.paths(), &root, Some(&branch)).await;
-        match pushed {
-            worktrees::Pushed::Done => {
-                landing.status = TaskLandingStatus::Pushed;
-                landing.error = None;
-            }
-            worktrees::Pushed::NoRemote => landing.error = Some("This folder is not connected to an online repository yet.".to_owned()),
-            worktrees::Pushed::Refused(error) => landing.error = Some(error),
-        }
-        self.keep_landing(&kept, &landing)
-    }
-
-    /// Pushes a task's landed commit as a branch of its own and opens a pull request for it into the folder's branch.
-    async fn open_task_pr(&self, channel_id: &str, task_id: &str) -> Answer<Task> {
-        let (kept, mut landing) = self.landed_task(channel_id, task_id)?;
-        if landing.pr_url.is_some() {
-            return Ok(kept.task);
-        }
-        if !matches!(landing.status, TaskLandingStatus::Applied | TaskLandingStatus::Pushed) {
-            return Err(format!("{} is not applied now.", team::named_task(&kept.task.id, &kept.task.title)));
-        }
-        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
-        let stored = self.store.channel(channel_id)?;
-        let head = format!("umbratic/{}/task-{}", worktrees::branch_slug(&stored.name), kept.task.id);
-        let body: String = kept.task.request.trim().chars().take(MAX_PR_BODY).collect();
-        let opened = {
-            let repo_lock = self.repo_lock(&root);
-            let _repo = repo_lock.lock().await;
-            worktrees::open_pull_request(self.paths(), &root, &landing.branch, &head, &commit, &kept.task.title, &body).await?
-        };
-        match opened {
-            Ok(Some(url)) => {
-                landing.pr_url = Some(url);
-                landing.error = None;
-            }
-            Ok(None) => {
-                let place = landing.remote_label.clone().unwrap_or_else(|| "its remote".to_owned());
-                landing.error = Some(format!("{head} is on {place}: open a pull request for it there."));
-            }
-            Err(error) => landing.error = Some(error),
-        }
-        self.keep_landing(&kept, &landing)
-    }
-
-    /// What a task's landed commit changed, as a unified diff; in a folder that is not a git repository, the files.
-    async fn task_diff(&self, channel_id: &str, task_id: &str) -> Answer<String> {
-        let (_, landing) = self.landed_task(channel_id, task_id)?;
-        if landing.commit.is_none() {
-            return Ok(landing.files.join("\n"));
-        }
-        let (root, commit) = self.landing_repo(channel_id, &landing).await?;
-        worktrees::commit_diff(self.paths(), &root, &commit).await
-    }
-
-    /// Stops a task and its worker (or active background review).
-    async fn stop_task(&self, channel_id: &str, task_id: &str) -> Answer<StoredTask> {
-        let kept = self.task_to_go_on(channel_id, task_id)?;
-        let key = (channel_id.to_owned(), kept.task.id.clone());
-        let worker = held(&self.workers).remove(&key);
-        if let Some(worker) = worker {
-            worker.cancel.notify_waiters();
-            worker.task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(3), worker.task).await;
-        }
-        let review = held(&self.reviews).remove(&key);
-        if let Some(review) = review {
-            review.cancel.notify_waiters();
-            review.task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(3), review.task).await;
-        }
-        self.end_task(&kept, TaskStatus::Stopped);
-        self.changed_channel(channel_id);
-        Ok(kept)
-    }
-
-    /// The lead writes to a task's worker.
-    async fn message_task(self: &Arc<Self>, context: &Arc<Context>, task_id: &str, body: &str) -> Answer<String> {
-        let body = body.trim();
-        if body.is_empty() {
-            return Err("There is nothing to send.".to_owned());
-        }
-        let kept = self.task_to_go_on(&context.channel_id, task_id)?;
-        let named = team::named_task(&kept.task.id, &kept.task.title);
-        if kept.task.status == TaskStatus::Queued {
-            return Err(format!("{named} is still queued and has not started yet."));
-        }
-        if kept.task.status == TaskStatus::Reviewing {
-            return Err(format!("{named} is currently being reviewed: wait for the review to finish."));
-        }
-        let handle = &kept.task.handle;
-        if kept.task.writes && kept.worktree.is_some() {
-            let tasks = self.store.tasks(&context.channel_id)?;
-            if let Some(other) = tasks.iter().find(|t| t.task.id != kept.task.id && t.task.handle == *handle && occupies_seat(t.task.status)) {
-                return Err(format!(
-                    "{handle} is currently busy with {}: wait for it to finish or start a new task on a free worker.",
-                    team::named_task(&other.task.id, &other.task.title)
-                ));
-            }
-            // Only re-sync the seat worktree if a previous `finish_task` already merged & cleaned it (reviewer rework).
-            // Never reset while the worker has uncommitted in-progress edits (e.g., answering a mid-task `QUESTION:`).
-            if kept.reviews > 0 {
-                if let Some(wt) = self.team_worktree(context, context.access).await? {
-                    let repo_lock = self.repo_lock(&wt.repo_root);
-                    let _repo = repo_lock.lock().await;
-                    let _ = worktrees::prepare_worker_worktree(
-                        self.paths(),
-                        &self.store,
-                        &self.data_dir,
-                        &wt.repo_root,
-                        &wt.rel_prefix,
-                        &context.channel_id,
-                        handle,
-                        &wt.branch,
-                        &context.copy_ignored,
-                    )
-                    .await?;
-                }
-            }
-        }
-        self.say_in_task(&kept, LEAD, handle, MessageKind::Message, body, None, context.team.first().map(Author::from));
-        Ok(if self.tell_worker(context.clone(), &kept, team::task_message(LEAD, body), Vec::new(), false) {
-            format!("{handle} is mid-turn: it reads this when its turn ends.")
-        } else {
-            format!("Sent to {handle}.")
-        })
-    }
-
-    /// Compacts the lead's saved CLI session for a channel and updates live context usage.
-    async fn compact_channel(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<ContextUsage> {
-        if held(&self.runs).contains_key(id) {
-            return Err("Wait for the team to finish before compacting.".to_owned());
-        }
-        let stored = self.store.channel(id)?;
-        let team = self.team_now(&stored);
-        let lead = team.agents[0].clone();
-        let Some((session, _)) = self.store.session(id, LEAD, lead.provider)? else {
-            return Err("There is no active lead session to compact yet.".to_owned());
-        };
-
-        let fallback_window = self.context_window(lead.provider, &lead.model);
-        let starting = {
-            let mut map = held(&self.contexts);
-            let entry = map.entry(id.to_owned()).or_insert_with(|| KeptContext {
-                provider: lead.provider,
-                model: lead.model.clone(),
-                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true },
-            });
-            if entry.usage.compacting {
-                return Err("The lead session is already compacting.".to_owned());
-            }
-            if entry.provider != lead.provider {
-                entry.provider = lead.provider;
-                entry.model = lead.model.clone();
-                entry.usage = ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: true };
-            } else if entry.usage.window == 0 {
-                entry.usage.window = fallback_window;
-            }
-            entry.usage.compacting = true;
-            entry.usage.has_session = true;
-            entry.usage.clone()
-        };
-        self.emit_context(id, &starting);
-
-        struct CompactingGuard<'a> {
-            engine: &'a Engine,
-            channel_id: String,
-            active: bool,
-        }
-        impl Drop for CompactingGuard<'_> {
-            fn drop(&mut self) {
-                if !self.active {
-                    return;
-                }
-                let updated = {
-                    let mut map = held(&self.engine.contexts);
-                    map.get_mut(&self.channel_id).map(|entry| {
-                        entry.usage.compacting = false;
-                        entry.usage.clone()
-                    })
-                };
-                if let Some(usage) = updated {
-                    self.engine.emit_context(&self.channel_id, &usage);
-                }
-            }
-        }
-        let mut guard = CompactingGuard { engine: self, channel_id: id.to_owned(), active: true };
-
-        let one_at_a_time = held(&self.turns).entry((id.to_owned(), LEAD.to_owned())).or_default().clone();
-        let _turn = one_at_a_time.lock().await;
-        if held(&self.runs).contains_key(id) {
-            return Err("Wait for the team to finish before compacting.".to_owned());
-        }
-        let takes = |provider: &Provider| {
-            provider.id == lead.provider && crate::model::listed(&provider.models, &lead.model).is_some_and(|model| model.efforts.contains(&lead.effort))
-        };
-        let effort = if held(&self.providers).iter().any(takes) { lead.effort.as_str() } else { DEFAULT };
-        let folder = self.folder_of(&stored);
-        let compact_cwd = if stored.kind == ChannelKind::Dm && Self::isolated(&stored) {
-            worktrees::existing_team_cwd(paths, &self.data_dir, &folder, id).await.unwrap_or(folder)
-        } else {
-            folder
-        };
-        let bounds = crate::sandbox::Bounds { data: &self.data_dir, internet: self.settings()?.local_internet };
-        let reply = providers::compact(paths, lead.provider, &lead.model, effort, team.access, &compact_cwd, &session, Some(bounds)).await?;
-
-        let roster = roster_of(&lead, &team.agents, stored.kind == ChannelKind::Dm, team.access, bounds.internet);
-        if let Some(handoff) = reply.handoff {
-            self.store.set_session(id, LEAD, lead.provider, None, "", "")?;
-            held(&self.handoffs).insert(id.to_owned(), handoff);
-        } else if let Some(new_session) = reply.session.as_deref() {
-            self.store.set_session(id, LEAD, lead.provider, Some(new_session), &lead.model, &roster)?;
-        }
-
-        let has_session = self.store.has_session(id, LEAD, lead.provider).unwrap_or(false) || held(&self.handoffs).contains_key(id);
-        guard.active = false;
-        let updated = {
-            let mut map = held(&self.contexts);
-            let entry = map.entry(id.to_owned()).or_insert_with(|| KeptContext {
-                provider: lead.provider,
-                model: lead.model.clone(),
-                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session },
-            });
-            entry.usage.compacting = false;
-            entry.usage.has_session = has_session;
-            if let Some(usage) = reply.usage {
-                entry.usage.used = usage.context_tokens;
-                entry.usage.cached = usage.cached_tokens;
-                if let Some(window) = usage.context_window.filter(|w| *w > 0) {
-                    entry.usage.window = window;
-                }
-            } else {
-                entry.usage.used = 0;
-                entry.usage.cached = 0;
-            }
-            entry.usage.clone()
-        };
-        self.emit_context(id, &updated);
-        Ok(updated)
-    }
-
-    /// The effort and fast mode an agent's turn runs with: an effort the seat's model does not take, because the
-    /// model was changed since, is left to the model, and fast mode is only for a model its CLI lists one for.
-    fn takes<'a>(&self, agent: &'a Agent) -> (&'a str, bool) {
-        let providers = held(&self.providers);
-        let listed = providers.iter().find(|provider| provider.id == agent.provider).and_then(|provider| crate::model::listed(&provider.models, &agent.model));
-        let effort = if listed.is_some_and(|model| model.efforts.contains(&agent.effort)) { agent.effort.as_str() } else { DEFAULT };
-        (effort, agent.fast && listed.is_some_and(|model| model.fast))
-    }
-
-    /// Whether `agent`'s CLI still has `session`. An OpenCode session on a local model, on a Mac, lives in Umbratic's
-    /// data folder: one begun before it did is not there, and is started afresh, with its brief, as any session lost.
-    fn kept(&self, agent: &Agent, session: &str) -> bool {
-        !crate::sandbox::private(agent.provider, &agent.model) || crate::local::opencode_keeps(&self.data_dir, session)
-    }
-
-    /// What the sandbox of a turn of `context`'s, and the folders OpenCode keeps for local models, are made from.
-    fn bounds<'a>(&'a self, context: &Context) -> crate::sandbox::Bounds<'a> {
-        crate::sandbox::Bounds { data: &self.data_dir, internet: context.internet }
-    }
-
-    /// One turn of a DM's agent or a channel's lead in `cwd`: its CLI continues the lead's session, or starts one
-    /// with its brief.
-    async fn turn_in(self: &Arc<Self>, context: &Context, cwd: &Path, agent: &Agent, prompt: &str, images: &[MessageImage]) -> Answer<Turned> {
-        let key = (context.channel_id.clone(), agent.handle.clone());
-        let one_at_a_time = held(&self.turns).entry(key).or_default().clone();
-        let _turn = one_at_a_time.lock().await;
-        let _working = Working::start(self, &context.channel_id, &agent.handle);
-        let _asking = Asks { engine: self, channel_id: &context.channel_id, handle: &agent.handle };
-        // The lead's CLI may read what the person writes while this turn runs.
-        let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
-        let steering = live.as_ref().map(|live| live.steering.as_ref());
-        let (session, told) =
-            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
-        let (session, told) = match session {
-            Some(session) if !self.kept(agent, &session) => (None, None),
-            session => (session, told),
-        };
-        // If a prior compaction produced a handoff summary for the lead, fold it into the first turn of the fresh session.
-        let pending_handoff = if session.is_none() { held(&self.handoffs).remove(&context.channel_id) } else { None };
-        // A prompt that opens with a command of the CLI's (`/goal …`) keeps it first, where the CLI takes it: what would
-        // go before it is told apart, added to the CLI's system prompt, by a CLI that takes that.
-        let command = team::is_command(prompt) && providers::takes_system(agent.provider);
-        let handoff = pending_handoff.as_deref().map(|summary| format!("Summary of earlier session:\n{summary}"));
-        let with_handoff = handoff.as_deref().filter(|_| !command).map(|handoff| format!("{handoff}\n\n{prompt}"));
-        let prompt = with_handoff.as_deref().unwrap_or(prompt);
-        // A session that goes on after its team changed hears the team as it is now, once: its brief named the team
-        // as it was. A command goes on its own, and the team is told with the next prompt.
-        let access = context.access;
-        let roster = roster_of(agent, &context.team, context.direct, access, context.internet);
-        // A session that opened with a command had its brief in the system prompt of that turn only: its CLI is
-        // started anew for each turn, so the brief, which names the team, goes with the first prompt that is none.
-        let unbriefed = told.as_deref() == Some(team::UNBRIEFED);
-        // The project's notes likewise: a session hears them again only when they changed.
-        let notes = self.notes_for(&context.channel_id);
-        let (told_roster, told_notes) = team::split_heard(told.as_deref().unwrap_or_default());
-        let mut news = Vec::new();
-        if !unbriefed && !roster.is_empty() && told_roster != roster {
-            news.push(roster.clone());
-        }
-        if !unbriefed && told_notes != notes.trim() {
-            news.push(team::notes_changed(&notes));
-        }
-        let retell = !news.is_empty();
-        let retold = (retell && !command).then(|| format!("{}\n\n{prompt}", news.join("\n\n")));
-        let retold = retold.as_deref();
-        let heard_roster = if retell && command { told.unwrap_or_default() } else { team::heard(&roster, &notes) };
-        let (effort, fast) = self.takes(agent);
-        let told = AtomicBool::new(false);
-        let told = &told;
-        // What the agent does in this turn goes in its log after the message that is the newest now, all of it
-        // together, whatever else arrives while it works.
-        // An answer told while the turn goes on (`Heard::Said`) is a message of its own: what is done next comes after it.
-        let after = AtomicI64::new(self.store.newest(&context.channel_id)?);
-        let after = &after;
-        let base_browser = context.browser_for(agent.provider, access);
-        let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
-        let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, agent, access, true, cwd).await;
-        let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
-        let allow_subagents = !context.direct || self.local_subagents_allowed(agent);
-        let bridge_env =
-            context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct, allow_subagents });
-        let browser_mcp_config = if agent.provider == ProviderId::Claude {
-            let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some(), computer.is_some())?
-        } else {
-            None
-        };
-        // Build the system/channel brief lazily: normal resumed turns skip all 4 SQLite brief queries + skill scan.
-        let build_brief = || {
-            let brief = if context.direct {
-                let providers = held(&self.providers);
-                let connected: Vec<&'static str> =
-                    providers.iter().filter(|provider| provider.installed && provider.signed_in).map(|provider| provider.id.as_str()).collect();
-                let brief = team::direct_brief(
-                    &cwd.display().to_string(),
-                    &context.extra_folders,
-                    &context.person,
-                    &connected,
-                    agent.provider.as_str(),
-                    &agent.model,
-                    allow_subagents,
-                ) + &team::project_notes(&notes);
-                // Where it may write; its own internet and its subagents' it hears in its roster, which is told again when it changes.
-                let writes = writable(cwd, &context.extra_folders, access);
-                let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
-                let reach = roster_of(agent, &context.team, true, access, context.internet);
-                if reach.is_empty() {
-                    brief
-                } else {
-                    format!("{brief}\n\n{reach}")
-                }
-            } else {
-                self.lead_brief(context, cwd)
-            };
-            let brief = match handoff.as_deref().filter(|_| command) {
-                Some(handoff) => format!("{brief}\n\n{handoff}"),
-                None => brief,
-            };
-            team::with_computer(team::with_browser(brief, browser.is_some()), computer.is_some())
-        };
-        let browser_mcp_ref = browser_mcp_config.as_deref();
-        let heard_roster_ref = heard_roster.as_str();
-        let saved_session: Mutex<Option<(String, String)>> = Mutex::new(None);
-        let saved_session_ref = &saved_session;
-        let attempt = |session: Option<String>| async move {
-            let built_brief;
-            let briefed;
-            let attempt_fresh = session.is_none();
-            let early_roster = if command && (attempt_fresh || unbriefed) { team::UNBRIEFED } else { heard_roster_ref };
-            // A session that has yet to read its brief gets it: beside a command, and before anything else.
-            let owed = attempt_fresh || unbriefed;
-            let (prompt, system) = if owed && command {
-                built_brief = build_brief();
-                (prompt, Some(built_brief.as_str()))
-            } else if owed {
-                built_brief = build_brief();
-                briefed = format!("{built_brief}\n\n{prompt}");
-                (briefed.as_str(), None)
-            } else {
-                (retold.unwrap_or(prompt), None)
-            };
-            let turn = Turn {
-                provider: agent.provider,
-                model: &agent.model,
-                effort,
-                fast,
-                access,
-                folder: cwd,
-                extra_folders: &context.extra_folders,
-                session: session.as_deref(),
-                prompt,
-                images,
-                browser,
-                browser_mcp_config: browser_mcp_ref,
-                bridge: bridge_env,
-                computer,
-                live: steering,
-                teammates: !context.direct,
-                system,
-                // The chat reads as the CLI does in its own app: each answer where it was given.
-                apart: true,
-                asks: true,
-                sandbox: Some(self.bounds(context)),
-            };
-            let heard = |heard| match heard {
-                Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
-                Heard::Did(mut batch) => {
-                    batch.retain_mut(|did| {
-                        did.kind != crate::model::StepKind::Text || {
-                            did.body = team::suggestion(&did.body).0;
-                            if !context.direct {
-                                did.body = team::spoken(&did.body);
-                            }
-                            !did.body.is_empty()
-                        }
-                    });
-                    // Persisted off the Tokio runtime on the coalescing step-writer thread.
-                    self.enqueue_steps(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch);
-                }
-                Heard::Limits(limits) => {
-                    told.store(true, Ordering::Relaxed);
-                    self.limits(agent.provider, limits, false);
-                }
-                Heard::Usage(usage) => {
-                    self.record_lead_usage(&context.channel_id, agent, usage);
-                }
-                Heard::Speed(rate) => self.speed_note(&context.channel_id, &agent.handle, rate),
-                // An answer told while the turn goes on, or what the agent told the person as it handed out work.
-                Heard::Said(answer) => {
-                    let (answer, suggestion) = team::suggestion(&answer);
-                    let answer = team::spoken(&answer);
-                    if answer.is_empty() {
-                        return;
-                    }
-                    if let Some(message) = self.say_with_snapshot(context, LEAD, &[USER], MessageKind::Message, true, &answer, None, true) {
-                        after.store(message.seq, Ordering::Relaxed);
-                        if let Some(suggestion) = suggestion {
-                            let _ = self.store.set_suggestion(&context.channel_id, message.seq, &suggestion);
-                        }
-                    }
-                }
-                Heard::Asks(asked) => self.asks_person(&context.channel_id, agent, asked),
-                Heard::Unasked(id) => self.unasked(&context.channel_id, &agent.handle, Some(&id)),
-                Heard::Session(sid) => {
-                    if self.store.set_session(&context.channel_id, &agent.handle, agent.provider, Some(&sid), &agent.model, early_roster).is_ok() {
-                        *held(saved_session_ref) = Some((sid, early_roster.to_owned()));
-                        self.mark_has_session(&context.channel_id, agent);
-                        self.resumes(context, true);
-                    }
-                }
-                // A reply on its way to `NOTHING` is not shown as it is written, as it is not shown once written.
-                Heard::Stream(text) => {
-                    let text = team::before_suggestion(&text);
-                    if text.trim().is_empty() || !team::NOTHING.starts_with(text.trim()) {
-                        self.emit_stream(&context.channel_id, &agent.handle, text);
-                    }
-                }
-            };
-            providers::run(self.paths(), turn, heard).await
-        };
-        self.resumes(context, session.is_some());
-        let mut fresh = session.is_none();
-        let reply = match attempt(session.clone()).await {
-            // A session the CLI no longer has cannot be continued: the agent starts a new one. If that fails too,
-            // or if it failed for auth or a usage limit, the first failure is the one to report.
-            Err(error) if session.is_some() && !providers::is_auth_error(&error) && self.hit_limit(agent.provider, &error).is_none() => {
-                self.resumes(context, false);
-                fresh = true;
-                attempt(None).await.map_err(|_| error)
-            }
-            reply => reply,
-        };
-        self.flush_steps().await;
-        // A command's turn in a session that has not read its brief leaves the brief owed.
-        let roster = if command && (fresh || unbriefed) { team::UNBRIEFED.to_owned() } else { heard_roster };
-        // A CLI that did not say its limits as the turn went is asked for them.
-        if !told.load(Ordering::Relaxed) {
-            self.ask_limits(agent.provider);
-        }
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                if let Some(summary) = pending_handoff {
-                    held(&self.handoffs).insert(context.channel_id.clone(), summary);
-                }
-                self.recheck_signed_in(agent.provider, &error);
-                return Err(error);
-            }
-        };
-        let already_saved = match reply.session.as_deref() {
-            Some(sid) => held(&saved_session).as_ref().is_some_and(|(s, r)| s == sid && r == &roster),
-            None => false,
-        };
-        if !already_saved {
-            self.store.set_session(&context.channel_id, &agent.handle, agent.provider, reply.session.as_deref(), &agent.model, &roster)?;
-        }
-        if reply.session.is_some() {
-            self.mark_has_session(&context.channel_id, agent);
-        }
-        // For a channel lead whose live CLI emitted multiple `result` events in one turn,
-        // filter `NOTHING` out of each answer before joining them so a quiet answer never leaks.
-        // Each answer may end with the person's next message: the last one's is offered.
-        let mut suggestion = None;
-        let mut said = |answer: &str| {
-            let (said, suggested) = team::suggestion(answer);
-            suggestion = suggested;
-            said
-        };
-        let text = if reply.answers.is_empty() {
-            said(&reply.text)
-        } else if context.direct {
-            reply.answers.iter().map(|answer| said(answer)).filter(|said| !said.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
-        } else {
-            reply.answers.iter().map(|answer| team::spoken(&said(answer))).filter(|said| !said.is_empty()).collect::<Vec<_>>().join("\n\n")
-        };
-        Ok(Turned { reply: text, speed: reply.speed, suggestion })
-    }
-
-    fn mark_has_session(&self, channel_id: &str, agent: &Agent) {
-        let fallback_window = self.context_window(agent.provider, &agent.model);
-        let updated = {
-            let mut map = held(&self.contexts);
-            let entry = map.entry(channel_id.to_owned()).or_insert_with(|| KeptContext {
-                provider: agent.provider,
-                model: agent.model.clone(),
-                usage: ContextUsage { used: 0, window: fallback_window, cached: 0, compacting: false, has_session: false },
-            });
-            if !entry.usage.has_session {
-                entry.usage.has_session = true;
-                Some(entry.usage.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(usage) = updated {
-            self.emit_context(channel_id, &usage);
-        }
-    }
-
-    /// Says whether the lead's turn under way goes on in a kept session, and so whether Send now can end it early.
-    fn resumes(&self, context: &Context, resumes: bool) {
-        let waits = {
-            let mut runs = held(&self.runs);
-            let Some(run) = runs.get_mut(&context.channel_id).filter(|run| run.id == context.run_id) else { return };
-            let changed = run.resumes != resumes;
-            run.resumes = resumes;
-            if resumes && run.interrupt_when_ready && run.waiting.iter().any(|item| item.message.is_some()) {
-                run.interrupt_when_ready = false;
-                run.interrupt.notify_waiters();
-            }
-            changed && (run.waiting.iter().any(|item| item.message.is_some()) || run.live.as_ref().is_some_and(|live| !live.written().0.is_empty()))
-        };
-        if waits {
-            self.changed_channel(&context.channel_id);
-        }
-    }
-
-    /// A CLI whose turn failed for want of a sign-in is looked at again, so the interface shows it signed out.
-    fn recheck_signed_in(self: &Arc<Self>, provider: ProviderId, error: &str) {
-        if !providers::is_auth_error(error) {
-            return;
-        }
-        let engine = self.clone();
-        tokio::spawn(async move {
-            if held(&engine.jobs).busy(provider) {
-                return;
-            }
-            let found = providers::detect(provider, engine.paths()).await;
-            if !held(&engine.jobs).busy(provider) {
-                engine.found(found);
-            }
-        });
-    }
-
-    /// Shows what an agent is doing, or with no note that it is done.
-    fn doing(&self, channel_id: &str, handle: &str, note: Option<String>) {
-        self.doing_as(channel_id, handle, note, None);
-    }
-
-    /// Shows what an agent is doing and, for one without a seat on the team, who it is. Once said, who it is stays
-    /// with what it does next.
-    fn doing_as(&self, channel_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
-        let mut now = Activity {
-            channel_id: channel_id.to_owned(),
-            handle: handle.to_owned(),
-            working: note.is_some(),
-            note: note.unwrap_or_default(),
-            author,
-            speed: None,
-        };
-        {
-            let mut activity = held(&self.activity);
-            if let Some(at) = activity.iter().position(|doing| doing.channel_id == now.channel_id && doing.handle == now.handle) {
-                if now.working && activity[at].note == now.note {
-                    return;
-                }
-                let before = activity.remove(at);
-                now.author = now.author.or(before.author);
-                if now.working {
-                    now.speed = before.speed;
-                }
-            }
-            if now.working {
-                activity.push(now.clone());
-            }
-        }
-        self.emit_activity(&now);
-    }
-
-    /// Updates live generation speed (`tok/s`) for an already active agent without changing its activity note.
-    fn speed_note(&self, channel_id: &str, handle: &str, speed: f64) {
-        let updated = {
-            let mut activity = held(&self.activity);
-            let Some(item) = activity.iter_mut().find(|doing| doing.channel_id == channel_id && doing.handle == handle && doing.working) else {
-                return;
-            };
-            if item.speed == Some(speed) {
-                return;
-            }
-            item.speed = Some(speed);
-            item.clone()
-        };
-        self.emit_activity(&updated);
-    }
-
-    /// Keeps a message and shows it. A reply to the person also changes the channel's unread count.
-    #[allow(clippy::too_many_arguments)]
-    fn say_with_snapshot(
-        &self,
-        context: &Context,
-        from: &str,
-        to: &[&str],
-        kind: MessageKind,
-        main: bool,
-        body: &str,
-        verdict: Option<Verdict>,
-        broadcast_snapshot: bool,
-    ) -> Option<Message> {
-        self.say_written(context, from, to, kind, main, body, verdict, broadcast_snapshot, None)
-    }
-
-    /// Says what a turn ended with, written at `speed` when a model of this computer's wrote it.
-    #[allow(clippy::too_many_arguments)]
-    fn say_written(
-        &self,
-        context: &Context,
-        from: &str,
-        to: &[&str],
-        kind: MessageKind,
-        main: bool,
-        body: &str,
-        verdict: Option<Verdict>,
-        broadcast_snapshot: bool,
-        speed: Option<f64>,
-    ) -> Option<Message> {
-        let draft = Draft {
-            channel_id: &context.channel_id,
-            run_id: &context.run_id,
-            from,
-            to: to.iter().map(|handle| (*handle).to_owned()).collect(),
-            kind,
-            main,
-            body,
-            images: if main && kind == MessageKind::Message { self.shown_in(context, body) } else { Vec::new() },
-            verdict,
-            author: context.agent(from).map(|agent| Author::from(agent).at(speed)),
-            thread: None,
-        };
-        // A channel removed while its team worked has nowhere to keep this.
-        let message = self.store.post(draft).ok()?;
-        self.emit("message", &message);
-        if main && broadcast_snapshot {
-            self.changed_channel(&context.channel_id);
-        }
-        Some(message)
-    }
-
-    fn post_internal_message(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, body: &str, author: Option<Author>) {
-        let draft = Draft {
-            channel_id: &context.channel_id,
-            run_id: &context.run_id,
-            from,
-            to: to.iter().map(|handle| (*handle).to_owned()).collect(),
-            kind,
-            main: false,
-            body,
-            images: Vec::new(),
-            verdict: None,
-            author,
-            thread: None,
-        };
-        if let Ok(message) = self.store.post(draft) {
-            self.emit("message", &message);
-        }
-    }
-
     /// Starts the internal `127.0.0.1` loopback listener for `--mcp-bridge` / `--mcp-computer` connections once on demand.
     fn ensure_bridge_listener<'a>(self: &'a Arc<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send + 'a>> {
         Box::pin(async move {
@@ -6228,22 +478,20 @@ impl Engine {
                         .await
                         .map_err(|error| format!("Could not start internal MCP bridge listener: {error}."))?;
                     let port = listener.local_addr().map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?.port();
-                    let weak = Arc::downgrade(self);
-                    tokio::spawn(async move {
-                        loop {
-                            let Ok((stream, _)) = listener.accept().await else { break };
-                            let _ = stream.set_nodelay(true);
-                            let Some(engine) = weak.upgrade() else { break };
-                            tokio::spawn(async move {
-                                engine.handle_bridge_connection(stream).await;
-                            });
-                        }
-                    });
+                    tokio::spawn(Self::listen_bridge(Arc::downgrade(self), listener));
                     Ok(port)
                 })
                 .await
                 .copied()
         })
+    }
+
+    async fn listen_bridge(weak: std::sync::Weak<Self>, listener: tokio::net::TcpListener) {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let Some(engine) = weak.upgrade() else { break };
+            tokio::spawn(engine.handle_bridge_connection(stream));
+        }
     }
 
     async fn read_bridge_line<R: AsyncRead + Unpin>(reader: &mut tokio::io::BufReader<R>, limit: usize) -> Result<Option<String>, String> {
@@ -6366,8 +614,7 @@ impl Engine {
     async fn approve_computer_open_app(
         self: &Arc<Self>,
         grant: &ComputerGrant,
-        command: &str,
-        args: &[String],
+        (command, args): (&str, &[String]),
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> Result<(), String> {
@@ -6392,11 +639,17 @@ impl Engine {
         if !grant.asks {
             return Err("Opening an app requires approval in Auto access.".to_owned());
         }
-        self.approved(grant, "Open app", described.app, detail, rule).await.then_some(()).ok_or_else(|| "The person did not allow opening that app.".to_owned())
+        self.approved(grant, "Open app", (described.app, detail), rule)
+            .await
+            .then_some(())
+            .ok_or_else(|| "The person did not allow opening that app.".to_owned())
     }
 
     /// Prompts the person before `computer_attach_window` lets an agent see and control a window they have open.
     async fn approve_computer_window(self: &Arc<Self>, grant: &ComputerGrant, window: &crate::computer::WindowInfo) -> Result<(), String> {
+        if grant.access != Access::Auto {
+            return Ok(());
+        }
         let described = {
             let (pid, app, title) = (window.pid, window.app.clone(), window.title.clone());
             tokio::task::spawn_blocking(move || crate::apps::describe_window(pid, &app, &title))
@@ -6425,7 +678,7 @@ impl Engine {
             return Err("Using an open app requires approval in Auto access.".to_owned());
         }
         let detail = format!("Window: {}\nIt can see this window, click in it and type into it.", window.title.trim());
-        self.approved(grant, USE_APP, described.app, detail, rule).await.then_some(()).ok_or_else(|| "The person did not allow using that app.".to_owned())
+        self.approved(grant, USE_APP, (described.app, detail), rule).await.then_some(()).ok_or_else(|| "The person did not allow using that app.".to_owned())
     }
 
     /// Asks the person about an app and waits for the answer. The question goes when the agent stops waiting for it.
@@ -6433,8 +686,7 @@ impl Engine {
         self: &Arc<Self>,
         grant: &ComputerGrant,
         tool: &str,
-        app: crate::model::AskApp,
-        detail: String,
+        (app, detail): (crate::model::AskApp, String),
         always: Option<providers::AllowRule>,
     ) -> bool {
         struct UnaskGuard<'a> {
@@ -6453,7 +705,7 @@ impl Engine {
         }
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let asked = providers::Asked::by_computer(ask_id.clone(), tool, app, detail, always, tx);
+        let asked = providers::Asked::by_computer(ask_id.clone(), (tool, detail), app, always, tx);
         let mut guard = UnaskGuard { engine: self, channel_id: &grant.channel_id, handle: &grant.handle, ask_id, armed: true };
         self.asks_person_named(&grant.channel_id, &grant.handle, &grant.agent_name, asked);
         let allowed = rx.await.unwrap_or(false);
@@ -6497,7 +749,7 @@ impl Engine {
                 }
                 let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| grant.cwd.clone());
                 if grant.access == Access::Auto {
-                    if let Err(error) = self.approve_computer_open_app(&grant, &command, &args, &cwd, &env).await {
+                    if let Err(error) = self.approve_computer_open_app(&grant, (&command, &args), &cwd, &env).await {
                         return BridgeResponse::err(error);
                     }
                 }
@@ -6521,10 +773,8 @@ impl Engine {
                         Ok(window) => window,
                         Err(error) => return BridgeResponse::err(error),
                     };
-                    if grant.access == Access::Auto {
-                        if let Err(error) = self.approve_computer_window(&grant, &window).await {
-                            return BridgeResponse::err(error);
-                        }
+                    if let Err(error) = self.approve_computer_window(&grant, &window).await {
+                        return BridgeResponse::err(error);
                     }
                     self.computers.attach_window(&grant.lease_id, &grant.channel_id, &grant.handle, window).await
                 };
@@ -6565,7 +815,27 @@ impl Engine {
                 Ok(app) => BridgeResponse::ok(format!("Closed {app} window session `{session_id}`.")),
                 Err(error) => BridgeResponse::err(error),
             },
-            _ => BridgeResponse::err("That tool is not a computer-use tool."),
+            Asked::ListProviders { .. }
+            | Asked::SpawnAgents { .. }
+            | Asked::NameChat { .. }
+            | Asked::StartTask { .. }
+            | Asked::MessageTask { .. }
+            | Asked::FinishTask { .. }
+            | Asked::StopTask { .. }
+            | Asked::ReadSkill { .. }
+            | Asked::SaveSkill { .. }
+            | Asked::Schedule { .. }
+            | Asked::Unschedule { .. }
+            | Asked::ListSchedules { .. }
+            | Asked::ScheduleModels { .. }
+            | Asked::ListPeers { .. }
+            | Asked::ReadPeer { .. }
+            | Asked::MessagePeer { .. }
+            | Asked::AddServer { .. }
+            | Asked::ReadNotes { .. }
+            | Asked::WriteNotes { .. }
+            | Asked::ListArtifacts { .. }
+            | Asked::SaveArtifact { .. } => BridgeResponse::err("That tool is not a computer-use tool."),
         }
     }
 
@@ -6603,7 +873,7 @@ impl Engine {
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
             Asked::AddServer { ssh, name, key, .. } => self.agent_adds_server(&ssh, name.as_deref(), key.as_deref()).await,
             Asked::StartTask { title, prompt, writes, worker, skills, .. } => {
-                self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await
+                self.start_task(&context, (&title, &prompt), (writes, worker.as_deref()), &skills).await
             }
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body).await,
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
@@ -6615,11 +885,22 @@ impl Engine {
             }
             Asked::ReadSkill { name, .. } => skills::get(&self.skills_folder(), &name).map(|skill| skill.body),
             Asked::SaveSkill { name, description, body, .. } => self.lead_saves_skill(&context, &name, &description, &body),
-            Asked::Schedule { title, prompt, schedule, skills, model, .. } => self.lead_schedules(&context, &title, &prompt, schedule, &skills, model),
+            Asked::Schedule { title, prompt, schedule, skills, model, .. } => self.lead_schedules(&context, (&title, &prompt), schedule, (&skills, model)),
             Asked::Unschedule { id, .. } => self.lead_unschedules(&context, &id),
             Asked::ListSchedules { .. } => self.lead_lists_schedules(&context),
-            Asked::ScheduleModels { .. } => self.lead_schedule_models(),
-            _ => Err("That tool is not available here.".to_owned()),
+            Asked::ScheduleModels { .. } => Ok(self.lead_schedule_models()),
+            Asked::ComputerListWindows { .. }
+            | Asked::ComputerOpenApp { .. }
+            | Asked::ComputerAttachWindow { .. }
+            | Asked::ComputerScreenshot { .. }
+            | Asked::ComputerClick { .. }
+            | Asked::ComputerMove { .. }
+            | Asked::ComputerDrag { .. }
+            | Asked::ComputerScroll { .. }
+            | Asked::ComputerType { .. }
+            | Asked::ComputerPressKey { .. }
+            | Asked::ComputerWait { .. }
+            | Asked::ComputerClose { .. } => Err("That tool is not available here.".to_owned()),
         };
         match done {
             Ok(text) => crate::mcp::BridgeResponse::ok(text),
@@ -6869,11 +1150,7 @@ impl Engine {
                             peer_reply: tx,
                             peer_chain: next_chain,
                         });
-                        if run.resumes {
-                            run.interrupt.notify_waiters();
-                        } else {
-                            run.interrupt_when_ready = true;
-                        }
+                        run.steer();
                     }
                     msg
                 }
@@ -6906,7 +1183,7 @@ impl Engine {
                         peer_reply: tx,
                         peer_chain: next_chain,
                     });
-                    self.start_run(&mut runs, target.clone(), target_folder, &settings, run_id, items);
+                    self.start_run(&mut runs, self.context(target.clone(), target_folder, &settings, run_id), items);
                     msg
                 }
             }
@@ -6997,7 +1274,7 @@ impl Engine {
         within.push(self.store.scratch(&context.channel_id));
         within.push(self.data_dir.join("tmp"));
         let provider = context.team.first().map(|agent| agent.provider);
-        let kept = crate::artifacts::save(&self.data_dir, &project, &context.channel_id, provider, title, &context.team_cwd.join(path), id, &within)?;
+        let kept = crate::artifacts::save(&self.data_dir, (&project, &context.channel_id, provider), (title, id), &context.team_cwd.join(path), &within)?;
         crate::previews::warm_file(self.previews.clone(), self.data_dir.clone(), PathBuf::from(&kept.path), vec![false, true]);
         self.emit("artifacts", &json!({"projectId": project}));
         Ok(format!("Kept as artifact {}, at {}", kept.id, kept.path))
@@ -7076,8 +1353,8 @@ impl Engine {
                     "id": provider.id.as_str(),
                     "name": provider.name,
                     "installed": provider.installed,
-                    "signedIn": provider.signed_in,
-                    "connected": provider.installed && provider.signed_in,
+                    "signedIn": provider.connection.signed_in,
+                    "connected": provider.installed && provider.connection.signed_in,
                     "defaultModel": default_model,
                     "models": models,
                 })
@@ -7086,7 +1363,7 @@ impl Engine {
         let lines: Vec<String> = providers
             .iter()
             .map(|provider| {
-                let status = if provider.installed && provider.signed_in {
+                let status = if provider.installed && provider.connection.signed_in {
                     "connected"
                 } else if provider.installed {
                     "installed, not signed in"
@@ -7171,7 +1448,7 @@ impl Engine {
             if !provider_info.installed {
                 return crate::mcp::BridgeResponse::err(format!("{} is not installed on this computer.", provider_info.name));
             }
-            if !provider_info.signed_in {
+            if !provider_info.connection.signed_in {
                 return crate::mcp::BridgeResponse::err(format!("{} is not signed in. Reconnect it in Connections first.", provider_info.name));
             }
 
@@ -7180,25 +1457,19 @@ impl Engine {
                     Ok(seat) => seat,
                     Err(text) => return crate::mcp::BridgeResponse::err(text),
                 };
-            if let Some(parent_id) = parent_local.as_deref() {
-                if provider_id == ProviderId::OpenCode {
-                    if let Some(target_id) = crate::local::named(&model) {
-                        if target_id != parent_id {
-                            return crate::mcp::BridgeResponse::err(
-                                "Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.",
-                            );
-                        }
-                    }
-                }
+            if provider_id == ProviderId::OpenCode && parent_local.as_deref().zip(crate::local::named(&model)).is_some_and(|(parent, target)| parent != target)
+            {
+                return crate::mcp::BridgeResponse::err(
+                    "Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.",
+                );
             }
-            let num = grant.subagent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let num = grant.subagent_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let handle = format!("subagent-{num}");
             let agent = Agent { handle, role: Role::Worker, name: provider_info.name.clone(), provider: provider_id, model, effort, fast };
             planned.push((agent, spec));
         }
 
-        let runs =
-            planned.into_iter().map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
+        let runs = planned.into_iter().map(|plan| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), plan, grant.cancel.clone()));
         let results = join_all(runs).await;
         let ok = results.iter().any(|item| item.succeeded);
         let reports = results.into_iter().map(|item| item.summary).collect::<Vec<_>>().join("\n\n---\n\n");
@@ -7207,7 +1478,8 @@ impl Engine {
 
     /// One turn of an agent of a channel that keeps no session of the channel's (a subagent, a task's worker, the
     /// reviewer), with what it does kept in its log under `run_id`. It ends when `cancel` is notified.
-    async fn agent_turn(self: &Arc<Self>, channel_id: &str, run_id: &str, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
+    async fn agent_turn(self: &Arc<Self>, context: &Context, agent: &Agent, turn: Turn<'_>, cancel: &Notify) -> Answer<providers::Reply> {
+        let (channel_id, run_id) = (&context.channel_id, &context.run_id);
         let after = self.store.newest(channel_id).unwrap_or(0);
         let told = AtomicBool::new(false);
         let _asking = Asks { engine: self, channel_id, handle: &agent.handle };
@@ -7217,17 +1489,17 @@ impl Engine {
             outcome = providers::run(self.paths(), turn, |heard| match heard {
                 Heard::Doing(note) => self.doing(channel_id, &agent.handle, Some(note)),
                 Heard::Did(batch) => {
-                    self.enqueue_steps(channel_id, run_id, &agent.handle, after, batch);
+                    self.enqueue_steps((channel_id, run_id), &agent.handle, after, batch);
                 }
                 Heard::Limits(limits) => {
                     told.store(true, Ordering::Relaxed);
                     self.limits(agent.provider, limits, false);
                 }
                 // What it told by itself, as it asked the person something, stays in its log.
-                Heard::Said(text) => self.enqueue_steps(channel_id, run_id, &agent.handle, after, vec![providers::Did::wrote(text)]),
+                Heard::Said(text) => self.enqueue_steps((channel_id, run_id), &agent.handle, after, vec![providers::Did::wrote(text)]),
                 Heard::Usage(_) | Heard::Session(_) | Heard::Stream(_) => {}
                 Heard::Speed(rate) => self.speed_note(channel_id, &agent.handle, rate),
-                Heard::Asks(asked) => self.asks_person(channel_id, agent, asked),
+                Heard::Asks(asked) => self.asks_person(channel_id, agent, *asked),
                 Heard::Unasked(id) => self.unasked(channel_id, &agent.handle, Some(&id)),
             }) => outcome,
         };
@@ -7243,8 +1515,7 @@ impl Engine {
         self: Arc<Self>,
         context: Arc<Context>,
         lead_author: Option<Author>,
-        agent: Agent,
-        spec: crate::mcp::SpawnAgentSpec,
+        (agent, spec): (Agent, crate::mcp::SpawnAgentSpec),
         cancel: Arc<Notify>,
     ) -> SubagentOutcome {
         struct DoingGuard<'a> {
@@ -7279,7 +1550,7 @@ impl Engine {
             Some(label) => format!("{label}: {}", spec.prompt),
             None => spec.prompt.clone(),
         };
-        self.post_internal_message(&context, LEAD, &[&agent.handle], MessageKind::Task, &task_body, lead_author);
+        self.post_internal_message(&context, (LEAD, &agent.handle), (MessageKind::Task, &task_body), lead_author);
 
         let _doing_guard = DoingGuard { engine: &self, ws_id: &context.channel_id, handle: &agent.handle };
         // It can be written to from before it is shown at work, so whoever sees it working can already write to it.
@@ -7298,7 +1569,7 @@ impl Engine {
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
-        let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, &agent, access, true, cwd).await;
+        let computer_guard = self.prepare_computer(&context, &agent, access, cwd).await;
         let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let brief = team::with_computer(team::with_browser(brief, browser.is_some()), computer.is_some());
         let writes = writable(cwd, &context.extra_folders, access);
@@ -7306,10 +1577,10 @@ impl Engine {
         let full_prompt = format!("{brief}\n\n{}", spec.prompt);
         let claude_mcp = if (browser.is_some() || computer.is_some()) && agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
-            match providers::ensure_claude_mcp_config(dir, browser, false, computer.is_some()) {
+            match providers::ensure_claude_mcp_config(dir, browser, None, computer) {
                 Ok(cfg) => cfg,
                 Err(error) => {
-                    self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+                    self.post_internal_message(&context, (&agent.handle, LEAD), (MessageKind::Error, &error), Some(Author::from(&agent)));
                     return SubagentOutcome::err(&agent, label.as_deref(), &error);
                 }
             }
@@ -7336,22 +1607,22 @@ impl Engine {
             live: None,
             teammates: false,
             system: None,
-            apart: false,
+            replies: providers::Replies::Together,
             asks: true,
             sandbox: Some(self.bounds(&context)),
         };
         if !held(&self.runs).contains_key(&context.channel_id) {
             let error = "Stopped before finishing.".to_owned();
-            self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+            self.post_internal_message(&context, (&agent.handle, LEAD), (MessageKind::Error, &error), Some(Author::from(&agent)));
             return SubagentOutcome::err(&agent, label.as_deref(), &error);
         }
-        let reply = self.agent_turn(&context.channel_id, &context.run_id, &agent, first, &cancel).await;
+        let reply = self.agent_turn(&context, &agent, first, &cancel).await;
 
         let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
                 self.recheck_signed_in(agent.provider, &error);
-                self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Error, &error, Some(Author::from(&agent)));
+                self.post_internal_message(&context, (&agent.handle, LEAD), (MessageKind::Error, &error), Some(Author::from(&agent)));
                 return SubagentOutcome::err(&agent, label.as_deref(), &error);
             }
         };
@@ -7370,7 +1641,7 @@ impl Engine {
             let asked = bodies.join("\n\n");
             let prompt = team::subagent_followup_prompt(&bodies);
             let next = Turn { session: sub_session.as_deref(), prompt: &prompt, images: &images, ..first };
-            match self.agent_turn(&context.channel_id, &context.run_id, &agent, next, &cancel).await {
+            match self.agent_turn(&context, &agent, next, &cancel).await {
                 Ok(reply) => {
                     sub_session = reply.session.or(sub_session);
                     final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked: {asked}]\n\n{}", agent.handle, reply.text));
@@ -7383,7 +1654,7 @@ impl Engine {
             }
         }
 
-        self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Report, &final_report, Some(Author::from(&agent)));
+        self.post_internal_message(&context, (&agent.handle, LEAD), (MessageKind::Report, &final_report), Some(Author::from(&agent)));
         SubagentOutcome::ok(&agent, label.as_deref(), &final_report)
     }
 }
@@ -7395,8 +1666,8 @@ fn offline(team: &[Agent], access: Access, internet: bool) -> Vec<String> {
 
 /// What an agent's session is told again whenever it changes: a lead its team and who on it has no internet
 /// (`team::roster`), a DM's agent its own internet and its subagents' (`team::direct_reach`).
-fn roster_of(agent: &Agent, team: &[Agent], direct: bool, access: Access, internet: bool) -> String {
-    if !direct {
+fn roster_of(agent: &Agent, team: Option<&[Agent]>, access: Access, internet: bool) -> String {
+    if let Some(team) = team {
         return team::roster(agent, team, &offline(team, access, internet));
     }
     let own = if !crate::sandbox::applies(agent.provider, access) || crate::local::named(&agent.model).is_none() {
@@ -7425,15 +1696,6 @@ fn sandboxed<'a>(agent: &Agent, access: Access, writes: &'a [String], internet: 
         .then(|| team::Sandboxed { writes, internet: !crate::sandbox::offline(agent.provider, &agent.model, access, internet) })
 }
 
-/// What a lead's turn came to: its reply, the speed a model of this computer's wrote it at, and the next message it
-/// suggests to the person.
-#[derive(Default)]
-struct Turned {
-    reply: String,
-    speed: Option<f64>,
-    suggestion: Option<String>,
-}
-
 struct SubagentOutcome {
     succeeded: bool,
     summary: String,
@@ -7454,134 +1716,6 @@ impl SubagentOutcome {
             None => format!("### {} ({}) [error]", agent.handle, agent.provider.as_str()),
         };
         Self { succeeded: false, summary: format!("{heading}\n{error}") }
-    }
-}
-
-/// The newer version of a CLI, when its maker's newest is later than the one installed.
-fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<String> {
-    let (installed, newest) = (provider.version.as_ref()?, newest.get(&provider.id)?);
-    // A version the CLI printed without a number in it cannot be compared.
-    providers::version_in(installed)?;
-    providers::later(newest, installed).then(|| newest.clone())
-}
-
-/// What the person wrote, ready to be kept. It is the lead they write to.
-fn written<'a>(channel_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
-    Draft {
-        channel_id,
-        run_id,
-        from: USER,
-        to: vec![LEAD.to_owned()],
-        kind: MessageKind::Message,
-        main: true,
-        body,
-        images,
-        verdict: None,
-        author: None,
-        thread: None,
-    }
-}
-
-/// The paths a change report names, one a line: `M path`, `XY path` or ` path | 3 +-`.
-fn stat_files(stat: &str) -> Vec<String> {
-    stat.lines()
-        .filter_map(|line| match line.split_once(" | ") {
-            Some((path, _)) => Some(path.trim()),
-            None if line.contains("changed,") => None,
-            None => line.trim_start().split_once(' ').map(|(_, path)| path.trim()),
-        })
-        .filter(|path| !path.is_empty())
-        .fold(Vec::new(), |mut files: Vec<String>, path| {
-            if !files.iter().any(|file| file == path) {
-                files.push(path.to_owned());
-            }
-            files
-        })
-}
-
-fn split_waiting(waiting: Vec<(String, Vec<MessageImage>)>) -> (Vec<String>, Vec<MessageImage>) {
-    let mut bodies = Vec::with_capacity(waiting.len());
-    let mut images = Vec::new();
-    for (body, mut imgs) in waiting {
-        if !body.is_empty() {
-            bodies.push(body);
-        }
-        images.append(&mut imgs);
-    }
-    if bodies.is_empty() && !images.is_empty() {
-        bodies.push("See attached image(s).".to_owned());
-    }
-    (bodies, images)
-}
-
-/// An agent shown as working for as long as its turn lasts, however the turn ends.
-/// The lead's turn while its CLI reads what the person writes as it goes. When the turn is over, what was written
-/// and never read is what the lead reads next.
-struct Live<'a> {
-    engine: &'a Engine,
-    channel_id: &'a str,
-    run_id: &'a str,
-    steering: Arc<Steering>,
-}
-
-impl<'a> Live<'a> {
-    /// Each message the CLI reads updates the channel, so the person sees it read.
-    fn start(engine: &'a Arc<Engine>, context: &'a Context) -> Self {
-        let (weak, channel_id) = (Arc::downgrade(engine), context.channel_id.clone());
-        let steering = Arc::new(Steering::told(move || {
-            if let Some(engine) = weak.upgrade() {
-                engine.changed_channel(&channel_id);
-            }
-        }));
-        if let Some(run) = held(&engine.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
-            run.live = Some(steering.clone());
-        }
-        Live { engine, channel_id: &context.channel_id, run_id: &context.run_id, steering }
-    }
-}
-
-impl Drop for Live<'_> {
-    fn drop(&mut self) {
-        let (unread, read) = self.steering.end();
-        let mut runs = held(&self.engine.runs);
-        let Some(run) = runs.get_mut(self.channel_id).filter(|run| run.id == self.run_id) else { return };
-        run.live = None;
-        run.read.extend(read);
-        let unread = unread.into_iter().map(|written| Item::steered(written.body, written.images, written.id));
-        run.waiting.splice(0..0, unread);
-    }
-}
-
-struct Working<'a> {
-    engine: &'a Engine,
-    channel_id: &'a str,
-    handle: &'a str,
-}
-
-/// What an agent's CLI asks the person in a turn, asked no longer once the turn is over, however it ends.
-struct Asks<'a> {
-    engine: &'a Engine,
-    channel_id: &'a str,
-    handle: &'a str,
-}
-
-impl Drop for Asks<'_> {
-    fn drop(&mut self) {
-        self.engine.unasked(self.channel_id, self.handle, None);
-    }
-}
-
-impl<'a> Working<'a> {
-    fn start(engine: &'a Engine, channel_id: &'a str, handle: &'a str) -> Working<'a> {
-        engine.doing(channel_id, handle, Some("Working".to_owned()));
-        Working { engine, channel_id, handle }
-    }
-}
-
-impl Drop for Working<'_> {
-    fn drop(&mut self) {
-        self.engine.emit_stream(self.channel_id, self.handle, "");
-        self.engine.doing(self.channel_id, self.handle, None);
     }
 }
 
@@ -7625,431 +1759,6 @@ fn resolve_subagent_seat(
         None => DEFAULT.to_owned(),
     };
     Ok((model, effort, fast))
-}
-
-/// Closes the data folder to the computer's other accounts.
-fn only_mine(folder: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SignInSignal {
-    Link(String),
-    DeviceCode(String),
-    NeedsCode,
-}
-
-const CODE_CUES: &[&str] =
-    &["user code", "device code", "verification code", "one-time code", "confirm code", "enter code", "enter the code", "shows this code", "code:"];
-
-fn trim_link(word: &str) -> &str {
-    word.trim_end_matches(['.', ',', ')', ']', '>', '\'', '"'])
-}
-
-fn strip_code_framing(text: &str) -> &str {
-    text.trim().trim_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '│' | '┃' | '|' | '─' | '•' | '>' | '"' | '\'' | '`' | '*' | '[' | ']' | '(' | ')' | ':' | ',' | '.' | ';')
-    })
-}
-
-fn is_device_code_value(value: &str) -> bool {
-    (4..=20).contains(&value.len())
-        && value.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
-        && value.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && value.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
-        && !value.contains("--")
-}
-
-fn is_hyphenated_device_code(token: &str, strict: bool) -> bool {
-    let mut count = 0usize;
-    for part in token.split('-') {
-        count += 1;
-        let valid_len = if strict { (4..=5).contains(&part.len()) } else { (3..=6).contains(&part.len()) };
-        if !valid_len || !part.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    (2..=3).contains(&count) && (strict || token.len() >= 7)
-}
-
-fn is_labelled_device_code(token: &str) -> bool {
-    is_hyphenated_device_code(token, false)
-        || ((6..=12).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && token.bytes().any(|b| b.is_ascii_digit()))
-}
-
-fn user_code_from_link(link: &str) -> Option<String> {
-    let query = link.split_once('?')?.1.split('#').next().unwrap_or("");
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else { continue };
-        if key.eq_ignore_ascii_case("user_code") && is_device_code_value(value) {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
-fn device_code_from_line(clean: &str) -> Option<String> {
-    for word in clean.split_whitespace() {
-        if word.starts_with("https://") {
-            if let Some(code) = user_code_from_link(trim_link(word)) {
-                return Some(code);
-            }
-        }
-    }
-    let trimmed = strip_code_framing(clean);
-    if is_hyphenated_device_code(trimmed, true) {
-        return Some(trimmed.to_owned());
-    }
-    let lower = clean.to_ascii_lowercase();
-    for cue in CODE_CUES {
-        if let Some(index) = lower.find(cue) {
-            for word in clean[index + cue.len()..].split_whitespace() {
-                let candidate = strip_code_framing(word);
-                if is_labelled_device_code(candidate) {
-                    return Some(candidate.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn asks_for_code(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("paste code")
-        || lower.contains("paste the code")
-        || lower.contains("enter code")
-        || lower.contains("enter the code")
-        || lower.contains("authentication code")
-        || lower.contains("verification code")
-}
-
-fn scan_sign_in_line(clean: &str, out: &mut Vec<SignInSignal>, include_link: bool) {
-    if include_link {
-        if let Some(link) = clean.split_whitespace().find(|word| word.starts_with("https://")) {
-            out.push(SignInSignal::Link(trim_link(link).to_owned()));
-        }
-    }
-    if let Some(code) = device_code_from_line(clean) {
-        out.push(SignInSignal::DeviceCode(code));
-    } else if asks_for_code(clean) {
-        out.push(SignInSignal::NeedsCode);
-    }
-}
-
-fn sign_in_signals(buffer: &mut String, eof: bool) -> Vec<SignInSignal> {
-    let mut out = Vec::new();
-    while let Some(pos) = buffer.find(['\n', '\r']) {
-        let line = buffer[..pos].to_owned();
-        buffer.drain(..=pos);
-        let clean = strip_ansi(&line);
-        scan_sign_in_line(&clean, &mut out, true);
-    }
-    if !buffer.is_empty() {
-        let clean = strip_ansi(buffer);
-        scan_sign_in_line(&clean, &mut out, eof);
-        if eof {
-            buffer.clear();
-        }
-    }
-    out
-}
-
-/// Reads chunks of sign-in output so sign-in URLs, device verification codes, and interactive code prompts are seen.
-fn watch_sign_in(output: Option<impl AsyncRead + Unpin + Send + 'static>, found: mpsc::UnboundedSender<SignInSignal>) {
-    let Some(mut output) = output else { return };
-    tokio::spawn(async move {
-        let mut chunk = [0u8; 1024];
-        let mut buffer = String::new();
-        let mut last_link: Option<String> = None;
-        let mut last_code: Option<String> = None;
-        let mut sent_code = false;
-        let mut emit = |signals: Vec<SignInSignal>| {
-            for signal in signals {
-                match signal {
-                    SignInSignal::Link(link) if last_link.as_deref() != Some(link.as_str()) => {
-                        last_link = Some(link.clone());
-                        let _ = found.send(SignInSignal::Link(link));
-                    }
-                    SignInSignal::DeviceCode(code) if last_code.as_deref() != Some(code.as_str()) => {
-                        last_code = Some(code.clone());
-                        let _ = found.send(SignInSignal::DeviceCode(code));
-                    }
-                    SignInSignal::NeedsCode if !sent_code && last_code.is_none() => {
-                        sent_code = true;
-                        let _ = found.send(SignInSignal::NeedsCode);
-                    }
-                    _ => {}
-                }
-            }
-        };
-        loop {
-            match output.read(&mut chunk).await {
-                Ok(0) | Err(_) => {
-                    emit(sign_in_signals(&mut buffer, true));
-                    break;
-                }
-                Ok(count) => {
-                    buffer.push_str(&String::from_utf8_lossy(&chunk[..count]));
-                    emit(sign_in_signals(&mut buffer, false));
-                }
-            }
-        }
-    });
-}
-
-/// Lists a directory for the folder browser: folders first, by name, without hidden entries.
-fn browse(path: Option<&str>, files: bool) -> Answer<Browse> {
-    let home = providers::home();
-    let place = match path.map(str::trim).filter(|path| !path.is_empty()) {
-        Some("~") => home,
-        Some(path) => path.strip_prefix("~/").map(|rest| home.join(rest)).unwrap_or_else(|| PathBuf::from(path)),
-        None => home,
-    };
-    if !place.is_absolute() {
-        return Err("Write the whole path, from the top.".to_owned());
-    }
-    let listing = std::fs::read_dir(&place).map_err(|_| format!("{} cannot be opened.", place.display()))?;
-    let mut entries: Vec<BrowseEntry> = listing
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // `metadata` follows a link, so a link to a folder is a folder.
-            let folder = std::fs::metadata(entry.path()).ok()?.is_dir();
-            (!name.starts_with('.') && (folder || files)).then(|| BrowseEntry { name, path: entry.path().display().to_string(), folder })
-        })
-        .collect();
-    entries.sort_by_key(|entry| (!entry.folder, entry.name.to_lowercase()));
-    Ok(Browse { path: place.display().to_string(), parent: place.parent().map(|parent| parent.display().to_string()), entries })
-}
-
-const MAX_FILE_BYTES: usize = 512 * 1024;
-const MAX_SEARCH_ENTRIES: usize = 5000;
-const MAX_SEARCH_DEPTH: usize = 10;
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__", "vendor"];
-
-/// Strips trailing `:line`, `:line:col`, or `#L12-L20` references from a file mention while keeping Windows drive letters.
-fn strip_line_suffix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(hash) = trimmed.rfind('#') {
-        let frag = &trimmed[hash + 1..];
-        if let Some(rest) = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l')) {
-            let valid = rest.split_once('-').map_or_else(
-                || !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
-                |(a, b)| {
-                    let b = b.strip_prefix('L').or_else(|| b.strip_prefix('l')).unwrap_or(b);
-                    !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
-                },
-            );
-            if valid && hash > 0 {
-                return &trimmed[..hash];
-            }
-        }
-    }
-    let mut base = trimmed;
-    for _ in 0..2 {
-        let Some((head, tail)) = base.rsplit_once(':') else { break };
-        if head.len() > 1 && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            base = head;
-        } else {
-            break;
-        }
-    }
-    base
-}
-
-/// Joins a relative forward/backslash path onto `root` using OS path components.
-fn join_normalized(root: &Path, rel: &str) -> PathBuf {
-    let mut out = root.to_path_buf();
-    for segment in rel.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        out.push(segment);
-    }
-    out
-}
-
-/// Bounded breadth-first search inside `root` for a file matching a bare filename or relative path suffix (e.g. `App.tsx`).
-fn find_in_workspace(root: &Path, normalized: &str) -> Option<PathBuf> {
-    let target_name = normalized.rsplit('/').next().unwrap_or(normalized);
-    let multi_segment = normalized.contains('/');
-    let suffix = multi_segment.then(|| format!("/{normalized}"));
-    let suffix_lower = suffix.as_ref().map(|s| s.to_ascii_lowercase());
-    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
-    let mut visited = 0usize;
-    let mut fallback: Option<PathBuf> = None;
-
-    while let Some((dir, rel_dir, depth)) = queue.pop_front() {
-        let Ok(listing) = std::fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<_> = listing.filter_map(Result::ok).map(|entry| (entry.file_name(), entry)).collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (raw_name, entry) in entries {
-            visited += 1;
-            if visited > MAX_SEARCH_ENTRIES {
-                return fallback;
-            }
-            let Ok(file_type) = entry.file_type() else { continue };
-            let name = raw_name.to_string_lossy();
-            if file_type.is_dir() {
-                if depth < MAX_SEARCH_DEPTH && !SKIP_DIRS.contains(&name.as_ref()) {
-                    let rel = if rel_dir.is_empty() { name.into_owned() } else { format!("{rel_dir}/{name}") };
-                    queue.push_back((entry.path(), rel, depth + 1));
-                }
-            } else if file_type.is_file() {
-                // Skip non-matching filenames before allocating relative paths or lowercasing.
-                if !name.eq_ignore_ascii_case(target_name) {
-                    continue;
-                }
-                if !multi_segment {
-                    if name == target_name {
-                        return Some(entry.path());
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(entry.path());
-                    }
-                    continue;
-                }
-                let candidate = if rel_dir.is_empty() { format!("/{name}") } else { format!("/{rel_dir}/{name}") };
-                if suffix.as_ref().is_some_and(|s| candidate.ends_with(s)) {
-                    return Some(entry.path());
-                }
-                if fallback.is_none() && suffix_lower.as_ref().is_some_and(|s| candidate.to_ascii_lowercase().ends_with(s)) {
-                    fallback = Some(entry.path());
-                }
-            }
-        }
-    }
-    fallback
-}
-
-/// A file the file viewer may show: found inside a channel's folder.
-struct WorkspaceFile {
-    path: PathBuf,
-    given: String,
-    relative_path: String,
-    name: String,
-    size: u64,
-}
-
-impl WorkspaceFile {
-    fn empty(&self, binary: bool) -> FileView {
-        FileView {
-            path: self.path.display().to_string(),
-            relative_path: self.relative_path.clone(),
-            name: self.name.clone(),
-            content: String::new(),
-            lines: 0,
-            truncated: false,
-            binary,
-            size: self.size,
-            document: None,
-        }
-    }
-}
-
-/// Finds a workspace file for the in-app file viewer, rejecting paths outside `root`.
-fn find_file(root: &Path, reference: &str) -> Answer<WorkspaceFile> {
-    let cleaned = strip_line_suffix(reference).trim();
-    if cleaned.is_empty() || cleaned.contains('\0') {
-        return Err("No file path was given.".to_owned());
-    }
-    let canonical_root = std::fs::canonicalize(root).map_err(|_| "That folder cannot be opened.".to_owned())?;
-    let normalized = cleaned.replace('\\', "/");
-    let stripped = normalized.trim_start_matches("./");
-
-    let candidate = if Path::new(cleaned).is_absolute() {
-        PathBuf::from(cleaned)
-    } else {
-        let direct = join_normalized(&canonical_root, stripped);
-        if direct.exists() {
-            direct
-        } else {
-            // Also try stripping a leading folder-name prefix (e.g. `Umbratic/README.md`) or locating by basename/suffix.
-            let root_name = canonical_root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let without_root = stripped.strip_prefix(&format!("{root_name}/")).map(|rest| join_normalized(&canonical_root, rest));
-            if let Some(found) = without_root.filter(|path| path.exists()) {
-                found
-            } else if !stripped.split('/').any(|part| part == "..") {
-                find_in_workspace(&canonical_root, stripped).unwrap_or(direct)
-            } else {
-                direct
-            }
-        }
-    };
-
-    let canonical_file = std::fs::canonicalize(&candidate).map_err(|_| format!("{cleaned} could not be found in this folder."))?;
-    if !canonical_file.starts_with(&canonical_root) {
-        return Err("That file is outside this folder.".to_owned());
-    }
-    let metadata = std::fs::metadata(&canonical_file).map_err(|_| format!("{cleaned} could not be read."))?;
-    if metadata.is_dir() {
-        return Err(format!("{cleaned} is a folder, not a file."));
-    }
-
-    let size = metadata.len();
-    let relative_path = canonical_file
-        .strip_prefix(&canonical_root)
-        .map(|rel| rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
-        .unwrap_or_else(|_| cleaned.to_owned());
-    let name = canonical_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| relative_path.clone());
-    Ok(WorkspaceFile { path: canonical_file, given: cleaned.to_owned(), relative_path, name, size })
-}
-
-#[cfg(test)]
-fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
-    find_file(root, reference)?.text()
-}
-
-impl WorkspaceFile {
-    /// The file as text, capped, or marked binary.
-    fn text(&self) -> Answer<FileView> {
-        let cleaned = &self.given;
-        let mut handle = std::fs::File::open(&self.path).map_err(|_| format!("{cleaned} could not be opened."))?;
-        let mut bytes = Vec::with_capacity((self.size as usize).min(MAX_FILE_BYTES + 1));
-        handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
-
-        let binary = bytes[..bytes.len().min(8192)].contains(&0);
-        if binary {
-            return Ok(self.empty(true));
-        }
-
-        let truncated = bytes.len() > MAX_FILE_BYTES;
-        if truncated {
-            bytes.truncate(MAX_FILE_BYTES);
-        }
-        // Single-pass CR/CRLF normalization only when `\r` is present; otherwise take UTF-8 ownership with zero copies.
-        if bytes.contains(&b'\r') {
-            let mut out = Vec::with_capacity(bytes.len());
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'\r' {
-                    out.push(b'\n');
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            bytes = out;
-        }
-        let content = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-        };
-        let lines = if content.is_empty() { 0 } else { content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1 };
-        Ok(FileView { content, lines, truncated, ..self.empty(false) })
-    }
 }
 
 #[cfg(test)]
@@ -8372,16 +2081,16 @@ mod tests {
         assert!(brief.contains(&format!("The folders {docs}, {api} are part of the job too.")), "{brief}");
 
         // Moving the chat clears its session and keeps extra folders (dropping one that became its main folder).
-        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
+        engine.store.set_session(&id, LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
         let moved = engine.call("channels.setFolder", &json!({"id": id, "folder": docs})).await.unwrap();
         assert_eq!((moved["folder"].as_str(), moved["extraFolders"].clone()), (Some(docs.as_str()), json!([api])));
-        assert!(!engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(!engine.store.has_session(&id, LEAD, ProviderId::Claude).unwrap());
 
         // Changing only extraFolders keeps the CLI session and queues a `later` line for the next turn.
-        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-2"), "m", "").unwrap();
+        engine.store.set_session(&id, LEAD, ProviderId::Claude, Some("sess-2"), "m", "").unwrap();
         let changed = engine.call("channels.setFolder", &json!({"id": id, "folder": docs, "extraFolders": [project]})).await.unwrap();
         assert_eq!(changed["extraFolders"], json!([project.display().to_string()]));
-        assert!(engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(engine.store.has_session(&id, LEAD, ProviderId::Claude).unwrap());
         let later_lines = held(&engine.later).remove(&id).unwrap_or_default();
         assert_eq!(later_lines.len(), 1);
         assert!(later_lines[0].contains(&project.display().to_string()), "{later_lines:?}");
@@ -8395,13 +2104,13 @@ mod tests {
         let dm_id = dm["id"].as_str().unwrap().to_owned();
         assert_eq!(dm["extraFolders"], json!([docs, api]));
         engine.store.post(super::written(&dm_id, "r1", "hello", Vec::new())).unwrap();
-        engine.store.set_session(&dm_id, crate::model::LEAD, ProviderId::Claude, Some("dm-sess"), "opus", "").unwrap();
+        engine.store.set_session(&dm_id, LEAD, ProviderId::Claude, Some("dm-sess"), "opus", "").unwrap();
         // Changing its main folder after a message is still refused.
         assert!(engine.call("channels.setFolder", &json!({"id": dm_id, "folder": docs})).await.is_err());
         // Changing only extraFolders after a message succeeds, keeps the session, and queues a `later` line.
         let dm_updated = engine.call("channels.setFolder", &json!({"id": dm_id, "folder": project, "extraFolders": [api]})).await.unwrap();
         assert_eq!(dm_updated["extraFolders"], json!([api]));
-        assert!(engine.store.has_session(&dm_id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(engine.store.has_session(&dm_id, LEAD, ProviderId::Claude).unwrap());
         let dm_later = held(&engine.later).remove(&dm_id).unwrap_or_default();
         assert_eq!(dm_later.len(), 1);
         assert!(dm_later[0].contains(&api), "{dm_later:?}");
@@ -8411,7 +2120,7 @@ mod tests {
     async fn a_channel_moves_only_to_a_folder_on_this_computer() {
         let (scratch, project, engine) = started().await;
         let id = channel_in(&engine, &project).await;
-        engine.store.set_session(&id, crate::model::LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
+        engine.store.set_session(&id, LEAD, ProviderId::Claude, Some("sess-1"), "m", "").unwrap();
 
         let missing = scratch.path().join("nowhere");
         let error = engine.call("channels.setFolder", &json!({"id": id, "folder": missing})).await.unwrap_err();
@@ -8420,13 +2129,13 @@ mod tests {
         let file = scratch.path().join("file.txt");
         std::fs::write(&file, "x").unwrap();
         assert!(engine.call("channels.setFolder", &json!({"id": id, "folder": file})).await.is_err());
-        assert!(engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(engine.store.has_session(&id, LEAD, ProviderId::Claude).unwrap());
 
         // To scratch: its agents start over there.
         let moved = engine.call("channels.setFolder", &json!({"id": id, "folder": null})).await.unwrap();
         assert_eq!(moved["folder"], Value::Null);
         assert!(scratch.path().join("data/scratch").join(&id).is_dir());
-        assert!(!engine.store.has_session(&id, crate::model::LEAD, ProviderId::Claude).unwrap());
+        assert!(!engine.store.has_session(&id, LEAD, ProviderId::Claude).unwrap());
 
         let back = engine.call("channels.setFolder", &json!({"id": id, "folder": project})).await.unwrap();
         assert_eq!(back["folder"], project.display().to_string());
@@ -8477,6 +2186,50 @@ mod tests {
         again.ready().await;
         let snap = again.call("snapshot", &json!({})).await.unwrap();
         assert_eq!(snap["team"], set);
+    }
+
+    #[tokio::test]
+    async fn a_task_uses_the_worker_selected_after_the_lead_started() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let team = |provider: &str| json!({"channelId": id, "workers": [{"provider": provider, "model": "test"}], "review": false});
+        engine.call("team.set", &team("claude")).await.unwrap();
+        let context = engine.context(engine.store.channel(&id).unwrap(), project, &engine.settings().unwrap(), "run".into());
+        let worker = context.agent("worker-1").unwrap();
+        let mut task = engine.store.add_task(&id, &worker.handle, "Review", false, "Read", &Author::from(worker), 0, &[]).unwrap();
+        task.session = Some("first".into());
+        engine.store.set_task_session(&id, &task.task.id, task.session.as_deref()).unwrap();
+        assert_eq!(engine.worker_now(&context, &mut task).unwrap().provider, ProviderId::Claude);
+        assert_eq!(task.session.as_deref(), Some("first"));
+        engine.call("team.set", &team("codex")).await.unwrap();
+        assert_eq!(engine.worker_now(&context, &mut task).unwrap().provider, ProviderId::Codex);
+        let saved = engine.store.task(&id, &task.task.id).unwrap().unwrap();
+        assert!(saved.session.is_none());
+        assert_eq!(saved.task.author.provider, ProviderId::Codex);
+    }
+
+    #[tokio::test]
+    async fn a_working_chat_can_wait_for_manual_continue() {
+        let (_scratch, project, engine) = started().await;
+        let id = channel_in(&engine, &project).await;
+        let key = (id.clone(), "1".to_owned());
+        let worker = super::Worker { task: tokio::spawn(std::future::pending()), queued: Vec::new(), cancel: Default::default() };
+        held(&engine.workers).insert(key.clone(), worker);
+        let until = crate::store::now() + 60_000;
+        engine.pause_lead(&id, ProviderId::Claude, until, Vec::new());
+        engine.call("channels.autoContinue", &json!({"id": id, "on": false})).await.unwrap();
+        let paused = engine.single_channel(&id).unwrap();
+        assert!(paused.pending.working);
+        assert!(!paused.pause.auto_continue);
+        assert_eq!(paused.pause.paused_until, Some(until));
+        engine.pause_lead(&id, ProviderId::Claude, crate::store::now() - 1, Vec::new());
+        assert_eq!(engine.single_channel(&id).unwrap().waiting, Some(crate::model::Waiting::Limit));
+        engine.call("channels.continue", &json!({"id": id})).await.unwrap();
+        let resumed = engine.single_channel(&id).unwrap();
+        assert!(resumed.pending.working);
+        assert!(resumed.pause.paused_until.is_none());
+        assert!(resumed.waiting.is_none());
+        held(&engine.workers).remove(&key).unwrap().task.abort();
     }
 
     #[tokio::test]
@@ -8568,8 +2321,8 @@ mod tests {
                 channel_id: &id,
                 run_id: "r1",
                 from: crate::model::USER,
-                to: vec![crate::model::LEAD.to_owned()],
-                kind: crate::model::MessageKind::Message,
+                to: vec![LEAD.to_owned()],
+                kind: MessageKind::Message,
                 main: true,
                 body: "x",
                 images: Vec::new(),
@@ -8773,11 +2526,11 @@ mod tests {
         assert!(engine.call("channels.compact", &json!({"id": id})).await.is_err());
 
         // Simulate an active lead session with live context usage.
-        engine.store.set_session(&id, crate::model::LEAD, lead_provider, Some("sess-1"), "m", "").unwrap();
+        engine.store.set_session(&id, LEAD, lead_provider, Some("sess-1"), "m", "").unwrap();
         engine.record_lead_usage(
             &id,
             &crate::model::Agent {
-                handle: crate::model::LEAD.to_owned(),
+                handle: LEAD.to_owned(),
                 role: crate::model::Role::Lead,
                 name: "Lead".to_owned(),
                 provider: lead_provider,
@@ -8838,12 +2591,12 @@ mod tests {
         at_work.asked = [("subagent-1".to_owned(), Vec::new())].into();
         held(&engine.runs).insert(id.clone(), at_work);
 
-        let to_it = engine.send(&id, "@Subagent-1, use blue instead", &[], None, None).unwrap();
+        let to_it = engine.send(&id, ("@Subagent-1, use blue instead", &[]), None, None).unwrap();
         assert_eq!(to_it.to, ["subagent-1"]);
         assert!(to_it.main);
         // One that is not at work, and one that is only spoken of, leave the message with the agent.
-        assert_eq!(engine.send(&id, "@subagent-2 use red", &[], None, None).unwrap().to, ["lead"]);
-        assert_eq!(engine.send(&id, "What is @subagent-1 doing?", &[], None, None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, ("@subagent-2 use red", &[]), None, None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, ("What is @subagent-1 doing?", &[]), None, None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 2);
 
         // Another run's subagent of the same name reads nothing of it.
@@ -8852,7 +2605,7 @@ mod tests {
         assert_eq!(read.iter().map(|(body, _)| body.as_str()).collect::<Vec<_>>(), ["@Subagent-1, use blue instead"]);
         // With nothing more to read it stops listening: the next one is the agent's.
         assert!(engine.asked(&id, "r1", "subagent-1").is_empty());
-        assert_eq!(engine.send(&id, "@subagent-1 and add a test", &[], None, None).unwrap().to, ["lead"]);
+        assert_eq!(engine.send(&id, ("@subagent-1 and add a test", &[]), None, None).unwrap().to, ["lead"]);
         assert_eq!(held(&engine.runs)[&id].waiting.len(), 3);
     }
 
@@ -8981,14 +2734,14 @@ mod tests {
         let id = channel_in(&engine, &project).await;
         held(&engine.runs).insert(id.clone(), run());
 
-        engine.send(&id, "use blue", &[], None, None).unwrap();
+        engine.send(&id, ("use blue", &[]), None, None).unwrap();
         let left = engine.finish(&id);
         assert_eq!(left.iter().map(|item| (item.text.as_str(), item.person)).collect::<Vec<_>>(), [("You (in use blue): use blue", true)]);
         // Read, the run ends with nothing left.
         assert!(engine.finish(&id).is_empty());
         assert!(!held(&engine.runs).contains_key(&id));
         // No thread takes a message for a task that is not there.
-        assert_eq!(engine.send(&id, "use red", &[], Some("7"), None).unwrap_err(), "There is no task 7 in this channel.");
+        assert_eq!(engine.send(&id, ("use red", &[]), Some("7"), None).unwrap_err(), "There is no task 7 in this channel.");
     }
 
     /// While the lead works, a message steers it or waits for its answer as the `queueMessages` setting says, unless
@@ -9024,20 +2777,20 @@ mod tests {
         // The channel names those that wait, those written to the lead as it works, and once taken they are read.
         let ids = message_ids(&engine, &id);
         let channel = engine.single_channel(&id).unwrap();
-        assert_eq!(channel.queued, [ids[1].clone(), ids[3].clone()]);
-        assert_eq!(channel.sent, [ids[0].clone(), ids[2].clone()]);
-        assert!(channel.read.is_empty());
+        assert_eq!(channel.pending.queued, [ids[1].clone(), ids[3].clone()]);
+        assert_eq!(channel.pending.sent, [ids[0].clone(), ids[2].clone()]);
+        assert!(channel.pending.read.is_empty());
         engine.finish(&id);
         let channel = engine.single_channel(&id).unwrap();
-        assert!(channel.queued.is_empty());
-        assert_eq!(channel.read, [ids[1].clone(), ids[3].clone()]);
+        assert!(channel.pending.queued.is_empty());
+        assert_eq!(channel.pending.read, [ids[1].clone(), ids[3].clone()]);
         // The CLI says it read the prompt it was started with, then the first written to it.
         let read_one = json!({"type": "user", "isReplay": true});
         steering.hears(&read_one);
         steering.hears(&read_one);
         let channel = engine.single_channel(&id).unwrap();
-        assert_eq!(channel.sent, [ids[2].clone()]);
-        assert_eq!(channel.read, [ids[1].clone(), ids[3].clone(), ids[0].clone()]);
+        assert_eq!(channel.pending.sent, [ids[2].clone()]);
+        assert_eq!(channel.pending.read, [ids[1].clone(), ids[3].clone(), ids[0].clone()]);
 
         let refused = engine.call("send", &json!({"channelId": id, "body": "x", "queue": "yes"})).await.unwrap_err();
         assert!(refused.starts_with("The engine cannot read that request"), "{refused}");
@@ -9064,7 +2817,7 @@ mod tests {
             engine.call("send", &json!({"channelId": id, "body": body, "queue": true})).await.unwrap();
         }
         let ids = message_ids(&engine, &id);
-        assert!(engine.single_channel(&id).unwrap().send_now);
+        assert!(engine.single_channel(&id).unwrap().pending.send_now);
 
         engine.call("send.now", &json!({"channelId": id})).await.unwrap();
         let line = |reading: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
@@ -9074,15 +2827,15 @@ mod tests {
         assert_eq!(line(&mut reading), "You (in first): first");
         assert_eq!(line(&mut reading), "You (in first): second");
         let channel = engine.single_channel(&id).unwrap();
-        assert!(channel.queued.is_empty() && !channel.send_now);
-        assert_eq!(channel.sent, ids);
+        assert!(channel.pending.queued.is_empty() && !channel.pending.send_now);
+        assert_eq!(channel.pending.sent, ids);
 
         // A CLI that has answered is written to no more: what waits stays for the next turn.
         steering.hears(&json!({"type": "result", "result": "Done."}));
         engine.call("send", &json!({"channelId": id, "body": "third", "queue": true})).await.unwrap();
         engine.call("send.now", &json!({"channelId": id})).await.unwrap();
         assert!(reading.try_recv().is_err());
-        assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
+        assert_eq!(engine.single_channel(&id).unwrap().pending.queued.len(), 1);
     }
 
     /// Send now ends the turn under way of a lead that cannot be written to once it has a session to resume, and
@@ -9101,7 +2854,7 @@ mod tests {
         notified.as_mut().enable();
 
         // Even before the first turn reports its session, Send now is offered and arms interrupt_when_ready.
-        assert!(engine.single_channel(&id).unwrap().send_now);
+        assert!(engine.single_channel(&id).unwrap().pending.send_now);
         engine.call("send.now", &json!({"channelId": id})).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(50), notified.as_mut()).await.is_err());
         assert!(held(&engine.runs)[&id].interrupt_when_ready);
@@ -9114,7 +2867,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified).await.unwrap();
         assert!(!held(&engine.runs)[&id].interrupt_when_ready);
         // What waits stays for the turn that starts next.
-        assert_eq!(engine.single_channel(&id).unwrap().queued.len(), 1);
+        assert_eq!(engine.single_channel(&id).unwrap().pending.queued.len(), 1);
 
         // Steering on a non-live CLI interrupts immediately once a session is resumable, and stays in `sent` (never
         // flashing in `queued` or showing the queued bar).
@@ -9125,14 +2878,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified2).await.unwrap();
         let ids = message_ids(&engine, &id);
         let after_steer = engine.single_channel(&id).unwrap();
-        assert_eq!(after_steer.queued, [ids[0].clone()]);
-        assert_eq!(after_steer.sent, [ids[1].clone()]);
+        assert_eq!(after_steer.pending.queued, [ids[0].clone()]);
+        assert_eq!(after_steer.pending.sent, [ids[1].clone()]);
 
         // Cancelling a pending message removes it and deletes its chat row, returning its body.
         let removed = engine.call("send.cancel", &json!({"channelId": id, "messageId": ids[1]})).await.unwrap();
         assert_eq!(removed, json!("steer now"));
-        assert_eq!(engine.single_channel(&id).unwrap().queued, [ids[0].clone()]);
-        assert!(engine.single_channel(&id).unwrap().sent.is_empty());
+        assert_eq!(engine.single_channel(&id).unwrap().pending.queued, [ids[0].clone()]);
+        assert!(engine.single_channel(&id).unwrap().pending.sent.is_empty());
         assert_eq!(message_ids(&engine, &id), [ids[0].clone()]);
     }
 
@@ -9151,9 +2904,9 @@ mod tests {
 
         engine.call("send", &json!({"channelId": id, "body": "pivot now", "queue": false})).await.unwrap();
         let channel = engine.single_channel(&id).unwrap();
-        assert!(channel.queued.is_empty());
-        assert_eq!(channel.sent.len(), 1);
-        assert!(channel.send_now);
+        assert!(channel.pending.queued.is_empty());
+        assert_eq!(channel.pending.sent.len(), 1);
+        assert!(channel.pending.send_now);
 
         let notified = interrupt.notified();
         tokio::pin!(notified);
@@ -9568,7 +3321,7 @@ mod tests {
             engine.ready().await;
             let mut grok = held(&engine.providers).iter().find(|p| p.id == ProviderId::Grok).unwrap().clone();
             grok.installed = true;
-            grok.signed_in = true;
+            grok.connection.signed_in = true;
             engine.found(grok.clone());
             let snap = engine.call("snapshot", &json!({})).await.unwrap();
             let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
@@ -9576,7 +3329,7 @@ mod tests {
             assert_eq!(entry["wasConnected"], true);
 
             // Disconnecting keeps `wasConnected` true so the sidebar ring stays visible with a red dot.
-            grok.signed_in = false;
+            grok.connection.signed_in = false;
             engine.found(grok);
             let snap = engine.call("snapshot", &json!({})).await.unwrap();
             let entry = snap["providers"].as_array().unwrap().iter().find(|p| p["id"] == "grok").unwrap();
@@ -9619,7 +3372,7 @@ mod tests {
 
         engine.asks_person(&id, &lead, ask("q-1"));
         let chosen = std::collections::HashMap::from([("Which database?".to_owned(), "SQLite".to_owned()), ("Which name?".to_owned(), " umbra ".to_owned())]);
-        engine.allow(&id, "q-1", true, false, Some(&chosen)).unwrap();
+        engine.allow(&id, "q-1", super::Choice::Once, Some(&chosen)).unwrap();
         assert!(cli.try_recv().unwrap().contains("SQLite"));
         let line = engine.store.messages(&id).unwrap().pop().unwrap();
         assert_eq!((line.from.as_str(), line.main, line.to.as_slice()), (ANSWERS, true, [LEAD.to_owned()].as_slice()));
@@ -9631,7 +3384,7 @@ mod tests {
 
         let kept = engine.store.messages(&id).unwrap().len();
         engine.asks_person(&id, &lead, ask("q-2"));
-        engine.allow(&id, "q-2", false, false, None).unwrap();
+        engine.allow(&id, "q-2", super::Choice::Deny, None).unwrap();
         assert!(cli.try_recv().unwrap().contains("deny"));
         assert_eq!(engine.store.messages(&id).unwrap().len(), kept);
     }
@@ -9652,11 +3405,11 @@ mod tests {
         assert_eq!(engine.store.channel(&id).unwrap().unread, 0, "a saved skill is not a reply");
         assert!(engine.lead_brief(&context, &project).contains("Skills:\n- triage-bug: Triage a bug report"));
 
-        let error = engine.start_task(&context, "Fix the crash", "Fix it.", false, None, &["triage-bug".to_owned(), "nope".to_owned()]).await.unwrap_err();
+        let error = engine.start_task(&context, ("Fix the crash", "Fix it."), (false, None), &["triage-bug".to_owned(), "nope".to_owned()]).await.unwrap_err();
         assert_eq!(error, "There is no skill nope. The skills are triage-bug.");
         assert!(engine.store.tasks(&id).unwrap().is_empty());
 
-        engine.start_task(&context, "Fix the crash", "Fix it.", false, None, &["triage-bug".to_owned()]).await.unwrap();
+        engine.start_task(&context, ("Fix the crash", "Fix it."), (false, None), &["triage-bug".to_owned()]).await.unwrap();
         let kept = engine.store.task(&id, "1").unwrap().unwrap();
         assert_eq!(kept.skills, ["triage-bug"]);
         let brief = engine.task_handoff(&context, &kept).await;
@@ -9750,12 +3503,12 @@ mod tests {
         let weekly = json!({"kind": "weekly", "days": ["fri"], "time": "09:00"});
 
         let refused =
-            engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly.clone(), &["weekly-update".into()], None).unwrap_err();
+            engine.lead_schedules(&context, ("Weekly update", "Draft the weekly update."), weekly.clone(), (&["weekly-update".into()], None)).unwrap_err();
         assert_eq!(refused, "There is no skill weekly-update. There are no skills yet.");
-        assert!(engine.lead_schedules(&context, "Weekly update", "Draft it.", json!({"kind": "every", "minutes": 5}), &[], None).is_err());
+        assert!(engine.lead_schedules(&context, ("Weekly update", "Draft it."), json!({"kind": "every", "minutes": 5}), (&[], None)).is_err());
         assert!(engine.store.automations().unwrap().is_empty());
         engine.lead_saves_skill(&context, "weekly-update", "Write the weekly update", "1. Read what shipped.").unwrap();
-        let said = engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly, &["weekly-update".into()], None).unwrap();
+        let said = engine.lead_schedules(&context, ("Weekly update", "Draft the weekly update."), weekly, (&["weekly-update".into()], None)).unwrap();
         assert!(said.contains("'Weekly update': Fridays at 9:00 AM, next Fri, "), "{said}");
         assert!(said.ends_with("at 9:00 AM, with the skills weekly-update."), "{said}");
         let kept = engine.store.automations().unwrap().remove(0);
@@ -9820,8 +3573,9 @@ mod tests {
 
         // A one-time automation runs once and is gone.
         let now = time.load(Ordering::SeqCst);
-        let once = engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at: now + 3_600_000, until: None }, Vec::new(), None).unwrap();
-        assert!(engine.add_automation(&id, "Too late", "Check it.", Schedule::Once { at: now - 1, until: None }, Vec::new(), None).is_err());
+        let once =
+            engine.add_automation(&id, ("Reminder", "Check the release."), Schedule::Once { at: now + 3_600_000, until: None }, (Vec::new(), None)).unwrap();
+        assert!(engine.add_automation(&id, ("Too late", "Check it."), Schedule::Once { at: now - 1, until: None }, (Vec::new(), None)).is_err());
         time.store(now + 7_200_000, Ordering::SeqCst);
         engine.run_due_automations();
         assert_eq!(automation_runs(&engine, &id).last().unwrap()["title"], "Reminder");
@@ -9854,7 +3608,7 @@ mod tests {
         let (scratch, project, engine, time) = started_at(day1_before).await;
         let id = channel_in(&engine, &project).await;
         let schedule = Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) };
-        let kept = engine.add_automation(&id, "Morning brief", "Write it.", schedule.clone(), Vec::new(), None).unwrap();
+        let kept = engine.add_automation(&id, ("Morning brief", "Write it."), schedule.clone(), (Vec::new(), None)).unwrap();
         assert!((day1_lo..=day1_hi).contains(&kept.next_run), "first draw {} outside [{day1_lo}, {day1_hi}]", kept.next_run);
 
         // Restart keeps the drawn time from the store.
@@ -9900,7 +3654,7 @@ mod tests {
         assert!((day2_lo..=day2_hi).contains(&resumed_next), "resumed draw {resumed_next} outside day 2 [{day2_lo}, {day2_hi}]");
 
         // A second automation that has NOT run in day 1's window uses what is left of day 1's window when resumed mid-window.
-        let fresh = engine.add_automation(&id, "Fresh brief", "Write it.", schedule, Vec::new(), None).unwrap();
+        let fresh = engine.add_automation(&id, ("Fresh brief", "Write it."), schedule, (Vec::new(), None)).unwrap();
         engine.call("automations.set", &json!({"id": fresh.id, "paused": true})).await.unwrap();
         let resumed_fresh = engine.call("automations.set", &json!({"id": fresh.id, "paused": false})).await.unwrap();
         let fresh_next = resumed_fresh["nextRun"].as_i64().unwrap();
@@ -9922,15 +3676,15 @@ mod tests {
         for provider in held(&engine.providers).iter_mut() {
             if provider.id == ProviderId::Claude {
                 provider.installed = true;
-                provider.signed_in = true;
+                provider.connection.signed_in = true;
             }
         }
         let id = channel_in(&engine, &project).await;
         // A file where the automations' folders go: none can be made.
         std::fs::write(scratch.path().join("data/automations"), "in the way").unwrap();
-        let seat = super::Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "default".into(), fast: false };
-        let hourly = engine.add_automation(&id, "Hourly", "Look.", Schedule::Every { minutes: 60 }, Vec::new(), Some(seat)).unwrap();
-        let once = engine.add_automation(&id, "Reminder", "Check it.", Schedule::Once { at: hourly.next_run, until: None }, Vec::new(), None).unwrap();
+        let seat = crate::model::Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "default".into(), fast: false };
+        let hourly = engine.add_automation(&id, ("Hourly", "Look."), Schedule::Every { minutes: 60 }, (Vec::new(), Some(seat))).unwrap();
+        let once = engine.add_automation(&id, ("Reminder", "Check it."), Schedule::Once { at: hourly.next_run, until: None }, (Vec::new(), None)).unwrap();
         let errors = || {
             engine.store.messages(&id).unwrap().into_iter().filter(|message| message.kind == MessageKind::Error).map(|message| message.body).collect::<Vec<_>>()
         };
@@ -9980,8 +3734,8 @@ mod tests {
             engine.call("skills.save", &json!({"name": name, "description": "Does it.", "body": "Do it."})).await.unwrap();
         }
         let daily = || Schedule::Daily { time: "09:00".into(), until: None };
-        let first = engine.add_automation(&id, "First", "Do it.", daily(), vec!["only-one".into(), "shared".into()], None).unwrap();
-        let second = engine.add_automation(&id, "Second", "Do it.", daily(), vec!["shared".into()], None).unwrap();
+        let first = engine.add_automation(&id, ("First", "Do it."), daily(), (vec!["only-one".into(), "shared".into()], None)).unwrap();
+        let second = engine.add_automation(&id, ("Second", "Do it."), daily(), (vec!["shared".into()], None)).unwrap();
         let names = || crate::skills::list(&engine.skills_folder()).into_iter().map(|skill| skill.name).collect::<Vec<_>>();
         engine.call("automations.remove", &json!({"id": first.id})).await.unwrap();
         assert_eq!(names(), ["shared", "unrelated"]);
@@ -9995,10 +3749,10 @@ mod tests {
         let (_scratch, project, engine, time) = started_at(crate::store::now()).await;
         let id = channel_in(&engine, &project).await;
         let at = time.load(Ordering::SeqCst) + 3_600_000;
-        engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at, until: None }, Vec::new(), None).unwrap();
+        engine.add_automation(&id, ("Reminder", "Check the release."), Schedule::Once { at, until: None }, (Vec::new(), None)).unwrap();
         time.store(at, Ordering::SeqCst);
         // Changing an automation has the scheduler look again: by now the reminder is due.
-        engine.add_automation(&id, "Later", "Check again.", Schedule::Daily { time: "09:00".into(), until: None }, Vec::new(), None).unwrap();
+        engine.add_automation(&id, ("Later", "Check again."), Schedule::Daily { time: "09:00".into(), until: None }, (Vec::new(), None)).unwrap();
         for _ in 0..100 {
             if !automation_runs(&engine, &id).is_empty() {
                 break;
@@ -10020,10 +3774,10 @@ mod tests {
         let until = time.load(Ordering::SeqCst) + 3_600_000;
         engine.store.set_channel_paused(&id, Some(until), &[ProviderId::Claude], &[("Earlier".into(), true)]).unwrap();
         let automation = engine
-            .add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into(), until: None }, vec!["weekly-update".into()], None)
+            .add_automation(&id, ("Weekly update", "Draft it."), Schedule::Daily { time: "09:00".into(), until: None }, (vec!["weekly-update".into()], None))
             .unwrap();
         engine
-            .add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into(), until: None }, Vec::new(), None)
+            .add_automation(&other, ("Nightly check", "Check the dependencies."), Schedule::Daily { time: "02:00".into(), until: None }, (Vec::new(), None))
             .unwrap();
         engine.call("automations.run", &json!({"id": automation.id})).await.unwrap();
         let stored = engine.store.channel(&id).unwrap();
@@ -10065,7 +3819,7 @@ mod tests {
         std::fs::write(project.join("secret.png"), "not a picture").unwrap();
         let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &engine.settings().unwrap(), "run".to_owned());
         let body = "Here:\n\n![Rail](shots/rail.png)\n![Secret](secret.png) ![Gone](gone.png)";
-        let said = engine.say_with_snapshot(&context, LEAD, &["user"], MessageKind::Message, true, body, None, false).unwrap();
+        let said = engine.say_lead(&context, MessageKind::Message, body, None).unwrap();
         assert_eq!(said.images.iter().map(|image| image.source.as_deref()).collect::<Vec<_>>(), [Some("shots/rail.png")]);
         std::fs::remove_file(project.join("shots/rail.png")).unwrap();
         let shown = engine.call("images.read", &json!({"path": said.images[0].path})).await.unwrap();
@@ -10086,7 +3840,7 @@ mod tests {
         for provider in held(&engine.providers).iter_mut() {
             if provider.id == ProviderId::Claude {
                 provider.installed = true;
-                provider.signed_in = true;
+                provider.connection.signed_in = true;
             }
         }
         let channel_id = channel_in(&engine, &project).await;
@@ -10099,16 +3853,19 @@ mod tests {
         engine.store.post(super::written(&personal_id, "r0", "Working on a feature", Vec::new())).unwrap();
 
         let bugs = engine
-            .add_automation(&channel_id, "Daily bug hunt", "Hunt bugs.", Schedule::Daily { time: "07:00".into(), until: None }, Vec::new(), Some(seat.clone()))
+            .add_automation(
+                &channel_id,
+                ("Daily bug hunt", "Hunt bugs."),
+                Schedule::Daily { time: "07:00".into(), until: None },
+                (Vec::new(), Some(seat.clone())),
+            )
             .unwrap();
         let scout = engine
             .add_automation(
                 &channel_id,
-                "Daily feature scout",
-                "Scout features.",
+                ("Daily feature scout", "Scout features."),
                 Schedule::Daily { time: "08:00".into(), until: None },
-                Vec::new(),
-                Some(seat.clone()),
+                (Vec::new(), Some(seat.clone())),
             )
             .unwrap();
 
@@ -10139,7 +3896,7 @@ mod tests {
 
         // A legacy automation whose `last_channel_id` previously pointed to a personal chat migrates to its own DM.
         let mut legacy = engine
-            .add_automation(&channel_id, "Weekly summary", "Summarize.", Schedule::Daily { time: "09:00".into(), until: None }, Vec::new(), Some(seat))
+            .add_automation(&channel_id, ("Weekly summary", "Summarize."), Schedule::Daily { time: "09:00".into(), until: None }, (Vec::new(), Some(seat)))
             .unwrap();
         legacy.last_channel_id = Some(personal_id.clone());
         engine.store.put_automation(&legacy).unwrap();
@@ -10196,10 +3953,10 @@ mod tests {
         engine.store.post(super::written(&id, "r1", "Map the code", Vec::new())).unwrap();
         engine.store.post(super::written(&id, "r1", "And the docs", Vec::new())).unwrap();
         assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
-        super::held(&engine.asked_since).insert(id.clone(), said);
+        held(&engine.asked_since).insert(id.clone(), said);
         let after = engine.store.post(lead("Started two tasks.")).unwrap().seq;
         assert_eq!(engine.requested(&id), ["Map the code", "And the docs"]);
-        super::held(&engine.asked_since).insert(id.clone(), after);
+        held(&engine.asked_since).insert(id.clone(), after);
         assert_eq!(engine.requested(&id), ["And the docs"]);
     }
 
@@ -10497,8 +4254,8 @@ mod tests {
         assert_eq!(last.to, vec![LEAD.to_owned(), dm_frontend.clone()]);
         assert!(last.body.contains("Please expose /health."), "{}", last.body);
         let channel = engine.single_channel(&backend_ch).unwrap();
-        assert!(channel.queued.is_empty(), "a peer's message steers, it is not queued");
-        assert_eq!(channel.sent, [last.id.clone()]);
+        assert!(channel.pending.queued.is_empty(), "a peer's message steers, it is not queued");
+        assert_eq!(channel.pending.sent, [last.id.clone()]);
         let busy = held(&engine.runs).remove(&backend_ch).unwrap();
         assert!(busy.interrupt_when_ready, "it interrupts the turn under way once its session can resume");
         let steered = busy.waiting;
@@ -10522,8 +4279,8 @@ mod tests {
         assert!(delivered.ok, "{}", delivered.text);
         assert!(reading.try_recv().unwrap().contains("Also /ready."));
         let channel = engine.single_channel(&backend_ch).unwrap();
-        assert!(channel.queued.is_empty());
-        assert_eq!(channel.sent, [engine.store.messages(&backend_ch).unwrap().last().unwrap().id.clone()]);
+        assert!(channel.pending.queued.is_empty());
+        assert_eq!(channel.pending.sent, [engine.store.messages(&backend_ch).unwrap().last().unwrap().id.clone()]);
         assert!(held(&engine.runs).remove(&backend_ch).unwrap().waiting.is_empty());
     }
 
@@ -10640,9 +4397,7 @@ mod tests {
             installed: true,
             version: Some("1.0".to_owned()),
             newer: None,
-            signed_in: true,
-            free_only: false,
-            was_connected: true,
+            connection: crate::model::ProviderConnection { signed_in: true, free_only: false, was_connected: true },
             models: vec![Model {
                 id: "haiku".to_owned(),
                 label: "Haiku".to_owned(),
@@ -10654,8 +4409,7 @@ mod tests {
             }],
             install: String::new(),
             sign_in: String::new(),
-            can_sign_in: true,
-            can_sign_out: true,
+            capabilities: crate::model::ProviderCapabilities { can_sign_in: true, can_sign_out: true, tells_limits: false },
             account: None,
             plan_link: None,
             busy: None,
@@ -10664,7 +4418,6 @@ mod tests {
             sign_in_code: None,
             error: None,
             limits: Vec::new(),
-            tells_limits: false,
             goal: None,
             limited_until: None,
         }];
@@ -10790,8 +4543,8 @@ mod tests {
         let ch = engine.call("channels.create", &json!({"projectId": proj_cua})).await.unwrap()["id"].as_str().unwrap().to_owned();
         let stored = engine.store.channel(&ch).unwrap();
         let mut settings = engine.settings().unwrap();
-        settings.computer.claude = true;
-        settings.computer.codex = true;
+        settings.computer.enabled.insert(ProviderId::Claude, true);
+        settings.computer.enabled.insert(ProviderId::Codex, true);
         let ctx = engine.context(stored, folder.clone(), &settings, "run-cua".to_owned());
 
         // Access::Read must never grant computer use.
@@ -10870,7 +4623,7 @@ mod tests {
         assert!(lines.contains(&"FOO=bar"), "{}", asking.detail);
         let app = asking.app.expect("the app it asks to open");
         assert_eq!((app.name.as_str(), app.command.as_deref()), ("echo", Some(r#"FOO=bar /bin/echo "hello world""#)));
-        engine.allow(&ch, &asking.id, false, false, None).unwrap();
+        engine.allow(&ch, &asking.id, super::Choice::Deny, None).unwrap();
         let resp = call.await.unwrap();
         assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
         assert!(engine.pending_for(&ch).asking.is_none());
@@ -10900,7 +4653,7 @@ mod tests {
             assert!(asking.detail.starts_with("Window: ~/secrets\n"), "{}", asking.detail);
             let app = asking.app.expect("the app it asks to use");
             assert_eq!((app.name.as_str(), app.command.as_deref()), ("foot", Some("~/secrets")));
-            engine.allow(&ch, &asking.id, allow, false, None).unwrap();
+            engine.allow(&ch, &asking.id, if allow { super::Choice::Once } else { super::Choice::Deny }, None).unwrap();
             assert_eq!(call.await.unwrap().is_ok(), allow);
         }
         let silent = ComputerGrant { asks: false, ..auto_grant };
@@ -10997,7 +4750,7 @@ mod tests {
             let mut providers = held(&engine.providers);
             for p in providers.iter_mut() {
                 p.installed = p.id == ProviderId::Codex;
-                p.signed_in = p.id == ProviderId::Codex;
+                p.connection.signed_in = p.id == ProviderId::Codex;
                 if p.id == ProviderId::Codex {
                     p.models = vec![crate::model::Model {
                         id: "gpt-default".into(),
@@ -11438,7 +5191,7 @@ mod tests {
         // Keeping the app rule covers Use app (even in another project!) but NOT open with a command.
         let (tx_open, mut rx_open) = tokio::sync::oneshot::channel::<bool>();
         let q_open =
-            providers::Asked::by_computer("app-1".into(), "Open app", installed_open.app.clone(), "Calculator".into(), Some(open_rule.clone()), tx_open);
+            providers::Asked::by_computer("app-1".into(), ("Open app", "Calculator".into()), installed_open.app.clone(), Some(open_rule.clone()), tx_open);
         engine.asks_person(&ch1, &lead, q_open);
         assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("Calculator"));
         engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-1", "allow": true, "always": true})).await.unwrap();
@@ -11446,13 +5199,13 @@ mod tests {
 
         let (tx_use, mut rx_use) = tokio::sync::oneshot::channel::<bool>();
         let q_use =
-            providers::Asked::by_computer("app-2".into(), "Use app", installed_window.app.clone(), "Window: Calc".into(), Some(use_rule.clone()), tx_use);
+            providers::Asked::by_computer("app-2".into(), ("Use app", "Window: Calc".into()), installed_window.app.clone(), Some(use_rule.clone()), tx_use);
         engine.asks_person(&ch2, &lead, q_use);
         assert_eq!(rx_use.try_recv().unwrap(), true);
 
         let (tx_args, mut rx_args) = tokio::sync::oneshot::channel::<bool>();
         let q_args =
-            providers::Asked::by_computer("app-3".into(), "Open app", installed_with_args.app.clone(), "Calculator --flag".into(), Some(args_rule), tx_args);
+            providers::Asked::by_computer("app-3".into(), ("Open app", "Calculator --flag".into()), installed_with_args.app.clone(), Some(args_rule), tx_args);
         engine.asks_person(&ch1, &lead, q_args);
         assert!(rx_args.try_recv().is_err(), "app rule must not cover opening with a command");
         engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-3", "allow": false})).await.unwrap();

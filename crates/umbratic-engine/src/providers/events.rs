@@ -40,13 +40,13 @@ pub enum Heard {
     Usage(TurnUsage),
     /// Live tokens-per-second speed reported incrementally for a local model turn.
     Speed(f64),
-    /// An answer of a turn that goes on after it (`Turn::apart`), or what the agent wrote just before it handed out or
+    /// An answer of a turn that goes on after it (`Turn::replies`), or what the agent wrote just before it handed out or
     /// collected work (`hands_out_work`) or asked the person its questions: told as it was given, and no part of the
     /// reply.
     Said(String),
     /// The CLI asks the person whether it may use a tool, or a question of its own, and waits for the answer
     /// (`Turn::asks`).
-    Asks(Asked),
+    Asks(Box<Asked>),
     /// The CLI asks that no longer: the question of this id is over, unanswered.
     Unasked(String),
     /// The CLI created or resumed this session id, reported as soon as it is known so interrupting mid-turn can resume it.
@@ -634,7 +634,7 @@ impl Progress {
         }
     }
 
-    /// The answers to tell by themselves now (`Turn::apart`). The newest is kept for the reply, unless the CLI
+    /// The answers to tell by themselves now (`Turn::replies`). The newest is kept for the reply, unless the CLI
     /// `reads_on` after it: then it is told too, and the reply is whatever it answers next, or nothing.
     pub(crate) fn apart(&mut self, reads_on: bool) -> Vec<String> {
         let upto = self.answers.len().saturating_sub(usize::from(!reads_on));
@@ -736,17 +736,12 @@ impl Progress {
                 if dedup_and_hold {
                     self.idle = false;
                     self.paused = true;
-                    if let Some(id) = id.as_deref().filter(|s| !s.is_empty()) {
-                        if !self.logged.insert(id.to_owned()) {
-                            return Some(doing);
-                        }
+                    if id.as_ref().is_some_and(|id| !id.is_empty() && !self.logged.insert(id.clone())) {
+                        return Some(doing);
                     }
                     // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
-                    if let Some(text) = self.text.as_deref().filter(|_| matches!(self.pre_tool, PreToolBuffer::None)) {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            self.pre_tool = PreToolBuffer::Holding { text: trimmed.to_owned(), steps: Vec::new() };
-                        }
+                    if let Some(text) = self.text.as_deref().map(str::trim).filter(|t| !t.is_empty() && matches!(self.pre_tool, PreToolBuffer::None)) {
+                        self.pre_tool = PreToolBuffer::Holding { text: text.to_owned(), steps: Vec::new() };
                     }
                 }
                 if within.is_none() && hands_work {
@@ -853,7 +848,7 @@ impl Progress {
                 if remove_bg {
                     self.background.retain(|b| b.id != call_id);
                 }
-                let Some(kind) = self.apart.remove(&call_id) else { return None };
+                let kind = self.apart.remove(&call_id)?;
                 let from = self.did.len();
                 match kind {
                     ApartKind::Command => {
@@ -1064,6 +1059,70 @@ struct ClaudeUserBlock {
     content: Value,
 }
 
+fn claude_tool_events(out: &mut Vec<Event>, id: Option<String>, name: &str, input: &Value, within: Option<String>) {
+    let id = id.filter(|s| !s.is_empty());
+    let (hands_work, asks_user) = (hands_out_work(name), name == ASK_USER_QUESTION);
+    let doing = claude_tool(name, input);
+    match name {
+        "Bash" | "PowerShell" => out.push(Event::ToolStart {
+            id,
+            doing,
+            detail: Some(input["command"].as_str().unwrap_or_default().to_owned()),
+            act: StepAct::Run,
+            within,
+            // A command left in the background answers at once that it was started; what it
+            // printed comes when it ends, under its call.
+            mode: if input["run_in_background"].as_bool() == Some(true) {
+                ToolMode::BackgroundCommand { desc: String::new(), track_bg: false }
+            } else {
+                ToolMode::Command
+            },
+            hands_work,
+            asks_user,
+            raw_command: true,
+            dedup_and_hold: false,
+        }),
+        "TodoWrite" => out.push(Event::TaskList { of: within.unwrap_or_default(), items: todos(input).unwrap_or_default(), doing: Some(doing) }),
+        "TaskCreate" => {
+            if let Some(title) = task_title(input) {
+                out.push(Event::TaskCreate { call_id: id.unwrap_or_default(), title, within });
+            }
+            out.push(Event::Doing(doing));
+        }
+        "TaskUpdate" => {
+            let tid = text_of(&input["taskId"]).or_else(|| input["taskId"].as_i64().map(|n| n.to_string())).unwrap_or_default();
+            let status = match input["status"].as_str() {
+                Some("in_progress") => Some(StepAct::TaskStarted),
+                Some("completed") => Some(StepAct::TaskCompleted),
+                _ => None,
+            };
+            out.push(Event::TaskUpdate { id: tid, subject: text_of(&input["subject"]), status, within });
+            out.push(Event::Doing(doing));
+        }
+        _ => {
+            let mode = if matches!(name, "Task" | "Agent") {
+                ToolMode::SubAgent
+            } else if may_show(name, input["file_path"].as_str(), name == "Read") {
+                ToolMode::WaitPicture
+            } else {
+                ToolMode::Plain
+            };
+            out.push(Event::ToolStart {
+                id,
+                doing,
+                detail: claude_given(name, input),
+                act: named_act(name).unwrap_or(StepAct::Other),
+                within,
+                mode,
+                hands_work,
+                asks_user,
+                raw_command: false,
+                dedup_and_hold: false,
+            });
+        }
+    }
+}
+
 fn claude_events(wire: ClaudeWire, model_hint: &str) -> (Vec<Event>, bool, bool) {
     let mut out = Vec::new();
     let (mut is_assistant, mut is_subagent) = (false, false);
@@ -1121,71 +1180,7 @@ fn claude_events(wire: ClaudeWire, model_hint: &str) -> (Vec<Event>, bool, bool)
                     ClaudeBlock::Thinking => out.push(Event::Thinking),
                     ClaudeBlock::Text { text } => out.push(Event::Text { text, within: within.clone(), set_reply: false }),
                     ClaudeBlock::ToolUse { id, name, input } => {
-                        let id = id.filter(|s| !s.is_empty());
-                        let (hands_work, asks_user) = (hands_out_work(&name), name == ASK_USER_QUESTION);
-                        let doing = claude_tool(&name, &input);
-                        match name.as_str() {
-                            "Bash" | "PowerShell" => out.push(Event::ToolStart {
-                                id,
-                                doing,
-                                detail: Some(input["command"].as_str().unwrap_or_default().to_owned()),
-                                act: StepAct::Run,
-                                within: within.clone(),
-                                // A command left in the background answers at once that it was started; what it
-                                // printed comes when it ends, under its call.
-                                mode: if input["run_in_background"].as_bool() == Some(true) {
-                                    ToolMode::BackgroundCommand { desc: String::new(), track_bg: false }
-                                } else {
-                                    ToolMode::Command
-                                },
-                                hands_work,
-                                asks_user,
-                                raw_command: true,
-                                dedup_and_hold: false,
-                            }),
-                            "TodoWrite" => out.push(Event::TaskList {
-                                of: within.clone().unwrap_or_default(),
-                                items: todos(&input).unwrap_or_default(),
-                                doing: Some(doing),
-                            }),
-                            "TaskCreate" => {
-                                if let Some(title) = task_title(&input) {
-                                    out.push(Event::TaskCreate { call_id: id.unwrap_or_default(), title, within: within.clone() });
-                                }
-                                out.push(Event::Doing(doing));
-                            }
-                            "TaskUpdate" => {
-                                let tid = text_of(&input["taskId"]).or_else(|| input["taskId"].as_i64().map(|n| n.to_string())).unwrap_or_default();
-                                let status = match input["status"].as_str() {
-                                    Some("in_progress") => Some(StepAct::TaskStarted),
-                                    Some("completed") => Some(StepAct::TaskCompleted),
-                                    _ => None,
-                                };
-                                out.push(Event::TaskUpdate { id: tid, subject: text_of(&input["subject"]), status, within: within.clone() });
-                                out.push(Event::Doing(doing));
-                            }
-                            _ => {
-                                let mode = if matches!(name.as_str(), "Task" | "Agent") {
-                                    ToolMode::SubAgent
-                                } else if may_show(&name, input["file_path"].as_str(), name == "Read") {
-                                    ToolMode::WaitPicture
-                                } else {
-                                    ToolMode::Plain
-                                };
-                                out.push(Event::ToolStart {
-                                    id,
-                                    doing,
-                                    detail: claude_given(&name, &input),
-                                    act: named_act(&name).unwrap_or(StepAct::Other),
-                                    within: within.clone(),
-                                    mode,
-                                    hands_work,
-                                    asks_user,
-                                    raw_command: false,
-                                    dedup_and_hold: false,
-                                });
-                            }
-                        }
+                        claude_tool_events(&mut out, id, &name, &input, within.clone());
                     }
                     ClaudeBlock::Unknown => {}
                 }

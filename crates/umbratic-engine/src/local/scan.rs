@@ -181,7 +181,8 @@ pub fn graphics_memory(listing: &str) -> u64 {
 
 /// Runs `llama-server --list-devices`, which loads its backends, lists them and ends; 0 if it says nothing in time.
 pub(super) async fn list_devices(server: &Path, environment: &[(String, OsString)]) -> u64 {
-    let Ok(mut listing) = providers::start_process(server, &[OsString::from("--list-devices")], environment, server.parent(), Stdio::piped(), Stdio::null())
+    let Ok(mut listing) =
+        providers::start_process(server, &[OsString::from("--list-devices")], environment, server.parent(), (Stdio::null(), Stdio::piped(), Stdio::null()))
     else {
         return 0;
     };
@@ -391,8 +392,9 @@ impl Local {
         args.extend(["--".into(), first.as_os_str().to_owned()]);
         let mut env = self.environment(Some(&home), false);
         env.push(("PYTHONPATH".into(), engine.clone().into()));
-        let mut helper = providers::start_process(&engine.join("python/bin/python3"), &args, &env, Some(&engine), Stdio::piped(), Stdio::null())
-            .map_err(|e| format!("Splash could not be started: {e}."))?;
+        let mut helper =
+            providers::start_process(&engine.join("python/bin/python3"), &args, &env, Some(&engine), (Stdio::null(), Stdio::piped(), Stdio::null()))
+                .map_err(|e| format!("Splash could not be started: {e}."))?;
         let mut out = String::new();
         if let Some(mut stdout) = helper.child.stdout.take() {
             let _ = (&mut stdout).take(1 << 20).read_to_string(&mut out).await;
@@ -440,8 +442,9 @@ impl Local {
             .collect();
         let mut env = self.environment(Some(&home), true);
         env.push(("PYTHONPATH".into(), engine.clone().into()));
-        let mut fetcher = providers::start_process(&engine.join("python/bin/python3"), &args, &env, Some(&engine), Stdio::null(), Stdio::piped())
-            .map_err(|e| format!("Splash could not be started: {e}."))?;
+        let mut fetcher =
+            providers::start_process(&engine.join("python/bin/python3"), &args, &env, Some(&engine), (Stdio::null(), Stdio::null(), Stdio::piped()))
+                .map_err(|e| format!("Splash could not be started: {e}."))?;
         let complaints = super::install::read_tail(fetcher.child.stderr.take());
         let (_, rx) = tokio::sync::mpsc::unbounded_channel();
         let hub = home.join(".cache/huggingface/hub");

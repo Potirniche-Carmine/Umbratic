@@ -778,7 +778,7 @@ fn bench_cli_stream() {
                 live: None,
                 teammates: false,
                 system: None,
-                apart: false,
+                replies: providers::Replies::Together,
                 asks: false,
                 sandbox: None,
             };
@@ -1105,7 +1105,7 @@ fn bench_artifacts_and_documents() {
         let v = umbratic_engine::documents::view(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache).await;
         assert_eq!(v.page_total, 4);
         for p in 0..4 {
-            let img = umbratic_engine::documents::page(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache, p, 900).await.unwrap();
+            let img = umbratic_engine::documents::page(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache, (p, 900)).await.unwrap();
             assert!(img.url.starts_with("data:image/png;base64,"));
         }
         let d_pdf_cold = t_pdf_cold.elapsed();
@@ -1113,7 +1113,7 @@ fn bench_artifacts_and_documents() {
         let t_pdf_warm = Instant::now();
         let _ = umbratic_engine::documents::view(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache).await;
         for p in 0..4 {
-            let _ = umbratic_engine::documents::page(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache, p, 900).await.unwrap();
+            let _ = umbratic_engine::documents::page(umbratic_engine::documents::Kind::Pdf, &pdf_path, pdf_size, &pdf_cache, (p, 900)).await.unwrap();
         }
         let d_pdf_warm = t_pdf_warm.elapsed();
         println!(
