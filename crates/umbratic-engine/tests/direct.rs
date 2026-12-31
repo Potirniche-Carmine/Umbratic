@@ -384,7 +384,6 @@ async fn a_dm_asks_before_a_tool_needs_a_yes(engine: &Arc<Engine>, repo: &Path, 
     ask(engine, "stop", json!({"channelId": dm})).await;
     let stopped = wait_idle(engine, &dm).await;
     assert!(stopped["asking"].is_null() && !state.join("note.txt").exists(), "{stopped}");
-
 }
 
 /// Codex asks through its hook, which is the engine's own program: the stand-in runs it as Codex would, where it
@@ -494,7 +493,8 @@ async fn a_channel_lead_starts_fresh_with_its_brief(engine: &Arc<Engine>, repo: 
 
     // Switching back to Claude keeps the session fresh, and switching channel access to "read" locks down edits:
     // what would need a yes is asked of Umbratic, which refuses it, so that its questions to the person still reach them.
-    ask(engine, "team.set", json!({"lead": seat("claude", "opus"), "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "read"})).await;
+    ask(engine, "team.set", json!({"lead": seat("claude", "opus"), "workers": [seat("claude", "opus")], "reviewer": null, "review": false, "access": "read"}))
+        .await;
     let back = turn(engine, state, channel, DOCUMENT).await;
     assert_eq!((back.provider.as_str(), back.resumed), ("claude", false));
     assert_ne!(back.session, first.session);
@@ -567,7 +567,10 @@ async fn a_dm_with_opencode(engine: &Arc<Engine>, repo: &Path, state: &Path) {
     let looked = ask(engine, "providers.refresh", json!({})).await;
     let older = looked["providers"].as_array().unwrap().iter().find(|provider| provider["id"] == "opencode").unwrap().clone();
     assert_eq!(older["models"].as_array().unwrap().len(), 1);
-    assert_eq!((&older["version"], &older["models"][0]["id"], &older["models"][0]["efforts"]), (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"])));
+    assert_eq!(
+        (&older["version"], &older["models"][0]["id"], &older["models"][0]["efforts"]),
+        (&json!("1.19.6"), &json!("ollama/qwen3-coder"), &json!(["high"]))
+    );
     turn(engine, state, &dm, "Carry on with the analysis").await;
     assert_eq!(last_call(state, "opencode"), "opencode acp autoupdate=1");
     let config: Value = serde_json::from_str(&std::fs::read_to_string(state.join("opencode-config")).unwrap()).unwrap();

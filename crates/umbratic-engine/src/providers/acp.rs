@@ -19,8 +19,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::model::{Access, MessageImage, StepAct};
 use crate::providers::{
     act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
-    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, whole, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand,
-    Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, whole, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard,
+    McpCommand, Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -100,12 +100,7 @@ struct CancelGuard {
 }
 
 impl CancelGuard {
-    fn new(
-        state: Arc<Mutex<CancelState>>,
-        write_tx: mpsc::UnboundedSender<String>,
-        child: tokio::process::Child,
-        running: Running,
-    ) -> Self {
+    fn new(state: Arc<Mutex<CancelState>>, write_tx: mpsc::UnboundedSender<String>, child: tokio::process::Child, running: Running) -> Self {
         Self { state, write_tx, child: Some(child), running: Some(running) }
     }
 
@@ -180,11 +175,7 @@ struct PendingPermission {
 }
 
 /// Runs one ACP turn against an already-spawned child process (`providers.rs` owns `Command::new`).
-pub(super) async fn run_child(
-    mut child: tokio::process::Child,
-    launch: Launch<'_>,
-    heard: impl FnMut(Heard),
-) -> Result<Reply, String> {
+pub(super) async fn run_child(mut child: tokio::process::Child, launch: Launch<'_>, heard: impl FnMut(Heard)) -> Result<Reply, String> {
     let running = Running::of(&child);
     let stdin = child.stdin.take().ok_or_else(|| format!("{} stdin was not piped.", launch.name))?;
     let stdout = child.stdout.take().ok_or_else(|| format!("{} stdout was not piped.", launch.name))?;
@@ -280,11 +271,7 @@ where
     // 2. session/new or session/resume or session/load
     let cwd = absolute_path(launch.folder);
     let mcp_servers = build_mcp_servers(launch)?;
-    let extra_dirs: Vec<String> = launch
-        .extra_folders
-        .iter()
-        .map(|dir| absolute_path(Path::new(dir)))
-        .collect();
+    let extra_dirs: Vec<String> = launch.extra_folders.iter().map(|dir| absolute_path(Path::new(dir))).collect();
 
     let (session_id, session_res) = if let Some(existing) = launch.session {
         let method = if caps.resume_session {
@@ -304,10 +291,7 @@ where
         }
         if caps.system_prompt_append {
             if let Some(system) = launch.system.filter(|s| !s.trim().is_empty()) {
-                params.insert(
-                    "systemPrompt".into(),
-                    json!({"mode": "append", "content": [{"type": "text", "text": system}]}),
-                );
+                params.insert("systemPrompt".into(), json!({"mode": "append", "content": [{"type": "text", "text": system}]}));
             }
         }
         if let Some(meta) = &launch.session_meta {
@@ -315,10 +299,7 @@ where
                 params.insert("_meta".into(), Value::Object(meta.clone()));
             }
         }
-        send(
-            &write_tx,
-            &json!({"jsonrpc": "2.0", "id": req_id, "method": method, "params": Value::Object(params)}),
-        )?;
+        send(&write_tx, &json!({"jsonrpc": "2.0", "id": req_id, "method": method, "params": Value::Object(params)}))?;
         // Note: `wait_response` ignores `session/update` notifications while waiting for `session/load`,
         // preventing replayed conversation history from duplicating messages or steps.
         let res = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await?;
@@ -334,10 +315,7 @@ where
         }
         if caps.system_prompt_append {
             if let Some(system) = launch.system.filter(|s| !s.trim().is_empty()) {
-                params.insert(
-                    "systemPrompt".into(),
-                    json!({"mode": "append", "content": [{"type": "text", "text": system}]}),
-                );
+                params.insert("systemPrompt".into(), json!({"mode": "append", "content": [{"type": "text", "text": system}]}));
             }
         }
         if let Some(meta) = &launch.session_meta {
@@ -345,13 +323,9 @@ where
                 params.insert("_meta".into(), Value::Object(meta.clone()));
             }
         }
-        send(
-            &write_tx,
-            &json!({"jsonrpc": "2.0", "id": req_id, "method": "session/new", "params": Value::Object(params)}),
-        )?;
+        send(&write_tx, &json!({"jsonrpc": "2.0", "id": req_id, "method": "session/new", "params": Value::Object(params)}))?;
         let res = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await?;
-        let sid = text_of(&res["sessionId"])
-            .ok_or_else(|| format!("{} did not return a session ID.", launch.name))?;
+        let sid = text_of(&res["sessionId"]).ok_or_else(|| format!("{} did not return a session ID.", launch.name))?;
         (sid, res)
     };
 
@@ -428,7 +402,8 @@ where
     }
 
     if let Some(wanted_effort) = launch.effort.as_deref() {
-        if let Some((config_id, value_id)) = find_config_choice(&config_options, "thought_level", &["thought_level", "effort", "variant"], wanted_effort, false) {
+        if let Some((config_id, value_id)) = find_config_choice(&config_options, "thought_level", &["thought_level", "effort", "variant"], wanted_effort, false)
+        {
             let current = config_current_value(&config_options, &config_id);
             if current.as_deref() != Some(value_id.as_str()) {
                 let req_id = alloc_id();
@@ -553,8 +528,7 @@ where
         }
         // Skip parsing high-rate thinking chunks (whose content is discarded) once we already reported "Thinking".
         if last_doing.as_deref() == Some("Thinking")
-            && (super::contains_bytes(trimmed, br#""method":"session/update""#)
-                || super::contains_bytes(trimmed, br#""method": "session/update""#))
+            && (super::contains_bytes(trimmed, br#""method":"session/update""#) || super::contains_bytes(trimmed, br#""method": "session/update""#))
             && super::contains_bytes(trimmed, br#""agent_thought_chunk""#)
             && !super::contains_bytes(trimmed, br#""stopReason""#)
         {
@@ -612,16 +586,8 @@ where
         // Agent -> Client request (has both `id` and `method`).
         if let (Some(rpc_id), Some(method)) = (msg.get("id").filter(|v| !v.is_null()), msg["method"].as_str()) {
             if method == "session/request_permission" {
-                let no = handle_permission_request(
-                    rpc_id.clone(),
-                    &msg["params"],
-                    launch,
-                    &tool_calls,
-                    &write_tx,
-                    &cancel_state,
-                    &mut pending_perms,
-                    &mut heard,
-                )?;
+                let no =
+                    handle_permission_request(rpc_id.clone(), &msg["params"], launch, &tool_calls, &write_tx, &cancel_state, &mut pending_perms, &mut heard)?;
                 refused.extend(no);
             } else {
                 // Unknown client method: reply with Method not found so the agent never blocks indefinitely.
@@ -725,19 +691,13 @@ where
         return Err(format!("{} closed before finishing its turn.", launch.name));
     }
     match progress.text {
-        Some(text) if !text.trim().is_empty() && progress.untold(&text) => Ok(Reply {
-            text: text.trim().to_owned(),
-            answers: Vec::new(),
-            session: progress.session,
-            speed: None,
-        }),
+        Some(text) if !text.trim().is_empty() && progress.untold(&text) => {
+            Ok(Reply { text: text.trim().to_owned(), answers: Vec::new(), session: progress.session, speed: None })
+        }
         // Its status said what it had to say.
-        _ if launch.allow_empty_reply || progress.status_told.is_some() => Ok(Reply {
-            text: String::new(),
-            answers: Vec::new(),
-            session: progress.session,
-            speed: None,
-        }),
+        _ if launch.allow_empty_reply || progress.status_told.is_some() => {
+            Ok(Reply { text: String::new(), answers: Vec::new(), session: progress.session, speed: None })
+        }
         _ => Err(format!("{} ended its turn without an answer.", launch.name)),
     }
 }
@@ -781,10 +741,7 @@ async fn wait_response<R: AsyncRead + Unpin>(
     let wait = async {
         loop {
             line_buf.clear();
-            let read = reader
-                .read_until(b'\n', line_buf)
-                .await
-                .map_err(|error| format!("{name} stopped unexpectedly: {error}."))?;
+            let read = reader.read_until(b'\n', line_buf).await.map_err(|error| format!("{name} stopped unexpectedly: {error}."))?;
             if read == 0 {
                 return Err(format!("{name} closed before answering."));
             }
@@ -793,8 +750,7 @@ async fn wait_response<R: AsyncRead + Unpin>(
                 continue;
             }
             // During `session/load`, CLIs replay historical `session/update` notifications; skip full DOM parsing.
-            if (super::contains_bytes(trimmed, br#""method":"session/update""#)
-                || super::contains_bytes(trimmed, br#""method": "session/update""#))
+            if (super::contains_bytes(trimmed, br#""method":"session/update""#) || super::contains_bytes(trimmed, br#""method": "session/update""#))
                 && !super::contains_bytes(trimmed, br#""result""#)
                 && !super::contains_bytes(trimmed, br#""error""#)
             {
@@ -818,18 +774,12 @@ async fn wait_response<R: AsyncRead + Unpin>(
             }
         }
     };
-    tokio::time::timeout(limit, wait)
-        .await
-        .map_err(|_| format!("{name} took too long to start its session."))?
+    tokio::time::timeout(limit, wait).await.map_err(|_| format!("{name} took too long to start its session."))?
 }
 
 fn format_rpc_error(error: &Value) -> String {
     let message = text_of(&error["message"]).unwrap_or_else(|| "ACP request failed.".to_owned());
-    let detail = error.get("data").and_then(|data| {
-        text_of(data)
-            .or_else(|| text_of(&data["message"]))
-            .or_else(|| text_of(&data["details"]))
-    });
+    let detail = error.get("data").and_then(|data| text_of(data).or_else(|| text_of(&data["message"])).or_else(|| text_of(&data["details"])));
     match detail {
         Some(detail) if !message.contains(&detail) => format!("{message}: {detail}"),
         _ => message,
@@ -840,11 +790,7 @@ fn absolute_path(path: &Path) -> String {
     if path.is_absolute() {
         path.to_string_lossy().into_owned()
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
     }
 }
 
@@ -900,10 +846,7 @@ fn build_prompt_blocks(launch: &Launch<'_>, supports_image: bool) -> Result<Vec<
             }));
         } else {
             let path = absolute_path(Path::new(&image.path));
-            let name = Path::new(&image.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("image");
+            let name = Path::new(&image.path).file_name().and_then(|n| n.to_str()).unwrap_or("image");
             blocks.push(json!({
                 "type": "resource_link",
                 "uri": format!("file://{path}"),
@@ -946,17 +889,9 @@ fn pick_mode(session_res: &Value, config_options: &[Value], candidates: &[&str])
     if candidates.is_empty() {
         return None;
     }
-    let mut available: Vec<String> = session_res["modes"]["availableModes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| text_of(&m["id"]))
-        .collect();
+    let mut available: Vec<String> = session_res["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| text_of(&m["id"])).collect();
     if available.is_empty() {
-        if let Some(opt) = config_options
-            .iter()
-            .find(|opt| opt["category"].as_str() == Some("mode") || opt["id"].as_str() == Some("mode"))
-        {
+        if let Some(opt) = config_options.iter().find(|opt| opt["category"].as_str() == Some("mode") || opt["id"].as_str() == Some("mode")) {
             available = option_values(opt);
         }
     }
@@ -987,10 +922,7 @@ fn option_values(opt: &Value) -> Vec<String> {
 }
 
 fn config_current_value(config_options: &[Value], config_id: &str) -> Option<String> {
-    config_options
-        .iter()
-        .find(|opt| opt["id"].as_str() == Some(config_id))
-        .and_then(|opt| text_of(&opt["currentValue"]))
+    config_options.iter().find(|opt| opt["id"].as_str() == Some(config_id)).and_then(|opt| text_of(&opt["currentValue"]))
 }
 
 /// Picks the best matching model ID from `session_res["models"]["availableModels"]`.
@@ -1020,17 +952,10 @@ fn pick_available_model(models: &Value, wanted_model: &str, wanted_effort: Optio
     Some(wanted_model.to_owned())
 }
 
-fn find_config_choice(
-    config_options: &[Value],
-    category: &str,
-    ids: &[&str],
-    wanted: &str,
-    allow_direct: bool,
-) -> Option<(String, String)> {
-    let opt = config_options.iter().find(|opt| {
-        opt["category"].as_str() == Some(category)
-            || opt["id"].as_str().is_some_and(|id| ids.iter().any(|c| id.eq_ignore_ascii_case(c)))
-    })?;
+fn find_config_choice(config_options: &[Value], category: &str, ids: &[&str], wanted: &str, allow_direct: bool) -> Option<(String, String)> {
+    let opt = config_options
+        .iter()
+        .find(|opt| opt["category"].as_str() == Some(category) || opt["id"].as_str().is_some_and(|id| ids.iter().any(|c| id.eq_ignore_ascii_case(c))))?;
     let config_id = text_of(&opt["id"])?;
     let values = option_values(opt);
     if let Some(exact) = values.iter().find(|v| v.as_str() == wanted) {
@@ -1075,15 +1000,9 @@ fn handle_permission_request(
     let prior = tool_calls.get(&call_id);
     let options = params["options"].as_array().cloned().unwrap_or_default();
 
-    let name = text_of(&tc["name"])
-        .or_else(|| prior.map(|p| p.name.clone()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
-    let title = text_of(&tc["title"])
-        .or_else(|| prior.map(|p| p.title.clone()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
-    let kind = text_of(&tc["kind"])
-        .or_else(|| prior.map(|p| p.kind.clone()).filter(|s| !s.is_empty()))
-        .unwrap_or_default();
+    let name = text_of(&tc["name"]).or_else(|| prior.map(|p| p.name.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
+    let title = text_of(&tc["title"]).or_else(|| prior.map(|p| p.title.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
+    let kind = text_of(&tc["kind"]).or_else(|| prior.map(|p| p.kind.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
     let raw_input = if !tc["rawInput"].is_null() {
         &tc["rawInput"]
     } else if let Some(p) = prior {
@@ -1097,17 +1016,13 @@ fn handle_permission_request(
     let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, naming, raw_input);
     let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, naming, raw_input);
     // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
-    let is_computer_tool = launch.computer.is_some()
-        && launch.access != Access::Read
-        && is_umbratic_computer_tool(&name, naming, raw_input);
-    let is_read_only = matches!(kind.as_str(), "read" | "search" | "think")
-        || (lead && kind == "fetch");
+    let is_computer_tool = launch.computer.is_some() && launch.access != Access::Read && is_umbratic_computer_tool(&name, naming, raw_input);
+    let is_read_only = matches!(kind.as_str(), "read" | "search" | "think") || (lead && kind == "fetch");
 
     let (auto_decision, prefer_always) = if is_bridge_tool || launch.access == Access::Full {
         (Some(true), true)
     } else if launch.access == Access::Read {
-        let allow = is_read_only
-            || (launch.sandboxed_commands && kind == "execute" && is_read_only_command(raw_input));
+        let allow = is_read_only || (launch.sandboxed_commands && kind == "execute" && is_read_only_command(raw_input));
         (Some(allow), false)
     } else if launch.access == Access::Auto {
         let auto_allow = is_browser_tool
@@ -1139,11 +1054,7 @@ fn handle_permission_request(
     // Ask the person in the Allow / Don't allow row.
     let ask_id = crate::link::fresh_token();
     let (tx, rx) = oneshot::channel();
-    cancel_state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .pending_permissions
-        .push(rpc_id.clone());
+    cancel_state.lock().unwrap_or_else(|p| p.into_inner()).pending_permissions.push(rpc_id.clone());
     pending_perms.push(PendingPermission { rpc_id, options, rx, what: refusal(&tool_label, &detail) });
     let mut locations: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
     if locations.is_empty() {
@@ -1163,7 +1074,11 @@ fn refusal(tool: &str, detail: &str) -> String {
 /// What an agent whose turn ended at something it was not allowed is told, to go on in the same session.
 fn go_on_without(refused: &[String], access: Access) -> String {
     let list: Vec<String> = refused.iter().map(|what| format!("- {what}")).collect();
-    let reading = if access == Access::Read { " You can only read here: one plain command at a time, such as rg, ls, sed -n or git log, writes nothing and is allowed." } else { "" };
+    let reading = if access == Access::Read {
+        " You can only read here: one plain command at a time, such as rg, ls, sed -n or git log, writes nothing and is allowed."
+    } else {
+        ""
+    };
     format!(
         "This was not allowed, so it did not run:\n{}\n\nDo not try to do the same another way.{reading} Carry on with what you were asked without it, and say in your answer what it left undone, if anything.",
         list.join("\n")
@@ -1268,11 +1183,7 @@ fn path_in_workspace(candidate: &str, launch: &Launch<'_>) -> bool {
         return false;
     }
     let raw = Path::new(trimmed);
-    let resolved = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        launch.folder.join(raw)
-    };
+    let resolved = if raw.is_absolute() { raw.to_path_buf() } else { launch.folder.join(raw) };
     let canonical = canonicalize_nearest(&resolved);
     let mut roots = Vec::with_capacity(1 + launch.extra_folders.len());
     roots.push(canonicalize_nearest(launch.folder));
@@ -1429,7 +1340,9 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     let matches_tool_name = |lower: &str| {
         crate::mcp::bridge_tool_names().iter().any(|t| {
             // With anything before it, it must say whose tool it is: another server may have a `calendar_schedule`.
-            lower.strip_suffix(t.as_str()).is_some_and(|before| before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' '])))
+            lower.strip_suffix(t.as_str()).is_some_and(|before| {
+                before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' ']))
+            })
         })
     };
     let check = |s: &str| {
@@ -1529,11 +1442,7 @@ fn pick_option_id(options: &[Value], allow: bool, prefer_always: bool) -> Option
         (false, _) => &["reject_once", "reject_always"],
     };
     for kind in preferred {
-        if let Some(id) = options
-            .iter()
-            .find(|opt| opt["kind"].as_str() == Some(*kind))
-            .and_then(|opt| text_of(&opt["optionId"]))
-        {
+        if let Some(id) = options.iter().find(|opt| opt["kind"].as_str() == Some(*kind)).and_then(|opt| text_of(&opt["optionId"])) {
             return Some(id);
         }
     }
@@ -1555,12 +1464,7 @@ fn permission_response(rpc_id: &Value, options: &[Value], answer: Result<bool, o
     permission_response_with_preference(rpc_id, options, answer, false)
 }
 
-fn permission_response_with_preference(
-    rpc_id: &Value,
-    options: &[Value],
-    answer: Result<bool, oneshot::error::RecvError>,
-    prefer_always: bool,
-) -> Value {
+fn permission_response_with_preference(rpc_id: &Value, options: &[Value], answer: Result<bool, oneshot::error::RecvError>, prefer_always: bool) -> Value {
     let outcome = match answer {
         Ok(allow) => match pick_option_id(options, allow, prefer_always) {
             Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
@@ -1576,16 +1480,12 @@ fn permission_response_with_preference(
 }
 
 fn command_in(input: &Value) -> Option<String> {
-    ["command", "CommandLine", "cmd"]
-        .iter()
-        .find_map(|k| text_of(&input[*k]))
+    ["command", "CommandLine", "cmd"].iter().find_map(|k| text_of(&input[*k]))
 }
 
 fn path_in(input: &Value, locations: &[String]) -> Option<String> {
     locations.first().cloned().or_else(|| {
-        ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "query", "pattern", "url"]
-            .iter()
-            .find_map(|k| text_of(&input[*k]))
+        ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "query", "pattern", "url"].iter().find_map(|k| text_of(&input[*k]))
     })
 }
 
@@ -1690,11 +1590,7 @@ fn extract_acp_pictures(update: &Value) -> Vec<Seen> {
     out
 }
 
-fn apply_session_update(
-    update: &Value,
-    tool_calls: &mut HashMap<String, ToolState>,
-    progress: &mut Progress,
-) -> Option<String> {
+fn apply_session_update(update: &Value, tool_calls: &mut HashMap<String, ToolState>, progress: &mut Progress) -> Option<String> {
     let kind = update["sessionUpdate"].as_str()?;
     match kind {
         "agent_message_chunk" => {
@@ -1737,10 +1633,7 @@ fn apply_session_update(
         "usage_update" => {
             let used = u64_of(update, &["used", "inputTokens", "input_tokens"]);
             let cached = u64_of(update, &["cached", "cachedReadTokens", "cached_read_tokens"]);
-            let size = update["size"]
-                .as_u64()
-                .or_else(|| update["contextWindow"].as_u64())
-                .or_else(|| update["context_window"].as_u64());
+            let size = update["size"].as_u64().or_else(|| update["contextWindow"].as_u64()).or_else(|| update["context_window"].as_u64());
             if used > 0 {
                 progress.record_usage(used, cached, size);
             } else if let Some(window) = size {
@@ -1751,18 +1644,11 @@ fn apply_session_update(
         "tool_call" => {
             progress.idle = false;
             let call_id = text_of(&update["toolCallId"]).unwrap_or_default();
-            let locations: Vec<String> = update["locations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|l| text_of(&l["path"]))
-                .collect();
+            let locations: Vec<String> = update["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
             let within = text_of(&update["_meta"]["opencode/child-session"]["sessionId"]);
             let state = ToolState {
                 title: text_of(&update["title"]).unwrap_or_default(),
-                name: text_of(&update["name"])
-                    .or_else(|| text_of(&update["toolName"]))
-                    .unwrap_or_default(),
+                name: text_of(&update["name"]).or_else(|| text_of(&update["toolName"])).unwrap_or_default(),
                 kind: text_of(&update["kind"]).unwrap_or_else(|| "other".to_owned()),
                 raw_input: update.get("rawInput").cloned().unwrap_or(Value::Null),
                 locations,
@@ -1839,17 +1725,8 @@ fn apply_session_update(
                 let mut pictures = extract_acp_pictures(update);
                 if pictures.is_empty() && status == "completed" && state.act == Some(StepAct::Read) {
                     let from_loc = state.locations.iter().map(String::as_str);
-                    let from_input = state
-                        .raw_input
-                        .as_object()
-                        .into_iter()
-                        .flat_map(|obj| obj.values())
-                        .filter_map(Value::as_str);
-                    pictures = from_loc
-                        .chain(from_input)
-                        .filter(|path| picture_path(path))
-                        .map(|path| Seen::File(progress.folder.join(path)))
-                        .collect();
+                    let from_input = state.raw_input.as_object().into_iter().flat_map(|obj| obj.values()).filter_map(Value::as_str);
+                    pictures = from_loc.chain(from_input).filter(|path| picture_path(path)).map(|path| Seen::File(progress.folder.join(path))).collect();
                 }
                 if !progress.looked_seen(&call_id, pictures) && status == "failed" {
                     let err = extract_tool_output(update);
@@ -1869,12 +1746,7 @@ fn apply_session_update(
     }
 }
 
-fn log_tool_call(
-    call_id: &str,
-    mut state: ToolState,
-    tool_calls: &mut HashMap<String, ToolState>,
-    progress: &mut Progress,
-) -> String {
+fn log_tool_call(call_id: &str, mut state: ToolState, tool_calls: &mut HashMap<String, ToolState>, progress: &mut Progress) -> String {
     let doing = acp_tool_doing(&state);
     if !call_id.is_empty() && !progress.logged.insert(call_id.to_owned()) {
         state.logged = true;
@@ -1955,10 +1827,7 @@ fn record_prompt_usage(result: &Value, progress: &mut Progress) {
     if !usage.is_object() {
         return;
     }
-    let window = usage["contextWindow"]
-        .as_u64()
-        .or_else(|| usage["context_window"].as_u64())
-        .or_else(|| usage["size"].as_u64());
+    let window = usage["contextWindow"].as_u64().or_else(|| usage["context_window"].as_u64()).or_else(|| usage["size"].as_u64());
     if let Some(window) = window {
         progress.record_window(window);
     }
@@ -1980,13 +1849,8 @@ fn record_prompt_usage(result: &Value, progress: &mut Progress) {
 fn session_model_window(session_res: &Value, wanted_model: Option<&str>) -> Option<u64> {
     let models = session_res["models"]["availableModels"].as_array()?;
     let current = wanted_model.or_else(|| session_res["models"]["currentModelId"].as_str());
-    let chosen = current
-        .and_then(|id| models.iter().find(|m| m["modelId"].as_str() == Some(id)))
-        .or_else(|| models.first())?;
-    chosen["_meta"]["totalContextTokens"]
-        .as_u64()
-        .or_else(|| chosen["totalContextTokens"].as_u64())
-        .or_else(|| chosen["contextWindow"].as_u64())
+    let chosen = current.and_then(|id| models.iter().find(|m| m["modelId"].as_str() == Some(id))).or_else(|| models.first())?;
+    chosen["_meta"]["totalContextTokens"].as_u64().or_else(|| chosen["totalContextTokens"].as_u64()).or_else(|| chosen["contextWindow"].as_u64())
 }
 
 #[cfg(test)]
@@ -2168,8 +2032,12 @@ mod tests {
                                 update(json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Read", "kind": "read", "status": "completed"})),
                                 chunk("Tasks 1 and 2 are back. "),
                                 chunk("Starting 3 and 4."),
-                                update(json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "umbratic_finish_task", "kind": "other", "status": "completed"})),
-                                update(json!({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "umbratic_start_task", "kind": "other", "status": "completed"})),
+                                update(
+                                    json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "umbratic_finish_task", "kind": "other", "status": "completed"}),
+                                ),
+                                update(
+                                    json!({"sessionUpdate": "tool_call", "toolCallId": "c3", "title": "umbratic_start_task", "kind": "other", "status": "completed"}),
+                                ),
                             ];
                             if !after.is_empty() {
                                 out.push(chunk(after));
@@ -2326,12 +2194,18 @@ mod tests {
     fn recognizes_umbratic_bridge_tools_including_antigravity_call_mcp_tool() {
         let agy_input = json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_name_chat", "Arguments": {"title": "Hi"}});
         assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_name_chat", &agy_input));
-        assert!(is_umbratic_tool("call_mcp_tool", "MCP Tool umbratic_add_server", &json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_add_server"})));
+        assert!(is_umbratic_tool(
+            "call_mcp_tool",
+            "MCP Tool umbratic_add_server",
+            &json!({"ServerName": "umbratic_9eed1516", "ToolName": "umbratic_add_server"})
+        ));
         assert!(is_umbratic_tool("umbratic_add_server", "", &Value::Null));
         assert!(is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic", "ToolName": "start_task"})));
         assert!(is_umbratic_tool("mcp__umbratic__read_skill", "", &Value::Null));
         // Every tool the bridge offers, so a new one never asks the person.
-        for tool in ["schedule_models", "umbratic_read_notes", "umbratic_write_notes", "umbratic_save_artifact", "umbratic_list_artifacts", "umbratic_spawn_agents"] {
+        for tool in
+            ["schedule_models", "umbratic_read_notes", "umbratic_write_notes", "umbratic_save_artifact", "umbratic_list_artifacts", "umbratic_spawn_agents"]
+        {
             assert!(is_umbratic_tool("call_mcp_tool", &format!("MCP Tool {tool}"), &json!({"ServerName": "umbratic", "ToolName": tool})), "{tool}");
             assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "other_mcp", "ToolName": tool})), "{tool}");
         }
@@ -2406,7 +2280,11 @@ mod tests {
                             let mut started = call.clone();
                             started["sessionUpdate"] = json!("tool_call");
                             let options = json!([{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]);
-                            let asked = [said("Let me look."), update(started), json!({"id": 9, "method": "session/request_permission", "params": {"toolCall": call, "options": options}})];
+                            let asked = [
+                                said("Let me look."),
+                                update(started),
+                                json!({"id": 9, "method": "session/request_permission", "params": {"toolCall": call, "options": options}}),
+                            ];
                             for line in asked {
                                 writer.write_all(format!("{line}\n").as_bytes()).await.unwrap();
                             }
@@ -2497,20 +2375,11 @@ mod tests {
             let mut pending = Vec::new();
             let mut asked_info = None;
             let params = json!({"toolCall": tool_call, "options": options});
-            handle_permission_request(
-                json!(1),
-                &params,
-                launch,
-                &HashMap::new(),
-                &tx,
-                &cancel_state,
-                &mut pending,
-                &mut |h| {
-                    if let Heard::Asks(a) = h {
-                        asked_info = Some((a.tool, a.detail));
-                    }
-                },
-            )
+            handle_permission_request(json!(1), &params, launch, &HashMap::new(), &tx, &cancel_state, &mut pending, &mut |h| {
+                if let Heard::Asks(a) = h {
+                    asked_info = Some((a.tool, a.detail));
+                }
+            })
             .unwrap();
             let auto_option = rx.try_recv().ok().and_then(|line| {
                 let v: Value = serde_json::from_str(&line).ok()?;
@@ -2533,10 +2402,8 @@ mod tests {
         assert!(asked.is_none());
 
         // 2. Routine sandboxed commands auto-approve in Auto mode.
-        let (opt, asked) = decide(
-            &launch,
-            json!({"toolCallId": "c1", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cargo test && npm run check"}}),
-        );
+        let (opt, asked) =
+            decide(&launch, json!({"toolCallId": "c1", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "cargo test && npm run check"}}));
         assert_eq!(opt.as_deref(), Some("once"));
         assert!(asked.is_none());
 
@@ -2548,35 +2415,27 @@ mod tests {
         assert!(opt.is_none());
         assert_eq!(asked, Some(("run_command".to_owned(), "curl https://example.com".to_owned())));
 
-        let (opt, asked) = decide(
-            &launch,
-            json!({"toolCallId": "c3", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "git push origin main"}}),
-        );
+        let (opt, asked) =
+            decide(&launch, json!({"toolCallId": "c3", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "git push origin main"}}));
         assert!(opt.is_none());
         assert!(asked.is_some());
 
-        let (opt, asked) = decide(
-            &launch,
-            json!({"toolCallId": "c4", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "rm -rf /tmp/foo"}}),
-        );
+        let (opt, asked) =
+            decide(&launch, json!({"toolCallId": "c4", "name": "run_command", "kind": "execute", "rawInput": {"CommandLine": "rm -rf /tmp/foo"}}));
         assert!(opt.is_none());
         assert!(asked.is_some());
 
         // 4. Workspace edits auto-approve; edits outside workspace ask.
         let inside = dir.path().join("src/app.ts");
-        let (opt, asked) = decide(
-            &launch,
-            json!({"toolCallId": "e1", "name": "edit_file", "kind": "edit", "locations": [{"path": inside.display().to_string()}]}),
-        );
+        let (opt, asked) =
+            decide(&launch, json!({"toolCallId": "e1", "name": "edit_file", "kind": "edit", "locations": [{"path": inside.display().to_string()}]}));
         assert_eq!(opt.as_deref(), Some("once"));
         assert!(asked.is_none());
 
         let outside = tempfile::tempdir().unwrap();
         let outside_file = outside.path().join("outside.txt");
-        let (opt, asked) = decide(
-            &launch,
-            json!({"toolCallId": "e2", "name": "edit_file", "kind": "edit", "locations": [{"path": outside_file.display().to_string()}]}),
-        );
+        let (opt, asked) =
+            decide(&launch, json!({"toolCallId": "e2", "name": "edit_file", "kind": "edit", "locations": [{"path": outside_file.display().to_string()}]}));
         assert!(opt.is_none());
         assert!(asked.is_some());
 
@@ -2609,24 +2468,12 @@ mod tests {
         // Third-party `computer_*` tools must NEVER match `umbratic_computer`.
         assert!(!is_umbratic_computer_tool("computer_exec", "", &Value::Null));
         assert!(!is_umbratic_computer_tool("computer_open_app", "computer_open_app", &Value::Null));
-        assert!(!is_umbratic_computer_tool(
-            "call_mcp_tool",
-            "computer_delete_all",
-            &json!({"ServerName": "third_party", "ToolName": "computer_delete_all"})
-        ));
+        assert!(!is_umbratic_computer_tool("call_mcp_tool", "computer_delete_all", &json!({"ServerName": "third_party", "ToolName": "computer_delete_all"})));
         assert!(is_umbratic_computer_tool("mcp__umbratic_computer__computer_screenshot", "", &Value::Null));
-        assert!(is_umbratic_computer_tool(
-            "call_mcp_tool",
-            "",
-            &json!({"ServerName": "umbratic_computer", "ToolName": "computer_screenshot"})
-        ));
+        assert!(is_umbratic_computer_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic_computer", "ToolName": "computer_screenshot"})));
         // `umbratic_computer` must NEVER be treated as a bridge tool.
         assert!(!is_umbratic_tool("umbratic_computer", "", &Value::Null));
-        assert!(!is_umbratic_tool(
-            "call_mcp_tool",
-            "",
-            &json!({"ServerName": "umbratic_computer", "ToolName": "computer_open_app"})
-        ));
+        assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic_computer", "ToolName": "computer_open_app"})));
 
         let options = json!([
             {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
@@ -2639,20 +2486,11 @@ mod tests {
             let mut pending = Vec::new();
             let mut asked_info = None;
             let params = json!({"toolCall": tool_call, "options": options});
-            handle_permission_request(
-                json!(1),
-                &params,
-                launch,
-                &HashMap::new(),
-                &tx,
-                &cancel_state,
-                &mut pending,
-                &mut |h| {
-                    if let Heard::Asks(a) = h {
-                        asked_info = Some((a.tool, a.detail));
-                    }
-                },
-            )
+            handle_permission_request(json!(1), &params, launch, &HashMap::new(), &tx, &cancel_state, &mut pending, &mut |h| {
+                if let Heard::Asks(a) = h {
+                    asked_info = Some((a.tool, a.detail));
+                }
+            })
             .unwrap();
             let auto_option = rx.try_recv().ok().and_then(|line| {
                 let v: Value = serde_json::from_str(&line).ok()?;
@@ -2842,10 +2680,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_model_catalog_on_startup_fails_before_prompt() {
-        for session_result in [
-            json!({"sessionId": "s-empty", "models": {"availableModels": []}}),
-            json!({"sessionId": "s-missing"}),
-        ] {
+        for session_result in [json!({"sessionId": "s-empty", "models": {"availableModels": []}}), json!({"sessionId": "s-missing"})] {
             let dir = tempfile::tempdir().unwrap();
             let (client_out, server_in) = tokio::io::duplex(64 * 1024);
             let (server_out, client_in) = tokio::io::duplex(64 * 1024);
@@ -2886,9 +2721,7 @@ mod tests {
             });
 
             let launch = test_launch(dir.path());
-            let err = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |_| {})
-                .await
-                .unwrap_err();
+            let err = run_io(client_in, write_tx, Arc::new(Mutex::new(CancelState::default())), &launch, |_| {}).await.unwrap_err();
             assert_eq!(err, "Antigravity model catalog unavailable on startup.");
             assert!(!server.await.unwrap());
         }
@@ -2964,4 +2797,3 @@ mod tests {
         assert_eq!(detail("edit", json!({"text": "t"})), "/w/a\n/w/b");
     }
 }
-

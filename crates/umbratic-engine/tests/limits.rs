@@ -217,7 +217,8 @@ async fn whole_run() {
     let general = ask(&engine, "channels.create", json!({"projectId": proj_general["id"]})).await["id"].as_str().unwrap().to_owned();
     let unchosen = json!({"lead": null, "workers": [null], "reviewer": null, "review": false, "access": "auto"});
     let team = ask(&engine, "team.set", unchosen.clone()).await;
-    let seats: Vec<String> = team["agents"].as_array().unwrap().iter().map(|agent| format!("{} {} {}", agent["handle"], agent["provider"], agent["model"])).collect();
+    let seats: Vec<String> =
+        team["agents"].as_array().unwrap().iter().map(|agent| format!("{} {} {}", agent["handle"], agent["provider"], agent["model"])).collect();
     // Null lead sits on the first signed-in CLI in order (Claude Code, on its marked default), regardless of limits;
     // null worker sits where the lead does.
     assert_eq!(seats, [r#""lead" "claude" "opus""#, r#""worker-1" "claude" "opus""#]);

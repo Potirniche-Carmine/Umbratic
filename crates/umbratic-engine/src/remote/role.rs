@@ -58,16 +58,53 @@ const METHODS: &[(&str, &[&str])] = &[
 ];
 
 /// The events a phone hears.
-const EVENTS: &[&str] = &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream"];
+const EVENTS: &[&str] =
+    &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
-const SNAPSHOT_KEPT: &[&str] = &["providers", "looked", "projects", "channels", "team", "current", "settings", "browser", "dictation", "recovered", "freshStart", "home", "data", "version"];
+const SNAPSHOT_KEPT: &[&str] = &[
+    "providers",
+    "looked",
+    "projects",
+    "channels",
+    "team",
+    "current",
+    "settings",
+    "browser",
+    "dictation",
+    "recovered",
+    "freshStart",
+    "home",
+    "data",
+    "version",
+];
 const SNAPSHOT_EMPTIED: &[&str] = &["drafts", "draftImages"];
 /// The fields of a CLI in a snapshot a phone is sent as they are, and those it is sent empty: its sign-in link and
 /// code, and its account.
 const PROVIDER_KEPT: &[&str] = &[
-    "id", "name", "agent", "cli", "installed", "version", "newer", "signedIn", "freeOnly", "wasConnected", "models", "install", "signIn", "canSignIn", "canSignOut",
-    "planLink", "busy", "needsCode", "error", "limits", "tellsLimits", "goal", "limitedUntil",
+    "id",
+    "name",
+    "agent",
+    "cli",
+    "installed",
+    "version",
+    "newer",
+    "signedIn",
+    "freeOnly",
+    "wasConnected",
+    "models",
+    "install",
+    "signIn",
+    "canSignIn",
+    "canSignOut",
+    "planLink",
+    "busy",
+    "needsCode",
+    "error",
+    "limits",
+    "tellsLimits",
+    "goal",
+    "limitedUntil",
 ];
 const PROVIDER_EMPTIED: &[&str] = &["link", "signInCode", "account"];
 
@@ -97,9 +134,7 @@ pub fn allowed(method: &str) -> bool {
 /// (CLIs/install/sign-in, channels, folders, team, settings, git, local models), keeping only pairing/remote/mic
 /// controls local to the host computer.
 pub fn computer_allowed(method: &str) -> bool {
-    !method.is_empty()
-        && !COMPUTER_BLOCKED_PREFIXES.iter().any(|prefix| method.starts_with(prefix))
-        && !COMPUTER_BLOCKED.contains(&method)
+    !method.is_empty() && !COMPUTER_BLOCKED_PREFIXES.iter().any(|prefix| method.starts_with(prefix)) && !COMPUTER_BLOCKED.contains(&method)
 }
 
 /// Params a paired desktop computer's request is run with: opening a channel never changes the active chat on the host's
@@ -149,8 +184,10 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
             if let Some(folder) = kept.get("folder") {
                 let folder = folder.as_str().ok_or(REFUSED)?;
                 let snapshot = engine.call("snapshot", &json!({"fast": true})).await?;
-                let in_projects = snapshot["projects"].as_array().is_some_and(|projects| projects.iter().any(|project| project["folder"].as_str() == Some(folder)));
-                let in_channels = snapshot["channels"].as_array().is_some_and(|channels| channels.iter().any(|channel| channel["folder"].as_str() == Some(folder)));
+                let in_projects =
+                    snapshot["projects"].as_array().is_some_and(|projects| projects.iter().any(|project| project["folder"].as_str() == Some(folder)));
+                let in_channels =
+                    snapshot["channels"].as_array().is_some_and(|channels| channels.iter().any(|channel| channel["folder"].as_str() == Some(folder)));
                 if !in_projects && !in_channels {
                     return Err(REFUSED.to_owned());
                 }
@@ -396,17 +433,70 @@ mod tests {
 
     #[test]
     fn what_is_held_back_is_refused() {
-        for method in ["providers.signIn", "providers.install", "browse", "files.read", "files.page", "tasks.apply", "tasks.push", "channels.clear", "local.download", "dictation.start", "remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "browser.watch", "computer.watch", "shell.run", "shell.write", "shell.stop", "channels.setFolder", "skills.read", "skills.save", "skills.remove", "automations.run"] {
+        for method in [
+            "providers.signIn",
+            "providers.install",
+            "browse",
+            "files.read",
+            "files.page",
+            "tasks.apply",
+            "tasks.push",
+            "channels.clear",
+            "local.download",
+            "dictation.start",
+            "remote.get",
+            "remote.set",
+            "remote.tailscale",
+            "remote.relay",
+            "remote.forget",
+            "remote.pair",
+            "remote.revoke",
+            "browser.watch",
+            "computer.watch",
+            "shell.run",
+            "shell.write",
+            "shell.stop",
+            "channels.setFolder",
+            "skills.read",
+            "skills.save",
+            "skills.remove",
+            "automations.run",
+        ] {
             assert!(!allowed(method), "{method}");
         }
-        assert!(allowed("team.set") && allowed("providers.limits") && allowed("projects.create") && allowed("projects.update") && allowed("projects.remove") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.create") && allowed("dms.setModel") && allowed("dms.archive") && allowed("dms.unarchive"));
+        assert!(
+            allowed("team.set")
+                && allowed("providers.limits")
+                && allowed("projects.create")
+                && allowed("projects.update")
+                && allowed("projects.remove")
+                && allowed("channels.create")
+                && allowed("channels.rename")
+                && allowed("channels.remove")
+                && allowed("dms.create")
+                && allowed("dms.setModel")
+                && allowed("dms.archive")
+                && allowed("dms.unarchive")
+        );
         assert!(!allowed("projects.reorder") && !allowed("dms.open") && !allowed("dms.newSession") && !allowed("dms.past"));
-        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("streams.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
+        assert!(
+            allowed("dms.setEffort")
+                && allowed("send")
+                && allowed("channels.allow")
+                && allowed("steps.watch")
+                && allowed("streams.watch")
+                && allowed("channels.git")
+                && allowed("skills.list")
+                && allowed("skills.get")
+        );
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
         let long = format!(r#"{{"id":9,"ok":true,"result":"{}"}}"#, "x".repeat(MOST_FROM_COMPUTER));
-        assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(),
+            json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."})
+        );
     }
 
     /// A phone answers what an agent's CLI asks, its questions too, with what the person chose — never Always.
@@ -427,7 +517,9 @@ mod tests {
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.
     #[tokio::test]
     async fn other_computers_are_kept_from_a_device() {
-        for method in ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.resolve", "environments.serverUpdate"] {
+        for method in
+            ["environments.list", "environments.add", "environments.update", "environments.remove", "environments.resolve", "environments.serverUpdate"]
+        {
             assert!(!allowed(method), "{method}");
             assert!(!computer_allowed(method), "{method}");
         }
@@ -444,10 +536,46 @@ mod tests {
     /// controls stay local to the host.
     #[test]
     fn a_paired_computer_manages_runners_and_channels_but_not_pairing() {
-        for ok in ["providers.install", "providers.signIn", "providers.submitCode", "channels.create", "team.set", "settings.set", "browse", "files.read", "files.page", "tasks.apply", "local.download", "dictation.feed", "updates.get", "updates.ask", "shell.run", "shell.write", "shell.stop", "skills.list", "skills.get", "skills.save", "skills.remove"] {
+        for ok in [
+            "providers.install",
+            "providers.signIn",
+            "providers.submitCode",
+            "channels.create",
+            "team.set",
+            "settings.set",
+            "browse",
+            "files.read",
+            "files.page",
+            "tasks.apply",
+            "local.download",
+            "dictation.feed",
+            "updates.get",
+            "updates.ask",
+            "shell.run",
+            "shell.write",
+            "shell.stop",
+            "skills.list",
+            "skills.get",
+            "skills.save",
+            "skills.remove",
+        ] {
             assert!(computer_allowed(ok), "{ok}");
         }
-        for denied in ["remote.get", "remote.set", "remote.tailscale", "remote.relay", "remote.forget", "remote.pair", "remote.revoke", "environments.list", "environments.add", "dictation.start", "dictation.stop", "feedback.send", "updates.report"] {
+        for denied in [
+            "remote.get",
+            "remote.set",
+            "remote.tailscale",
+            "remote.relay",
+            "remote.forget",
+            "remote.pair",
+            "remote.revoke",
+            "environments.list",
+            "environments.add",
+            "dictation.start",
+            "dictation.stop",
+            "feedback.send",
+            "updates.report",
+        ] {
             assert!(!computer_allowed(denied), "{denied}");
         }
         assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));
@@ -472,7 +600,10 @@ mod tests {
         engine.call("projects.create", &json!({"name": "web", "folder": folder})).await.unwrap();
         assert!(narrow(&engine, "projects.create", &json!({"name": "web2", "folder": folder})).await.is_ok());
         // projects.update from a phone only allows id and name.
-        assert_eq!(narrow(&engine, "projects.update", &json!({"id": "p1", "name": "Renamed", "folder": "/etc", "picture": "/etc/passwd"})).await, Ok(json!({"id": "p1", "name": "Renamed"})));
+        assert_eq!(
+            narrow(&engine, "projects.update", &json!({"id": "p1", "name": "Renamed", "folder": "/etc", "picture": "/etc/passwd"})).await,
+            Ok(json!({"id": "p1", "name": "Renamed"}))
+        );
         let path = json!({"channelId": "c", "body": "hi", "images": [{"uri": "/Users/ada/.ssh/id_ed25519"}]});
         assert_eq!(narrow(&engine, "send", &path).await, Err(REFUSED.to_owned()));
         let file = json!({"channelId": "c", "body": "hi", "images": [{"uri": "file:///etc/passwd"}]});
@@ -484,6 +615,9 @@ mod tests {
         let asked = json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}, "browser": {"claude": true}, "localInternet": true, "copyIgnored": ["id_rsa"]});
         assert_eq!(narrow(&engine, "settings.set", &asked).await, Ok(json!({"userName": "Ada", "keepAwake": "working", "efforts": {"claude/opus": "high"}})));
         assert_eq!(narrow(&engine, "settings.set", &json!({"localInternet": true})).await, Err(REFUSED.to_owned()));
-        assert_eq!(narrow(&engine, "images.read", &json!({"path": "/tmp/a.png", "maxPx": 1280, "extra": 1})).await, Ok(json!({"path": "/tmp/a.png", "maxPx": 1280})));
+        assert_eq!(
+            narrow(&engine, "images.read", &json!({"path": "/tmp/a.png", "maxPx": 1280, "extra": 1})).await,
+            Ok(json!({"path": "/tmp/a.png", "maxPx": 1280}))
+        );
     }
 }

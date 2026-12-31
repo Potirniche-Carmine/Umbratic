@@ -106,9 +106,7 @@ impl Key {
     /// without ever exposing the launch key itself.
     pub fn media_token(&self) -> String {
         let mut token = [0u8; 32];
-        Hkdf::<Sha256>::new(None, &self.0)
-            .expand(MEDIA_TOKEN, &mut token)
-            .expect("32 bytes is a length HKDF-SHA256 gives");
+        Hkdf::<Sha256>::new(None, &self.0).expand(MEDIA_TOKEN, &mut token).expect("32 bytes is a length HKDF-SHA256 gives");
         hex(&token)
     }
 

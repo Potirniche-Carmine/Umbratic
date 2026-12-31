@@ -36,12 +36,7 @@ const CDP_START_LIMIT: Duration = Duration::from_secs(5);
 const CDP_LOAD_LIMIT: Duration = Duration::from_secs(4);
 const CDP_CMD_LIMIT: Duration = Duration::from_secs(8);
 const BROWSER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const PREVIEW_EXTS: [(&str, &str); 4] = [
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("webp", "image/webp"),
-    ("gif", "image/gif"),
-];
+const PREVIEW_EXTS: [(&str, &str); 4] = [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp"), ("gif", "image/gif")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -52,11 +47,7 @@ struct FileStamp {
 impl FileStamp {
     fn of(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
-        let modified_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos());
+        let modified_nanos = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_nanos());
         Some(Self { size: meta.len(), modified_nanos })
     }
 }
@@ -96,10 +87,7 @@ struct BrowserPool {
 
 impl Default for BrowserPool {
     fn default() -> Self {
-        Self {
-            idle: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            reaper_running: Arc::new(AtomicBool::new(false)),
-        }
+        Self { idle: Arc::new(tokio::sync::Mutex::new(Vec::new())), reaper_running: Arc::new(AtomicBool::new(false)) }
     }
 }
 
@@ -281,9 +269,7 @@ impl PooledBrowser {
             )
             .await?;
         let target_id = target_res.get("targetId")?.as_str()?.to_owned();
-        let attach_res = pooled
-            .send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
-            .await?;
+        let attach_res = pooled.send_cmd(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true })).await?;
         let session_id = attach_res.get("sessionId")?.as_str()?.to_owned();
         pooled.send_cmd(Some(&session_id), "Page.enable", json!({})).await?;
         pooled
@@ -451,13 +437,7 @@ impl PooledBrowser {
             })(),
             new Promise(r => setTimeout(r, 2500))
         ])"#;
-        let _ = self
-            .send_cmd(
-                Some(sid),
-                "Runtime.evaluate",
-                json!({ "expression": script, "awaitPromise": true, "returnByValue": true }),
-            )
-            .await;
+        let _ = self.send_cmd(Some(sid), "Runtime.evaluate", json!({ "expression": script, "awaitPromise": true, "returnByValue": true })).await;
     }
 }
 
@@ -540,14 +520,7 @@ impl Previews {
             } else {
                 let (tx, rx) = watch::channel(None);
                 inflight.insert(key.clone(), rx);
-                (
-                    None,
-                    Some(InflightGuard {
-                        map: &self.inflight,
-                        key: key.clone(),
-                        tx: Some(tx),
-                    }),
-                )
+                (None, Some(InflightGuard { map: &self.inflight, key: key.clone(), tx: Some(tx) }))
             }
         };
 
@@ -724,9 +697,7 @@ where
 
 /// Finds the headless browser executable to use: Chrome, then Edge, then Playwright's downloaded Chromium shell.
 pub fn find_browser() -> Option<PathBuf> {
-    browser_program(Browser::Chrome)
-        .or_else(|| browser_program(Browser::Edge))
-        .or_else(|| chromium_in(&playwright_browsers()))
+    browser_program(Browser::Chrome).or_else(|| browser_program(Browser::Edge)).or_else(|| chromium_in(&playwright_browsers()))
 }
 
 fn extension_of(path: &Path) -> Option<String> {
@@ -734,9 +705,7 @@ fn extension_of(path: &Path) -> Option<String> {
 }
 
 fn supported(path: &Path) -> bool {
-    extension_of(path).is_some_and(|ext| {
-        matches!(ext.as_str(), "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf")
-    })
+    extension_of(path).is_some_and(|ext| matches!(ext.as_str(), "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf"))
 }
 
 fn canonical_or_owned(path: &Path) -> PathBuf {
@@ -744,7 +713,11 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 }
 
 fn theme_name(dark: bool) -> &'static str {
-    if dark { "dark" } else { "light" }
+    if dark {
+        "dark"
+    } else {
+        "light"
+    }
 }
 
 fn cache_ext(mime: &str) -> &'static str {
@@ -968,10 +941,7 @@ pub async fn render_browser(browser: &Path, source: &Path, dark: bool) -> Option
         return None;
     }
     let raw = std::fs::read(&screenshot).ok()?;
-    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, false))
-        .await
-        .ok()
-        .flatten()?;
+    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, false)).await.ok().flatten()?;
     Some((scaled, "image/png"))
 }
 
@@ -979,10 +949,7 @@ pub async fn render_browser(browser: &Path, source: &Path, dark: bool) -> Option
 async fn render_qlmanage(source: &Path) -> Option<(Vec<u8>, &'static str)> {
     let scratch = ScratchDir::new()?;
     let mut command = crate::providers::plain_command(Path::new("/usr/bin/qlmanage"));
-    command
-        .args(["-t", "-s", "1280", "-o"])
-        .arg(scratch.path())
-        .arg(source);
+    command.args(["-t", "-s", "1280", "-o"]).arg(scratch.path()).arg(source);
     let mut child = command.spawn().ok()?;
     let status = match tokio::time::timeout(RENDER_LIMIT, child.wait()).await {
         Ok(Ok(status)) => status,
@@ -998,10 +965,7 @@ async fn render_qlmanage(source: &Path) -> Option<(Vec<u8>, &'static str)> {
     let name = source.file_name()?.to_string_lossy();
     let out = scratch.path().join(format!("{name}.png"));
     let raw = std::fs::read(&out).ok()?;
-    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, true))
-        .await
-        .ok()
-        .flatten()?;
+    let scaled = tokio::task::spawn_blocking(move || crate::images::scale_png(&raw, OUT_WIDTH, OUT_HEIGHT, true)).await.ok().flatten()?;
     Some((scaled, "image/png"))
 }
 
@@ -1111,7 +1075,13 @@ mod tests {
 
     #[test]
     fn only_the_newest_pages_of_the_claude_account_are_read_ahead() {
-        let item = |day: usize, page| ClaudeArtifact { title: String::new(), url: format!("u{day}"), updated_at: format!("2026-12-{day:02}T00:00:00Z"), page, kind: String::new() };
+        let item = |day: usize, page| ClaudeArtifact {
+            title: String::new(),
+            url: format!("u{day}"),
+            updated_at: format!("2026-12-{day:02}T00:00:00Z"),
+            page,
+            kind: String::new(),
+        };
         let newest = newest_pages((1..=20).map(|day| item(day, day != 20)).collect());
         assert_eq!(newest.len(), MAX_CLAUDE_WARM);
         assert_eq!((newest[0].url.as_str(), newest[11].url.as_str()), ("u19", "u8"));

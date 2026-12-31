@@ -112,9 +112,7 @@ pub fn run() {
                     return true;
                 }
                 // A page in the file viewer's frame, which has no origin (`HtmlPreview` in DocumentViews.tsx).
-                if url.starts_with("data:text/html;charset=utf-8,")
-                    || url.starts_with(&format!("blob:http://127.0.0.1:{}/", port.load(Ordering::SeqCst)))
-                {
+                if url.starts_with("data:text/html;charset=utf-8,") || url.starts_with(&format!("blob:http://127.0.0.1:{}/", port.load(Ordering::SeqCst))) {
                     return true;
                 }
                 open_outside(&url);
@@ -238,8 +236,8 @@ fn start(command: &mut Command) {
 
 /// The files the interface may open in the person's own app: documents, never something that would run.
 const DOCUMENTS: [&str; 23] = [
-    "pdf", "doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "tsv", "txt", "md", "html", "htm", "png", "jpg", "jpeg",
-    "gif", "webp", "zip",
+    "pdf", "doc", "docx", "odt", "rtf", "ppt", "pptx", "odp", "xls", "xlsx", "ods", "csv", "tsv", "txt", "md", "html", "htm", "png", "jpg", "jpeg", "gif",
+    "webp", "zip",
 ];
 
 fn open_document(path: &str) {

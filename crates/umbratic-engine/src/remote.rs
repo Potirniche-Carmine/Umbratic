@@ -192,7 +192,9 @@ fn identity(folder: &Path) -> Answer<Identity> {
     }
     make_folder(folder)?;
     let (device, session) = (random32(), random32());
-    let text = Zeroizing::new(serde_json::to_string(&IdentityFile { device_key: b64(device.as_ref()), session_key: b64(session.as_ref()) }).expect("strings serialize"));
+    let text = Zeroizing::new(
+        serde_json::to_string(&IdentityFile { device_key: b64(device.as_ref()), session_key: b64(session.as_ref()) }).expect("strings serialize"),
+    );
     write_private(&path, text.as_bytes(), true).map_err(|error| format!("This computer's remote keys could not be kept: {error}."))?;
     let text = std::fs::read_to_string(&path).map_err(|error| format!("This computer's remote keys could not be read: {error}."))?;
     read(&text).ok_or_else(|| "This computer's remote keys cannot be read.".to_owned())
@@ -394,12 +396,7 @@ impl Remote {
             kept.revoking.clear();
         }
         let key = if kept.on { identity(&folder).ok().map(|identity| identity.shown()) } else { None };
-        Arc::new_cyclic(|me| Remote {
-            folder,
-            inner: Mutex::new(Inner { kept, key, ..Inner::default() }),
-            engine: OnceLock::new(),
-            me: me.clone(),
-        })
+        Arc::new_cyclic(|me| Remote { folder, inner: Mutex::new(Inner { kept, key, ..Inner::default() }), engine: OnceLock::new(), me: me.clone() })
     }
 
     fn me(&self) -> Arc<Remote> {
@@ -707,7 +704,10 @@ impl Remote {
     #[cfg(windows)]
     async fn open_firewall(self: Arc<Self>) {
         if let Err(true) = firewall::allow().await {
-            held(&self.inner).error = Some("Windows Firewall keeps your other devices from reaching this PC. To let them in, turn Remote control off and on again and click Yes.".to_owned());
+            held(&self.inner).error = Some(
+                "Windows Firewall keeps your other devices from reaching this PC. To let them in, turn Remote control off and on again and click Yes."
+                    .to_owned(),
+            );
             self.changed();
         }
     }
@@ -719,7 +719,10 @@ impl Remote {
         } else {
             let api = self.api().ok_or_else(|| Failure::Network("no relay".into()))?;
             let listed = api.ask("GET", "/api/pairings", None).await?;
-            listed["pairings"].as_array().map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
+            listed["pairings"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|pairing| pairing["pairingId"].as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
         };
         let remote = self.me();
         {
@@ -828,7 +831,9 @@ impl Remote {
         match Api::new(&origin, &identity.device).ask("GET", "/api/relay", None).await {
             Ok(_) => {}
             Err(Failure::Network(_)) => return Err("No relay answered at that address.".to_owned()),
-            Err(failure) if failure.code() == "unauthorized" => return Err("That relay does not answer to this computer. Set its OWNER to this computer's key.".to_owned()),
+            Err(failure) if failure.code() == "unauthorized" => {
+                return Err("That relay does not answer to this computer. Set its OWNER to this computer's key.".to_owned())
+            }
             Err(failure) if failure.code().is_empty() => return Err("No relay answered at that address.".to_owned()),
             Err(failure) => return Err(failure.shown()),
         }
@@ -1112,7 +1117,12 @@ impl Remote {
     /// until the phone's key is taken.
     ///
     /// Boxed: its session reaches the engine, whose requests reach back here.
-    fn link(self: Arc<Self>, id: String, phone: Option<[u8; 32]>, secret: Option<Zeroizing<[u8; 32]>>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    fn link(
+        self: Arc<Self>,
+        id: String,
+        phone: Option<[u8; 32]>,
+        secret: Option<Zeroizing<[u8; 32]>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(self.linked(id, phone, secret))
     }
 
@@ -1160,7 +1170,9 @@ impl Remote {
         let url = relay::room(&origin, id);
         let connector = if url.starts_with("wss://") { tokio_tungstenite::Connector::Rustls(relay::tls()) } else { tokio_tungstenite::Connector::Plain };
         let config = WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
-        let connected = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), true, Some(connector))).await;
+        let connected =
+            tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), Some(config), true, Some(connector)))
+                .await;
         let Ok(Ok((socket, _))) = connected else { return Ended::Network };
         let (mut sink, mut stream) = socket.split();
 

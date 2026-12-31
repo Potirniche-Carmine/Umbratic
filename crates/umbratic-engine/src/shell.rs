@@ -45,8 +45,8 @@ impl JobObject {
     fn new() -> Result<Self, String> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
 
         // SAFETY: Null security attributes and name create an anonymous job object owned by this handle.
@@ -86,10 +86,7 @@ impl JobObject {
         // SAFETY: `self.0` is a valid job handle and `process_handle` is borrowed from the live `Child`.
         let ok = unsafe { AssignProcessToJobObject(self.0, process_handle) };
         if ok == 0 {
-            return Err(format!(
-                "Could not assign process to job object: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(format!("Could not assign process to job object: {}", std::io::Error::last_os_error()));
         }
         Ok(())
     }
@@ -653,10 +650,7 @@ mod tests {
     async fn exit_kills_background_child_and_exit_is_last() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("bg.pid");
-        let cmd = format!(
-            "(sleep 30; echo late) & echo $! > {}; echo first",
-            pid_file.display()
-        );
+        let cmd = format!("(sleep 30; echo late) & echo $! > {}; echo first", pid_file.display());
         let shells = Shells::default();
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let id = shells
@@ -670,10 +664,7 @@ mod tests {
         for ev in &events {
             assert_eq!(ev["id"].as_str(), Some(id.as_str()));
         }
-        assert!(
-            events.last().unwrap().get("exit").is_some(),
-            "expected exit to be the last event, got: {events:?}"
-        );
+        assert!(events.last().unwrap().get("exit").is_some(), "expected exit to be the last event, got: {events:?}");
         let exit_count = events.iter().filter(|e| e.get("exit").is_some()).count();
         assert_eq!(exit_count, 1, "expected exactly one exit event, got: {events:?}");
 
@@ -681,11 +672,7 @@ mod tests {
         assert!(output.contains("first"), "expected 'first' in output: {output:?}");
         assert!(!output.contains("late"), "unexpected 'late' in output: {output:?}");
 
-        let bg_pid: i32 = std::fs::read_to_string(&pid_file)
-            .expect("expected bg.pid file")
-            .trim()
-            .parse()
-            .expect("expected numeric pid in bg.pid");
+        let bg_pid: i32 = std::fs::read_to_string(&pid_file).expect("expected bg.pid file").trim().parse().expect("expected numeric pid in bg.pid");
         assert_process_gone(bg_pid).await;
     }
 
@@ -696,21 +683,13 @@ mod tests {
         let shells = Shells::default();
         let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
         let id = shells
-            .run(
-                dir.path(),
-                "echo one; echo two >&2; (sleep 30; echo late) & echo three",
-                Some("sh"),
-                move |val| {
-                    let _ = tx.send(val);
-                },
-            )
+            .run(dir.path(), "echo one; echo two >&2; (sleep 30; echo late) & echo three", Some("sh"), move |val| {
+                let _ = tx.send(val);
+            })
             .unwrap();
 
         let events = collect_events(&mut rx, Duration::from_secs(5)).await;
-        let exit_pos = events
-            .iter()
-            .position(|e| e.get("exit").is_some())
-            .expect("expected exit event");
+        let exit_pos = events.iter().position(|e| e.get("exit").is_some()).expect("expected exit event");
         assert_eq!(exit_pos, events.len() - 1, "output arrived after exit: {events:?}");
         for ev in &events {
             assert_eq!(ev["id"].as_str(), Some(id.as_str()));

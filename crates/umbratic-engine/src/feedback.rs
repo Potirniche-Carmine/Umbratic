@@ -88,9 +88,12 @@ async fn os_name() -> String {
         use std::process::Stdio;
         use std::time::Duration;
         use tokio::io::AsyncReadExt;
-        let environment: Vec<(String, OsString)> = ["SystemRoot", "windir"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
+        let environment: Vec<(String, OsString)> =
+            ["SystemRoot", "windir"].into_iter().filter_map(|key| Some((key.to_owned(), std::env::var_os(key)?))).collect();
         let arguments: Vec<OsString> = vec![OsString::from("-productVersion")];
-        if let Ok(mut process) = crate::providers::start_process(&PathBuf::from("/usr/bin/sw_vers"), &arguments, &environment, None, Stdio::piped(), Stdio::null()) {
+        if let Ok(mut process) =
+            crate::providers::start_process(&PathBuf::from("/usr/bin/sw_vers"), &arguments, &environment, None, Stdio::piped(), Stdio::null())
+        {
             let mut out = Vec::new();
             if let Some(mut stdout) = process.child.stdout.take() {
                 if tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut out)).await.is_ok_and(|res| res.is_ok()) {

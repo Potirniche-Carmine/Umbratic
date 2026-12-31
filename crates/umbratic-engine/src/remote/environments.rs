@@ -63,7 +63,8 @@ impl Environments {
                     Some(given) => ssh::identity(given.as_str().ok_or("That `identity` value is not the right shape.")?)?,
                     None => None,
                 };
-                let mut environment = Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination), identity, clis: Vec::new() };
+                let mut environment =
+                    Environment { id: b64(&id), name: String::new(), pairing: Value::Null, ssh: Some(destination), identity, clis: Vec::new() };
                 environment.name = name(params.get("name"), &environment)?;
                 changed.push(environment);
             }
@@ -184,7 +185,17 @@ mod tests {
         assert!(!data.path().join("remote").exists(), "nothing is made until one is added");
 
         let list = environments.call("environments.add", &json!({"name": "  Mini PC  ", "pairing": stored(7, "https://relay.example.com")})).unwrap();
-        assert_eq!(list, [Environment { id: b64(&[7; 16]), name: "Mini PC".into(), pairing: stored(7, "https://relay.example.com"), ssh: None, identity: None, clis: Vec::new() }]);
+        assert_eq!(
+            list,
+            [Environment {
+                id: b64(&[7; 16]),
+                name: "Mini PC".into(),
+                pairing: stored(7, "https://relay.example.com"),
+                ssh: None,
+                identity: None,
+                clis: Vec::new()
+            }]
+        );
         let list = environments.call("environments.add", &json!({"name": "", "pairing": stored(8, "http://100.64.1.2:8787")})).unwrap();
         assert_eq!(list[1].name, "100.64.1.2");
         assert_eq!(ids(&list), [b64(&[7; 16]), b64(&[8; 16])]);

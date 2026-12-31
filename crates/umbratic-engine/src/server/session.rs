@@ -152,7 +152,11 @@ impl<O: Outbound> Session<O> {
     }
 
     async fn send(&mut self, message: Outgoing<'_>) -> Told {
-        if self.out.send(message).await { Ok(()) } else { Err(Gone) }
+        if self.out.send(message).await {
+            Ok(())
+        } else {
+            Err(Gone)
+        }
     }
 
     async fn answer(&mut self, wire: &str) -> Told {

@@ -161,7 +161,10 @@ pub fn initiate(
 ) -> Result<(Vec<u8>, Initiating), String> {
     let pattern = if kind == HELLO_PAIRING { PAIRING } else { SESSION };
     let prologue = prologue(pairing_id);
-    let mut builder = builder(pattern, &prologue, private, psk.map(|p| (2, p))).map_err(|error| error.to_string())?.remote_public_key(computer).map_err(|error| error.to_string())?;
+    let mut builder = builder(pattern, &prologue, private, psk.map(|p| (2, p)))
+        .map_err(|error| error.to_string())?
+        .remote_public_key(computer)
+        .map_err(|error| error.to_string())?;
     if let Some(ephemeral) = ephemeral {
         builder = builder.fixed_ephemeral_key_for_testing_only(ephemeral);
     }
@@ -330,7 +333,14 @@ mod tests {
             let (ip, is, ie) = side("init");
             let (rp, rs, re) = side("resp");
             let remote = key(vector["init_remote_static"].as_str().unwrap());
-            let mut init = snow::Builder::new(params.clone()).prologue(&ip).unwrap().local_private_key(&is).unwrap().remote_public_key(&remote).unwrap().fixed_ephemeral_key_for_testing_only(&ie);
+            let mut init = snow::Builder::new(params.clone())
+                .prologue(&ip)
+                .unwrap()
+                .local_private_key(&is)
+                .unwrap()
+                .remote_public_key(&remote)
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&ie);
             let mut resp = snow::Builder::new(params).prologue(&rp).unwrap().local_private_key(&rs).unwrap().fixed_ephemeral_key_for_testing_only(&re);
             if let Some(psk) = &psk {
                 init = init.psk(2, psk).unwrap();
@@ -522,7 +532,11 @@ mod tests {
             let hello = br#"{"v":1,"name":"Ada's iPhone"}"#;
             let answer = br#"{"v":1,"name":"Ada's Mac","version":"0.3.0"}"#;
             let (frame1, phone) = initiate(kind, pairing_id, &phone_static, &public_key(&computer_static), psk, Some(&phone_ephemeral), hello).unwrap();
-            let mut responder = builder(pattern, &prologue, &computer_static, psk.map(|p| (2, p))).unwrap().fixed_ephemeral_key_for_testing_only(&computer_ephemeral).build_responder().unwrap();
+            let mut responder = builder(pattern, &prologue, &computer_static, psk.map(|p| (2, p)))
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&computer_ephemeral)
+                .build_responder()
+                .unwrap();
             let mut read = vec![0u8; frame1.len()];
             let length = responder.read_message(&frame1[1..], &mut read).unwrap();
             assert_eq!(&read[..length], hello);
@@ -566,7 +580,11 @@ mod tests {
             let hello = br#"{"v":1,"name":"Ada's Laptop"}"#;
             let answer = br#"{"v":1,"name":"Ada's Mac","version":"0.3.3","dns":"ada-mac.tail.ts.net"}"#;
             let (frame1, phone) = initiate_phrase(pairing_id, &phone_static, &secret, Some(&phone_ephemeral), hello).unwrap();
-            let mut responder = builder(PAIRING_PHRASE, &prologue, &computer_static, Some((0, &secret))).unwrap().fixed_ephemeral_key_for_testing_only(&computer_ephemeral).build_responder().unwrap();
+            let mut responder = builder(PAIRING_PHRASE, &prologue, &computer_static, Some((0, &secret)))
+                .unwrap()
+                .fixed_ephemeral_key_for_testing_only(&computer_ephemeral)
+                .build_responder()
+                .unwrap();
             let mut read = vec![0u8; frame1.len()];
             let length = responder.read_message(&frame1[1..], &mut read).unwrap();
             assert_eq!(&read[..length], hello);

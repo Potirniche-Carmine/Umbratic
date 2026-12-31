@@ -117,12 +117,12 @@ async fn wait_file(path: &Path) {
 }
 
 fn find_dm(snap: &Value, provider: &str, model: &str, folder: &str) -> Option<Value> {
-    snap["channels"].as_array().unwrap().iter().find(|c| {
-        c["kind"] == "dm"
-            && c["model"]["provider"] == provider
-            && c["model"]["model"] == model
-            && c["folder"] == folder
-    }).cloned()
+    snap["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "dm" && c["model"]["provider"] == provider && c["model"]["model"] == model && c["folder"] == folder)
+        .cloned()
 }
 
 #[tokio::test]
@@ -152,9 +152,8 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     for _ in 0..200 {
         let snap = ask(&engine, "snapshot", json!({})).await;
         let providers = snap["providers"].as_array().unwrap();
-        let claude_ok = providers
-            .iter()
-            .any(|p| p["id"] == "claude" && p["installed"] == true && p["signedIn"] == true && !p["models"].as_array().unwrap().is_empty());
+        let claude_ok =
+            providers.iter().any(|p| p["id"] == "claude" && p["installed"] == true && p["signedIn"] == true && !p["models"].as_array().unwrap().is_empty());
         let codex_out = providers.iter().any(|p| p["id"] == "codex" && p["signedIn"] == false);
         if claude_ok && codex_out {
             ready = true;
@@ -166,10 +165,7 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
 
     let folder = project.display().to_string();
     let proj = ask(&engine, "projects.create", json!({"name": "general", "folder": folder})).await;
-    let channel = ask(&engine, "channels.create", json!({"projectId": proj["id"]})).await["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let channel = ask(&engine, "channels.create", json!({"projectId": proj["id"]})).await["id"].as_str().unwrap().to_owned();
     ask(&engine, "channels.rename", json!({"id": channel, "name": "general"})).await;
 
     // Have the lead call `schedule_models` and create two automations.
@@ -228,10 +224,7 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
         dm_msgs.iter().any(|m| m["from"] == "automation" && m["kind"] == "automation" && m["author"].is_null()),
         "missing automation trigger in DM: {dm_msgs:?}"
     );
-    let reply = dm_msgs
-        .iter()
-        .find(|m| m["body"] == "Single-model weekly digest ready.")
-        .unwrap_or_else(|| panic!("missing DM reply in {dm_msgs:?}"));
+    let reply = dm_msgs.iter().find(|m| m["body"] == "Single-model weekly digest ready.").unwrap_or_else(|| panic!("missing DM reply in {dm_msgs:?}"));
     assert_eq!(reply["from"], "lead");
     assert_eq!(reply["author"]["provider"], "claude");
     assert_eq!(reply["author"]["model"], "haiku");
@@ -245,8 +238,7 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     let _ = std::fs::remove_file(state.join("calls"));
     ask(&engine, "automations.run", json!({"id": weekly_id})).await;
     wait_file(&state.join("dm_started")).await;
-    let replies_before = ask(&engine, "channels.open", json!({"id": dm_id}))
-        .await["messages"]
+    let replies_before = ask(&engine, "channels.open", json!({"id": dm_id})).await["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -285,7 +277,10 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
     ask(&engine, "stop", json!({"channelId": dm_id})).await;
     let stopped_open = wait_idle(&engine, &dm_id).await;
     let _ = std::fs::remove_file(state.join("hold_dm"));
-    assert!(stopped_open.iter().any(|m| m["kind"] == "stopped" || m["body"].as_str().unwrap_or("").contains("Stopped")), "expected stop marker in DM: {stopped_open:?}");
+    assert!(
+        stopped_open.iter().any(|m| m["kind"] == "stopped" || m["body"].as_str().unwrap_or("").contains("Stopped")),
+        "expected stop marker in DM: {stopped_open:?}"
+    );
 
     // 4. Fallback notice: unavailable model falls back to the team in the channel with a name-free lead prompt.
     let _ = std::fs::remove_file(state.join("prompts"));
@@ -333,12 +328,7 @@ async fn single_model_automation_runs_in_dm_with_queue_stop_fallback_and_anonymi
 
     ask(&engine, "automations.run", json!({"id": bad_id})).await;
     let autos_after_bad = ask(&engine, "automations.list", json!({})).await;
-    let bad_dm_id = autos_after_bad
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["id"] == bad_id)
-        .unwrap()["lastChannelId"]
+    let bad_dm_id = autos_after_bad.as_array().unwrap().iter().find(|a| a["id"] == bad_id).unwrap()["lastChannelId"]
         .as_str()
         .expect("bad skill automation must record its own dedicated DM")
         .to_owned();

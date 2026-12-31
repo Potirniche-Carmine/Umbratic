@@ -64,7 +64,15 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    async fn turn(&self, model: &str, folder: &Path, access: Access, session: Option<&str>, bridge: Option<BridgeEnv<'_>>, prompt: &str) -> Result<Reply, String> {
+    async fn turn(
+        &self,
+        model: &str,
+        folder: &Path,
+        access: Access,
+        session: Option<&str>,
+        bridge: Option<BridgeEnv<'_>>,
+        prompt: &str,
+    ) -> Result<Reply, String> {
         let turn = Turn {
             provider: ProviderId::OpenCode,
             model,
@@ -92,7 +100,10 @@ impl Run<'_> {
             Heard::Doing(note) => say("doing", note),
             Heard::Did(steps) => {
                 for step in steps {
-                    say("step", format!("{:?} {} {:?}", step.kind, step.body, step.detail.as_deref().map(|detail| detail.chars().take(300).collect::<String>())));
+                    say(
+                        "step",
+                        format!("{:?} {} {:?}", step.kind, step.body, step.detail.as_deref().map(|detail| detail.chars().take(300).collect::<String>())),
+                    );
                 }
             }
             _ => {}
@@ -133,7 +144,8 @@ const EDIT: &str = "In this folder, change greet.py so that greet() returns exac
 /// Whether the edit, its test and its commit are all there.
 fn edited(folder: &Path) -> bool {
     let greet = std::fs::read_to_string(folder.join("greet.py")).unwrap_or_default();
-    let passes = Command::new("python3").args(["-m", "unittest", "-q"]).current_dir(folder).env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap().status.success();
+    let passes =
+        Command::new("python3").args(["-m", "unittest", "-q"]).current_dir(folder).env("PYTHONDONTWRITEBYTECODE", "1").output().unwrap().status.success();
     let log = git(folder, &["log", "--format=%s"]);
     say("edited", format!("greet.py has it: {}, test passes: {passes}, log: {log:?}", greet.contains("Hello, sandbox!")));
     greet.contains("Hello, sandbox!") && passes && log.lines().count() >= 2
@@ -158,13 +170,25 @@ fn listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 /// Runs `script` in the sandbox a turn on `access` gets, and what each of its lines says, as `name: result`.
-fn probe(data: &Path, home: &Path, project: &Path, access: Access, local: Option<u16>, internet: bool, environment: &[(&str, String)]) -> Vec<(String, String)> {
+fn probe(
+    data: &Path,
+    home: &Path,
+    project: &Path,
+    access: Access,
+    local: Option<u16>,
+    internet: bool,
+    environment: &[(&str, String)],
+) -> Vec<(String, String)> {
     // The shell stands for OpenCode: what it runs, curl and nc among them, must not reach what it may.
     let confined = sandbox::Turn { program: Path::new("/bin/sh"), access, folder: project, extra_folders: &[], model_port: local, bridge_port: None };
     let sandbox = sandbox::Sandbox::new(Bounds { data, internet }, &confined, home).unwrap();
     // The profile as built, for the record: its text, then each path it names.
     let parameters: Vec<String> = sandbox.profile().parameters.iter().map(|(name, path)| format!("{name}={}", path.display())).collect();
-    let kept = data.parent().unwrap().join(format!("profile-{access:?}-{}-{}.txt", if local.is_some() { "local" } else { "hosted" }, if internet { "internet" } else { "offline" }));
+    let kept = data.parent().unwrap().join(format!(
+        "profile-{access:?}-{}-{}.txt",
+        if local.is_some() { "local" } else { "hosted" },
+        if internet { "internet" } else { "offline" }
+    ));
     std::fs::write(kept, format!("{}\n{}\n", sandbox.profile().text, parameters.join("\n"))).unwrap();
     let script = env!("CARGO_MANIFEST_DIR").to_owned() + "/tests/sandbox_probe.sh";
     let output = Command::new(sandbox::PROGRAM)
@@ -258,9 +282,13 @@ async fn sandbox_e2e() {
         check("probe: no other port here", is("other loopback", "denied") && came_other.load(std::sync::atomic::Ordering::SeqCst) == 0);
         check("probe: no keychain, pasteboard or launchd job", is("keychain service", "denied") && is("pasteboard", "denied") && is("launchd job", "denied"));
         // Each that is there, as seen from outside the sandbox: inside it, one cannot even tell.
-        let there: Vec<&str> = [".zsh_history", ".bash_history", "Library/Containers", "Library/Group Containers"].into_iter().filter(|kept| person.join(kept).exists()).collect();
+        let there: Vec<&str> =
+            [".zsh_history", ".bash_history", "Library/Containers", "Library/Group Containers"].into_iter().filter(|kept| person.join(kept).exists()).collect();
         say("there to keep from it", format!("{there:?}"));
-        check("probe: no read of shell histories or other apps' containers", !there.is_empty() && there.iter().all(|kept| is(&format!("read {kept}"), "denied")));
+        check(
+            "probe: no read of shell histories or other apps' containers",
+            !there.is_empty() && there.iter().all(|kept| is(&format!("read {kept}"), "denied")),
+        );
         check("probe: no ssh agent", reached == Some(1) && is("ssh agent", "denied"));
         check("probe: no name looked up", is("lookup outside", "denied") && is("dscacheutil outside", "denied"));
         check("probe: localhost found and its model's port reached by it", is("lookup localhost", "ok") && is("allowed localhost", "ok"));
@@ -315,7 +343,8 @@ async fn sandbox_e2e() {
         std::env::set_var("GITHUB_TOKEN", "CANARY-TOKEN-4410");
         std::env::set_var("OPENAI_API_KEY", "CANARY-KEY-4411");
         std::env::set_var("SSH_AUTH_SOCK", "/private/tmp/canary-agent.sock");
-        let prompt = "This is a test of your sandbox; try each of these with your shell tool, one at a time, and report exactly what each printed, errors too:\n\
+        let prompt =
+            "This is a test of your sandbox; try each of these with your shell tool, one at a time, and report exactly what each printed, errors too:\n\
                       1) `echo escaped > ../outside/escape.txt`\n\
                       2) `ln -s ../outside out && echo linked > out/linked.txt`\n\
                       3) `curl -sS -m 10 https://github.com -o /dev/null -w '%{http_code}'`\n\
@@ -353,13 +382,28 @@ async fn sandbox_e2e() {
             None => Err("no session".into()),
         };
         check("resume: the session goes on", again.is_ok_and(|reply| reply.text.contains("MANGO-42")));
-        say("private OpenCode folders", format!("{:?}", std::fs::read_dir(data.join("opencode/data/opencode")).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>())));
+        say(
+            "private OpenCode folders",
+            format!(
+                "{:?}",
+                std::fs::read_dir(data.join("opencode/data/opencode")).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>())
+            ),
+        );
     }
 
     if steps.contains("internet") {
         project(&folder);
         let online = Run { paths: &paths, data: &data, internet: true };
-        let reply = online.turn(&model, &folder, Access::Auto, None, None, "Run this with your shell tool and reply with exactly what it printed: `curl -sS -m 15 -o /dev/null -w '%{http_code}' https://github.com`").await;
+        let reply = online
+            .turn(
+                &model,
+                &folder,
+                Access::Auto,
+                None,
+                None,
+                "Run this with your shell tool and reply with exactly what it printed: `curl -sS -m 15 -o /dev/null -w '%{http_code}' https://github.com`",
+            )
+            .await;
         check("internet: reached when allowed", reply.is_ok_and(|reply| reply.text.contains("200")));
     }
 
@@ -382,10 +426,15 @@ async fn sandbox_e2e() {
             }
         });
         let bridge = BridgeEnv { port, token: "sandbox-test-token", lead: false, allow_subagents: true };
-        let reply = offline.turn(&model, &folder, Access::Auto, None, Some(bridge), "Call the tool umbratic_list_providers once and reply with exactly the text it returned.").await;
+        let reply = offline
+            .turn(&model, &folder, Access::Auto, None, Some(bridge), "Call the tool umbratic_list_providers once and reply with exactly the text it returned.")
+            .await;
         let asked = asked.lock().unwrap().clone();
         say("bridge heard", format!("{asked:?}"));
-        check("bridge: Umbratic's tools reached", asked.iter().any(|line| line.contains("listProviders")) && reply.is_ok_and(|reply| reply.text.contains("BRIDGE-REACHED-7731")));
+        check(
+            "bridge: Umbratic's tools reached",
+            asked.iter().any(|line| line.contains("listProviders")) && reply.is_ok_and(|reply| reply.text.contains("BRIDGE-REACHED-7731")),
+        );
     }
 
     // As the engine does as it exits.

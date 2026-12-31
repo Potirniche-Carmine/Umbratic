@@ -22,17 +22,16 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::automations::{self, Schedule};
-use crate::seating;
 use crate::documents;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView,
-    GitState,
-    ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Project, Provider, ProviderId, Role, Seat, Seating,
-    Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
-    REVIEWER, USER,
+    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind,
+    ComputerSettings, ContextUsage, Extensions, FileView, GitState, ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage,
+    MessageKind, Project, Provider, ProviderId, Role, Seat, Seating, Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team,
+    TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD, REVIEWER, USER,
 };
 use crate::providers::{self, extensions, strip_ansi, Heard, McpCommand, Paths, Steering, Turn, TurnUsage};
+use crate::seating;
 use crate::skills;
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
 use crate::team;
@@ -457,10 +456,7 @@ fn format_open_app_detail(command: &str, args: &[String], cwd: &Path, env: &Hash
 /// Exact key for opening an app with arguments, environment, or an unverified program: everything that is run.
 fn open_app_rule_key(command: &str, args: &[String], cwd: &Path, env: &HashMap<String, String>) -> String {
     let env: std::collections::BTreeMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    format!(
-        "\0open_app\0{}",
-        json!({"command": command.trim(), "args": args, "env": env, "cwd": cwd.to_string_lossy()})
-    )
+    format!("\0open_app\0{}", json!({"command": command.trim(), "args": args, "env": env, "cwd": cwd.to_string_lossy()}))
 }
 
 /// "Always allow" rule for `computer_open_app`: kind `"app"` when opening an installed app with no extra command,
@@ -614,7 +610,8 @@ fn task_run(id: &str) -> String {
 /// What an agent's CLI asks, as the person is shown it.
 fn asking(agent: &str, asked: &providers::Asked) -> Asking {
     let (tool, detail) = (providers::visible(&asked.tool), providers::visible(&asked.detail));
-    let app = asked.app.clone().map(|app| AskApp { name: providers::visible(&app.name), icon: app.icon, command: app.command.map(|line| providers::visible(&line)) });
+    let app =
+        asked.app.clone().map(|app| AskApp { name: providers::visible(&app.name), icon: app.icon, command: app.command.map(|line| providers::visible(&line)) });
     let always = asked.always.as_ref().map(|rule| providers::visible(&rule.label()));
     Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone(), app, always }
 }
@@ -638,11 +635,7 @@ fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The CLIs that are signed in, each with the models it lists.
 fn connected(providers: &[Provider]) -> Vec<seating::Connected<'_>> {
-    providers
-        .iter()
-        .filter(|provider| provider.signed_in)
-        .map(|provider| seating::Connected { id: provider.id, models: &provider.models })
-        .collect()
+    providers.iter().filter(|provider| provider.signed_in).map(|provider| seating::Connected { id: provider.id, models: &provider.models }).collect()
 }
 
 /// An agent of the team on another seat: its work moved to another CLI.
@@ -766,8 +759,7 @@ fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, 
                 || provider.models.iter().any(|model| {
                     let label = model.label.trim().to_lowercase();
                     let model_id = model.id.trim().to_lowercase();
-                    (!label.is_empty() && lower.contains(&label))
-                        || (!model_id.is_empty() && model_id != "default" && lower.contains(&model_id))
+                    (!label.is_empty() && lower.contains(&label)) || (!model_id.is_empty() && model_id != "default" && lower.contains(&model_id))
                 })
         })
     };
@@ -787,14 +779,8 @@ impl Engine {
         let _ = std::fs::write(data.join("engine.version"), format!("{}\n", env!("CARGO_PKG_VERSION")));
         let store = Store::open(&data.join("umbratic.sqlite"))?;
         let approvals = store.approvals()?;
-        let connected_providers: HashSet<ProviderId> = store
-            .setting(CONNECTED_PROVIDERS)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let mut cached_providers: Vec<Provider> = store
-            .setting(PROVIDERS_CACHE)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let connected_providers: HashSet<ProviderId> = store.setting(CONNECTED_PROVIDERS)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+        let mut cached_providers: Vec<Provider> = store.setting(PROVIDERS_CACHE)?.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
         for provider in &mut cached_providers {
             provider.busy = None;
             provider.link = None;
@@ -974,9 +960,7 @@ impl Engine {
 
     /// Whether any lead run, worker, or review is currently running in this engine.
     pub fn is_working(&self) -> bool {
-        !held(&self.runs).is_empty()
-            || !held(&self.workers).is_empty()
-            || !held(&self.reviews).is_empty()
+        !held(&self.runs).is_empty() || !held(&self.workers).is_empty() || !held(&self.reviews).is_empty()
     }
 
     fn write_working_marker(&self, working: bool) {
@@ -1090,14 +1074,7 @@ impl Engine {
         let at = crate::store::now();
         let queued: Vec<crate::store::QueuedStep> = items
             .into_iter()
-            .map(|did| crate::store::QueuedStep {
-                channel_id: channel_id.to_owned(),
-                run_id: run_id.to_owned(),
-                handle: handle.to_owned(),
-                after,
-                at,
-                did,
-            })
+            .map(|did| crate::store::QueuedStep { channel_id: channel_id.to_owned(), run_id: run_id.to_owned(), handle: handle.to_owned(), after, at, did })
             .collect();
         let count = queued.len();
         self.pending_steps.fetch_add(count, Ordering::AcqRel);
@@ -1337,12 +1314,7 @@ impl Engine {
         }
     }
 
-    fn fallback_window_for(
-        provider: ProviderId,
-        model: &str,
-        providers: &[Provider],
-        observed_windows: &HashMap<(ProviderId, String), u64>,
-    ) -> u64 {
+    fn fallback_window_for(provider: ProviderId, model: &str, providers: &[Provider], observed_windows: &HashMap<(ProviderId, String), u64>) -> u64 {
         if !observed_windows.is_empty() {
             if let Some(&w) = observed_windows.iter().find(|((p, m), _)| *p == provider && m == model).map(|(_, w)| w) {
                 return w;
@@ -1365,8 +1337,7 @@ impl Engine {
         contexts: &HashMap<String, KeptContext>,
     ) -> Channel {
         let context = lead.map(|(lead_provider, lead_model, fallback_window)| {
-            let has_session =
-                data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead_provider.as_str())) || handoffs.contains_key(&stored.id);
+            let has_session = data.lead_sessions.get(&stored.id).is_some_and(|set| set.contains(lead_provider.as_str())) || handoffs.contains_key(&stored.id);
             if let Some(kept) = contexts.get(&stored.id) {
                 if kept.provider == lead_provider {
                     let mut usage = kept.usage.clone();
@@ -1420,8 +1391,7 @@ impl Engine {
     fn busy(&self, id: &str) -> bool {
         // Workers and reviews first: one that ends wakes the lead before it lets go, so the channel is never seen idle
         // in between.
-        let working = held(&self.workers).keys().any(|(channel, _)| channel == id)
-            || held(&self.reviews).keys().any(|(channel, _)| channel == id);
+        let working = held(&self.workers).keys().any(|(channel, _)| channel == id) || held(&self.reviews).keys().any(|(channel, _)| channel == id);
         working || held(&self.runs).contains_key(id)
     }
 
@@ -1437,13 +1407,9 @@ impl Engine {
 
     /// What became of the person's messages written while each channel's lead worked, in the run under way.
     fn pending(&self) -> HashMap<String, Pending> {
-        let mut pending: HashMap<String, Pending> = held(&self.runs)
-            .iter()
-            .map(|(id, run)| (id.clone(), Self::pending_of(run)))
-            .collect();
+        let mut pending: HashMap<String, Pending> = held(&self.runs).iter().map(|(id, run)| (id.clone(), Self::pending_of(run))).collect();
         for (id, asks) in held(&self.asks).iter() {
-            pending.entry(id.clone()).or_default().asking =
-                asks.first().map(|(_, agent, asked)| asking(agent, asked));
+            pending.entry(id.clone()).or_default().asking = asks.first().map(|(_, agent, asked)| asking(agent, asked));
         }
         pending
     }
@@ -1455,25 +1421,12 @@ impl Engine {
         } else {
             None
         };
-        held(&self.approvals)
-            .iter()
-            .any(|kept| kept.kind == rule.kind && kept.key == rule.key && kept.project_id.as_deref() == wanted_project)
+        held(&self.approvals).iter().any(|kept| kept.kind == rule.kind && kept.key == rule.key && kept.project_id.as_deref() == wanted_project)
     }
 
     fn remember_approval(&self, rule: &providers::AllowRule, project_id: Option<&str>) -> Answer<()> {
-        let stored_project = if rule.project {
-            Some(project_id.ok_or_else(|| "That project no longer exists.".to_owned())?)
-        } else {
-            None
-        };
-        let all = self.store.add_approval(
-            &rule.kind,
-            &rule.key,
-            stored_project,
-            &rule.name,
-            rule.detail.as_deref(),
-            rule.icon.as_deref(),
-        )?;
+        let stored_project = if rule.project { Some(project_id.ok_or_else(|| "That project no longer exists.".to_owned())?) } else { None };
+        let all = self.store.add_approval(&rule.kind, &rule.key, stored_project, &rule.name, rule.detail.as_deref(), rule.icon.as_deref())?;
         *held(&self.approvals) = all;
         self.emit("approvals", &Value::Null);
         Ok(())
@@ -1512,11 +1465,7 @@ impl Engine {
 
     fn asks_person_named(&self, channel_id: &str, handle: &str, agent_name: &str, asked: providers::Asked) {
         if let Some(rule) = asked.always.as_ref() {
-            let project_id = if rule.project {
-                self.store.channel(channel_id).ok().map(|ch| ch.project_id)
-            } else {
-                None
-            };
+            let project_id = if rule.project { self.store.channel(channel_id).ok().map(|ch| ch.project_id) } else { None };
             if self.rule_matches(rule, project_id.as_deref()) {
                 asked.answer(true, None);
                 return;
@@ -1563,11 +1512,7 @@ impl Engine {
         let mut twins: Vec<(String, providers::Asked)> = Vec::new();
         if allow && always {
             if let Some(rule) = asked.always.clone() {
-                let project_id = if rule.project {
-                    self.store.channel(channel_id).ok().map(|ch| ch.project_id)
-                } else {
-                    None
-                };
+                let project_id = if rule.project { self.store.channel(channel_id).ok().map(|ch| ch.project_id) } else { None };
                 match self.remember_approval(&rule, project_id.as_deref()) {
                     Ok(()) => {
                         let channel_projects: HashMap<String, String> = if rule.project {
@@ -1652,9 +1597,7 @@ impl Engine {
             None => Pending::default(),
         };
         if let Some(asks) = held(&self.asks).get(id) {
-            pending.asking = asks
-                .first()
-                .map(|(_, agent, asked)| asking(agent, asked));
+            pending.asking = asks.first().map(|(_, agent, asked)| asking(agent, asked));
         }
         pending
     }
@@ -1707,10 +1650,8 @@ impl Engine {
         let handoffs = held(&self.handoffs);
         let contexts = held(&self.contexts);
         let observed_windows = held(&self.observed_windows);
-        let global_lead = team
-            .agents
-            .first()
-            .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
+        let global_lead =
+            team.agents.first().map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
         let mut channels = Vec::with_capacity(data.channels.len());
         let mut dm_windows: Vec<(ProviderId, &str, u64)> = Vec::new();
         for stored in &data.channels {
@@ -1724,27 +1665,54 @@ impl Engine {
                     }
                 };
                 let lead = Some((seat.provider, seat.model.as_str(), window));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, None, active.contains(&stored.id), None, pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(
+                    stored,
+                    &data,
+                    lead,
+                    None,
+                    active.contains(&stored.id),
+                    None,
+                    pending.remove(&stored.id).unwrap_or_default(),
+                    &handoffs,
+                    &contexts,
+                ));
             } else if stored.team.is_some() {
                 let channel_team = Self::team_of(stored, &data.team_setup, &connected_list);
                 let lead = channel_team
                     .agents
                     .first()
                     .map(|a| (a.provider, a.model.as_str(), Self::fallback_window_for(a.provider, &a.model, &providers, &observed_windows)));
-                channels.push(Self::build_channel_with_lead(stored, &data, lead, Some(channel_team.clone()), active.contains(&stored.id), paused_tasks.get(&stored.id).copied(), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(
+                    stored,
+                    &data,
+                    lead,
+                    Some(channel_team.clone()),
+                    active.contains(&stored.id),
+                    paused_tasks.get(&stored.id).copied(),
+                    pending.remove(&stored.id).unwrap_or_default(),
+                    &handoffs,
+                    &contexts,
+                ));
             } else {
-                channels.push(Self::build_channel_with_lead(stored, &data, global_lead, Some(team.clone()), active.contains(&stored.id), paused_tasks.get(&stored.id).copied(), pending.remove(&stored.id).unwrap_or_default(), &handoffs, &contexts));
+                channels.push(Self::build_channel_with_lead(
+                    stored,
+                    &data,
+                    global_lead,
+                    Some(team.clone()),
+                    active.contains(&stored.id),
+                    paused_tasks.get(&stored.id).copied(),
+                    pending.remove(&stored.id).unwrap_or_default(),
+                    &handoffs,
+                    &contexts,
+                ));
             }
         }
         drop(observed_windows);
         drop(contexts);
         drop(handoffs);
         let current = data.current.as_ref().filter(|id| channels.iter().any(|channel| &channel.id == *id)).cloned();
-        let drafts: std::collections::BTreeMap<String, String> = data
-            .channels
-            .iter()
-            .filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone())))
-            .collect();
+        let drafts: std::collections::BTreeMap<String, String> =
+            data.channels.iter().filter_map(|ws| ws.draft.as_ref().filter(|text| !text.trim().is_empty()).map(|text| (ws.id.clone(), text.clone()))).collect();
         let draft_images: Vec<String> = data.channels.iter().filter(|ws| ws.draft_images).map(|ws| ws.id.clone()).collect();
         let projects: Vec<Project> = data.projects.iter().map(|project| Project::from(project.as_ref())).collect();
         Ok(Snapshot {
@@ -1899,11 +1867,7 @@ impl Engine {
 
     /// Returns the channel's current team from the store, falling back to `context.team`.
     fn fresh_team(&self, context: &Context) -> Vec<Agent> {
-        self.store
-            .channel(&context.channel_id)
-            .ok()
-            .map(|stored| self.team_now(&stored).agents)
-            .unwrap_or_else(|| context.team.clone())
+        self.store.channel(&context.channel_id).ok().map(|stored| self.team_now(&stored).agents).unwrap_or_else(|| context.team.clone())
     }
 
     /// The channel's reviewer now, if it has one.
@@ -2176,11 +2140,7 @@ impl Engine {
         let guard = AskingGuard { extensions: &self.extensions, id, active: true };
         let lock = held(&self.extension_locks).entry(id).or_default().clone();
         let _scan = lock.lock().await;
-        let listed = if refresh {
-            extensions::list(id, self.paths(), true).await
-        } else {
-            self.fetch_extensions_fast(id, self.paths(), false, changes).await
-        };
+        let listed = if refresh { extensions::list(id, self.paths(), true).await } else { self.fetch_extensions_fast(id, self.paths(), false, changes).await };
         let now = Instant::now();
         guard.finish(|kept| {
             let Ok(listed) = listed else { return };
@@ -2397,13 +2357,8 @@ impl Engine {
                 {
                     continue;
                 }
-                let last_activity = latest_msgs
-                    .get(&ch.id)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(ch.replied_at.unwrap_or(0))
-                    .max(ch.created_at)
-                    .max(ch.unarchived_at.unwrap_or(0));
+                let last_activity =
+                    latest_msgs.get(&ch.id).copied().unwrap_or(0).max(ch.replied_at.unwrap_or(0)).max(ch.created_at).max(ch.unarchived_at.unwrap_or(0));
                 if now_ms - last_activity >= threshold_ms {
                     to_archive.push(ch.id.clone());
                 }
@@ -2536,12 +2491,7 @@ impl Engine {
 
     /// Removes a project and all its chats, letting go of each chat as `channels.remove` does.
     async fn remove_project(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<()> {
-        let chats: Vec<StoredChannel> = self
-            .store
-            .channels()?
-            .into_iter()
-            .filter(|ch| ch.project_id == id)
-            .collect();
+        let chats: Vec<StoredChannel> = self.store.channels()?.into_iter().filter(|ch| ch.project_id == id).collect();
         for stored in &chats {
             self.let_go(stored, paths).await;
             held(&self.streams).retain(|(ch, _), _| ch != &stored.id);
@@ -3044,7 +2994,16 @@ impl Engine {
         // A skill removed since the task started is left out.
         let folder = self.skills_folder();
         let given: Vec<SkillText> = kept.skills.iter().filter_map(|name| skills::get(&folder, name).ok()).collect();
-        let brief = team::worker_brief(&kept.task.handle, &cwd.display().to_string(), &context.extra_folders, kept.worktree.is_some(), kept.task.writes, &self.notes_for(&context.channel_id), &kept.task.request, &given);
+        let brief = team::worker_brief(
+            &kept.task.handle,
+            &cwd.display().to_string(),
+            &context.extra_folders,
+            kept.worktree.is_some(),
+            kept.task.writes,
+            &self.notes_for(&context.channel_id),
+            &kept.task.request,
+            &given,
+        );
         let thread: Vec<Message> = self
             .store
             .thread_messages(&context.channel_id, &kept.task.id)
@@ -3166,7 +3125,8 @@ impl Engine {
         let direct = stored.kind == ChannelKind::Dm;
         // What the lead reads of it: a DM's agent the words themselves, a channel's lead who wrote them and where. A
         // command of its CLI's goes as written, as the CLI takes it only first.
-        let text = if direct || team::is_command(body) { body.to_owned() } else { team::from_person(&team::user_handle(&settings.user_name), &stored.name, body) };
+        let text =
+            if direct || team::is_command(body) { body.to_owned() } else { team::from_person(&team::user_handle(&settings.user_name), &stored.name, body) };
 
         let mut runs = held(&self.runs);
         let message = match runs.get_mut(channel_id) {
@@ -3185,8 +3145,7 @@ impl Engine {
                     None => {
                         let want_queue = queue.unwrap_or(settings.queue_messages);
                         let said = if direct { team::followup_prompt(&[body.to_owned()]) } else { text.clone() };
-                        let read =
-                            !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
+                        let read = !want_queue && run.live.as_ref().is_some_and(|live| live.write(&message.id, &said, &text, &images));
                         if !read {
                             let item = if want_queue {
                                 Item::plain(text, images, true, Some(message.id.clone()))
@@ -3333,7 +3292,15 @@ impl Engine {
 
     /// Starts a channel's lead, or a DM's agent, on what reached it. Called with `runs` held, so the run is there
     /// before it can end.
-    fn start_run(self: &Arc<Self>, runs: &mut HashMap<String, Run>, stored: StoredChannel, folder: PathBuf, settings: &Settings, run_id: String, items: Vec<Item>) {
+    fn start_run(
+        self: &Arc<Self>,
+        runs: &mut HashMap<String, Run>,
+        stored: StoredChannel,
+        folder: PathBuf,
+        settings: &Settings,
+        run_id: String,
+        items: Vec<Item>,
+    ) {
         let channel_id = stored.id.clone();
         let context = self.context(stored, folder, settings, run_id.clone());
         let (cancel, interrupt) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -3387,7 +3354,11 @@ impl Engine {
     /// What the lead told the person after the message `seq`.
     fn told_since(&self, channel_id: &str, seq: i64) -> String {
         let told = self.store.main_messages_between(channel_id, seq, i64::MAX, 50).unwrap_or_default();
-        told.into_iter().filter(|message| message.from == LEAD && message.kind == MessageKind::Message).map(|message| message.body).collect::<Vec<_>>().join("\n\n")
+        told.into_iter()
+            .filter(|message| message.from == LEAD && message.kind == MessageKind::Message)
+            .map(|message| message.body)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// What a run knows from its start: the team as it is now, and the settings it works by.
@@ -3441,11 +3412,8 @@ impl Engine {
         if run.is_none() && workers.is_empty() && reviews.is_empty() && open.is_empty() && !paused {
             return;
         }
-        let lead_author = if say {
-            self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.first().map(Author::from))
-        } else {
-            None
-        };
+        let lead_author =
+            if say { self.store.channel(channel_id).ok().and_then(|stored| self.team_now(&stored).agents.first().map(Author::from)) } else { None };
         held(&self.bridge_grants).retain(|_, grant| grant.context.channel_id != channel_id);
         let mut stopping: Vec<JoinHandle<()>> = Vec::new();
         if let Some(run) = &run {
@@ -3667,8 +3635,7 @@ impl Engine {
                     } else {
                         match worktrees::prepare_conflict_resolution(paths, &team_dir, &repo_root, &base_branch, &settings.copy_ignored).await? {
                             worktrees::ConflictPrep::Clean => {
-                                let applied =
-                                    worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
+                                let applied = worktrees::apply_to_base(paths, &repo_root, &team_dir, Some(&base_branch), &settings.copy_ignored, apply).await?;
                                 landing = Self::dm_applied(landing, applied, worktrees::live_remote_label(paths, &repo_root, Some(&base_branch)).await);
                                 None
                             }
@@ -3754,9 +3721,7 @@ impl Engine {
         let _merge = merge_lock.lock().await;
         let lead_turn = held(&self.turns).entry((context.channel_id.clone(), LEAD.to_owned())).or_default().clone();
         let _lead = lead_turn.lock().await;
-        worktrees::snapshot_seat(self.paths(), &wt.team_dir, None, "umbratic: lead edits", &context.copy_ignored)
-            .await
-            .map(|_| ())
+        worktrees::snapshot_seat(self.paths(), &wt.team_dir, None, "umbratic: lead edits", &context.copy_ignored).await.map(|_| ())
     }
 
     /// The channel's worktree on its branch: made for `access` that writes, and only found for one that reads.
@@ -3884,7 +3849,11 @@ impl Engine {
                 .collect()
         };
         let found = asked(since, newest);
-        if found.is_empty() { asked(asked_at - 1, asked_at) } else { found }
+        if found.is_empty() {
+            asked(asked_at - 1, asked_at)
+        } else {
+            found
+        }
     }
 
     /// The lead at work: one turn on everything that reached it, then another on what reached it meanwhile, until
@@ -3981,7 +3950,11 @@ impl Engine {
             *held(&grant_peer_chain) = turn_chain;
             let (texts, images) = split_waiting(raw_items);
             let prompt = if context.direct {
-                if first { texts.join("\n\n") } else { team::followup_prompt(&texts) }
+                if first {
+                    texts.join("\n\n")
+                } else {
+                    team::followup_prompt(&texts)
+                }
             } else if person {
                 // Asked with no task open, it is new work: what the person writes from here on is what it is for.
                 let open = self.store.tasks(&context.channel_id).unwrap_or_default().iter().any(|kept| unfinished(kept.task.status));
@@ -4092,9 +4065,10 @@ impl Engine {
                         .unwrap_or_default();
                     // The tasks it started hang under what it said last in this turn: its reply, or what it told the
                     // person as it started them.
-                    let root = said.as_ref().map(|said| said.seq).or_else(|| {
-                        self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).ok().filter(|seq| *seq > newest_before)
-                    });
+                    let root = said
+                        .as_ref()
+                        .map(|said| said.seq)
+                        .or_else(|| self.store.latest_main_seq_before(&context.channel_id, LEAD, i64::MAX).ok().filter(|seq| *seq > newest_before));
                     if let Some(root) = root {
                         for id in started {
                             let _ = self.store.set_task_root(&context.channel_id, &id, root);
@@ -4276,11 +4250,7 @@ impl Engine {
         let effort = if !seat.effort.is_empty() {
             seat.effort.clone()
         } else {
-            self.settings()?
-                .efforts
-                .get(&format!("{}/{}", seat.provider.as_str(), seat.model))
-                .cloned()
-                .unwrap_or_else(|| DEFAULT.to_owned())
+            self.settings()?.efforts.get(&format!("{}/{}", seat.provider.as_str(), seat.model)).cloned().unwrap_or_else(|| DEFAULT.to_owned())
         };
         let dm_seat = Seat { provider: seat.provider, model: seat.model.clone(), effort, fast: seat.fast };
         let name = chat_name(&automation.title).unwrap_or_else(|| NEW_CHAT.to_owned());
@@ -4614,8 +4584,13 @@ impl Engine {
 
     /// Lists the automations of the lead's channel.
     fn lead_lists_schedules(&self, context: &Context) -> Answer<String> {
-        let lines: Vec<String> =
-            self.store.automations()?.iter().filter(|kept| kept.channel_id == context.channel_id).map(|kept| format!("- {}", automations::line(kept))).collect();
+        let lines: Vec<String> = self
+            .store
+            .automations()?
+            .iter()
+            .filter(|kept| kept.channel_id == context.channel_id)
+            .map(|kept| format!("- {}", automations::line(kept)))
+            .collect();
         Ok(if lines.is_empty() { "This channel has no automations.".to_owned() } else { lines.join("\n") })
     }
 
@@ -4757,24 +4732,13 @@ impl Engine {
             // All worker seats are busy: enqueue automatically so the first worker to finish picks it up.
             let queued_count = open.iter().filter(|kept| kept.task.status == TaskStatus::Queued).count();
             let provisional = workers[queued_count % workers.len()];
-            let kept = self.store.add_queued_task(
-                &context.channel_id,
-                &provisional.handle,
-                &title,
-                writes,
-                prompt,
-                &Author::from(provisional),
-                root,
-                &skill_names,
-            )?;
+            let kept =
+                self.store.add_queued_task(&context.channel_id, &provisional.handle, &title, writes, prompt, &Author::from(provisional), root, &skill_names)?;
             if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
                 run.started.push(kept.task.id.clone());
             }
             self.task_changed(&context.channel_id, &kept.task.id);
-            return Ok(format!(
-                "Queued {} (all workers busy; it will start automatically as soon as a worker is free).",
-                named(&kept)
-            ));
+            return Ok(format!("Queued {} (all workers busy; it will start automatically as soon as a worker is free).", named(&kept)));
         };
 
         // A writing task works in a worktree of its own, from the channel's branch. Without git, only one writing
@@ -4789,25 +4753,12 @@ impl Engine {
                         named(existing)
                     ));
                 }
-                let kept = self.store.add_queued_task(
-                    &context.channel_id,
-                    &agent.handle,
-                    &title,
-                    writes,
-                    prompt,
-                    &Author::from(agent),
-                    root,
-                    &skill_names,
-                )?;
+                let kept = self.store.add_queued_task(&context.channel_id, &agent.handle, &title, writes, prompt, &Author::from(agent), root, &skill_names)?;
                 if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
                     run.started.push(kept.task.id.clone());
                 }
                 self.task_changed(&context.channel_id, &kept.task.id);
-                return Ok(format!(
-                    "Queued {} (waiting for {} to finish writing in this non-git folder).",
-                    named(&kept),
-                    named(existing)
-                ));
+                return Ok(format!("Queued {} (waiting for {} to finish writing in this non-git folder).", named(&kept), named(existing)));
             }
         }
 
@@ -4870,7 +4821,16 @@ impl Engine {
         self.say_in_task(&kept, LEAD, &agent.handle, MessageKind::Task, &kept.task.request, None, lead_author);
 
         let (cwd, _) = self.task_place(context, &kept).await;
-        let brief = team::worker_brief(&agent.handle, &cwd.display().to_string(), &context.extra_folders, has_worktree, kept.task.writes, &self.notes_for(&context.channel_id), &kept.task.request, task_skills);
+        let brief = team::worker_brief(
+            &agent.handle,
+            &cwd.display().to_string(),
+            &context.extra_folders,
+            has_worktree,
+            kept.task.writes,
+            &self.notes_for(&context.channel_id),
+            &kept.task.request,
+            task_skills,
+        );
         self.tell_worker(context.clone(), &kept, brief, Vec::new(), true);
         Ok(())
     }
@@ -4885,10 +4845,8 @@ impl Engine {
         loop {
             let Ok(tasks) = self.store.tasks(&context.channel_id) else { return };
             let open: Vec<&StoredTask> = tasks.iter().filter(|kept| unfinished(kept.task.status)).collect();
-            let Some(free_agent) = workers
-                .iter()
-                .find(|agent| !open.iter().any(|kept| kept.task.handle == agent.handle && occupies_seat(kept.task.status)))
-                .cloned()
+            let Some(free_agent) =
+                workers.iter().find(|agent| !open.iter().any(|kept| kept.task.handle == agent.handle && occupies_seat(kept.task.status))).cloned()
             else {
                 return;
             };
@@ -4931,7 +4889,15 @@ impl Engine {
             if let Err(error) = self.launch_task(context, picked.clone(), &free_agent, wt, &task_skills).await {
                 self.say_in_task(&picked, &free_agent.handle, LEAD, MessageKind::Error, &error, None, Some(Author::from(&free_agent)));
                 self.end_task(&picked, TaskStatus::Failed);
-                self.tell_lead(&context.channel_id, Item::plain(team::worker_failed(&free_agent.handle, &team::named_task(&picked.task.id, &picked.task.title), &context.person), Vec::new(), false, None));
+                self.tell_lead(
+                    &context.channel_id,
+                    Item::plain(
+                        team::worker_failed(&free_agent.handle, &team::named_task(&picked.task.id, &picked.task.title), &context.person),
+                        Vec::new(),
+                        false,
+                        None,
+                    ),
+                );
             }
         }
     }
@@ -4959,7 +4925,15 @@ impl Engine {
 
     /// A task's worker at work: a turn on what it was given, then one on what was written to it meanwhile, until
     /// nothing is left. Its last reply is its report to the lead.
-    async fn work(self: Arc<Self>, context: Arc<Context>, task_id: String, mut prompt: String, mut images: Vec<MessageImage>, mut briefed: bool, cancel: Arc<Notify>) {
+    async fn work(
+        self: Arc<Self>,
+        context: Arc<Context>,
+        task_id: String,
+        mut prompt: String,
+        mut images: Vec<MessageImage>,
+        mut briefed: bool,
+        cancel: Arc<Notify>,
+    ) {
         let channel_id = context.channel_id.clone();
         let key = (channel_id.clone(), task_id.clone());
         /// Frees the task's seat in `workers` however its work ends, unless another worker took the task since.
@@ -5118,7 +5092,8 @@ impl Engine {
         // A session the CLI no longer has cannot be continued: retry fresh unless it hit auth or a usage limit.
         let reply = match reply {
             Err(error) if session.is_some() && !providers::is_auth_error(&error) && self.hit_limit(agent.provider, &error).is_none() => {
-                let fresh_prompt = team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet));
+                let fresh_prompt =
+                    team::with_sandbox(team::with_browser(prompt.to_owned(), browser.is_some()), sandboxed(agent, access, &writes, context.internet));
                 let fresh_turn = Turn { session: None, prompt: &fresh_prompt, ..turn };
                 self.agent_turn(&context.channel_id, &task_run(task_id), agent, fresh_turn, &never).await.map_err(|_| error)
             }
@@ -5160,7 +5135,10 @@ impl Engine {
                         let _merge = merge_lock.lock().await;
                         let before = self.paths().git(&wt.team_dir, &["rev-parse", "HEAD"]).await?.stdout.trim().to_owned();
                         worktrees::snapshot_seat(self.paths(), &dir, Some(&worker_ref), &format!("umbratic: {handle} work"), &context.copy_ignored).await?;
-                        (worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?, before)
+                        (
+                            worktrees::merge_worker_into_team(self.paths(), &wt.team_dir, &dir, &wt.branch, handle, &worker_ref, &context.copy_ignored).await?,
+                            before,
+                        )
                     };
                     match outcome {
                         MergeOutcome::Conflict { files } => {
@@ -5210,15 +5188,7 @@ impl Engine {
             let cwd = merged.as_ref().map_or_else(|| context.folder.clone(), ActiveWorktree::team_cwd);
             let key = (channel_id.clone(), kept.task.id.clone());
             let cancel = Arc::new(Notify::new());
-            let review_task = tokio::spawn(self.clone().run_review(
-                context.clone(),
-                kept.clone(),
-                cwd,
-                diff,
-                direct,
-                round,
-                cancel.clone(),
-            ));
+            let review_task = tokio::spawn(self.clone().run_review(context.clone(), kept.clone(), cwd, diff, direct, round, cancel.clone()));
             held(&self.reviews).insert(key, ActiveReview { task: review_task, cancel });
             self.changed_channel(channel_id);
             self.dispatch_queued(context).await;
@@ -5393,7 +5363,14 @@ impl Engine {
 
     /// Lands a finished writing task's changes on the branch the person's folder is on, as one commit, and keeps where
     /// they went. In a folder that is not a git repository they are there already: `direct` says what changed.
-    async fn land_task(&self, channel_id: &str, folder: &Path, copy_ignored: &[String], kept: &StoredTask, direct: Option<&worktrees::DiffReport>) -> Answer<Option<TaskLanding>> {
+    async fn land_task(
+        &self,
+        channel_id: &str,
+        folder: &Path,
+        copy_ignored: &[String],
+        kept: &StoredTask,
+        direct: Option<&worktrees::DiffReport>,
+    ) -> Answer<Option<TaskLanding>> {
         let paths = self.paths();
         let landing = match (&kept.land_from, &kept.land_to) {
             (Some(from), Some(to)) => {
@@ -5816,7 +5793,8 @@ impl Engine {
         // The lead's CLI may read what the person writes while this turn runs.
         let live = Steering::takes(agent.provider).then(|| Live::start(self, context));
         let steering = live.as_ref().map(|live| live.steering.as_ref());
-        let (session, told) = self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
+        let (session, told) =
+            self.store.session(&context.channel_id, &agent.handle, agent.provider)?.map_or((None, None), |(session, told)| (Some(session), told));
         let (session, told) = match session {
             Some(session) if !self.kept(agent, &session) => (None, None),
             session => (session, told),
@@ -5864,12 +5842,8 @@ impl Engine {
         let computer_guard = self.prepare_computer(context.computer_for(agent.provider, access), &context.channel_id, agent, access, true, cwd).await;
         let computer = computer_guard.as_ref().map(ComputerGrantGuard::env);
         let allow_subagents = !context.direct || self.local_subagents_allowed(agent);
-        let bridge_env = context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv {
-            port: *port,
-            token: token.as_str(),
-            lead: !context.direct,
-            allow_subagents,
-        });
+        let bridge_env =
+            context.bridge.as_ref().map(|(port, token)| providers::BridgeEnv { port: *port, token: token.as_str(), lead: !context.direct, allow_subagents });
         let browser_mcp_config = if agent.provider == ProviderId::Claude {
             let dir = browser_lease.as_ref().map_or(self.data_dir.as_path(), crate::browser::BrowserLease::dir);
             providers::ensure_claude_mcp_config(dir, browser, bridge_env.is_some(), computer.is_some())?
@@ -5895,7 +5869,11 @@ impl Engine {
                 let writes = writable(cwd, &context.extra_folders, access);
                 let brief = team::with_sandbox(brief, sandboxed(agent, access, &writes, true));
                 let reach = roster_of(agent, &context.team, true, access, context.internet);
-                if reach.is_empty() { brief } else { format!("{brief}\n\n{reach}") }
+                if reach.is_empty() {
+                    brief
+                } else {
+                    format!("{brief}\n\n{reach}")
+                }
             } else {
                 self.lead_brief(context, cwd)
             };
@@ -5952,12 +5930,14 @@ impl Engine {
             let heard = |heard| match heard {
                 Heard::Doing(note) => self.doing(&context.channel_id, &agent.handle, Some(note)),
                 Heard::Did(mut batch) => {
-                    batch.retain_mut(|did| did.kind != crate::model::StepKind::Text || {
-                        did.body = team::suggestion(&did.body).0;
-                        if !context.direct {
-                            did.body = team::spoken(&did.body);
+                    batch.retain_mut(|did| {
+                        did.kind != crate::model::StepKind::Text || {
+                            did.body = team::suggestion(&did.body).0;
+                            if !context.direct {
+                                did.body = team::spoken(&did.body);
+                            }
+                            !did.body.is_empty()
                         }
-                        !did.body.is_empty()
                     });
                     // Persisted off the Tokio runtime on the coalescing step-writer thread.
                     self.enqueue_steps(&context.channel_id, &context.run_id, &agent.handle, after.load(Ordering::Relaxed), batch);
@@ -6125,8 +6105,14 @@ impl Engine {
     /// Shows what an agent is doing and, for one without a seat on the team, who it is. Once said, who it is stays
     /// with what it does next.
     fn doing_as(&self, channel_id: &str, handle: &str, note: Option<String>, author: Option<Author>) {
-        let mut now =
-            Activity { channel_id: channel_id.to_owned(), handle: handle.to_owned(), working: note.is_some(), note: note.unwrap_or_default(), author, speed: None };
+        let mut now = Activity {
+            channel_id: channel_id.to_owned(),
+            handle: handle.to_owned(),
+            working: note.is_some(),
+            note: note.unwrap_or_default(),
+            author,
+            speed: None,
+        };
         {
             let mut activity = held(&self.activity);
             if let Some(at) = activity.iter().position(|doing| doing.channel_id == now.channel_id && doing.handle == now.handle) {
@@ -6214,15 +6200,7 @@ impl Engine {
         Some(message)
     }
 
-    fn post_internal_message(
-        &self,
-        context: &Context,
-        from: &str,
-        to: &[&str],
-        kind: MessageKind,
-        body: &str,
-        author: Option<Author>,
-    ) {
+    fn post_internal_message(&self, context: &Context, from: &str, to: &[&str], kind: MessageKind, body: &str, author: Option<Author>) {
         let draft = Draft {
             channel_id: &context.channel_id,
             run_id: &context.run_id,
@@ -6249,10 +6227,7 @@ impl Engine {
                     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                         .await
                         .map_err(|error| format!("Could not start internal MCP bridge listener: {error}."))?;
-                    let port = listener
-                        .local_addr()
-                        .map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?
-                        .port();
+                    let port = listener.local_addr().map_err(|error| format!("Could not inspect internal MCP bridge port: {error}."))?.port();
                     let weak = Arc::downgrade(self);
                     tokio::spawn(async move {
                         loop {
@@ -6274,10 +6249,7 @@ impl Engine {
     async fn read_bridge_line<R: AsyncRead + Unpin>(reader: &mut tokio::io::BufReader<R>, limit: usize) -> Result<Option<String>, String> {
         let mut buf = Vec::new();
         loop {
-            let available = reader
-                .fill_buf()
-                .await
-                .map_err(|error| format!("Bridge read failed: {error}."))?;
+            let available = reader.fill_buf().await.map_err(|error| format!("Bridge read failed: {error}."))?;
             if available.is_empty() {
                 if buf.is_empty() {
                     return Ok(None);
@@ -6317,11 +6289,7 @@ impl Engine {
                 }
                 Err(_) => {
                     if !handled_any {
-                        let _ = Self::write_bridge_reply(
-                            &mut write_half,
-                            &crate::mcp::BridgeResponse::err("Timed out waiting for bridge request."),
-                        )
-                        .await;
+                        let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse::err("Timed out waiting for bridge request.")).await;
                     }
                     return;
                 }
@@ -6331,11 +6299,7 @@ impl Engine {
             let request: crate::mcp::BridgeRequest = match serde_json::from_str(&line) {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = Self::write_bridge_reply(
-                        &mut write_half,
-                        &crate::mcp::BridgeResponse::err(format!("Invalid bridge request: {error}.")),
-                    )
-                    .await;
+                    let _ = Self::write_bridge_reply(&mut write_half, &crate::mcp::BridgeResponse::err(format!("Invalid bridge request: {error}."))).await;
                     return;
                 }
             };
@@ -6344,10 +6308,7 @@ impl Engine {
             if request.is_computer() {
                 let grant = {
                     let grants = held(&self.computer_grants);
-                    grants
-                        .iter()
-                        .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
-                        .map(|(_, grant)| grant.clone())
+                    grants.iter().find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes())).map(|(_, grant)| grant.clone())
                 };
                 let response = match grant {
                     None => crate::mcp::BridgeResponse::err("Computer-use token is invalid, or the turn it was for has already ended."),
@@ -6367,15 +6328,14 @@ impl Engine {
             }
             let grant = {
                 let grants = held(&self.bridge_grants);
-                grants
-                    .iter()
-                    .find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes()))
-                    .map(|(_, grant)| grant.clone())
+                grants.iter().find(|(secret, _)| crate::mcp::ct_eq(secret.as_bytes(), presented_token.as_bytes())).map(|(_, grant)| grant.clone())
             };
 
             // Subagents' reports outlive the call that asked for them: when the agent's turn is interrupted while they
             // work (the person steering it), its CLI and this connection go, and the reports go to its next turn.
-            let spawned = matches!(request, crate::mcp::BridgeRequest::SpawnAgents { .. }).then(|| grant.as_ref().map(|grant| grant.context.channel_id.clone())).flatten();
+            let spawned = matches!(request, crate::mcp::BridgeRequest::SpawnAgents { .. })
+                .then(|| grant.as_ref().map(|grant| grant.context.channel_id.clone()))
+                .flatten();
             let response = match grant {
                 None => crate::mcp::BridgeResponse::err("Umbratic bridge token is invalid, or the run it was for has already ended."),
                 Some(grant) => {
@@ -6424,11 +6384,7 @@ impl Engine {
         };
         let rule = open_app_allow_rule(&described, command, args, cwd, env);
         if let Some(rule) = rule.as_ref() {
-            let project_id = if rule.project {
-                self.store.channel(&grant.channel_id).ok().map(|ch| ch.project_id)
-            } else {
-                None
-            };
+            let project_id = if rule.project { self.store.channel(&grant.channel_id).ok().map(|ch| ch.project_id) } else { None };
             if self.rule_matches(rule, project_id.as_deref()) {
                 return Ok(());
             }
@@ -6450,7 +6406,11 @@ impl Engine {
             _ => {
                 let name = if window.app.trim().is_empty() { &window.title } else { &window.app };
                 crate::apps::Described {
-                    app: crate::model::AskApp { name: name.trim().to_owned(), icon: None, command: Some(window.title.trim().to_owned()).filter(|title| !title.is_empty()) },
+                    app: crate::model::AskApp {
+                        name: name.trim().to_owned(),
+                        icon: None,
+                        command: Some(window.title.trim().to_owned()).filter(|title| !title.is_empty()),
+                    },
                     identity: None,
                 }
             }
@@ -6469,7 +6429,14 @@ impl Engine {
     }
 
     /// Asks the person about an app and waits for the answer. The question goes when the agent stops waiting for it.
-    async fn approved(self: &Arc<Self>, grant: &ComputerGrant, tool: &str, app: crate::model::AskApp, detail: String, always: Option<providers::AllowRule>) -> bool {
+    async fn approved(
+        self: &Arc<Self>,
+        grant: &ComputerGrant,
+        tool: &str,
+        app: crate::model::AskApp,
+        detail: String,
+        always: Option<providers::AllowRule>,
+    ) -> bool {
         struct UnaskGuard<'a> {
             engine: &'a Engine,
             channel_id: &'a str,
@@ -6487,13 +6454,7 @@ impl Engine {
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let asked = providers::Asked::by_computer(ask_id.clone(), tool, app, detail, always, tx);
-        let mut guard = UnaskGuard {
-            engine: self,
-            channel_id: &grant.channel_id,
-            handle: &grant.handle,
-            ask_id,
-            armed: true,
-        };
+        let mut guard = UnaskGuard { engine: self, channel_id: &grant.channel_id, handle: &grant.handle, ask_id, armed: true };
         self.asks_person_named(&grant.channel_id, &grant.handle, &grant.agent_name, asked);
         let allowed = rx.await.unwrap_or(false);
         guard.armed = false;
@@ -6582,12 +6543,14 @@ impl Engine {
             Asked::ComputerMove { session_id, x, y, screenshot, .. } => {
                 action_reply(&format!("Moved cursor to ({x}, {y})."), self.computers.move_cursor(&grant.lease_id, &session_id, x, y, screenshot).await)
             }
-            Asked::ComputerDrag { session_id, x1, y1, x2, y2, screenshot, .. } => {
-                action_reply(&format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."), self.computers.drag(&grant.lease_id, &session_id, x1, y1, x2, y2, screenshot).await)
-            }
-            Asked::ComputerScroll { session_id, x, y, delta_x, delta_y, screenshot, .. } => {
-                action_reply(&format!("Scrolled ({delta_x}, {delta_y}) at ({x}, {y})."), self.computers.scroll(&grant.lease_id, &session_id, x, y, delta_x, delta_y, screenshot).await)
-            }
+            Asked::ComputerDrag { session_id, x1, y1, x2, y2, screenshot, .. } => action_reply(
+                &format!("Dragged ({x1}, {y1}) -> ({x2}, {y2})."),
+                self.computers.drag(&grant.lease_id, &session_id, x1, y1, x2, y2, screenshot).await,
+            ),
+            Asked::ComputerScroll { session_id, x, y, delta_x, delta_y, screenshot, .. } => action_reply(
+                &format!("Scrolled ({delta_x}, {delta_y}) at ({x}, {y})."),
+                self.computers.scroll(&grant.lease_id, &session_id, x, y, delta_x, delta_y, screenshot).await,
+            ),
             Asked::ComputerType { session_id, text, screenshot, .. } => {
                 action_reply("Typed text.", self.computers.type_text(&grant.lease_id, &session_id, text, screenshot).await)
             }
@@ -6639,11 +6602,14 @@ impl Engine {
             Asked::ReadPeer { peer, limit, .. } => self.bridge_read_peer(&context, &peer, limit),
             Asked::MessagePeer { peer, message, wait, .. } => self.bridge_message_peer(grant, &peer, &message, wait).await,
             Asked::AddServer { ssh, name, key, .. } => self.agent_adds_server(&ssh, name.as_deref(), key.as_deref()).await,
-            Asked::StartTask { title, prompt, writes, worker, skills, .. } => self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await,
+            Asked::StartTask { title, prompt, writes, worker, skills, .. } => {
+                self.start_task(&context, &title, &prompt, writes, worker.as_deref(), &skills).await
+            }
             Asked::MessageTask { task, body, .. } => self.message_task(&context, &task, &body).await,
             Asked::FinishTask { task, .. } => self.finish_task(&context, &task).await,
             Asked::StopTask { task, .. } => {
-                let res = self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)));
+                let res =
+                    self.stop_task(&context.channel_id, &task).await.map(|kept| format!("Stopped {}.", team::named_task(&kept.task.id, &kept.task.title)));
                 self.dispatch_queued(&context).await;
                 res
             }
@@ -6739,8 +6705,15 @@ impl Engine {
                 list.into_iter().last().ok_or("The server could not be kept.")?
             }
         };
-        self.servers.open(&environment).await.map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
-        Ok(format!("{} is ready: Umbratic {} runs there. The person can open it under Environments in the sidebar.", environment.name, env!("CARGO_PKG_VERSION")))
+        self.servers
+            .open(&environment)
+            .await
+            .map_err(|why| format!("{} is under Environments, but Umbratic could not start there: {why}", environment.name))?;
+        Ok(format!(
+            "{} is ready: Umbratic {} runs there. The person can open it under Environments in the sidebar.",
+            environment.name,
+            env!("CARGO_PKG_VERSION")
+        ))
     }
 
     fn bridge_list_peers(&self, context: &Context) -> Answer<String> {
@@ -6831,30 +6804,17 @@ impl Engine {
             ));
         }
         if chain.len() >= MAX_PEER_DEPTH {
-            return Err(format!(
-                "Peer message depth limit ({MAX_PEER_DEPTH}) reached; reply directly instead."
-            ));
+            return Err(format!("Peer message depth limit ({MAX_PEER_DEPTH}) reached; reply directly instead."));
         }
         let mut next_chain = chain;
         next_chain.push(context.channel_id.clone());
 
         let current_name = self.store.channel(&context.channel_id).map(|ch| ch.name).unwrap_or_else(|_| context.channel_name.clone());
         let sender_author = context.team.first().map(Author::from);
-        let sender_label = if current_name == NEW_CHAT {
-            context.team.first().map(|a| a.name.clone()).unwrap_or(current_name)
-        } else {
-            current_name
-        };
-        let sender_cli = context
-            .team
-            .first()
-            .map(|a| format!("{} ({})", a.name, a.model))
-            .unwrap_or_else(|| "Agent".to_owned());
+        let sender_label = if current_name == NEW_CHAT { context.team.first().map(|a| a.name.clone()).unwrap_or(current_name) } else { current_name };
+        let sender_cli = context.team.first().map(|a| format!("{} ({})", a.name, a.model)).unwrap_or_else(|| "Agent".to_owned());
         let posted_body = format!("[From {sender_label}]: {message}");
-        let target_prompt = format!(
-            "Message from peer chat {sender_label} ({sender_cli}, id: {}) working in the same project:\n{message}",
-            context.channel_id
-        );
+        let target_prompt = format!("Message from peer chat {sender_label} ({sender_cli}, id: {}) working in the same project:\n{message}", context.channel_id);
 
         let settings = self.settings()?;
         if self.store.newest(&target.id)? == 0 {
@@ -6897,11 +6857,7 @@ impl Engine {
                     // It steers the turn under way, as the person's steered message does: its CLI reads it as it works
                     // where it can, unless a reply is awaited, which only a turn of its own gives; otherwise the turn
                     // ends early and the next starts on it.
-                    let said = if target.kind == ChannelKind::Dm {
-                        team::followup_prompt(std::slice::from_ref(&target_prompt))
-                    } else {
-                        target_prompt.clone()
-                    };
+                    let said = if target.kind == ChannelKind::Dm { team::followup_prompt(std::slice::from_ref(&target_prompt)) } else { target_prompt.clone() };
                     let read = tx.is_none() && run.live.as_ref().is_some_and(|live| live.write(&msg.id, &said, &target_prompt, &[]));
                     if !read {
                         run.waiting.push(Item {
@@ -6937,11 +6893,7 @@ impl Engine {
                         thread: None,
                     };
                     let msg = self.store.post(draft)?;
-                    let mut items: Vec<Item> = target
-                        .paused_items
-                        .iter()
-                        .map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None))
-                        .collect();
+                    let mut items: Vec<Item> = target.paused_items.iter().map(|(text, person)| Item::plain(text.clone(), Vec::new(), *person, None)).collect();
                     if target.paused_until.is_some() {
                         self.store.set_channel_paused(&target.id, None, &[], &[])?;
                     }
@@ -7090,10 +7042,7 @@ impl Engine {
         self.tell_lead(channel_id, Item::plain(format!("{}\n\n{reports}", team::reports_cut_off()), Vec::new(), false, None));
     }
 
-    async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(
-        writer: &mut W,
-        response: &crate::mcp::BridgeResponse,
-    ) -> Result<(), String> {
+    async fn write_bridge_reply<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, response: &crate::mcp::BridgeResponse) -> Result<(), String> {
         let mut line = serde_json::to_string(response).map_err(|error| error.to_string())?;
         line.push('\n');
         writer.write_all(line.as_bytes()).await.map_err(|error| error.to_string())?;
@@ -7181,11 +7130,7 @@ impl Engine {
         crate::local::named(&agent.model).is_none_or(|id| self.local.subagents_allowed(id))
     }
 
-    async fn bridge_spawn_agents(
-        self: &Arc<Self>,
-        grant: BridgeGrant,
-        specs: Vec<crate::mcp::SpawnAgentSpec>,
-    ) -> crate::mcp::BridgeResponse {
+    async fn bridge_spawn_agents(self: &Arc<Self>, grant: BridgeGrant, specs: Vec<crate::mcp::SpawnAgentSpec>) -> crate::mcp::BridgeResponse {
         if specs.is_empty() {
             return crate::mcp::BridgeResponse::err("`agents` must contain at least one subagent.");
         }
@@ -7200,9 +7145,7 @@ impl Engine {
         if !self.local_subagents_allowed(&lead_agent) {
             return crate::mcp::BridgeResponse::err("Subagent spawning is disabled for this local model in Settings › Local models.");
         }
-        let parent_local = (lead_agent.provider == ProviderId::OpenCode)
-            .then(|| crate::local::named(&lead_agent.model).map(str::to_owned))
-            .flatten();
+        let parent_local = (lead_agent.provider == ProviderId::OpenCode).then(|| crate::local::named(&lead_agent.model).map(str::to_owned)).flatten();
         let lead_author = Some(Author::from(&lead_agent));
         let providers = held(&self.providers).clone();
 
@@ -7215,7 +7158,9 @@ impl Engine {
                 Some(name) => match Self::resolve_provider_id(name) {
                     Some(id) => id,
                     None => {
-                        return crate::mcp::BridgeResponse::err(format!("Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok, opencode."));
+                        return crate::mcp::BridgeResponse::err(format!(
+                            "Unknown provider `{name}`. Available providers: claude, codex, antigravity, grok, opencode."
+                        ));
                     }
                 },
                 None => lead_agent.provider,
@@ -7230,43 +7175,33 @@ impl Engine {
                 return crate::mcp::BridgeResponse::err(format!("{} is not signed in. Reconnect it in Connections first.", provider_info.name));
             }
 
-            let (model, effort, fast) = match resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref(), spec.effort.as_deref()) {
-                Ok(seat) => seat,
-                Err(text) => return crate::mcp::BridgeResponse::err(text),
-            };
+            let (model, effort, fast) =
+                match resolve_subagent_seat(&lead_agent, provider_id, &provider_info.models, spec.model.as_deref(), spec.effort.as_deref()) {
+                    Ok(seat) => seat,
+                    Err(text) => return crate::mcp::BridgeResponse::err(text),
+                };
             if let Some(parent_id) = parent_local.as_deref() {
                 if provider_id == ProviderId::OpenCode {
                     if let Some(target_id) = crate::local::named(&model) {
                         if target_id != parent_id {
-                            return crate::mcp::BridgeResponse::err("Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.");
+                            return crate::mcp::BridgeResponse::err(
+                                "Only one local model can be loaded at a time, so a local model cannot spawn a subagent on a different local model.",
+                            );
                         }
                     }
                 }
             }
             let num = grant.subagent_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let handle = format!("subagent-{num}");
-            let agent = Agent {
-                handle,
-                role: Role::Worker,
-                name: provider_info.name.clone(),
-                provider: provider_id,
-                model,
-                effort,
-                fast,
-            };
+            let agent = Agent { handle, role: Role::Worker, name: provider_info.name.clone(), provider: provider_id, model, effort, fast };
             planned.push((agent, spec));
         }
 
-        let runs = planned
-            .into_iter()
-            .map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
+        let runs =
+            planned.into_iter().map(|(agent, spec)| self.clone().run_mcp_subagent(context.clone(), lead_author.clone(), agent, spec, grant.cancel.clone()));
         let results = join_all(runs).await;
         let ok = results.iter().any(|item| item.succeeded);
-        let reports = results
-            .into_iter()
-            .map(|item| item.summary)
-            .collect::<Vec<_>>()
-            .join("\n\n---\n\n");
+        let reports = results.into_iter().map(|item| item.summary).collect::<Vec<_>>().join("\n\n---\n\n");
         crate::mcp::BridgeResponse { ok, text: format!("{}\n\n{reports}", team::subagent_reports(&context.person)), image: None }
     }
 
@@ -7339,40 +7274,27 @@ impl Engine {
             }
         }
 
-        let label = spec
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .map(str::to_owned);
+        let label = spec.label.as_deref().map(str::trim).filter(|label| !label.is_empty()).map(str::to_owned);
         let task_body = match &label {
             Some(label) => format!("{label}: {}", spec.prompt),
             None => spec.prompt.clone(),
         };
         self.post_internal_message(&context, LEAD, &[&agent.handle], MessageKind::Task, &task_body, lead_author);
 
-        let _doing_guard = DoingGuard {
-            engine: &self,
-            ws_id: &context.channel_id,
-            handle: &agent.handle,
-        };
+        let _doing_guard = DoingGuard { engine: &self, ws_id: &context.channel_id, handle: &agent.handle };
         // It can be written to from before it is shown at work, so whoever sees it working can already write to it.
         if let Some(run) = held(&self.runs).get_mut(&context.channel_id).filter(|run| run.id == context.run_id) {
             run.asked.insert(agent.handle.clone(), Vec::new());
         }
-        let _asked_guard = AskedGuard {
-            engine: &self,
-            ws_id: &context.channel_id,
-            run_id: &context.run_id,
-            handle: &agent.handle,
-        };
+        let _asked_guard = AskedGuard { engine: &self, ws_id: &context.channel_id, run_id: &context.run_id, handle: &agent.handle };
         let starting_note = label.as_ref().map(|label| format!("Working on {label}…")).unwrap_or_default();
         self.doing_as(&context.channel_id, &agent.handle, Some(starting_note), Some(Author::from(&agent)));
 
         let access = if spec.read_only { Access::Read } else { context.access };
         // It works where the agent that started it does: in the folder itself.
         let cwd = &context.team_cwd;
-        let brief = team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only) + &team::project_notes(&self.notes_for(&context.channel_id));
+        let brief =
+            team::subagent_brief(&agent.handle, &cwd.display().to_string(), spec.read_only) + &team::project_notes(&self.notes_for(&context.channel_id));
         let base_browser = context.browser_for(agent.provider, access);
         let browser_lease = self.prepare_browser(&context.channel_id, &agent.handle, base_browser);
         let browser = browser_lease.as_ref().map(crate::browser::BrowserLease::command).or(base_browser);
@@ -7454,20 +7376,14 @@ impl Engine {
                     final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked: {asked}]\n\n{}", agent.handle, reply.text));
                 }
                 Err(error) => {
-                    final_report.push_str(&format!("\n\n[Note: the person wrote to {} while it worked, which it could not act on ({error}): {asked}]", agent.handle));
+                    final_report
+                        .push_str(&format!("\n\n[Note: the person wrote to {} while it worked, which it could not act on ({error}): {asked}]", agent.handle));
                     break;
                 }
             }
         }
 
-        self.post_internal_message(
-            &context,
-            &agent.handle,
-            &[LEAD],
-            MessageKind::Report,
-            &final_report,
-            Some(Author::from(&agent)),
-        );
+        self.post_internal_message(&context, &agent.handle, &[LEAD], MessageKind::Report, &final_report, Some(Author::from(&agent)));
         SubagentOutcome::ok(&agent, label.as_deref(), &final_report)
     }
 }
@@ -7490,7 +7406,8 @@ fn roster_of(agent: &Agent, team: &[Agent], direct: bool, access: Access, intern
     } else {
         team::Reach::Offline
     };
-    let subagents = !internet && crate::sandbox::applies(ProviderId::OpenCode, access) && crate::local::shared().is_some_and(|local| !local.ready_models().is_empty());
+    let subagents =
+        !internet && crate::sandbox::applies(ProviderId::OpenCode, access) && crate::local::shared().is_some_and(|local| !local.ready_models().is_empty());
     team::direct_reach(own, subagents)
 }
 
@@ -7528,10 +7445,7 @@ impl SubagentOutcome {
             Some(label) => format!("### {} ({} · {}) [ok]", agent.handle, agent.provider.as_str(), label),
             None => format!("### {} ({}) [ok]", agent.handle, agent.provider.as_str()),
         };
-        Self {
-            succeeded: true,
-            summary: format!("{heading}\n{report}"),
-        }
+        Self { succeeded: true, summary: format!("{heading}\n{report}") }
     }
 
     fn err(agent: &Agent, label: Option<&str>, error: &str) -> Self {
@@ -7539,10 +7453,7 @@ impl SubagentOutcome {
             Some(label) => format!("### {} ({} · {}) [error]", agent.handle, agent.provider.as_str(), label),
             None => format!("### {} ({}) [error]", agent.handle, agent.provider.as_str()),
         };
-        Self {
-            succeeded: false,
-            summary: format!("{heading}\n{error}"),
-        }
+        Self { succeeded: false, summary: format!("{heading}\n{error}") }
     }
 }
 
@@ -7556,7 +7467,19 @@ fn newer(provider: &Provider, newest: &HashMap<ProviderId, String>) -> Option<St
 
 /// What the person wrote, ready to be kept. It is the lead they write to.
 fn written<'a>(channel_id: &'a str, run_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
-    Draft { channel_id, run_id, from: USER, to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None, thread: None }
+    Draft {
+        channel_id,
+        run_id,
+        from: USER,
+        to: vec![LEAD.to_owned()],
+        kind: MessageKind::Message,
+        main: true,
+        body,
+        images,
+        verdict: None,
+        author: None,
+        thread: None,
+    }
 }
 
 /// The paths a change report names, one a line: `M path`, `XY path` or ` path | 3 +-`.
@@ -7673,9 +7596,7 @@ fn resolve_subagent_seat(
     requested_model: Option<&str>,
     requested_effort: Option<&str>,
 ) -> Result<(String, String, bool), String> {
-    let explicit = requested_model
-        .map(str::trim)
-        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case(DEFAULT));
+    let explicit = requested_model.map(str::trim).filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case(DEFAULT));
     let model = match explicit {
         Some(raw) => crate::model::listed(models, raw)
             .or_else(|| models.iter().find(|m| m.label.eq_ignore_ascii_case(raw)))
@@ -7724,17 +7645,8 @@ enum SignInSignal {
     NeedsCode,
 }
 
-const CODE_CUES: &[&str] = &[
-    "user code",
-    "device code",
-    "verification code",
-    "one-time code",
-    "confirm code",
-    "enter code",
-    "enter the code",
-    "shows this code",
-    "code:",
-];
+const CODE_CUES: &[&str] =
+    &["user code", "device code", "verification code", "one-time code", "confirm code", "enter code", "enter the code", "shows this code", "code:"];
 
 fn trim_link(word: &str) -> &str {
     word.trim_end_matches(['.', ',', ')', ']', '>', '\'', '"'])
@@ -7768,9 +7680,7 @@ fn is_hyphenated_device_code(token: &str, strict: bool) -> bool {
 
 fn is_labelled_device_code(token: &str) -> bool {
     is_hyphenated_device_code(token, false)
-        || ((6..=12).contains(&token.len())
-            && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && token.bytes().any(|b| b.is_ascii_digit()))
+        || ((6..=12).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && token.bytes().any(|b| b.is_ascii_digit()))
 }
 
 fn user_code_from_link(link: &str) -> Option<String> {
@@ -8100,45 +8010,45 @@ fn read_file(root: &Path, reference: &str) -> Answer<FileView> {
 impl WorkspaceFile {
     /// The file as text, capped, or marked binary.
     fn text(&self) -> Answer<FileView> {
-    let cleaned = &self.given;
-    let mut handle = std::fs::File::open(&self.path).map_err(|_| format!("{cleaned} could not be opened."))?;
-    let mut bytes = Vec::with_capacity((self.size as usize).min(MAX_FILE_BYTES + 1));
-    handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
+        let cleaned = &self.given;
+        let mut handle = std::fs::File::open(&self.path).map_err(|_| format!("{cleaned} could not be opened."))?;
+        let mut bytes = Vec::with_capacity((self.size as usize).min(MAX_FILE_BYTES + 1));
+        handle.by_ref().take((MAX_FILE_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| format!("{cleaned} could not be read."))?;
 
-    let binary = bytes[..bytes.len().min(8192)].contains(&0);
-    if binary {
-        return Ok(self.empty(true));
-    }
+        let binary = bytes[..bytes.len().min(8192)].contains(&0);
+        if binary {
+            return Ok(self.empty(true));
+        }
 
-    let truncated = bytes.len() > MAX_FILE_BYTES;
-    if truncated {
-        bytes.truncate(MAX_FILE_BYTES);
-    }
-    // Single-pass CR/CRLF normalization only when `\r` is present; otherwise take UTF-8 ownership with zero copies.
-    if bytes.contains(&b'\r') {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\r' {
-                out.push(b'\n');
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
+        let truncated = bytes.len() > MAX_FILE_BYTES;
+        if truncated {
+            bytes.truncate(MAX_FILE_BYTES);
+        }
+        // Single-pass CR/CRLF normalization only when `\r` is present; otherwise take UTF-8 ownership with zero copies.
+        if bytes.contains(&b'\r') {
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\r' {
+                    out.push(b'\n');
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 } else {
+                    out.push(bytes[i]);
                     i += 1;
                 }
-            } else {
-                out.push(bytes[i]);
-                i += 1;
             }
+            bytes = out;
         }
-        bytes = out;
-    }
-    let content = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    };
-    let lines = if content.is_empty() { 0 } else { content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1 };
-    Ok(FileView { content, lines, truncated, ..self.empty(false) })
+        let content = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        };
+        let lines = if content.is_empty() { 0 } else { content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1 };
+        Ok(FileView { content, lines, truncated, ..self.empty(false) })
     }
 }
 
@@ -8447,10 +8357,7 @@ mod tests {
 
         let missing = scratch.path().join("nowhere");
         assert!(engine.call("projects.create", &json!({"name": "general", "folder": project, "extraFolders": [missing]})).await.is_err());
-        let proj = engine
-            .call("projects.create", &json!({"name": "general", "folder": project, "extraFolders": [docs, project, api, docs]}))
-            .await
-            .unwrap();
+        let proj = engine.call("projects.create", &json!({"name": "general", "folder": project, "extraFolders": [docs, project, api, docs]})).await.unwrap();
         assert_eq!(proj["folder"], project.display().to_string());
         assert_eq!(proj["extraFolders"], json!([docs, api]));
         let created = engine.call("channels.create", &json!({"projectId": proj["id"]})).await.unwrap();
@@ -8553,7 +8460,10 @@ mod tests {
         let agents = set["agents"].as_array().unwrap();
         assert_eq!(agents.iter().map(|agent| agent["handle"].as_str().unwrap()).collect::<Vec<_>>(), ["lead", "worker-1", "worker-2"]);
         assert_eq!((agents[0]["model"].as_str(), agents[0]["fast"].as_bool()), (Some("gpt-6.2-astra"), Some(true)));
-        assert_eq!((agents[1]["provider"].as_str(), agents[1]["model"].as_str(), agents[1]["fast"].as_bool()), (Some("codex"), Some("gpt-6.2-astra"), Some(true)));
+        assert_eq!(
+            (agents[1]["provider"].as_str(), agents[1]["model"].as_str(), agents[1]["fast"].as_bool()),
+            (Some("codex"), Some("gpt-6.2-astra"), Some(true))
+        );
         assert!(agents.iter().all(|agent| agent.get("auto").is_none()));
         assert_eq!(set["access"], "full");
 
@@ -8652,20 +8562,22 @@ mod tests {
         assert!(engine.call("dms.setModel", &json!({"id": channel, "provider": "claude", "model": "opus"})).await.is_err());
 
         // After its first message, it keeps its model, folder and workspace, and dms.create makes a fresh chat inheriting its model.
-        engine.store.post(crate::store::Draft {
-            channel_id: &id,
-            run_id: "r1",
-            from: crate::model::USER,
-            to: vec![crate::model::LEAD.to_owned()],
-            kind: crate::model::MessageKind::Message,
-            main: true,
-            body: "x",
-            images: Vec::new(),
-            verdict: None,
-            author: None,
-            thread: None,
-        })
-        .unwrap();
+        engine
+            .store
+            .post(crate::store::Draft {
+                channel_id: &id,
+                run_id: "r1",
+                from: crate::model::USER,
+                to: vec![crate::model::LEAD.to_owned()],
+                kind: crate::model::MessageKind::Message,
+                main: true,
+                body: "x",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
         assert!(engine.call("dms.setWorkspace", &json!({"id": id, "worktree": false})).await.is_err());
         assert!(engine.call("dms.setModel", &json!({"id": id, "provider": "claude", "model": "haiku"})).await.is_err());
         assert!(engine.call("channels.setFolder", &json!({"id": id, "folder": project})).await.is_err());
@@ -8687,9 +8599,15 @@ mod tests {
     async fn chats_are_archived_brought_back_and_removed() {
         let (scratch, project, engine) = started().await;
         let scratch_proj = project_in(&engine, "Scratch", None).await;
-        let first = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let first = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         engine.store.post(super::written(&first, "r0", "hi", Vec::new())).unwrap();
-        let second = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let second = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let channel = channel_in(&engine, &project).await;
 
         let mut events = engine.events();
@@ -8778,7 +8696,10 @@ mod tests {
         let first = "1. it looks super compressed here the image we pasted\n2. and the send button sits too low";
 
         let scratch_proj = project_in(&engine, "Scratch", None).await;
-        let dm = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let dm = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         written(dm.clone(), first).await;
         assert_eq!(named(&dm), "1. it looks super compressed here the image we pasted");
         let mut events = engine.events();
@@ -8786,7 +8707,10 @@ mod tests {
         assert!(ok, "{text}");
         assert_eq!(named(&dm), "Compressed pasted image");
         let heard: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!((heard["event"].as_str(), heard["data"]["id"].as_str(), heard["data"]["name"].as_str()), (Some("channel"), Some(dm.as_str()), Some("Compressed pasted image")));
+        assert_eq!(
+            (heard["event"].as_str(), heard["data"]["id"].as_str(), heard["data"]["name"].as_str()),
+            (Some("channel"), Some(dm.as_str()), Some("Compressed pasted image"))
+        );
         // Once: a second title changes nothing, and says so calmly.
         let again = engine.bridge_call(grant(&dm), name("Send button placement")).await;
         assert!(again.ok && again.text.contains("already named Compressed pasted image"), "{}", again.text);
@@ -8795,7 +8719,10 @@ mod tests {
         assert!(!engine.bridge_call(grant(&dm), name(" \"\" ")).await.ok);
 
         // Renamed by the person before the agent names it, the chat keeps the person's name.
-        let renamed = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let renamed = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         written(renamed.clone(), "Why does the build take so long on CI?").await;
         engine.call("channels.rename", &json!({"id": renamed, "name": "CI speed"})).await.unwrap();
         assert!(engine.bridge_call(grant(&renamed), name("Slow CI builds")).await.ok);
@@ -8806,7 +8733,10 @@ mod tests {
         assert_eq!(named(&dm), "Image quality");
 
         // A chat whose first message was only a picture is still "New chat" until its agent names it.
-        let pictured = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let pictured = engine.call("dms.create", &json!({"projectId": scratch_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         engine.store.post(super::written(&pictured, "r1", "", Vec::new())).unwrap();
         assert_eq!(named(&pictured), super::NEW_CHAT);
         engine.bridge_call(grant(&pictured), name("Screenshot of the login page")).await;
@@ -8902,7 +8832,8 @@ mod tests {
     async fn a_message_that_opens_with_a_working_subagents_handle_is_for_it() {
         let (_scratch, _project, engine) = started().await;
         let proj = project_in(&engine, "Scratch", None).await;
-        let id = engine.call("dms.create", &json!({"projectId": proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let id =
+            engine.call("dms.create", &json!({"projectId": proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
         let mut at_work = run();
         at_work.asked = [("subagent-1".to_owned(), Vec::new())].into();
         held(&engine.runs).insert(id.clone(), at_work);
@@ -9247,7 +9178,10 @@ mod tests {
         assert_eq!((&projects[0]["name"], &projects[0]["folder"]), (&json!("Default"), &Value::Null));
         assert_eq!(snap["freshStart"], json!(false));
         assert_eq!(channels.len(), 1);
-        assert_eq!((&channels[0]["name"], &channels[0]["kind"], &channels[0]["folder"], &channels[0]["projectId"]), (&json!(super::NEW_CHAT), &json!("channel"), &Value::Null, &projects[0]["id"]));
+        assert_eq!(
+            (&channels[0]["name"], &channels[0]["kind"], &channels[0]["folder"], &channels[0]["projectId"]),
+            (&json!(super::NEW_CHAT), &json!("channel"), &Value::Null, &projects[0]["id"])
+        );
         let id = channels[0]["id"].as_str().unwrap().to_owned();
         engine.add_first_channel().unwrap();
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["channels"].as_array().unwrap().len(), 1);
@@ -9516,7 +9450,10 @@ mod tests {
         engine.ready().await;
 
         let initial = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(initial["settings"]["browser"], json!({"claude": false, "codex": false, "antigravity": false, "grok": false, "opencode": false, "chosen": null}));
+        assert_eq!(
+            initial["settings"]["browser"],
+            json!({"claude": false, "codex": false, "antigravity": false, "grok": false, "opencode": false, "chosen": null})
+        );
 
         let one = engine.call("settings.set", &json!({"browser": {"claude": true}})).await.unwrap();
         assert_eq!(one["browser"], json!({"claude": true, "codex": false, "antigravity": false, "grok": false, "opencode": false, "chosen": null}));
@@ -9535,7 +9472,10 @@ mod tests {
         let engine = Engine::start(&data, false).unwrap();
         engine.ready().await;
         let restarted = engine.call("snapshot", &json!({})).await.unwrap();
-        assert_eq!(restarted["settings"]["browser"], json!({"claude": false, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": "chromium"}));
+        assert_eq!(
+            restarted["settings"]["browser"],
+            json!({"claude": false, "codex": true, "antigravity": false, "grok": false, "opencode": true, "chosen": "chromium"})
+        );
         assert_eq!(restarted["browser"]["current"], "chromium");
         assert_eq!(restarted["browser"]["downloaded"], false);
         assert_eq!(restarted["browser"]["download"], json!({"progress": null, "error": null}));
@@ -9607,10 +9547,8 @@ mod tests {
         engine.call("settings.set", &json!({"theme": "dark", "userName": "Tester"})).await.unwrap();
 
         // Workspace folder must contain only the pre-existing file — Umbratic never writes into workspace folders.
-        let workspace_entries: Vec<String> = std::fs::read_dir(&workspace)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let workspace_entries: Vec<String> =
+            std::fs::read_dir(&workspace).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(workspace_entries, vec!["README.txt".to_owned()]);
 
         // Data folder must hold the SQLite database and never write log files.
@@ -9685,8 +9623,10 @@ mod tests {
         assert!(cli.try_recv().unwrap().contains("SQLite"));
         let line = engine.store.messages(&id).unwrap().pop().unwrap();
         assert_eq!((line.from.as_str(), line.main, line.to.as_slice()), (ANSWERS, true, [LEAD.to_owned()].as_slice()));
-        assert_eq!(serde_json::from_str::<Value>(&line.body).unwrap(),
-            json!({"questions": [{"question": "Which database?", "answer": "SQLite"}, {"question": "Which name?", "answer": "umbra"}]}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&line.body).unwrap(),
+            json!({"questions": [{"question": "Which database?", "answer": "SQLite"}, {"question": "Which name?", "answer": "umbra"}]})
+        );
         assert_eq!(engine.store.channel(&id).unwrap().unread, 0, "answers are not a reply");
 
         let kept = engine.store.messages(&id).unwrap().len();
@@ -9746,7 +9686,8 @@ mod tests {
         assert_eq!(engine.call("skills.list", &json!({})).await.unwrap(), json!([]));
 
         // Saving via RPC emits a `skills` event and returns SkillText.
-        let saved = engine.call("skills.save", &json!({"name": "release-notes", "description": "Write release notes", "body": "Summarize commits."})).await.unwrap();
+        let saved =
+            engine.call("skills.save", &json!({"name": "release-notes", "description": "Write release notes", "body": "Summarize commits."})).await.unwrap();
         assert_eq!(saved, json!({"name": "release-notes", "description": "Write release notes", "body": "Summarize commits."}));
         assert_eq!(next_skills_event(&mut events), Some(json!([{"name": "release-notes", "description": "Write release notes"}])));
 
@@ -9788,7 +9729,10 @@ mod tests {
     fn automation_runs(engine: &Engine, channel: &str) -> Vec<Value> {
         let runs = engine.store.messages(channel).unwrap().into_iter().filter(|message| message.kind == MessageKind::Automation);
         runs.map(|message| {
-            assert_eq!((message.from.as_str(), message.to.as_slice(), message.main, message.author.is_none()), (AUTOMATION, [LEAD.to_owned()].as_slice(), true, true));
+            assert_eq!(
+                (message.from.as_str(), message.to.as_slice(), message.main, message.author.is_none()),
+                (AUTOMATION, [LEAD.to_owned()].as_slice(), true, true)
+            );
             serde_json::from_str(&message.body).unwrap()
         })
         .collect()
@@ -9805,7 +9749,8 @@ mod tests {
         let context = engine.context(engine.store.channel(&id).unwrap(), project.clone(), &settings, "r1".into());
         let weekly = json!({"kind": "weekly", "days": ["fri"], "time": "09:00"});
 
-        let refused = engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly.clone(), &["weekly-update".into()], None).unwrap_err();
+        let refused =
+            engine.lead_schedules(&context, "Weekly update", "Draft the weekly update.", weekly.clone(), &["weekly-update".into()], None).unwrap_err();
         assert_eq!(refused, "There is no skill weekly-update. There are no skills yet.");
         assert!(engine.lead_schedules(&context, "Weekly update", "Draft it.", json!({"kind": "every", "minutes": 5}), &[], None).is_err());
         assert!(engine.store.automations().unwrap().is_empty());
@@ -9814,7 +9759,10 @@ mod tests {
         assert!(said.contains("'Weekly update': Fridays at 9:00 AM, next Fri, "), "{said}");
         assert!(said.ends_with("at 9:00 AM, with the skills weekly-update."), "{said}");
         let kept = engine.store.automations().unwrap().remove(0);
-        assert_eq!((kept.channel_id.as_str(), kept.skills.as_slice(), kept.last_run, kept.paused), (id.as_str(), ["weekly-update".to_owned()].as_slice(), None, false));
+        assert_eq!(
+            (kept.channel_id.as_str(), kept.skills.as_slice(), kept.last_run, kept.paused),
+            (id.as_str(), ["weekly-update".to_owned()].as_slice(), None, false)
+        );
         // The channel shows a quiet line saying so, which is no reply to read.
         let line = engine.store.messages(&id).unwrap().pop().unwrap();
         assert_eq!((line.kind, line.main, line.from.as_str()), (MessageKind::Scheduled, true, LEAD));
@@ -9983,7 +9931,9 @@ mod tests {
         let seat = super::Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "default".into(), fast: false };
         let hourly = engine.add_automation(&id, "Hourly", "Look.", Schedule::Every { minutes: 60 }, Vec::new(), Some(seat)).unwrap();
         let once = engine.add_automation(&id, "Reminder", "Check it.", Schedule::Once { at: hourly.next_run, until: None }, Vec::new(), None).unwrap();
-        let errors = || engine.store.messages(&id).unwrap().into_iter().filter(|message| message.kind == MessageKind::Error).map(|message| message.body).collect::<Vec<_>>();
+        let errors = || {
+            engine.store.messages(&id).unwrap().into_iter().filter(|message| message.kind == MessageKind::Error).map(|message| message.body).collect::<Vec<_>>()
+        };
         let chats = || engine.store.channels().unwrap().len();
         let before = chats();
 
@@ -10069,15 +10019,22 @@ mod tests {
         let other = channel_in(&engine, &project).await;
         let until = time.load(Ordering::SeqCst) + 3_600_000;
         engine.store.set_channel_paused(&id, Some(until), &[ProviderId::Claude], &[("Earlier".into(), true)]).unwrap();
-        let automation = engine.add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into(), until: None }, vec!["weekly-update".into()], None).unwrap();
-        engine.add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into(), until: None }, Vec::new(), None).unwrap();
+        let automation = engine
+            .add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into(), until: None }, vec!["weekly-update".into()], None)
+            .unwrap();
+        engine
+            .add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into(), until: None }, Vec::new(), None)
+            .unwrap();
         engine.call("automations.run", &json!({"id": automation.id})).await.unwrap();
         let stored = engine.store.channel(&id).unwrap();
         assert_eq!(stored.paused_until, Some(until));
         assert!(!held(&engine.runs).contains_key(&id));
         assert_eq!(stored.paused_items.len(), 2);
         let (asked, wakes) = &stored.paused_items[1];
-        assert!(asked.starts_with("Automation 'Weekly update' (in New chat), on its schedule: Draft it.\n\nGive its task the skills weekly-update.\n\n"), "{asked}");
+        assert!(
+            asked.starts_with("Automation 'Weekly update' (in New chat), on its schedule: Draft it.\n\nGive its task the skills weekly-update.\n\n"),
+            "{asked}"
+        );
         // What its later runs need is kept with Umbratic's data, where the chat's agents may write and the viewer looks.
         let kept = engine.store.automation_files(&id);
         assert!(*wakes && kept.is_dir() && asked.contains(&format!("goes in {}", kept.display())), "{asked}");
@@ -10115,7 +10072,10 @@ mod tests {
         assert!(shown.as_str().unwrap().starts_with("data:image/png;base64,"));
         let opened = engine.call("channels.open", &json!({"id": id})).await.unwrap();
         assert_eq!(opened["messages"][0]["images"][0]["source"], "shots/rail.png");
-        assert!(engine.call("projects.update", &json!({"id": engine.store.channel(&id).unwrap().project_id, "notes": "x".repeat(super::MOST_NOTES + 1)})).await.is_err());
+        assert!(engine
+            .call("projects.update", &json!({"id": engine.store.channel(&id).unwrap().project_id, "notes": "x".repeat(super::MOST_NOTES + 1)}))
+            .await
+            .is_err());
     }
 
     /// Each single-model automation creates its own dedicated DM chat the first time it runs, reuses only that chat
@@ -10134,10 +10094,7 @@ mod tests {
         let seat = crate::model::Seat { provider: ProviderId::Claude, model: "claude-sonnet-4-5".into(), effort: "high".into(), fast: false };
 
         // Start a personal DM with the same model and folder, with a user message in it.
-        let personal = engine
-            .call("dms.create", &json!({"projectId": project_id, "provider": "claude", "model": "claude-sonnet-4-5"}))
-            .await
-            .unwrap();
+        let personal = engine.call("dms.create", &json!({"projectId": project_id, "provider": "claude", "model": "claude-sonnet-4-5"})).await.unwrap();
         let personal_id = personal["id"].as_str().unwrap().to_owned();
         engine.store.post(super::written(&personal_id, "r0", "Working on a feature", Vec::new())).unwrap();
 
@@ -10145,7 +10102,14 @@ mod tests {
             .add_automation(&channel_id, "Daily bug hunt", "Hunt bugs.", Schedule::Daily { time: "07:00".into(), until: None }, Vec::new(), Some(seat.clone()))
             .unwrap();
         let scout = engine
-            .add_automation(&channel_id, "Daily feature scout", "Scout features.", Schedule::Daily { time: "08:00".into(), until: None }, Vec::new(), Some(seat.clone()))
+            .add_automation(
+                &channel_id,
+                "Daily feature scout",
+                "Scout features.",
+                Schedule::Daily { time: "08:00".into(), until: None },
+                Vec::new(),
+                Some(seat.clone()),
+            )
             .unwrap();
 
         // First run of `bugs` creates its own dedicated DM in the automation's project and leaves `personal` untouched.
@@ -10189,10 +10153,7 @@ mod tests {
         for id in [&bugs.id, &scout.id, &legacy.id] {
             engine.call("automations.remove", &json!({"id": id})).await.unwrap();
         }
-        let fresh = engine
-            .call("dms.create", &json!({"projectId": project_id, "provider": "claude", "model": "claude-sonnet-4-5"}))
-            .await
-            .unwrap();
+        let fresh = engine.call("dms.create", &json!({"projectId": project_id, "provider": "claude", "model": "claude-sonnet-4-5"})).await.unwrap();
         assert_ne!(fresh["id"].as_str(), Some(bugs_dm.as_str()));
         assert!(engine.store.channel(&bugs_dm).unwrap().automation && !engine.store.channel(&personal_id).unwrap().automation);
 
@@ -10217,8 +10178,17 @@ mod tests {
         let (_scratch, project, engine) = started().await;
         let id = channel_in(&engine, &project).await;
         let lead = |body: &'static str| crate::store::Draft {
-            channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind: MessageKind::Message, main: true,
-            body, images: Vec::new(), verdict: None, author: None, thread: None,
+            channel_id: &id,
+            run_id: "r1",
+            from: LEAD,
+            to: vec!["user".into()],
+            kind: MessageKind::Message,
+            main: true,
+            body,
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+            thread: None,
         };
         assert!(engine.requested(&id).is_empty());
         engine.store.post(super::written(&id, "r1", "Fix the login", Vec::new())).unwrap();
@@ -10241,8 +10211,17 @@ mod tests {
         let id = channel_in(&engine, &project).await;
         assert_ne!(engine.run_to_go_on(&id), engine.run_to_go_on(&id));
         let draft = |run_id: &'static str, from: &'static str, main: bool, body: &'static str| crate::store::Draft {
-            channel_id: &id, run_id, from, to: vec!["user".into()], kind: MessageKind::Message, main,
-            body, images: Vec::new(), verdict: None, author: None, thread: None,
+            channel_id: &id,
+            run_id,
+            from,
+            to: vec!["user".into()],
+            kind: MessageKind::Message,
+            main,
+            body,
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+            thread: None,
         };
         engine.store.post(super::written(&id, "r1", "Old", Vec::new())).unwrap();
         let asked = engine.store.post(super::written(&id, "r2", "Map the code", Vec::new())).unwrap().seq;
@@ -10259,7 +10238,8 @@ mod tests {
         let (_scratch, project, engine) = started().await;
         let one = channel_in(&engine, &project).await;
         let two = channel_in(&engine, &project).await;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+        let author =
+            Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
         engine.store.add_task(&one, "worker-1", "Fix login", true, "Fix it.", &author, 0, &[]).unwrap();
         engine.store.add_task(&two, "worker-1", "Read docs", false, "Read them.", &author, 0, &[]).unwrap();
         engine.store.set_task_status(&two, "1", crate::model::TaskStatus::Done).unwrap();
@@ -10269,8 +10249,17 @@ mod tests {
         assert_eq!(titles, ["Fix login", "Read docs"]);
 
         let draft = crate::store::Draft {
-            channel_id: &one, run_id: "r1", from: LEAD, to: vec!["user".into()], kind: MessageKind::Message, main: true,
-            body: "QUESTION: Keep the old flag?\n- Yes\n- No", images: Vec::new(), verdict: None, author: None, thread: None,
+            channel_id: &one,
+            run_id: "r1",
+            from: LEAD,
+            to: vec!["user".into()],
+            kind: MessageKind::Message,
+            main: true,
+            body: "QUESTION: Keep the old flag?\n- Yes\n- No",
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+            thread: None,
         };
         engine.store.post(draft).unwrap();
         let channel = engine.call("snapshot", &json!({})).await.unwrap()["channels"][0].clone();
@@ -10349,19 +10338,22 @@ mod tests {
         assert!(!data.join("engine.working").exists());
 
         // An active run sets the working marker; clearing it removes the marker.
-        held(&engine.runs).insert("c1".into(), crate::engine::Run {
-            id: "r1".into(),
-            task: tokio::spawn(async {}),
-            waiting: Vec::new(),
-            live: None,
-            asked: std::collections::HashMap::new(),
-            started: Vec::new(),
-            read: Vec::new(),
-            cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
-            interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
-            resumes: false,
-            interrupt_when_ready: false,
-        });
+        held(&engine.runs).insert(
+            "c1".into(),
+            crate::engine::Run {
+                id: "r1".into(),
+                task: tokio::spawn(async {}),
+                waiting: Vec::new(),
+                live: None,
+                asked: std::collections::HashMap::new(),
+                started: Vec::new(),
+                read: Vec::new(),
+                cancel: std::sync::Arc::new(tokio::sync::Notify::new()),
+                interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+                resumes: false,
+                interrupt_when_ready: false,
+            },
+        );
         engine.changed();
         assert!(engine.is_working());
         assert_eq!(std::fs::read_to_string(data.join("engine.working")).unwrap().trim(), "working");
@@ -10393,7 +10385,8 @@ mod tests {
 
         let (_scratch, project, engine) = started().await;
         let proj = project_in(&engine, "Proj", Some(&project)).await;
-        let dm = engine.call("dms.create", &json!({"projectId": proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let dm =
+            engine.call("dms.create", &json!({"projectId": proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
         held(&engine.runs).insert(dm.clone(), run());
         engine.hand_back_reports(&dm, "Subagent 1: the frames are 2560 x 1440 now.");
         let waiting = held(&engine.runs).remove(&dm).unwrap().waiting;
@@ -10420,12 +10413,18 @@ mod tests {
         engine.call("channels.rename", &json!({"id": backend_ch, "name": "backend"})).await.unwrap();
         engine.store.post(super::written(&backend_ch, "r0", "Auth API runs on port 4100.", Vec::new())).unwrap();
         let frontend_proj = project_in(&engine, "frontend", Some(&frontend)).await;
-        let dm_frontend = engine.call("dms.create", &json!({"projectId": frontend_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let dm_frontend = engine.call("dms.create", &json!({"projectId": frontend_proj, "provider": "claude", "model": "opus"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let other_proj = project_in(&engine, "unrelated", Some(&other)).await;
         let other_ch = engine.call("channels.create", &json!({"projectId": other_proj})).await.unwrap()["id"].as_str().unwrap().to_owned();
         let scratch_proj = project_in(&engine, "scratch-pad", None).await;
         let scratch_ch = engine.call("channels.create", &json!({"projectId": scratch_proj})).await.unwrap()["id"].as_str().unwrap().to_owned();
-        let archived_dm = engine.call("dms.create", &json!({"projectId": backend_proj, "provider": "codex", "model": "default"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let archived_dm = engine.call("dms.create", &json!({"projectId": backend_proj, "provider": "codex", "model": "default"})).await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         engine.store.set_archived(std::slice::from_ref(&archived_dm), true).unwrap();
 
         let make_grant = |id: &str, chain: Vec<String>| {
@@ -10483,7 +10482,12 @@ mod tests {
         let delivered = engine
             .bridge_call(
                 make_grant(&dm_frontend, vec![]),
-                crate::mcp::BridgeRequest::MessagePeer { token: "t".into(), peer: "backend".into(), message: "Please expose /health.".into(), wait: Some(false) },
+                crate::mcp::BridgeRequest::MessagePeer {
+                    token: "t".into(),
+                    peer: "backend".into(),
+                    message: "Please expose /health.".into(),
+                    wait: Some(false),
+                },
             )
             .await;
         assert!(delivered.ok && delivered.text.contains("Delivered to backend"), "{}", delivered.text);
@@ -10594,7 +10598,11 @@ mod tests {
             local: false,
         };
         let claude = ["low", "medium", "high", "xhigh", "max"];
-        let models = vec![model("claude-fable-5-2", "Claude Fable 5.2", &claude), model("claude-opus-5-5", "Claude Opus 5.5", &claude), model("claude-haiku-5-5", "Claude Haiku 5.5", &[])];
+        let models = vec![
+            model("claude-fable-5-2", "Claude Fable 5.2", &claude),
+            model("claude-opus-5-5", "Claude Opus 5.5", &claude),
+            model("claude-haiku-5-5", "Claude Haiku 5.5", &[]),
+        ];
         let dm = Agent {
             handle: LEAD.to_owned(),
             role: Role::Lead,
@@ -10769,10 +10777,10 @@ mod tests {
 
     #[tokio::test]
     async fn computer_use_denied_in_read_access_and_requires_host_approval_in_auto() {
+        use super::ComputerGrant;
+        use crate::model::Access;
         use std::collections::HashMap;
         use std::sync::Arc;
-        use crate::model::Access;
-        use super::ComputerGrant;
 
         let scratch = tempfile::tempdir().unwrap();
         let engine = Engine::start(scratch.path(), false).unwrap();
@@ -10868,7 +10876,17 @@ mod tests {
         assert!(engine.pending_for(&ch).asking.is_none());
 
         // Nor may it see and control a window that is already open without asking.
-        let window = crate::computer::WindowInfo { id: "7".into(), app: "foot".into(), title: "~/secrets".into(), x: 0, y: 0, width: 80, height: 40, background: false, pid: None };
+        let window = crate::computer::WindowInfo {
+            id: "7".into(),
+            app: "foot".into(),
+            title: "~/secrets".into(),
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 40,
+            background: false,
+            pid: None,
+        };
         for allow in [false, true] {
             let (eng, grant, window) = (Arc::clone(&engine), auto_grant.clone(), window.clone());
             let call = tokio::spawn(async move { eng.approve_computer_window(&grant, &window).await });
@@ -10903,13 +10921,16 @@ mod tests {
 
         // Create project with picture.
         let created = engine
-            .call("projects.create", &json!({
-                "name": "Alpha",
-                "folder": project_dir,
-                "extraFolders": [extra_dir],
-                "seed": "deadbeef",
-                "picture": png1,
-            }))
+            .call(
+                "projects.create",
+                &json!({
+                    "name": "Alpha",
+                    "folder": project_dir,
+                    "extraFolders": [extra_dir],
+                    "seed": "deadbeef",
+                    "picture": png1,
+                }),
+            )
             .await
             .unwrap();
         let pid = created["id"].as_str().unwrap().to_owned();
@@ -10919,10 +10940,7 @@ mod tests {
         assert!(engine.call("images.read", &json!({"path": kept1})).await.unwrap().as_str().unwrap().starts_with("data:image/png;base64,"));
 
         // Update project: replace picture (old copy removed), rename, change seed; omit folder to keep it.
-        let updated = engine
-            .call("projects.update", &json!({"id": pid, "name": "Alpha 2", "seed": "cafebabe", "picture": png2}))
-            .await
-            .unwrap();
+        let updated = engine.call("projects.update", &json!({"id": pid, "name": "Alpha 2", "seed": "cafebabe", "picture": png2})).await.unwrap();
         let kept2 = updated["picture"].as_str().expect("new picture path").to_owned();
         assert_ne!(kept1, kept2);
         assert!(!std::path::Path::new(&kept1).exists(), "old picture copy should be removed");
@@ -11026,10 +11044,7 @@ mod tests {
         let dm1 = engine.call("dms.create", &json!({"projectId": pid, "provider": "claude", "model": "opus"})).await.unwrap();
         let dm1_id = dm1["id"].as_str().unwrap().to_owned();
         engine.call("channels.setDraft", &json!({"id": dm1_id, "body": " \t "})).await.unwrap();
-        assert_eq!(
-            engine.call("dms.create", &json!({"projectId": pid, "provider": "claude", "model": "opus"})).await.unwrap()["id"],
-            dm1_id,
-        );
+        assert_eq!(engine.call("dms.create", &json!({"projectId": pid, "provider": "claude", "model": "opus"})).await.unwrap()["id"], dm1_id,);
 
         engine.call("channels.setDraft", &json!({"id": dm1_id, "body": "draft dm"})).await.unwrap();
         let dm2 = engine.call("dms.create", &json!({"projectId": pid, "provider": "claude", "model": "opus"})).await.unwrap();
@@ -11086,14 +11101,9 @@ mod tests {
         let paused = channel_in(&engine, &project).await;
         make_old(&paused, t0);
         // Set far past real wall-clock time so the background `keep_time` loop does not expire it mid-test.
-        engine.store.exec_test_sql(&format!(
-            "update channels set paused_until = {} where id = '{paused}';",
-            crate::store::now() + 100 * HOUR_MS
-        ));
+        engine.store.exec_test_sql(&format!("update channels set paused_until = {} where id = '{paused}';", crate::store::now() + 100 * HOUR_MS));
 
-        engine.store.exec_test_sql(
-            "insert or ignore into authors (id, name, role, provider, model, effort) values (1, 'worker', 1, 0, 'opus', '');",
-        );
+        engine.store.exec_test_sql("insert or ignore into authors (id, name, role, provider, model, effort) values (1, 'worker', 1, 0, 'opus', '');");
         let mut task_exempt = Vec::new();
         for status in [0i64, 5, 6, 7] {
             let ch = channel_in(&engine, &project).await;
@@ -11237,18 +11247,18 @@ mod tests {
         }
         git(repo.path(), &["merge", "--squash", "feat/landed"]);
         git(repo.path(), &["commit", "-m", "landed"]);
-        engine.store.exec_test_sql(&format!(
-            "update channels set folder = '{repo_str}', branch = 'feat/landed', base_branch = 'main' where id = '{old_landed}';"
-        ));
+        engine
+            .store
+            .exec_test_sql(&format!("update channels set folder = '{repo_str}', branch = 'feat/landed', base_branch = 'main' where id = '{old_landed}';"));
 
         // Dirty worktree chat.
         let dirty_wt = worktrees::channel_root(&engine.data_dir, &old_dirty).join("team");
         std::fs::create_dir_all(dirty_wt.parent().unwrap()).unwrap();
         git(repo.path(), &["worktree", "add", "-b", "feat/dirty", dirty_wt.to_str().unwrap(), "main"]);
         std::fs::write(dirty_wt.join("uncommitted.txt"), "wip\n").unwrap();
-        engine.store.exec_test_sql(&format!(
-            "update channels set folder = '{repo_str}', branch = 'feat/dirty', base_branch = 'main' where id = '{old_dirty}';"
-        ));
+        engine
+            .store
+            .exec_test_sql(&format!("update channels set folder = '{repo_str}', branch = 'feat/dirty', base_branch = 'main' where id = '{old_dirty}';"));
 
         // Unmerged branch chat.
         git(repo.path(), &["branch", "feat/unmerged", "main"]);
@@ -11258,14 +11268,11 @@ mod tests {
         std::fs::write(unmerged_wt.join("ahead.txt"), "new commit\n").unwrap();
         git(&unmerged_wt, &["add", "."]);
         git(&unmerged_wt, &["commit", "-m", "ahead"]);
-        engine.store.exec_test_sql(&format!(
-            "update channels set folder = '{repo_str}', branch = 'feat/unmerged', base_branch = 'main' where id = '{old_unmerged}';"
-        ));
-
         engine
             .store
-            .set_archived_at(&[old_plain.clone(), old_auto.clone(), old_dirty.clone(), old_unmerged.clone(), old_landed.clone()], true, t0)
-            .unwrap();
+            .exec_test_sql(&format!("update channels set folder = '{repo_str}', branch = 'feat/unmerged', base_branch = 'main' where id = '{old_unmerged}';"));
+
+        engine.store.set_archived_at(&[old_plain.clone(), old_auto.clone(), old_dirty.clone(), old_unmerged.clone(), old_landed.clone()], true, t0).unwrap();
 
         // At 29 days: nothing is deleted.
         let (_, deleted, _) = engine.sweep_archives(t0 + 29 * DAY_MS, paths).await.unwrap();
@@ -11414,10 +11421,8 @@ mod tests {
             app: AskApp { name: "Calculator".into(), icon: Some("data:image/png;base64,AA==".into()), command: Some("Calculator --flag".into()) },
             identity: Some("/System/Applications/Calculator.app".into()),
         };
-        let user_writable = crate::apps::Described {
-            app: AskApp { name: "Fake".into(), icon: None, command: Some("/Users/me/Fake.app".into()) },
-            identity: None,
-        };
+        let user_writable =
+            crate::apps::Described { app: AskApp { name: "Fake".into(), icon: None, command: Some("/Users/me/Fake.app".into()) }, identity: None };
         let open_rule = super::open_app_allow_rule(&installed_open, "Calculator", &[], Path::new("/tmp"), &HashMap::new()).unwrap();
         let use_rule = super::window_allow_rule(&installed_window).unwrap();
         let args_rule = super::open_app_allow_rule(&installed_with_args, "Calculator", &["--flag".into()], Path::new("/tmp"), &HashMap::new()).unwrap();
@@ -11432,19 +11437,22 @@ mod tests {
 
         // Keeping the app rule covers Use app (even in another project!) but NOT open with a command.
         let (tx_open, mut rx_open) = tokio::sync::oneshot::channel::<bool>();
-        let q_open = providers::Asked::by_computer("app-1".into(), "Open app", installed_open.app.clone(), "Calculator".into(), Some(open_rule.clone()), tx_open);
+        let q_open =
+            providers::Asked::by_computer("app-1".into(), "Open app", installed_open.app.clone(), "Calculator".into(), Some(open_rule.clone()), tx_open);
         engine.asks_person(&ch1, &lead, q_open);
         assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("Calculator"));
         engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-1", "allow": true, "always": true})).await.unwrap();
         assert_eq!(rx_open.try_recv().unwrap(), true);
 
         let (tx_use, mut rx_use) = tokio::sync::oneshot::channel::<bool>();
-        let q_use = providers::Asked::by_computer("app-2".into(), "Use app", installed_window.app.clone(), "Window: Calc".into(), Some(use_rule.clone()), tx_use);
+        let q_use =
+            providers::Asked::by_computer("app-2".into(), "Use app", installed_window.app.clone(), "Window: Calc".into(), Some(use_rule.clone()), tx_use);
         engine.asks_person(&ch2, &lead, q_use);
         assert_eq!(rx_use.try_recv().unwrap(), true);
 
         let (tx_args, mut rx_args) = tokio::sync::oneshot::channel::<bool>();
-        let q_args = providers::Asked::by_computer("app-3".into(), "Open app", installed_with_args.app.clone(), "Calculator --flag".into(), Some(args_rule), tx_args);
+        let q_args =
+            providers::Asked::by_computer("app-3".into(), "Open app", installed_with_args.app.clone(), "Calculator --flag".into(), Some(args_rule), tx_args);
         engine.asks_person(&ch1, &lead, q_args);
         assert!(rx_args.try_recv().is_err(), "app rule must not cover opening with a command");
         engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-3", "allow": false})).await.unwrap();
@@ -11486,5 +11494,4 @@ mod tests {
         assert_eq!(after_proj.len(), 1);
         assert_eq!(after_proj[0]["kind"], "app");
     }
-
 }

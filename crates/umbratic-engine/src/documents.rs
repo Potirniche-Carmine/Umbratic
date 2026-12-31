@@ -57,11 +57,7 @@ impl PdfKey {
     fn of(path: &Path) -> Option<Self> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let meta = std::fs::metadata(&canonical).ok()?;
-        let modified_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos());
+        let modified_nanos = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_nanos());
         Some(Self { path: canonical, size: meta.len(), modified_nanos })
     }
 }
@@ -295,9 +291,7 @@ async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> 
 
 fn load(path: &Path) -> Result<Pdf, String> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MOST_PDF_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|_| "This PDF could not be read.".to_owned())?;
+    std::fs::File::open(path).and_then(|file| file.take(MOST_PDF_BYTES + 1).read_to_end(&mut bytes)).map_err(|_| "This PDF could not be read.".to_owned())?;
     Pdf::new(bytes).map_err(|error| match error {
         LoadPdfError::Decryption(_) => "This PDF is locked with a password.".to_owned(),
         LoadPdfError::Invalid => "This PDF could not be opened.".to_owned(),

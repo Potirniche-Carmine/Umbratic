@@ -207,12 +207,7 @@ fn run_bridge_cli(bin: &str, port: Option<&str>, token: Option<&str>, requests: 
         }
     }
     let output = child.wait_with_output().expect("wait --mcp-bridge");
-    assert!(
-        output.status.success(),
-        "--mcp-bridge exited {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "--mcp-bridge exited {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout)
         .expect("utf8 stdout")
         .lines()
@@ -260,12 +255,7 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let ws_id = dm["id"].as_str().unwrap().to_owned();
     assert_eq!(dm["kind"], "dm");
 
-    ask(
-        &engine,
-        "send",
-        json!({"channelId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"}),
-    )
-    .await;
+    ask(&engine, "send", json!({"channelId": ws_id, "body": "Coordinate parallel grok, codex, and read-only claude subagents"})).await;
 
     // While the Codex subagent is at work the person writes to it: that is its next turn, not the lead's.
     let mut codex_at_work = false;
@@ -377,14 +367,8 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     let opened = ask(&engine, "channels.open", json!({"id": ws_id})).await;
     let messages = opened["messages"].as_array().unwrap();
     for (handle, provider) in [("subagent-1", "grok"), ("subagent-2", "codex"), ("subagent-3", "claude")] {
-        assert!(
-            messages.iter().any(|m| m["kind"] == "task" && m["from"] == "lead" && m["to"] == json!([handle])),
-            "missing task message for {handle}"
-        );
-        let report = messages
-            .iter()
-            .find(|m| m["kind"] == "report" && m["from"] == handle)
-            .unwrap_or_else(|| panic!("missing report message for {handle}"));
+        assert!(messages.iter().any(|m| m["kind"] == "task" && m["from"] == "lead" && m["to"] == json!([handle])), "missing task message for {handle}");
+        let report = messages.iter().find(|m| m["kind"] == "report" && m["from"] == handle).unwrap_or_else(|| panic!("missing report message for {handle}"));
         assert_eq!(report["author"]["provider"], provider);
         assert_eq!(report["main"], false);
     }
@@ -395,10 +379,7 @@ async fn a_dm_spawns_cross_cli_subagents_over_built_in_mcp_bridge() {
     assert!(followup.contains("the person wrote to you directly"), "{followup}");
     assert!(followup.contains("@subagent-2 Also create codex_second.txt"), "{followup}");
     let codex_report = messages.iter().find(|m| m["kind"] == "report" && m["from"] == "subagent-2").unwrap()["body"].as_str().unwrap();
-    assert!(
-        codex_report.contains("[Note: the person wrote to subagent-2 while it worked: @subagent-2 Also create codex_second.txt]"),
-        "{codex_report}"
-    );
+    assert!(codex_report.contains("[Note: the person wrote to subagent-2 while it worked: @subagent-2 Also create codex_second.txt]"), "{codex_report}");
     assert!(codex_report.starts_with("Codex created codex_note.txt."), "{codex_report}");
     assert!(codex_report.ends_with("Codex created codex_second.txt."), "{codex_report}");
     assert!(spawn_summary.contains("Codex created codex_second.txt."), "{spawn_summary}");

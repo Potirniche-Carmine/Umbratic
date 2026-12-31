@@ -677,13 +677,19 @@ async fn whole_run() {
     // Claude Code's are the ones it says it offers the account, by the names it gives them, its default first.
     assert_eq!(models(0), ["opus", "claude-fable-5-2[1m]", "sonnet", "haiku"]);
     assert_eq!(providers[0]["models"][1]["label"], "Fable 5.2");
-    assert_eq!(providers[0]["models"][3], json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "fast": false, "default": false}));
+    assert_eq!(
+        providers[0]["models"][3],
+        json!({"id": "haiku", "label": "Haiku 5.5", "efforts": ["low", "medium", "high", "xhigh", "max"], "fast": false, "default": false})
+    );
     assert_eq!(providers[0]["models"][0]["default"], true);
     assert_eq!(providers[2]["models"][0]["efforts"], json!([]));
     assert_eq!((&providers[3]["name"], &providers[3]["version"]), (&json!("Grok Build"), &json!("9.9.9")));
     assert_eq!(models(3), ["grok-stand-in", "grok-small"]);
     // Grok Build's names and efforts are the ones it tells a program that embeds it, each model its own.
-    assert_eq!(providers[3]["models"][0], json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"], "fast": false, "default": true}));
+    assert_eq!(
+        providers[3]["models"][0],
+        json!({"id": "grok-stand-in", "label": "Grok Stand-in", "efforts": ["low", "medium", "high", "xhigh"], "fast": false, "default": true})
+    );
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(providers[3]["models"][1]["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(std::fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
@@ -730,24 +736,13 @@ async fn whole_run() {
         team["agents"].as_array().unwrap().iter().map(seat).collect::<Vec<_>>()
     };
     let automatic = ask(&engine, "snapshot", json!({})).await["team"].clone();
-    assert_eq!(
-        seats(&automatic),
-        ["lead claude opus default", "worker-1 claude opus default", "reviewer claude opus default"]
-    );
+    assert_eq!(seats(&automatic), ["lead claude opus default", "worker-1 claude opus default", "reviewer claude opus default"]);
     assert!(automatic["agents"].as_array().unwrap().iter().all(|agent| agent.get("auto").is_none()));
     assert_eq!(automatic["access"], "auto");
     // A seat the person pins stays as they pinned it, and null seats sit where the lead does.
     let pinned = json!({"provider": "grok", "model": "grok-small", "effort": "low"});
     let mixed = ask(&engine, "team.set", json!({"lead": null, "workers": [null, pinned], "reviewer": null, "review": true, "access": "read"})).await;
-    assert_eq!(
-        seats(&mixed),
-        [
-            "lead claude opus default",
-            "worker-1 claude opus default",
-            "worker-2 grok grok-small low",
-            "reviewer claude opus default"
-        ]
-    );
+    assert_eq!(seats(&mixed), ["lead claude opus default", "worker-1 claude opus default", "worker-2 grok grok-small low", "reviewer claude opus default"]);
     assert!(mixed["agents"].as_array().unwrap().iter().all(|agent| agent.get("auto").is_none()));
     assert_eq!(mixed["access"], "read");
     // Each seat has an effort; worker-2's is one its model does not take, and a seat kept without one has its model's.
@@ -784,11 +779,7 @@ async fn whole_run() {
                 )
             ),
             ("start_task", false, "Started task 2 'Part two' on worker-2.".to_owned()),
-            (
-                "start_task",
-                false,
-                "Queued task 3 'Part three' (all workers busy; it will start automatically as soon as a worker is free).".to_owned()
-            ),
+            ("start_task", false, "Queued task 3 'Part three' (all workers busy; it will start automatically as soon as a worker is free).".to_owned()),
             ("start_task", true, "worker-1 is busy with task 1 'Part one'.".to_owned()),
             ("start_task", true, "There is no worker-9 on this team. Its workers are worker-1, worker-2.".to_owned()),
             (
@@ -816,7 +807,10 @@ async fn whole_run() {
     assert_eq!(fixes.iter().map(|message| &message["body"]).collect::<Vec<_>>(), ["Add the tests the reviewer asked for."]);
     let answered = tools(&state);
     let finished: Vec<&(String, bool, String)> = answered.iter().filter(|(name, ..)| name == "finish_task").collect();
-    assert!(finished.iter().any(|(_, failed, text)| !failed && text.starts_with("Merged task 1 'Part one' and sent its diff to reviewer in the background.")), "{finished:?}");
+    assert!(
+        finished.iter().any(|(_, failed, text)| !failed && text.starts_with("Merged task 1 'Part one' and sent its diff to reviewer in the background.")),
+        "{finished:?}"
+    );
     assert!(finished.iter().any(|(_, failed, text)| !failed && text == "task 2 'Part two' is done."), "{finished:?}");
     assert!(finished.iter().any(|(_, failed, text)| !failed && text == "task 3 'Part three' is done."), "{finished:?}");
     let answer = messages.last().unwrap();
@@ -825,7 +819,10 @@ async fn whole_run() {
     assert_eq!(std::fs::read_to_string(project.join("part_one.txt")).unwrap(), "with tests\n");
     // The person sees what the lead wrote to them, and nothing of the turns it woke for with nothing to say.
     let shown: Vec<&Value> = messages.iter().filter(|message| message["main"] == true).collect();
-    assert_eq!(shown.iter().map(|message| message["body"].as_str().unwrap()).collect::<Vec<_>>(), ["Ship the feature", "Two parts, one each.", answer["body"].as_str().unwrap()]);
+    assert_eq!(
+        shown.iter().map(|message| message["body"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Ship the feature", "Two parts, one each.", answer["body"].as_str().unwrap()]
+    );
     assert!(shown[1]["seq"].as_i64() > tasks[1]["seq"].as_i64());
     // Each task shows under the lead's reply that started it, with its worker, what it was asked and how it ended.
     let opened = ask(&engine, "channels.open", json!({"id": channel})).await;
@@ -924,11 +921,8 @@ async fn whole_run() {
     let did = |steps: &[Value]| steps.iter().map(|step| format!("{}: {}", step["kind"].as_str().unwrap(), step["body"].as_str().unwrap())).collect::<Vec<_>>();
     let worker = log("task-1", "worker-1").await;
     assert_eq!(did(&worker), ["tool: Running npm test", "output: 3 passing"].repeat(2));
-    let reports: Vec<i64> = said("worker-1", "report")
-        .into_iter()
-        .filter(|report| report["thread"] == "1")
-        .map(|report| report["seq"].as_i64().unwrap())
-        .collect();
+    let reports: Vec<i64> =
+        said("worker-1", "report").into_iter().filter(|report| report["thread"] == "1").map(|report| report["seq"].as_i64().unwrap()).collect();
     let after: Vec<i64> = worker.iter().map(|step| step["after"].as_i64().unwrap()).collect();
     assert!(after[1] < reports[0] && after[3] < reports[1] && after[2] > reports[0], "{after:?} around {reports:?}");
     let reviewer = log("task-1", "reviewer").await;
@@ -1042,10 +1036,7 @@ async fn whole_run() {
     assert_eq!(task(&engine, &channel, "6").await["status"], "waiting");
     let waiting = |snapshot: &Value| (snapshot["channels"][0]["waiting"].clone(), snapshot["channels"][0]["repliedAt"].clone());
     assert_eq!(waiting(&ask(&engine, "snapshot", json!({})).await), (json!("question"), messages.last().unwrap()["at"].clone()));
-    assert_eq!(
-        engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "9"})).await.unwrap_err(),
-        "There is no task 9 in this channel."
-    );
+    assert_eq!(engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "9"})).await.unwrap_err(), "There is no task 9 in this channel.");
     assert_eq!(
         engine.call("send", &json!({"channelId": channel, "body": "Hm", "threadId": "2"})).await.unwrap_err(),
         "task 2 'Part two' is over: start a new task for more."
@@ -1319,7 +1310,10 @@ async fn whole_run() {
     let told = tools(&state).len();
     request(&engine, &channel, "Every Friday at 9, draft the weekly update").await;
     let said = tools(&state)[told..].to_vec();
-    assert_eq!(said.iter().map(|(name, refused, _)| (name.as_str(), *refused)).collect::<Vec<_>>(), [("schedule", false), ("schedule", true), ("list_schedules", false)]);
+    assert_eq!(
+        said.iter().map(|(name, refused, _)| (name.as_str(), *refused)).collect::<Vec<_>>(),
+        [("schedule", false), ("schedule", true), ("list_schedules", false)]
+    );
     assert!(said[0].2.contains("'Weekly update': Fridays at 9:00 AM, next Fri, "), "{}", said[0].2);
     assert!(said[2].2.starts_with("- ") && said[2].2.contains("'Weekly update'"), "{}", said[2].2);
     let listed = ask(&engine, "automations.list", json!({})).await;
@@ -1349,7 +1343,10 @@ async fn whole_run() {
     assert_eq!(seats(&ask(&engine, "team.set", pinned).await), ["lead antigravity default default", "worker-1 opencode ollama/qwen3-coder high"]);
     let messages = request(&engine, &channel, "Ship part eight").await;
     let report = messages.iter().rev().find(|message| message["from"] == "worker-1" && message["kind"] == "report").unwrap();
-    assert_eq!((&report["body"], &report["author"]["name"], &report["author"]["provider"]), (&json!("Did part eight."), &json!("OpenCode"), &json!("opencode")));
+    assert_eq!(
+        (&report["body"], &report["author"]["name"], &report["author"]["provider"]),
+        (&json!("Did part eight."), &json!("OpenCode"), &json!("opencode"))
+    );
     assert_eq!(messages.last().unwrap()["body"], "@You Part eight is done.");
     let calls = std::fs::read_to_string(state.join("calls")).unwrap();
     let call = calls.lines().rfind(|line| line.starts_with("opencode ")).unwrap();
@@ -1374,8 +1371,11 @@ async fn whole_run() {
     std::fs::write(state.join("map.go"), "go").unwrap();
     let messages = settle(&engine, &channel).await;
     let asked = messages.iter().rposition(|message| message["body"] == "Map the code in parts").unwrap();
-    let lead_said: Vec<&str> =
-        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    let lead_said: Vec<&str> = messages[asked..]
+        .iter()
+        .filter(|message| message["from"] == "lead" && message["main"] == true)
+        .map(|message| message["body"].as_str().unwrap())
+        .collect();
     assert_eq!(lead_said, ["Splitting this in two: part A and part B.", "Both parts are back.", "@You Part A holds the parser; part B holds the tests."]);
     assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
     let told = std::fs::read_to_string(state.join("prompts")).unwrap();
@@ -1397,9 +1397,7 @@ async fn whole_run() {
         "access": "auto",
     });
     assert_eq!(seats(&ask(&engine, "team.set", claude_lead).await), ["lead claude default default", "worker-1 codex gpt-stand-in high"]);
-    let claude_calls = |state: &Path| {
-        std::fs::read_to_string(state.join("calls")).unwrap().lines().filter(|line| line.starts_with("claude ")).count()
-    };
+    let claude_calls = |state: &Path| std::fs::read_to_string(state.join("calls")).unwrap().lines().filter(|line| line.starts_with("claude ")).count();
     let live_ready = state.join("live.ready");
 
     let before = claude_calls(&state);
@@ -1415,8 +1413,11 @@ async fn whole_run() {
     ask(&engine, "send", json!({"channelId": channel, "body": "Finish quiet then real"})).await;
     let messages = settle(&engine, &channel).await;
     let asked = messages.iter().rposition(|message| message["body"] == "Quiet then real").unwrap();
-    let lead_said: Vec<&str> =
-        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    let lead_said: Vec<&str> = messages[asked..]
+        .iter()
+        .filter(|message| message["from"] == "lead" && message["main"] == true)
+        .map(|message| message["body"].as_str().unwrap())
+        .collect();
     assert_eq!(lead_said, ["@You All done."]);
     assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
     assert_eq!(claude_calls(&state), before + 1, "expected both results in one live Claude turn");
@@ -1434,8 +1435,11 @@ async fn whole_run() {
     ask(&engine, "send", json!({"channelId": channel, "body": "Finish quiet twice"})).await;
     let messages = settle(&engine, &channel).await;
     let asked = messages.iter().rposition(|message| message["body"] == "Quiet twice").unwrap();
-    let lead_said: Vec<&str> =
-        messages[asked..].iter().filter(|message| message["from"] == "lead" && message["main"] == true).map(|message| message["body"].as_str().unwrap()).collect();
+    let lead_said: Vec<&str> = messages[asked..]
+        .iter()
+        .filter(|message| message["from"] == "lead" && message["main"] == true)
+        .map(|message| message["body"].as_str().unwrap())
+        .collect();
     assert!(lead_said.is_empty(), "{lead_said:?}");
     assert!(messages.iter().all(|message| !message["body"].as_str().unwrap_or_default().contains("NOTHING")));
     assert_eq!(claude_calls(&state), before + 1, "expected both results in one live Claude turn");
@@ -1453,7 +1457,14 @@ async fn whole_run() {
 
     // Everything Umbratic keeps is in its data folder; the sandboxed turns' temporary folders are gone with them.
     let kept: Vec<String> = std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(kept.iter().all(|name| name.starts_with("umbratic.sqlite") || name == "tmp" || name == "umbratic-mcp.json" || name == "engine.version" || name == "automations"), "{kept:?}");
+    assert!(
+        kept.iter().all(|name| name.starts_with("umbratic.sqlite")
+            || name == "tmp"
+            || name == "umbratic-mcp.json"
+            || name == "engine.version"
+            || name == "automations"),
+        "{kept:?}"
+    );
     assert!(!data.join("automations").exists() || std::fs::read_dir(data.join("automations")).unwrap().next().is_none());
     assert!(!data.join("tmp").exists() || std::fs::read_dir(data.join("tmp")).unwrap().next().is_none());
     let mut leftover = Vec::new();

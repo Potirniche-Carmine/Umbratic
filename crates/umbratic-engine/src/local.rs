@@ -41,7 +41,9 @@ use tokio::sync::Notify;
 mod dictation;
 
 use crate::gguf;
-use crate::model::{LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId};
+use crate::model::{
+    LocalEngine, LocalEngineState, LocalFit, LocalModel, LocalModelSettings, LocalModels, LocalState, LocalStep, LocalSupport, Model, Provider, ProviderId,
+};
 use crate::providers::{self, Process};
 
 /// The provider OpenCode is told the local models are of: a model is `umbratic/<id>` among OpenCode's.
@@ -296,7 +298,10 @@ fn published(said: &Value, name: String, from: &str, wanted: impl Fn(&str) -> bo
     let assets = said["assets"].as_array().ok_or("The newest release could not be read.")?;
     let asset = assets.iter().find(|asset| asset["name"].as_str().is_some_and(&wanted)).ok_or("The newest release has no download for this computer.")?;
     let url = asset["browser_download_url"].as_str().filter(|url| downloads_from(url, from));
-    let sha256 = asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:")).filter(|sum| sum.len() == 64 && sum.chars().all(|letter| letter.is_ascii_hexdigit()));
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|sum| sum.len() == 64 && sum.chars().all(|letter| letter.is_ascii_hexdigit()));
     match (url, asset["size"].as_u64(), sha256) {
         (Some(url), Some(size), Some(sha256)) => Ok(Release { name, url: url.to_owned(), size, sha256: sha256.to_ascii_lowercase() }),
         _ => Err("The newest release does not say what its download should be, so it cannot be checked.".to_owned()),
@@ -1307,9 +1312,11 @@ impl Local {
         let state = self.held();
         // One still coming in, or being made ready, is not yet.
         !state.downloads.contains_key(id)
-            && state.brought.iter().find(|brought| brought.id == id).is_some_and(|brought| {
-                brought.header.is_ok() && !matches!(brought.prepared, Some(Prepared::Refused(_) | Prepared::Wants(_)))
-            })
+            && state
+                .brought
+                .iter()
+                .find(|brought| brought.id == id)
+                .is_some_and(|brought| brought.header.is_ok() && !matches!(brought.prepared, Some(Prepared::Refused(_) | Prepared::Wants(_))))
     }
 
     /// The HOME Splash runs the brought models with, inside the models folder: it keeps what Splash prepares of them,
@@ -1340,7 +1347,10 @@ impl Local {
         let taken: Vec<String> = self.catalog.as_ref().map(|catalog| catalog.models.iter().map(|entry| entry.id.clone()).collect()).unwrap_or_default();
         let before = self.held().brought.clone();
         let now = scan(&self.models_dir(), &taken, &before);
-        let changed = now.iter().map(|brought| (&brought.id, &brought.files, &brought.stamp)).ne(before.iter().map(|brought| (&brought.id, &brought.files, &brought.stamp)));
+        let changed = now
+            .iter()
+            .map(|brought| (&brought.id, &brought.files, &brought.stamp))
+            .ne(before.iter().map(|brought| (&brought.id, &brought.files, &brought.stamp)));
         self.held().brought = now;
         if changed {
             self.tell(true);
@@ -1473,15 +1483,24 @@ impl Local {
             models.push(row(&entry, now, progress, error, true));
         }
         for (id, (name, size)) in &state.lost {
-            let entry = Brought { id: id.clone(), name: name.clone(), files: Vec::new(), size: *size, header: Err(String::new()), prepared: None, stamp: Vec::new() }
-                .entry(Some(engine));
+            let entry =
+                Brought { id: id.clone(), name: name.clone(), files: Vec::new(), size: *size, header: Err(String::new()), prepared: None, stamp: Vec::new() }
+                    .entry(Some(engine));
             models.push(row(&entry, LocalState::Failed, Progress { done: 0, total: *size, step: None }, state.failed.get(id).cloned(), true));
         }
         // A file still on its way into the folder.
         for (id, download) in &state.downloads {
             if let (Some((name, size)), false) = (&download.import, models.iter().any(|model| &model.id == id)) {
-                let entry = Brought { id: id.clone(), name: name.clone(), files: Vec::new(), size: *size, header: Err(String::new()), prepared: None, stamp: Vec::new() }
-                    .entry(Some(engine));
+                let entry = Brought {
+                    id: id.clone(),
+                    name: name.clone(),
+                    files: Vec::new(),
+                    size: *size,
+                    header: Err(String::new()),
+                    prepared: None,
+                    stamp: Vec::new(),
+                }
+                .entry(Some(engine));
                 models.push(row(&entry, LocalState::Downloading, download.progress, None, true));
             }
         }
@@ -1521,7 +1540,12 @@ impl Local {
             return Err(format!("{} needs a graphics card with at least {} GB of memory.", entry.name, STRATA_SMALLEST_CARD / GIB));
         }
         if !brought && fit(&entry, engine, &support, needed) == LocalFit::None {
-            return Err(format!("{} needs {} GB of memory; this computer has {} GB for models.", entry.name, needed.div_ceil(GIB), has(engine, &support) / GIB));
+            return Err(format!(
+                "{} needs {} GB of memory; this computer has {} GB for models.",
+                entry.name,
+                needed.div_ceil(GIB),
+                has(engine, &support) / GIB
+            ));
         }
         if self.engine_ready() && self.model_ready(id) {
             return Ok(());
@@ -1582,7 +1606,11 @@ impl Local {
         let task = tokio::spawn(async move {
             let done = {
                 let _one = local.fetching_engine.lock().await;
-                if local.engine_ready() { Ok(()) } else { local.fetch_engine(ENGINE, &release, release.size).await }
+                if local.engine_ready() {
+                    Ok(())
+                } else {
+                    local.fetch_engine(ENGINE, &release, release.size).await
+                }
             };
             if done.is_ok() {
                 let engines = local.root.join("engines");
@@ -2138,7 +2166,8 @@ impl Local {
         let out = out.trim();
         if status.success() {
             let prepared = PathBuf::from(out.lines().last().unwrap_or_default());
-            let record = std::fs::read_to_string(prepared.join("model.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
+            let record =
+                std::fs::read_to_string(prepared.join("model.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
             let family = record["family"].as_str().map(str::to_owned);
             let drafts = record["files"]
                 .as_object()
@@ -2570,19 +2599,31 @@ impl Local {
         let control = self.engine_dir().ok_or("This computer has no engine for local models.")?;
         if !self.strata_engine_usable(&control, model_dir).await {
             let update = strata_update_arguments();
-            self.strata(id, &control, &update, model_dir, |_| at(0, LocalStep::Engine)).await.map_err(|why| format!("Strata could not install its engine: {why}"))?;
+            self.strata(id, &control, &update, model_dir, |_| at(0, LocalStep::Engine))
+                .await
+                .map_err(|why| format!("Strata could not install its engine: {why}"))?;
         }
-        let mut setup: Vec<OsString> = ["setup.py", "--yes", "--no-start", "--output", "jsonl", "--family", family, "--model", model, "--data-dir"].iter().map(OsString::from).collect();
+        let mut setup: Vec<OsString> =
+            ["setup.py", "--yes", "--no-start", "--output", "jsonl", "--family", family, "--model", model, "--data-dir"].iter().map(OsString::from).collect();
         setup.push(model_dir.as_os_str().to_owned());
         setup.extend(["--context".into(), STRATA_CONTEXT.to_string().into()]);
-        self.strata(id, &control, &setup, model_dir, |done| at(done, LocalStep::Model)).await.map_err(|why| format!("Strata could not install the model: {why}"))?;
+        self.strata(id, &control, &setup, model_dir, |done| at(done, LocalStep::Model))
+            .await
+            .map_err(|why| format!("Strata could not install the model: {why}"))?;
         strata_config(model_dir).map(|_| ()).ok_or_else(|| "Strata's setup wrote no configuration for the model.".to_owned())
     }
 
     /// Whether Strata has an engine it can run on this computer (`components engine`), which reads only its files.
     async fn strata_engine_usable(&self, control: &Path, install: &Path) -> bool {
         let arguments: Vec<OsString> = ["strata.py", "components", "engine", "--output", "json"].iter().map(OsString::from).collect();
-        let Ok(mut asking) = providers::start_process(&strata_python(control), &arguments, &self.strata_environment(install, false), Some(control), Stdio::piped(), Stdio::null()) else {
+        let Ok(mut asking) = providers::start_process(
+            &strata_python(control),
+            &arguments,
+            &self.strata_environment(install, false),
+            Some(control),
+            Stdio::piped(),
+            Stdio::null(),
+        ) else {
             return false;
         };
         let mut out = String::new();
@@ -2679,7 +2720,10 @@ impl Local {
         }
         environment.push(("STRATA_SETTINGS_FILE".into(), own.join("settings.json").into()));
         environment.push(("STRATA_INSTALL_DIR".into(), install.into()));
-        environment.extend([("STRATA_CONTROL_INSTALL", "1"), ("STRATA_EXIT_WITH_PARENT", "1"), ("PYTHONIOENCODING", "utf-8")].map(|(key, value)| (key.to_owned(), OsString::from(value))));
+        environment.extend(
+            [("STRATA_CONTROL_INSTALL", "1"), ("STRATA_EXIT_WITH_PARENT", "1"), ("PYTHONIOENCODING", "utf-8")]
+                .map(|(key, value)| (key.to_owned(), OsString::from(value))),
+        );
         if !download {
             environment.push(("STRATA_NO_ACQUIRE".into(), "1".into()));
         }
@@ -2891,7 +2935,17 @@ impl Local {
         }
         // The context the server says it serves, which may be less than was asked: Splash's, as this Mac's memory holds.
         let strata = matches!(entry.source, Source::Strata { .. });
-        let (served, rejected) = served(port, if strata { Server::Strata } else if ready == "/ready" { Server::Splash } else { Server::Llama }).await;
+        let (served, rejected) = served(
+            port,
+            if strata {
+                Server::Strata
+            } else if ready == "/ready" {
+                Server::Splash
+            } else {
+                Server::Llama
+            },
+        )
+        .await;
         let context = served.map_or(asked.0, |served| served.min(asked.0));
         Ok(Serving {
             id: entry.id.clone(),
@@ -3245,9 +3299,10 @@ impl StrataTold {
                 });
             }
             None if said["ok"] == false => {
-                let why = said["error"].as_str().or(said["error"]["message"].as_str()).map(str::to_owned).or_else(|| {
-                    said["results"].as_array()?.iter().find_map(|result| result["error"].as_str().or(result["note"].as_str()).map(str::to_owned))
-                });
+                let why =
+                    said["error"].as_str().or(said["error"]["message"].as_str()).map(str::to_owned).or_else(|| {
+                        said["results"].as_array()?.iter().find_map(|result| result["error"].as_str().or(result["note"].as_str()).map(str::to_owned))
+                    });
                 self.failure.get_or_insert(why.unwrap_or_else(|| "it did not finish.".to_owned()));
             }
             _ => {}
@@ -3380,7 +3435,8 @@ fn plain_effort(effort: &str) -> bool {
 /// The draft model Splash's refusal says it wants: "… run 'hf download incoai/Qwen3.6-35B-A3B-DFlash2' …".
 fn wanted_draft(message: &str) -> Option<String> {
     let after = message.split("hf download ").nth(1)?;
-    let repo: String = after.trim_start_matches(['\'', '"']).chars().take_while(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '/' | '-' | '_' | '.')).collect();
+    let repo: String =
+        after.trim_start_matches(['\'', '"']).chars().take_while(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '/' | '-' | '_' | '.')).collect();
     (repo.split('/').count() == 2 && !repo.starts_with('/') && !repo.ends_with('/') && !repo.contains("..")).then_some(repo)
 }
 
@@ -3406,7 +3462,8 @@ pub fn graphics_memory(listing: &str) -> u64 {
 
 /// Runs `llama-server --list-devices`, which loads its backends, lists them and ends; 0 if it says nothing in time.
 async fn list_devices(server: &Path, environment: &[(String, OsString)]) -> u64 {
-    let Ok(mut listing) = providers::start_process(server, &[OsString::from("--list-devices")], environment, server.parent(), Stdio::piped(), Stdio::null()) else {
+    let Ok(mut listing) = providers::start_process(server, &[OsString::from("--list-devices")], environment, server.parent(), Stdio::piped(), Stdio::null())
+    else {
         return 0;
     };
     let mut out = String::new();
@@ -3441,7 +3498,13 @@ fn model_file(name: &str) -> bool {
 pub fn id_from(name: &str) -> String {
     let mut id = String::new();
     for letter in name.chars().flat_map(char::to_lowercase) {
-        let kept = if letter.is_ascii_alphanumeric() { letter } else if letter == '.' { '.' } else { '-' };
+        let kept = if letter.is_ascii_alphanumeric() {
+            letter
+        } else if letter == '.' {
+            '.'
+        } else {
+            '-'
+        };
         let last = id.chars().last();
         if matches!(kept, '-' | '.') && (last.is_none() || matches!(last, Some('-' | '.'))) {
             continue;
@@ -3722,7 +3785,10 @@ mod tests {
     fn the_offer_is_the_same_three_models_and_muse_glimmer_on_a_mac() {
         let ids = |models: &[Entry]| models.iter().map(|entry| (entry.id.clone(), entry.name.clone())).collect::<Vec<_>>();
         assert_eq!(ids(&splash_models())[..3], ids(&llama_models())[..]);
-        assert_eq!(ids(&splash_models()).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["qwen4-35b-a3b", "qwen3.6-27b", "qwen4-35b-a3b-uncensored", "muse-glimmer-1.5-30b"]);
+        assert_eq!(
+            ids(&splash_models()).iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["qwen4-35b-a3b", "qwen3.6-27b", "qwen4-35b-a3b-uncensored", "muse-glimmer-1.5-30b"]
+        );
         for entry in llama_models() {
             let Source::Gguf { files } = &entry.source else { panic!("llama.cpp takes GGUF files") };
             assert_eq!(entry.size, files.iter().map(|file| file.size).sum::<u64>());
@@ -3765,8 +3831,18 @@ mod tests {
     async fn opencode_is_told_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
-        let mut lease =
-            Lease { local: local.clone(), id: "qwen4-35b-a3b".into(), name: "Qwen4 35B A3B".into(), port: 4321, context: 131_072, output: 16_384, efforts: Vec::new(), rejected: Vec::new(), mark: 0, live: Mutex::default() };
+        let mut lease = Lease {
+            local: local.clone(),
+            id: "qwen4-35b-a3b".into(),
+            name: "Qwen4 35B A3B".into(),
+            port: 4321,
+            context: 131_072,
+            output: 16_384,
+            efforts: Vec::new(),
+            rejected: Vec::new(),
+            mark: 0,
+            live: Mutex::default(),
+        };
         assert_eq!(
             lease.provider(false),
             json!({"name": "Umbratic", "package": "@opencode/ai/providers/openai-compatible", "settings": {"baseURL": "http://127.0.0.1:4321/v1"},
@@ -3786,7 +3862,12 @@ mod tests {
         // An effort the model's chat template refuses is sent as the nearest it takes, a lesser one first.
         lease.efforts = EFFORTS.iter().map(|effort| (*effort).to_owned()).collect();
         lease.rejected = vec!["xhigh".into(), "max".into()];
-        let sent: Vec<Value> = lease.provider(false)["models"]["qwen4-35b-a3b"]["variants"].as_array().unwrap().iter().map(|variant| variant["settings"]["reasoningEffort"].clone()).collect();
+        let sent: Vec<Value> = lease.provider(false)["models"]["qwen4-35b-a3b"]["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variant| variant["settings"]["reasoningEffort"].clone())
+            .collect();
         assert_eq!(sent, ["none", "low", "medium", "high", "high", "high"]);
         let refused = |efforts: &[&str]| efforts.iter().map(|effort| (*effort).to_owned()).collect::<Vec<String>>();
         assert_eq!(taken("low", &refused(&["low"])), Some("medium"));
@@ -3871,7 +3952,20 @@ mod tests {
     fn a_model_of_unknown_efforts_is_offered_them_all() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::new(dir.path().to_owned(), None);
-        let entry = |source: Source| Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, experts: 0, source };
+        let entry = |source: Source| Entry {
+            id: "m".into(),
+            name: "M".into(),
+            size: 0,
+            memory: 0,
+            context: 4096,
+            output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
+            experts: 0,
+            source,
+        };
         assert_eq!(local.efforts(&entry(Source::Brought { files: Vec::new(), detail: None })), EFFORTS);
         assert_eq!(local.efforts(&entry(Source::Gguf { files: Vec::new() })), EFFORTS);
         assert!(local.efforts(&entry(Source::Splash { model: "a/b:Q4".into(), revision: None })).is_empty());
@@ -3960,10 +4054,35 @@ mod tests {
         let source = dir.path().join("source");
         script(&source.join("pack/llama-b3/llama-server"), "#!/bin/sh\n");
         let archive = source.join("llama-b3-bin-macos-arm64.tar.gz");
-        assert!(std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(source.join("pack")).arg("llama-b3").status().unwrap().success());
+        assert!(std::process::Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(source.join("pack"))
+            .arg("llama-b3")
+            .status()
+            .unwrap()
+            .success());
         let bytes = std::fs::read(&archive).unwrap();
-        let model = Entry { id: "m".into(), name: "M".into(), size: 0, memory: 0, context: 4096, output: 1024, weights: 0, kv_token: 0, four_bit: true, streams: false, experts: 0, source: Source::Gguf { files: Vec::new() } };
-        let catalog = Catalog { engine: LocalEngine::Llamacpp, release: Release { name: "llama-b3".into(), url: url(&archive), size: bytes.len() as u64, sha256: sha(&bytes) }, models: vec![model] };
+        let model = Entry {
+            id: "m".into(),
+            name: "M".into(),
+            size: 0,
+            memory: 0,
+            context: 4096,
+            output: 1024,
+            weights: 0,
+            kv_token: 0,
+            four_bit: true,
+            streams: false,
+            experts: 0,
+            source: Source::Gguf { files: Vec::new() },
+        };
+        let catalog = Catalog {
+            engine: LocalEngine::Llamacpp,
+            release: Release { name: "llama-b3".into(), url: url(&archive), size: bytes.len() as u64, sha256: sha(&bytes) },
+            models: vec![model],
+        };
         let root = dir.path().join("local");
         script(&root.join("engines/llama-b1/llama-server"), "#!/bin/sh\n");
         std::fs::write(root.join("engines/llama-b1").join(READY), "").unwrap();
@@ -3991,14 +4110,25 @@ mod tests {
         let pack = |build: &str| {
             script(&source.join(format!("pack/llama-{build}/llama-server")), "#!/bin/sh\n");
             let archive = source.join(format!("llama-{build}-bin-macos-arm64.tar.gz"));
-            let packed = std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(source.join("pack")).arg(format!("llama-{build}")).status().unwrap();
+            let packed = std::process::Command::new("/usr/bin/tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(source.join("pack"))
+                .arg(format!("llama-{build}"))
+                .status()
+                .unwrap();
             assert!(packed.success());
             let bytes = std::fs::read(&archive).unwrap();
             (archive, bytes.len() as u64, sha(&bytes))
         };
         let (old, old_size, old_sha) = pack("b1");
         let (new, new_size, new_sha) = pack("b3");
-        let catalog = || Catalog { engine: LocalEngine::Llamacpp, release: Release { name: "llama-b1".into(), url: url(&old), size: old_size, sha256: old_sha.clone() }, models: Vec::new() };
+        let catalog = || Catalog {
+            engine: LocalEngine::Llamacpp,
+            release: Release { name: "llama-b1".into(), url: url(&old), size: old_size, sha256: old_sha.clone() },
+            models: Vec::new(),
+        };
         let root = dir.path().join("local");
         let local = Local::new(root.clone(), Some(catalog()));
         let engine = |local: &Local| local.list().engine.unwrap();
@@ -4016,8 +4146,14 @@ mod tests {
         // The newest release names its build in a file; the build has the archive, of a size and a SHA-256.
         std::fs::write(source.join("nightly-tag.txt"), "b3\n").unwrap();
         let asset = |name: &str, at: &Path, size: u64, sum: &str| json!({"name": name, "browser_download_url": url(at), "size": size, "digest": format!("sha256:{sum}")});
-        std::fs::write(releases.join("latest"), json!({"tag_name": "v1.2.0", "assets": [asset("nightly-tag.txt", &source.join("nightly-tag.txt"), 3, &"0".repeat(64))]}).to_string()).unwrap();
-        let build = |sum: &str| json!({"tag_name": "b3", "assets": [asset("llama-b3-bin-win-vulkan-x64.zip", &old, old_size, &old_sha), asset("llama-b3-bin-macos-arm64.tar.gz", &new, new_size, sum)]}).to_string();
+        std::fs::write(
+            releases.join("latest"),
+            json!({"tag_name": "v1.2.0", "assets": [asset("nightly-tag.txt", &source.join("nightly-tag.txt"), 3, &"0".repeat(64))]}).to_string(),
+        )
+        .unwrap();
+        let build = |sum: &str| {
+            json!({"tag_name": "b3", "assets": [asset("llama-b3-bin-win-vulkan-x64.zip", &old, old_size, &old_sha), asset("llama-b3-bin-macos-arm64.tar.gz", &new, new_size, sum)]}).to_string()
+        };
         std::fs::write(releases.join("tags/b3"), build(&"0".repeat(64))).unwrap();
         local.check_engine();
         until("the check", || !engine(&local).checking).await;
@@ -4087,11 +4223,17 @@ mod tests {
     /// The archive of a release is picked by this computer, and taken only with a size and a SHA-256 from GitHub.
     #[test]
     fn a_published_release_is_read() {
-        let names = ["SHA256SUMS", "splash-1.9.0-arm64-macos26.tar.gz", "splash-1.9.0-arm64-macos27.tar.gz", "splash-1.9.0-arm64-macos26.tar.gz.sha256", "Splash.dmg"];
+        let names =
+            ["SHA256SUMS", "splash-1.9.0-arm64-macos26.tar.gz", "splash-1.9.0-arm64-macos27.tar.gz", "splash-1.9.0-arm64-macos26.tar.gz.sha256", "Splash.dmg"];
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 27), Some("splash-1.9.0-arm64-macos27.tar.gz"));
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 26), Some("splash-1.9.0-arm64-macos26.tar.gz"));
         assert_eq!(splash_asset(names.into_iter(), "1.9.0", 15), None);
-        let strata = ["Strata-0.2.35-windows-x64-setup.exe", "strata-control-0.1.85-macos-arm64.tar.gz", "strata-control-0.1.85-windows-x86_64.zip", "strata-engine-0.1.85-windows-x86_64-cuda-cuda13.tar.gz"];
+        let strata = [
+            "Strata-0.2.35-windows-x64-setup.exe",
+            "strata-control-0.1.85-macos-arm64.tar.gz",
+            "strata-control-0.1.85-windows-x86_64.zip",
+            "strata-engine-0.1.85-windows-x86_64-cuda-cuda13.tar.gz",
+        ];
         assert_eq!(strata_asset(strata.into_iter()), Some(("strata-control-0.1.85-windows-x86_64.zip", "0.1.85")));
         assert_eq!(strata_asset(["strata-control-..-windows-x86_64.zip", "strata-control-1.x-windows-x86_64.zip"].into_iter()), None);
         assert!(later(version(&Release { name: "strata-0.1.85".into(), ..strata_release() }), version(&strata_release())));
@@ -4103,7 +4245,8 @@ mod tests {
         assert!(is_build("b13368") && !is_build("v1.2.0") && !is_build("b") && !is_build("b1x"));
 
         let sum = "8C".repeat(32);
-        let said = |url: &str, digest: Value| json!({"tag_name": "1.9.0", "assets": [{"name": "a.tar.gz", "browser_download_url": url, "size": 9, "digest": digest}]});
+        let said =
+            |url: &str, digest: Value| json!({"tag_name": "1.9.0", "assets": [{"name": "a.tar.gz", "browser_download_url": url, "size": 9, "digest": digest}]});
         let read = |said: &Value, from: &str| published(said, "splash-1.9.0".into(), from, |name| name == "a.tar.gz");
         let release = read(&said("https://github.com/incoai/splash/releases/download/1.9.0/a.tar.gz", json!(format!("sha256:{sum}"))), GITHUB).unwrap();
         assert_eq!((release.name.as_str(), release.size, release.sha256), ("splash-1.9.0", 9, sum.to_lowercase()));
@@ -4213,7 +4356,14 @@ elif name == 'server.py':
         }
         // Strata's archive holds its files with no folder around them.
         let archive = source.join("strata-control-0.1.84-windows-x86_64.zip");
-        let packed = std::process::Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(&pack).args(["python", "strata.py", "setup.py", "serve"]).status().unwrap();
+        let packed = std::process::Command::new("/usr/bin/tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&pack)
+            .args(["python", "strata.py", "setup.py", "serve"])
+            .status()
+            .unwrap();
         assert!(packed.success());
         let bytes = std::fs::read(&archive).unwrap();
         let release = Release { name: "strata-0.1.84".into(), url: url(&archive), size: bytes.len() as u64, sha256: sha(&bytes) };
@@ -4249,7 +4399,20 @@ elif name == 'server.py':
         let setup: Vec<&str> = ran[2]["args"].as_array().unwrap().iter().map(|arg| arg.as_str().unwrap()).collect();
         assert_eq!(
             setup,
-            ["--yes", "--no-start", "--output", "jsonl", "--family", "qwen4-35b-a3b", "--model", "Compact", "--data-dir", model_dir.to_str().unwrap(), "--context", "131072"]
+            [
+                "--yes",
+                "--no-start",
+                "--output",
+                "jsonl",
+                "--family",
+                "qwen4-35b-a3b",
+                "--model",
+                "Compact",
+                "--data-dir",
+                model_dir.to_str().unwrap(),
+                "--context",
+                "131072"
+            ]
         );
         // Strata keeps all of its own in Umbratic's folder, and may download only while it installs.
         let env = &ran[2]["env"];
@@ -4794,11 +4957,16 @@ time.sleep(60)
     fn llama_counts_the_card_and_main_memory() {
         let mut models = llama_models().into_iter();
         let (qwen4, dense, uncensored) = (models.next().unwrap(), models.next().unwrap(), models.next().unwrap());
-        let at = |entry: &Entry, memory: u64, graphics: u64| fit(entry, LocalEngine::Llamacpp, &support(memory, graphics), needs(entry, LocalEngine::Llamacpp, 65_536, 8));
+        let at = |entry: &Entry, memory: u64, graphics: u64| {
+            fit(entry, LocalEngine::Llamacpp, &support(memory, graphics), needs(entry, LocalEngine::Llamacpp, 65_536, 8))
+        };
         // No figure of its makers is a floor, and the table in a Qwen4's second file is read from the disk, not held.
         assert!(llama_models().iter().all(|entry| entry.memory == 0));
         assert_eq!((qwen4.weights, qwen4.size), (23_664_328_800, 23_664_328_800 + 11_520_258_240));
-        assert_eq!(needs(&qwen4, LocalEngine::Llamacpp, 65_536, 8), qwen4.weights + (QWEN4_KV as f64 * 65_536.0 * 34.0 / 64.0) as u64 + margin(LocalEngine::Llamacpp));
+        assert_eq!(
+            needs(&qwen4, LocalEngine::Llamacpp, 65_536, 8),
+            qwen4.weights + (QWEN4_KV as f64 * 65_536.0 * 34.0 / 64.0) as u64 + margin(LocalEngine::Llamacpp)
+        );
         // A 16 GB card beside 32 GB of main memory, which Windows says as a little under 32.
         let (memory, graphics) = (32 * GIB - 200 * (1 << 20), 16 * GIB);
         assert_eq!(at(&qwen4, memory, graphics), LocalFit::Good);
@@ -4858,7 +5026,10 @@ time.sleep(60)
         settings.local_models.insert("qwen4-35b-a3b".into(), LocalModelSettings { context: Some(131_072), kv: Some(16), subagents: Some(false) });
         settings.local_models.insert("mine".into(), LocalModelSettings { context: None, kv: Some(4), subagents: None });
         let text = serde_json::to_string(&settings).unwrap();
-        assert!(text.contains(r#""localModels":{"mine":{"context":null,"kv":4,"subagents":null},"qwen4-35b-a3b":{"context":131072,"kv":16,"subagents":false}}"#), "{text}");
+        assert!(
+            text.contains(r#""localModels":{"mine":{"context":null,"kv":4,"subagents":null},"qwen4-35b-a3b":{"context":131072,"kv":16,"subagents":false}}"#),
+            "{text}"
+        );
         let back: crate::model::Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back, settings);
         assert!(back.check().is_ok());

@@ -88,9 +88,28 @@ fn powershell() -> std::path::PathBuf {
 /// What PowerShell is given of the engine's environment: what Windows and PowerShell need, and nothing of Umbratic's.
 #[cfg(windows)]
 const KEPT: [&str; 22] = [
-    "SystemRoot", "windir", "SystemDrive", "PATH", "PATHEXT", "ComSpec", "TEMP", "TMP", "USERPROFILE", "APPDATA",
-    "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "CommonProgramFiles",
-    "COMPUTERNAME", "USERNAME", "USERDOMAIN", "PSModulePath", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+    "SystemRoot",
+    "windir",
+    "SystemDrive",
+    "PATH",
+    "PATHEXT",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramW6432",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "COMPUTERNAME",
+    "USERNAME",
+    "USERDOMAIN",
+    "PSModulePath",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
 ];
 
 /// Runs `script` in PowerShell, with no window, and says how it exited.

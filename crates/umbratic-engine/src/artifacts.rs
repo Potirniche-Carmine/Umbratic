@@ -68,10 +68,7 @@ static LIST_CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), CachedList>>> = Laz
 static CLAUDE_LIST_CACHE: LazyLock<Mutex<HashMap<PathBuf, (u64, u128, ClaudeArtifacts)>>> = LazyLock::new(Default::default);
 
 fn modified_nanos(meta: &std::fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos())
+    meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_nanos())
 }
 
 fn canonical_root(data: &Path) -> Option<PathBuf> {
@@ -81,18 +78,12 @@ fn canonical_root(data: &Path) -> Option<PathBuf> {
         }
     }
     let resolved = std::fs::canonicalize(root(data)).ok()?;
-    CANONICAL_ROOTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data.to_path_buf(), resolved.clone());
+    CANONICAL_ROOTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(data.to_path_buf(), resolved.clone());
     Some(resolved)
 }
 
 fn invalidate_list(data: &Path, project: &str) {
-    LIST_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(data.to_path_buf(), project.to_owned()));
+    LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&(data.to_path_buf(), project.to_owned()));
 }
 
 /// A name of Umbratic's own making, and so one folder deep: ids come back from a window or an agent.
@@ -101,7 +92,11 @@ fn plain(id: &str) -> bool {
 }
 
 fn folder(data: &Path, project: &str, id: &str) -> Result<PathBuf, String> {
-    if plain(project) && plain(id) { Ok(root(data).join(project).join(id)) } else { Err("There is no such artifact.".to_owned()) }
+    if plain(project) && plain(id) {
+        Ok(root(data).join(project).join(id))
+    } else {
+        Err("There is no such artifact.".to_owned())
+    }
 }
 
 fn about(folder: &Path) -> Option<About> {
@@ -152,10 +147,7 @@ pub fn list(data: &Path, project: &str) -> Vec<Artifact> {
         })
         .collect();
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-    LIST_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key, CachedList { dir_mtime_nanos: dir_mtime, items: out.clone() });
+    LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key, CachedList { dir_mtime_nanos: dir_mtime, items: out.clone() });
     out
 }
 
@@ -169,7 +161,16 @@ fn file_name(title: &str, extension: &str) -> String {
 /// Keeps a copy of `source` as an artifact of `project`: a new one, or the next version of `id`. `within` are the
 /// folders its file may come from: an agent has no other file of the person's kept or shown.
 #[allow(clippy::too_many_arguments)]
-pub fn save(data: &Path, project: &str, channel: &str, provider: Option<ProviderId>, title: &str, source: &Path, id: Option<&str>, within: &[PathBuf]) -> Result<Artifact, String> {
+pub fn save(
+    data: &Path,
+    project: &str,
+    channel: &str,
+    provider: Option<ProviderId>,
+    title: &str,
+    source: &Path,
+    id: Option<&str>,
+    within: &[PathBuf],
+) -> Result<Artifact, String> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() || title.chars().count() > MOST_TITLE {
         return Err(format!("An artifact needs a title of at most {MOST_TITLE} characters."));
@@ -208,7 +209,9 @@ pub fn save(data: &Path, project: &str, channel: &str, provider: Option<Provider
     // Whole or not at all: a window may be reading the version before.
     let coming = folder.join(".coming");
     std::fs::copy(&file, &coming).and_then(|_| std::fs::rename(&coming, folder.join(&kept.file))).map_err(cannot)?;
-    std::fs::write(&coming, serde_json::to_vec(&kept).map_err(|error| error.to_string())?).and_then(|()| std::fs::rename(&coming, folder.join(ABOUT))).map_err(cannot)?;
+    std::fs::write(&coming, serde_json::to_vec(&kept).map_err(|error| error.to_string())?)
+        .and_then(|()| std::fs::rename(&coming, folder.join(ABOUT)))
+        .map_err(cannot)?;
     if let Some(old) = before.as_ref().filter(|before| before.file != kept.file) {
         let _ = std::fs::remove_file(folder.join(&old.file));
     }
@@ -326,9 +329,7 @@ fn claude_listed(data: &Value) -> Option<Vec<ClaudeArtifact>> {
             updated_at: item["updatedAt"].as_str().unwrap_or_default().to_owned(),
             // Docs, designs and the like are apps of claude.ai's own: only a web page has a source to draw here.
             page: listed_kind.is_none_or(|kind| kind.starts_with("web page")),
-            kind: listed_kind
-                .map(|kind| kind.split(',').next().unwrap_or("").trim().to_owned())
-                .unwrap_or_default(),
+            kind: listed_kind.map(|kind| kind.split(',').next().unwrap_or("").trim().to_owned()).unwrap_or_default(),
         })
     });
     Some(listed.collect())
@@ -349,10 +350,7 @@ pub async fn claude(paths: &Paths, data: &Path, refresh: bool) -> Result<ClaudeA
             }
         }
         let parsed: ClaudeArtifacts = std::fs::read(&kept).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        CLAUDE_LIST_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(kept, (len, mtime, parsed.clone()));
+        CLAUDE_LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(kept, (len, mtime, parsed.clone()));
         return Ok(parsed);
     }
     let (_, listed) = ask_claude(paths, data, &json!({"action": "list", "limit": 200})).await?;
@@ -361,10 +359,7 @@ pub async fn claude(paths: &Paths, data: &Path, refresh: bool) -> Result<ClaudeA
     if let Ok(bytes) = serde_json::to_vec(&listed) {
         if std::fs::write(&kept, bytes).is_ok() {
             if let Ok(meta) = std::fs::metadata(&kept) {
-                CLAUDE_LIST_CACHE
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(kept, (meta.len(), modified_nanos(&meta), listed.clone()));
+                CLAUDE_LIST_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(kept, (meta.len(), modified_nanos(&meta), listed.clone()));
             }
         }
     }
@@ -498,12 +493,7 @@ fn unescape_html_attr(s: &str) -> String {
     if !s.contains('&') {
         return s.to_owned();
     }
-    s.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    s.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
 }
 
 fn ref_fragment(raw: &str) -> Option<&str> {
@@ -585,10 +575,7 @@ fn escape_closing_tag(content: &str, tag: &str) -> String {
     let mut last = 0;
     let mut i = 0;
     while i + needle_len <= bytes.len() {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && bytes[i + 2..i + needle_len].eq_ignore_ascii_case(tag_bytes)
-        {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' && bytes[i + 2..i + needle_len].eq_ignore_ascii_case(tag_bytes) {
             out.push_str(&content[last..i]);
             out.push_str("<\\/");
             out.push_str(&content[i + 2..i + needle_len]);
@@ -775,11 +762,7 @@ fn scan_css(css: &str) -> Vec<CssToken> {
             continue;
         }
         // @import
-        if bytes[i] == b'@'
-            && i + 7 <= len
-            && bytes[i..i + 7].eq_ignore_ascii_case(b"@import")
-            && (i + 7 == len || !is_css_ident_char(bytes[i + 7]))
-        {
+        if bytes[i] == b'@' && i + 7 <= len && bytes[i..i + 7].eq_ignore_ascii_case(b"@import") && (i + 7 == len || !is_css_ident_char(bytes[i + 7])) {
             let rule_start = i;
             let after_kw = skip_css_ws_and_comments(bytes, i + 7);
             let parsed = if after_kw < len && (bytes[after_kw] == b'"' || bytes[after_kw] == b'\'') {
@@ -967,10 +950,7 @@ fn find_closing_tag(bytes: &[u8], from: usize, tag: &[u8]) -> Option<(usize, usi
     let len = bytes.len();
     let mut i = from;
     while i + 2 + tag.len() < len {
-        if bytes[i] == b'<'
-            && bytes[i + 1] == b'/'
-            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
-        {
+        if bytes[i] == b'<' && bytes[i + 1] == b'/' && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag) {
             let after = i + 2 + tag.len();
             if bytes[after] == b'>' || bytes[after] == b'/' || bytes[after].is_ascii_whitespace() {
                 let mut gt = after;
@@ -1167,29 +1147,13 @@ fn scan_html(html: &str) -> (Vec<HtmlTag>, Option<usize>) {
         let name = &bytes[name_start..name_end];
         if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") {
             let (body_end, elem_end) = find_closing_tag(bytes, tag_end, name).unwrap_or((len, len));
-            tags.push(HtmlTag {
-                name_start,
-                name_end,
-                tag_start: lt,
-                tag_end,
-                body_range: Some((tag_end, body_end)),
-                elem_end,
-                attrs,
-            });
+            tags.push(HtmlTag { name_start, name_end, tag_start: lt, tag_end, body_range: Some((tag_end, body_end)), elem_end, attrs });
             i = elem_end;
         } else if name.eq_ignore_ascii_case(b"textarea") || name.eq_ignore_ascii_case(b"title") {
             let (_, elem_end) = find_closing_tag(bytes, tag_end, name).unwrap_or((len, len));
             i = elem_end;
         } else {
-            tags.push(HtmlTag {
-                name_start,
-                name_end,
-                tag_start: lt,
-                tag_end,
-                body_range: None,
-                elem_end: tag_end,
-                attrs,
-            });
+            tags.push(HtmlTag { name_start, name_end, tag_start: lt, tag_end, body_range: None, elem_end: tag_end, attrs });
             i = tag_end;
         }
     }
@@ -1204,10 +1168,7 @@ fn link_kind(tag: &HtmlTag, html: &str) -> Option<&'static str> {
     for tok in rel.split_ascii_whitespace() {
         if tok.eq_ignore_ascii_case("stylesheet") {
             is_stylesheet = true;
-        } else if tok.eq_ignore_ascii_case("icon")
-            || tok.eq_ignore_ascii_case("apple-touch-icon")
-            || tok.eq_ignore_ascii_case("mask-icon")
-        {
+        } else if tok.eq_ignore_ascii_case("icon") || tok.eq_ignore_ascii_case("apple-touch-icon") || tok.eq_ignore_ascii_case("mask-icon") {
             is_icon = true;
         }
     }
@@ -1311,11 +1272,7 @@ fn is_classic_script_type(tag: &HtmlTag, html: &str) -> bool {
         return true;
     };
     let t = val.trim().to_ascii_lowercase();
-    t.is_empty()
-        || t == "text/javascript"
-        || t == "application/javascript"
-        || t == "text/ecmascript"
-        || t == "application/ecmascript"
+    t.is_empty() || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/ecmascript"
 }
 
 /// Rewrites an HTML page to inline fetched CSS, JS, and assets, leaving unfetched references and all other bytes intact.
@@ -1513,8 +1470,7 @@ fn rewrite_html(html: &str, artifact_url: &str, files: &HashMap<String, FetchedF
 // --- File list parsing, selection, fetching, and verification ---
 
 fn is_css_file(content_type: &str, path: &str) -> bool {
-    content_type.to_ascii_lowercase().contains("css")
-        || path.rsplit('.').next().is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
+    content_type.to_ascii_lowercase().contains("css") || path.rsplit('.').next().is_some_and(|ext| ext.eq_ignore_ascii_case("css"))
 }
 
 fn is_css_or_js(file: &ListedFile) -> bool {
@@ -1522,10 +1478,7 @@ fn is_css_or_js(file: &ListedFile) -> bool {
     if ct.contains("css") || ct.contains("javascript") || ct.contains("ecmascript") {
         return true;
     }
-    file.norm
-        .rsplit('.')
-        .next()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("css") || ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
+    file.norm.rsplit('.').next().is_some_and(|ext| ext.eq_ignore_ascii_case("css") || ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
 }
 
 fn parse_file_list(data: &Value) -> Option<Vec<ListedFile>> {
@@ -1537,19 +1490,9 @@ fn parse_file_list(data: &Value) -> Option<Vec<ListedFile>> {
         let Some(sha256) = entry["sha256"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
             continue;
         };
-        let content_type = entry["content_type"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
+        let content_type = entry["content_type"].as_str().filter(|s| !s.is_empty()).unwrap_or("application/octet-stream").to_owned();
         let size_bytes = entry["size_bytes"].as_u64().unwrap_or(0);
-        out.push(ListedFile {
-            path: path.to_owned(),
-            norm,
-            content_type,
-            size_bytes,
-            sha256: sha256.to_ascii_lowercase(),
-        });
+        out.push(ListedFile { path: path.to_owned(), norm, content_type, size_bytes, sha256: sha256.to_ascii_lowercase() });
     }
     Some(out)
 }
@@ -1558,17 +1501,9 @@ fn parse_file_list(data: &Value) -> Option<Vec<ListedFile>> {
 /// prioritizing CSS & JS first then smallest files, stopping at 12 MB total.
 fn select_files(refs: &[String], listed: &[ListedFile], already: &HashSet<String>, mut used_bytes: u64) -> Vec<ListedFile> {
     let wanted: HashSet<&str> = refs.iter().map(String::as_str).collect();
-    let mut candidates: Vec<ListedFile> = listed
-        .iter()
-        .filter(|f| wanted.contains(f.norm.as_str()) && !already.contains(&f.norm) && f.size_bytes <= MAX_BUNDLE_FILE_BYTES)
-        .cloned()
-        .collect();
-    candidates.sort_by(|a, b| {
-        is_css_or_js(b)
-            .cmp(&is_css_or_js(a))
-            .then_with(|| a.size_bytes.cmp(&b.size_bytes))
-            .then_with(|| a.norm.cmp(&b.norm))
-    });
+    let mut candidates: Vec<ListedFile> =
+        listed.iter().filter(|f| wanted.contains(f.norm.as_str()) && !already.contains(&f.norm) && f.size_bytes <= MAX_BUNDLE_FILE_BYTES).cloned().collect();
+    candidates.sort_by(|a, b| is_css_or_js(b).cmp(&is_css_or_js(a)).then_with(|| a.size_bytes.cmp(&b.size_bytes)).then_with(|| a.norm.cmp(&b.norm)));
     let mut chosen = Vec::new();
     let mut chosen_norms = HashSet::new();
     for file in candidates {
@@ -1651,13 +1586,7 @@ fn read_verified_files(dir: &Path, expected: &[ListedFile]) -> HashMap<String, F
         if !sha256_hex(&bytes).eq_ignore_ascii_case(&file.sha256) {
             continue;
         }
-        out.insert(
-            file.norm.clone(),
-            FetchedFile {
-                content_type: file.content_type.clone(),
-                bytes,
-            },
-        );
+        out.insert(file.norm.clone(), FetchedFile { content_type: file.content_type.clone(), bytes });
     }
     out
 }
@@ -1676,12 +1605,9 @@ async fn fetch_claude_files(paths: &Paths, data: &Path, url: &str, files: &[List
             let input = json!({"action": "read", "url": url, "paths": req_paths});
             let (text, _) = ask_claude(paths, data, &input).await?;
             let single = (chunk.len() == 1).then(|| chunk[0].path.as_str());
-            let dir = parse_saved_dir(&text, single)
-                .ok_or_else(|| "Claude Code did not say where the artifact files were saved.".to_owned())?;
+            let dir = parse_saved_dir(&text, single).ok_or_else(|| "Claude Code did not say where the artifact files were saved.".to_owned())?;
             let expected: Vec<ListedFile> = chunk.to_vec();
-            tokio::task::spawn_blocking(move || read_verified_files(&dir, &expected))
-                .await
-                .map_err(|e| e.to_string())
+            tokio::task::spawn_blocking(move || read_verified_files(&dir, &expected)).await.map_err(|e| e.to_string())
         }
     }))
     .await?;
@@ -1753,9 +1679,7 @@ pub fn claude_page_path(data: &Path, url: &str, version: &str) -> Option<PathBuf
     }
     let plain = folder.join(format!("{version}.html"));
     if plain.is_file() {
-        let needs_files = std::fs::read_to_string(&plain)
-            .map(|html| !collect_html_refs(&html).is_empty())
-            .unwrap_or(false);
+        let needs_files = std::fs::read_to_string(&plain).map(|html| !collect_html_refs(&html).is_empty()).unwrap_or(false);
         return Some(if needs_files { whole } else { plain });
     }
     Some(plain)
@@ -1938,10 +1862,14 @@ mod tests {
         assert!(claude_listed(&json!({})).is_none());
 
         // Lists saved before `kind` existed deserialize cleanly with empty `kind`.
-        let legacy: ClaudeArtifact = serde_json::from_str(r#"{"title":"Old","url":"https://claude.ai/artifact/Old1","updatedAt":"2026-01-01T00:00:00Z","page":true}"#).unwrap();
+        let legacy: ClaudeArtifact =
+            serde_json::from_str(r#"{"title":"Old","url":"https://claude.ai/artifact/Old1","updatedAt":"2026-01-01T00:00:00Z","page":true}"#).unwrap();
         assert_eq!(legacy.kind, "");
 
-        assert_eq!(claude_page("[Artifact x; raw HTML follows]\ndata:\n<cowritten-artifact-html>\n<!doctype html><p>Hi</p>\n</cowritten-artifact-html>").as_deref(), Some("<!doctype html><p>Hi</p>"));
+        assert_eq!(
+            claude_page("[Artifact x; raw HTML follows]\ndata:\n<cowritten-artifact-html>\n<!doctype html><p>Hi</p>\n</cowritten-artifact-html>").as_deref(),
+            Some("<!doctype html><p>Hi</p>")
+        );
         let scratch = tempfile::tempdir().unwrap();
         let saved = scratch.path().join("artifact-1.html");
         std::fs::write(&saved, "<p>Big</p>").unwrap();
@@ -2036,12 +1964,7 @@ mod tests {
 "#;
         assert_eq!(
             collect_css_refs(css, "assets/css"),
-            vec![
-                "assets/css/tokens.css",
-                "assets/shared/reset.css",
-                "assets/css/fonts/inter.woff2",
-                "assets/img/hero.webp",
-            ]
+            vec!["assets/css/tokens.css", "assets/shared/reset.css", "assets/css/fonts/inter.woff2", "assets/img/hero.webp",]
         );
     }
 
@@ -2068,53 +1991,14 @@ mod tests {
         let mut files = HashMap::new();
         files.insert(
             "assets/site.css".to_owned(),
-            FetchedFile {
-                content_type: "text/css".to_owned(),
-                bytes: b"@import \"sub.css\";\n.a{background:url(../img/a.png);content:'</style>'}" .to_vec(),
-            },
+            FetchedFile { content_type: "text/css".to_owned(), bytes: b"@import \"sub.css\";\n.a{background:url(../img/a.png);content:'</style>'}".to_vec() },
         );
-        files.insert(
-            "assets/sub.css".to_owned(),
-            FetchedFile {
-                content_type: "text/css".to_owned(),
-                bytes: b"h1{color:red}".to_vec(),
-            },
-        );
-        files.insert(
-            "assets/first.js".to_owned(),
-            FetchedFile {
-                content_type: "text/javascript".to_owned(),
-                bytes: b"console.log('1</script>');".to_vec(),
-            },
-        );
-        files.insert(
-            "assets/mod.js".to_owned(),
-            FetchedFile {
-                content_type: "text/javascript".to_owned(),
-                bytes: b"export const x = 1;".to_vec(),
-            },
-        );
-        files.insert(
-            "assets/second.js".to_owned(),
-            FetchedFile {
-                content_type: "text/javascript".to_owned(),
-                bytes: b"console.log('2');".to_vec(),
-            },
-        );
-        files.insert(
-            "img/a.png".to_owned(),
-            FetchedFile {
-                content_type: "image/png".to_owned(),
-                bytes: vec![1, 2, 3],
-            },
-        );
-        files.insert(
-            "brand/icons.svg".to_owned(),
-            FetchedFile {
-                content_type: "image/svg+xml".to_owned(),
-                bytes: b"<svg id=\"arrow\"></svg>".to_vec(),
-            },
-        );
+        files.insert("assets/sub.css".to_owned(), FetchedFile { content_type: "text/css".to_owned(), bytes: b"h1{color:red}".to_vec() });
+        files.insert("assets/first.js".to_owned(), FetchedFile { content_type: "text/javascript".to_owned(), bytes: b"console.log('1</script>');".to_vec() });
+        files.insert("assets/mod.js".to_owned(), FetchedFile { content_type: "text/javascript".to_owned(), bytes: b"export const x = 1;".to_vec() });
+        files.insert("assets/second.js".to_owned(), FetchedFile { content_type: "text/javascript".to_owned(), bytes: b"console.log('2');".to_vec() });
+        files.insert("img/a.png".to_owned(), FetchedFile { content_type: "image/png".to_owned(), bytes: vec![1, 2, 3] });
+        files.insert("brand/icons.svg".to_owned(), FetchedFile { content_type: "image/svg+xml".to_owned(), bytes: b"<svg id=\"arrow\"></svg>".to_vec() });
 
         let artifact_url = "https://claude.ai/artifact/AbCd1234";
         let out = rewrite_html(html, artifact_url, &files);

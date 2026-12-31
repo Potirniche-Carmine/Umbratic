@@ -67,7 +67,8 @@ pub fn read(value: serde_json::Value) -> Result<Schedule, String> {
 /// A local time of day, "09:00" or "9:00".
 fn time_of(text: &str) -> Result<NaiveTime, String> {
     let (hours, minutes) = text.trim().split_once(':').ok_or_else(|| format!("`{text}` is not a time: write it as 09:00."))?;
-    let number = |part: &str| (!part.is_empty() && part.len() <= 2 && part.bytes().all(|digit| digit.is_ascii_digit())).then(|| part.parse::<u32>().ok()).flatten();
+    let number =
+        |part: &str| (!part.is_empty() && part.len() <= 2 && part.bytes().all(|digit| digit.is_ascii_digit())).then(|| part.parse::<u32>().ok()).flatten();
     match (number(hours), number(minutes).filter(|_| minutes.len() == 2)) {
         (Some(hours), Some(minutes)) => NaiveTime::from_hms_opt(hours, minutes, 0).ok_or_else(|| format!("`{text}` is not a time of day.")),
         _ => Err(format!("`{text}` is not a time: write it as 09:00.")),
@@ -124,7 +125,9 @@ impl Schedule {
                 Ok(Schedule::Weekly { days, time: start, until })
             }
             Schedule::Every { minutes } if (FEWEST_MINUTES..=MOST_MINUTES).contains(&minutes) => Ok(Schedule::Every { minutes }),
-            Schedule::Every { .. } => Err(format!("A repeating schedule runs every {FEWEST_MINUTES} minutes at the most often, and every four weeks at the least.")),
+            Schedule::Every { .. } => {
+                Err(format!("A repeating schedule runs every {FEWEST_MINUTES} minutes at the most often, and every four weeks at the least."))
+            }
         }
     }
 }
@@ -397,10 +400,7 @@ mod tests {
             Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) }
         );
         // `until` equal to `time` drops the window.
-        assert_eq!(
-            read(json!({"kind": "daily", "time": "7:00", "until": "07:00"})).unwrap(),
-            Schedule::Daily { time: "07:00".into(), until: None }
-        );
+        assert_eq!(read(json!({"kind": "daily", "time": "7:00", "until": "07:00"})).unwrap(), Schedule::Daily { time: "07:00".into(), until: None });
         // Past-midnight window is kept as written.
         assert_eq!(
             read(json!({"kind": "daily", "time": "23:00", "until": "1:00"})).unwrap(),
@@ -501,7 +501,10 @@ mod tests {
         let sat_early = local(&zone, "2026-12-19 00:30");
         assert_eq!(next_run_in_with(&friday_night, sat_early, None, &zone, 0.0), Some(sat_early + 1));
         assert_eq!(shown(&zone, next_run_in_with(&friday_night, sat_early, None, &zone, 1.0).unwrap()), "Sat 2026-12-19 01:00 EST");
-        assert_eq!(shown(&zone, next_run_in_with(&friday_night, sat_early, Some(local(&zone, "2026-12-18 23:45")), &zone, 0.0).unwrap()), "Fri 2026-12-25 23:00 EST");
+        assert_eq!(
+            shown(&zone, next_run_in_with(&friday_night, sat_early, Some(local(&zone, "2026-12-18 23:45")), &zone, 0.0).unwrap()),
+            "Fri 2026-12-25 23:00 EST"
+        );
 
         // Once with a window: `at` may already have begun if `until` is still ahead.
         let once = Schedule::Once { at: local(&zone, "2026-12-19 15:00"), until: Some(local(&zone, "2026-12-19 16:00")) };

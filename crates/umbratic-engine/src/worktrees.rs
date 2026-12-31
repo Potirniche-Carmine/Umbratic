@@ -22,34 +22,10 @@ const MAX_FS_ENTRIES: usize = 5_000;
 const MAX_FS_DEPTH: usize = 10;
 
 /// Dependency caches and build directories preserved across `git clean -fd` inside persistent worker seats.
-const PRESERVED_CACHES: &[&str] = &[
-    "node_modules",
-    "target",
-    ".venv",
-    "venv",
-    ".next",
-    ".nuxt",
-    "dist",
-    "build",
-    ".turbo",
-    ".cache",
-    "Pods",
-    "vendor",
-    "__pycache__",
-    ".gradle",
-];
+const PRESERVED_CACHES: &[&str] =
+    &["node_modules", "target", ".venv", "venv", ".next", ".nuxt", "dist", "build", ".turbo", ".cache", "Pods", "vendor", "__pycache__", ".gradle"];
 
-const WALK_SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".venv",
-    "__pycache__",
-    "vendor",
-];
+const WALK_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".next", ".venv", "__pycache__", "vendor"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoInfo {
@@ -108,10 +84,7 @@ pub struct DiffReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FolderBaseline {
-    Git {
-        head: Option<String>,
-        fingerprint: u64,
-    },
+    Git { head: Option<String>, fingerprint: u64 },
     Fs(Vec<(String, u64, u128)>),
 }
 
@@ -310,26 +283,17 @@ async fn is_git_worktree(paths: &Paths, dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    paths
-        .git(dir, &["rev-parse", "--is-inside-work-tree"])
-        .await
-        .is_ok_and(|out| out.success && out.stdout.trim() == "true")
+    paths.git(dir, &["rev-parse", "--is-inside-work-tree"]).await.is_ok_and(|out| out.success && out.stdout.trim() == "true")
 }
 
 async fn commit_prefix(paths: &Paths, dir: &Path) -> Vec<String> {
     let mut prefix = vec!["-c".to_owned(), "commit.gpgsign=false".to_owned()];
-    let has_name = paths
-        .git(dir, &["config", "--get", "user.name"])
-        .await
-        .is_ok_and(|out| out.success && !out.stdout.trim().is_empty());
+    let has_name = paths.git(dir, &["config", "--get", "user.name"]).await.is_ok_and(|out| out.success && !out.stdout.trim().is_empty());
     if !has_name {
         prefix.push("-c".to_owned());
         prefix.push("user.name=Umbratic".to_owned());
     }
-    let has_email = paths
-        .git(dir, &["config", "--get", "user.email"])
-        .await
-        .is_ok_and(|out| out.success && !out.stdout.trim().is_empty());
+    let has_email = paths.git(dir, &["config", "--get", "user.email"]).await.is_ok_and(|out| out.success && !out.stdout.trim().is_empty());
     if !has_email {
         prefix.push("-c".to_owned());
         prefix.push("user.email=umbratic@local".to_owned());
@@ -384,14 +348,7 @@ pub async fn inspect_repo(paths: &Paths, folder: &Path) -> Result<Option<RepoInf
         None => None,
     };
 
-    Ok(Some(RepoInfo {
-        root,
-        rel_prefix,
-        base_branch,
-        base_commit,
-        detached,
-        remote_label,
-    }))
+    Ok(Some(RepoInfo { root, rel_prefix, base_branch, base_commit, detached, remote_label }))
 }
 
 /// What a chat's working folder `dir` says of its branch, for the buttons over the message box: a few quick local git
@@ -675,9 +632,7 @@ pub async fn ensure_team_worktree(
         (branch, base_branch, stored_base_commit.unwrap_or(&info.base_commit).to_owned())
     } else {
         let branch = allocate_branch(paths, &info.root, ws_name, ws_id).await?;
-        let added = paths
-            .git(&info.root, &["worktree", "add", "-b", &branch, &t_dir_str, &info.base_commit])
-            .await?;
+        let added = paths.git(&info.root, &["worktree", "add", "-b", &branch, &t_dir_str, &info.base_commit]).await?;
         if !added.success {
             return Err(git_err("Could not create the channel workspace", &added));
         }
@@ -688,15 +643,7 @@ pub async fn ensure_team_worktree(
     store.set_channel_git(ws_id, &branch, &base_branch, &base_commit)?;
     let run_base_commit = rev_parse(paths, &t_dir, "HEAD").await?;
 
-    Ok(Some(ActiveWorktree {
-        repo_root: info.root,
-        rel_prefix: info.rel_prefix,
-        team_dir: t_dir,
-        branch,
-        base_branch,
-        base_commit,
-        run_base_commit,
-    }))
+    Ok(Some(ActiveWorktree { repo_root: info.root, rel_prefix: info.rel_prefix, team_dir: t_dir, branch, base_branch, base_commit, run_base_commit }))
 }
 
 async fn clean_worktree_preserving(paths: &Paths, dir: &Path, copy_ignored: &[String]) -> Result<(), String> {
@@ -744,8 +691,7 @@ pub async fn prepare_worker_worktree(
     if !dir.exists() || !is_git_worktree(paths, &dir).await {
         remove_workspace(data_dir, &dir);
         forget_missing_workspaces(paths, repo_root, data_dir).await;
-        std::fs::create_dir_all(channel_root(data_dir, ws_id))
-            .map_err(|error| format!("Could not prepare worker workspace: {error}."))?;
+        std::fs::create_dir_all(channel_root(data_dir, ws_id)).map_err(|error| format!("Could not prepare worker workspace: {error}."))?;
         let dir_str = dir.to_string_lossy().into_owned();
         let added = paths.git(repo_root, &["worktree", "add", "--detach", &dir_str, &ws_tip]).await?;
         if !added.success {
@@ -823,13 +769,7 @@ fn links_outside(worktree_dir: &Path, rel_path: &str) -> bool {
 
 /// Stages and commits working tree changes inside `worktree_dir` (never staging newly added `copy_ignored` files or
 /// links to somewhere outside it), completes any resolved `MERGE_HEAD`, and optionally updates hidden `ref_name`.
-pub async fn snapshot_seat(
-    paths: &Paths,
-    worktree_dir: &Path,
-    ref_name: Option<&str>,
-    message: &str,
-    copy_ignored: &[String],
-) -> Result<SeatSnapshot, String> {
+pub async fn snapshot_seat(paths: &Paths, worktree_dir: &Path, ref_name: Option<&str>, message: &str, copy_ignored: &[String]) -> Result<SeatSnapshot, String> {
     let add = paths.git(worktree_dir, &["add", "-A"]).await?;
     if !add.success {
         return Err(git_err("Could not stage workspace changes", &add));
@@ -849,14 +789,8 @@ pub async fn snapshot_seat(
         }
     }
 
-    let in_merge = paths
-        .git(worktree_dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .await
-        .is_ok_and(|out| out.success);
-    let has_staged = paths
-        .git(worktree_dir, &["diff", "--cached", "--quiet"])
-        .await
-        .is_ok_and(|out| !out.success);
+    let in_merge = paths.git(worktree_dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).await.is_ok_and(|out| out.success);
+    let has_staged = paths.git(worktree_dir, &["diff", "--cached", "--quiet"]).await.is_ok_and(|out| !out.success);
 
     let committed = if in_merge || has_staged {
         let prefix = commit_prefix(paths, worktree_dir).await;
@@ -956,10 +890,7 @@ fn truncate_diff(diff: String) -> String {
     let Some((end, _)) = diff.char_indices().nth(MAX_DIFF_CHARS) else {
         return diff;
     };
-    format!(
-        "{}\n... [diff truncated; inspect remaining files directly in this folder]",
-        &diff[..end]
-    )
+    format!("{}\n... [diff truncated; inspect remaining files directly in this folder]", &diff[..end])
 }
 
 /// Returns `Ok(None)` when zero files changed between `from_commit` and `HEAD` in `team_dir`.
@@ -1010,10 +941,7 @@ fn walk_folder_snapshot(root: &Path) -> Vec<(String, u64, u128)> {
             } else if ft.is_file() {
                 let meta = entry.metadata().ok();
                 let size = meta.as_ref().map_or(0, |m| m.len());
-                let mtime = meta
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_nanos());
+                let mtime = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
                 out.push((rel, size, mtime));
             }
         }
@@ -1025,17 +953,8 @@ fn walk_folder_snapshot(root: &Path) -> Vec<(String, u64, u128)> {
 /// Captures a lightweight baseline for non-isolated runs (a DM in its folder, or a folder that is not a git repo).
 pub async fn capture_direct_baseline(paths: &Paths, folder: &Path) -> FolderBaseline {
     if is_git_worktree(paths, folder).await {
-        let head = paths
-            .git(folder, &["rev-parse", "--verify", "HEAD"])
-            .await
-            .ok()
-            .filter(|out| out.success)
-            .map(|out| out.stdout.trim().to_owned());
-        let status = paths
-            .git(folder, &["status", "--porcelain"])
-            .await
-            .map(|out| out.stdout)
-            .unwrap_or_default();
+        let head = paths.git(folder, &["rev-parse", "--verify", "HEAD"]).await.ok().filter(|out| out.success).map(|out| out.stdout.trim().to_owned());
+        let status = paths.git(folder, &["status", "--porcelain"]).await.map(|out| out.stdout).unwrap_or_default();
         let diff = if head.is_some() {
             paths.git(folder, &["diff", "HEAD"]).await.map(|out| out.stdout).unwrap_or_default()
         } else {
@@ -1056,17 +975,8 @@ pub async fn direct_changes_since(paths: &Paths, folder: &Path, baseline: &Folde
             if !is_git_worktree(paths, folder).await {
                 return Ok(None);
             }
-            let cur_head = paths
-                .git(folder, &["rev-parse", "--verify", "HEAD"])
-                .await
-                .ok()
-                .filter(|out| out.success)
-                .map(|out| out.stdout.trim().to_owned());
-            let status = paths
-                .git(folder, &["status", "--porcelain"])
-                .await
-                .map(|out| out.stdout)
-                .unwrap_or_default();
+            let cur_head = paths.git(folder, &["rev-parse", "--verify", "HEAD"]).await.ok().filter(|out| out.success).map(|out| out.stdout.trim().to_owned());
+            let status = paths.git(folder, &["status", "--porcelain"]).await.map(|out| out.stdout).unwrap_or_default();
             let cur_diff = if cur_head.is_some() {
                 paths.git(folder, &["diff", "HEAD"]).await.map(|out| out.stdout).unwrap_or_default()
             } else {
@@ -1144,11 +1054,7 @@ pub async fn direct_changes_since(paths: &Paths, folder: &Path, baseline: &Folde
                 return Ok(None);
             }
             let summary = changed.join("\n");
-            Ok(Some(DiffReport {
-                stat: summary.clone(),
-                diff: truncate_diff(summary),
-                files_changed,
-            }))
+            Ok(Some(DiffReport { stat: summary.clone(), diff: truncate_diff(summary), files_changed }))
         }
     }
 }
@@ -1187,14 +1093,7 @@ pub async fn existing_team_cwd(paths: &Paths, data_dir: &Path, folder_path: &Pat
 
 /// Removes all worktrees and hidden `refs/umbratic/<ws_id>/*` refs for a deleted channel.
 /// Deletes `branch` ONLY if it is already fully merged into `base_branch` — never drops unmerged work.
-pub async fn cleanup_channel(
-    paths: &Paths,
-    data_dir: &Path,
-    folder_path: &Path,
-    ws_id: &str,
-    branch: Option<&str>,
-    base_branch: Option<&str>,
-) {
+pub async fn cleanup_channel(paths: &Paths, data_dir: &Path, folder_path: &Path, ws_id: &str, branch: Option<&str>, base_branch: Option<&str>) {
     let repo_root = if folder_path.is_dir() {
         paths
             .git(folder_path, &["rev-parse", "--show-toplevel"])
@@ -1241,10 +1140,7 @@ pub async fn cleanup_channel(
     if let (Some(branch), Some(base_branch)) = (branch, base_branch) {
         let branch_ref = format!("refs/heads/{branch}");
         if ref_exists(paths, &root, &branch_ref).await.unwrap_or(false) {
-            let merged = paths
-                .git(&root, &["merge-base", "--is-ancestor", &branch_ref, base_branch])
-                .await
-                .is_ok_and(|out| out.success);
+            let merged = paths.git(&root, &["merge-base", "--is-ancestor", &branch_ref, base_branch]).await.is_ok_and(|out| out.success);
             if merged {
                 let _ = paths.git(&root, &["branch", "-d", branch]).await;
             }
@@ -1254,14 +1150,7 @@ pub async fn cleanup_channel(
 
 /// Returns `true` when deleting `ws_id` could drop work that exists nowhere else (uncommitted changes in any of
 /// its worktrees, commits on its branch or worktrees not in `base_branch`), or when that cannot be determined.
-pub async fn has_unlanded_work(
-    paths: &Paths,
-    data_dir: &Path,
-    folder_path: &Path,
-    ws_id: &str,
-    branch: Option<&str>,
-    base_branch: Option<&str>,
-) -> bool {
+pub async fn has_unlanded_work(paths: &Paths, data_dir: &Path, folder_path: &Path, ws_id: &str, branch: Option<&str>, base_branch: Option<&str>) -> bool {
     let ws_root = channel_root(data_dir, ws_id);
     let has_ws_root = crate::store::is_inside(&data_dir.join("worktrees"), &ws_root) && ws_root.is_dir();
     let entries: Vec<PathBuf> = if has_ws_root {
@@ -1442,11 +1331,7 @@ pub async fn landing_summary(
         return Ok(None);
     }
     let base_head_ref = format!("refs/heads/{base_branch}");
-    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await? {
-        base_head_ref
-    } else {
-        base_commit.to_owned()
-    };
+    let base_ref = if ref_exists(paths, repo_root, &base_head_ref).await? { base_head_ref } else { base_commit.to_owned() };
 
     let count_range = format!("{base_ref}..{branch_ref}");
     let count_out = paths.git(repo_root, &["rev-list", "--count", &count_range]).await?;
@@ -1531,9 +1416,7 @@ async fn local_files_in_the_way(paths: &Paths, repo_root: &Path, base_ref: &str,
         }
         tracked.extend(listed.stdout.split('\0').filter(|path| !path.is_empty()).map(str::to_owned));
     }
-    standing.retain(|path| {
-        !tracked.iter().any(|kept| kept.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
-    });
+    standing.retain(|path| !tracked.iter().any(|kept| kept.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))));
     Ok(standing)
 }
 
@@ -1725,12 +1608,7 @@ pub async fn apply_to_base(
         Apply::Squash { from, to, title } => match squash_onto(paths, team_dir, &base_ref, from, to, title).await? {
             Squashed::Commit(commit) => commit,
             Squashed::Empty => return Ok(Applied::Nothing),
-            Squashed::Conflict(files) => {
-                return stop(format!(
-                    "{now} has changed in {} since this task started, in the same places.",
-                    some_names(&files)
-                ))
-            }
+            Squashed::Conflict(files) => return stop(format!("{now} has changed in {} since this task started, in the same places.", some_names(&files))),
         },
     };
 
@@ -1745,10 +1623,7 @@ pub async fn apply_to_base(
     if let Apply::Squash { .. } = how {
         let local = local_changes_in(paths, repo_root, &base_ref, &target).await?;
         if !local.is_empty() {
-            return stop(format!(
-                "Your folder has unsaved changes in {}, which these changes also change.",
-                some_names(&local)
-            ));
+            return stop(format!("Your folder has unsaved changes in {}, which these changes also change.", some_names(&local)));
         }
     }
 
@@ -1988,10 +1863,7 @@ pub async fn prepare_conflict_resolution(
     let files = conflicted_files(paths, team_dir).await;
     if files.is_empty() {
         let _ = paths.git(team_dir, &["merge", "--abort"]).await;
-        return Err(sanitize_git_error(
-            &format!("Could not prepare {base_branch} changes for conflict resolution."),
-            &merged.stderr,
-        ));
+        return Err(sanitize_git_error(&format!("Could not prepare {base_branch} changes for conflict resolution."), &merged.stderr));
     }
     Ok(ConflictPrep::NeedsTeam { files })
 }
@@ -2083,42 +1955,13 @@ mod tests {
         assert_eq!(info.remote_label.as_deref(), Some("GitHub"));
 
         // Read-only run stays lazy without creating a worktree.
-        let read_only = ensure_team_worktree(
-            &paths,
-            &store,
-            &data,
-            &repo,
-            &ws2,
-            "Login Fix",
-            None,
-            None,
-            None,
-            Access::Read,
-            &[".env".into()],
-        )
-        .await
-        .unwrap();
+        let read_only = ensure_team_worktree(&paths, &store, &data, &repo, &ws2, "Login Fix", None, None, None, Access::Read, &[".env".into()]).await.unwrap();
         assert!(read_only.is_none());
         assert!(!team_dir(&data, &ws2).exists());
 
         // Write-capable run creates `team/`, copies safe ignored files, and skips oversized/symlinks.
         let copy_patterns = vec![".env".into(), ".env.unignored".into(), "huge.env".into(), ".env.link".into()];
-        let wt1 = ensure_team_worktree(
-            &paths,
-            &store,
-            &data,
-            &repo,
-            &ws1,
-            "Login Fix",
-            None,
-            None,
-            None,
-            Access::Auto,
-            &copy_patterns,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let wt1 = ensure_team_worktree(&paths, &store, &data, &repo, &ws1, "Login Fix", None, None, None, Access::Auto, &copy_patterns).await.unwrap().unwrap();
         assert_eq!(wt1.branch, "umbratic/login-fix");
         assert_eq!(wt1.base_branch, "release/1.2");
         assert_eq!(std::fs::read_to_string(wt1.team_dir.join(".env")).unwrap(), "SECRET=123\n");
@@ -2127,22 +1970,7 @@ mod tests {
         assert!(!wt1.team_dir.join(".env.link").exists());
 
         // Second channel with same name allocates suffixed branch.
-        let wt2 = ensure_team_worktree(
-            &paths,
-            &store,
-            &data,
-            &repo,
-            &ws2,
-            "Login Fix",
-            None,
-            None,
-            None,
-            Access::Auto,
-            &copy_patterns,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let wt2 = ensure_team_worktree(&paths, &store, &data, &repo, &ws2, "Login Fix", None, None, None, Access::Auto, &copy_patterns).await.unwrap().unwrap();
         assert_eq!(wt2.branch, "umbratic/login-fix-2");
 
         // Snapshotting does not stage/commit untracked copy_ignored files even when not in .gitignore.
@@ -2165,18 +1993,11 @@ mod tests {
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
         let ws = channel(&store, &repo, "Feature");
 
-        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()])
-            .await
-            .unwrap()
-            .unwrap();
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()]).await.unwrap().unwrap();
 
         // Provision worker-1 and worker-2; place a dependency cache in worker-1.
-        let w1 = prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()])
-            .await
-            .unwrap();
-        let w2 = prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-2", &wt.branch, &[".env".into()])
-            .await
-            .unwrap();
+        let w1 = prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()]).await.unwrap();
+        let w2 = prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-2", &wt.branch, &[".env".into()]).await.unwrap();
         std::fs::create_dir_all(w1.join("node_modules/pkg")).unwrap();
         std::fs::write(w1.join("node_modules/pkg/index.js"), "ok").unwrap();
 
@@ -2195,20 +2016,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\n");
 
         // Merging worker-1 succeeds.
-        match merge_worker_into_team(&paths, &wt.team_dir, &w1, &wt.branch, "worker-1", &r1, &[".env".into()])
-            .await
-            .unwrap()
-        {
+        match merge_worker_into_team(&paths, &wt.team_dir, &w1, &wt.branch, "worker-1", &r1, &[".env".into()]).await.unwrap() {
             MergeOutcome::Merged { .. } => {}
             other => panic!("expected Merged for worker-1, got {other:?}"),
         }
         store.set_seat_state(&ws, "worker-1", SeatState::Clean, None).unwrap();
 
         // Merging worker-2 hits conflict on README.md; team/ stays clean and conflict markers land in worker-2/.
-        match merge_worker_into_team(&paths, &wt.team_dir, &w2, &wt.branch, "worker-2", &r2, &[".env".into()])
-            .await
-            .unwrap()
-        {
+        match merge_worker_into_team(&paths, &wt.team_dir, &w2, &wt.branch, "worker-2", &r2, &[".env".into()]).await.unwrap() {
             MergeOutcome::Conflict { files } => assert_eq!(files, vec!["README.md".to_owned()]),
             other => panic!("expected Conflict for worker-2, got {other:?}"),
         }
@@ -2219,10 +2034,7 @@ mod tests {
         // Worker-2 resolves conflict, snapshots (completing merge commit), and retries merge cleanly.
         std::fs::write(w2.join("README.md"), "from worker 1 and 2\n").unwrap();
         snapshot_seat(&paths, &w2, Some(&r2), "resolve conflict", &[".env".into()]).await.unwrap();
-        match merge_worker_into_team(&paths, &wt.team_dir, &w2, &wt.branch, "worker-2", &r2, &[".env".into()])
-            .await
-            .unwrap()
-        {
+        match merge_worker_into_team(&paths, &wt.team_dir, &w2, &wt.branch, "worker-2", &r2, &[".env".into()]).await.unwrap() {
             MergeOutcome::Merged { .. } => {}
             other => panic!("expected Merged after conflict resolution, got {other:?}"),
         }
@@ -2237,9 +2049,7 @@ mod tests {
 
         // Clean worker-1 preserves node_modules while resetting tracked changes and untracked stray files.
         std::fs::write(w1.join("stray.tmp"), "remove me").unwrap();
-        prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()])
-            .await
-            .unwrap();
+        prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()]).await.unwrap();
         assert!(w1.join("node_modules/pkg/index.js").is_file());
         assert!(!w1.join("stray.tmp").exists());
         assert_eq!(std::fs::read_to_string(w1.join("README.md")).unwrap(), "from worker 1 and 2\n");
@@ -2247,9 +2057,7 @@ mod tests {
         // Dirty worker-1 preserves edits (QUESTION:/BLOCKED: preservation).
         std::fs::write(w1.join("wip.txt"), "keep wip").unwrap();
         store.set_seat_state(&ws, "worker-1", SeatState::Dirty, None).unwrap();
-        prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()])
-            .await
-            .unwrap();
+        prepare_worker_worktree(&paths, &store, &data, &wt.repo_root, &wt.rel_prefix, &ws, "worker-1", &wt.branch, &[".env".into()]).await.unwrap();
         assert_eq!(std::fs::read_to_string(w1.join("wip.txt")).unwrap(), "keep wip");
 
         // Cleanup removes worktrees and hidden refs, while keeping unmerged branch.
@@ -2274,10 +2082,7 @@ mod tests {
         let store = Store::open(&data.join("umbratic.sqlite")).unwrap();
         let ws = channel(&store, &repo, "Feature");
 
-        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()])
-            .await
-            .unwrap()
-            .unwrap();
+        let wt = ensure_team_worktree(&paths, &store, &data, &repo, &ws, "Feature", None, None, None, Access::Auto, &[".env".into()]).await.unwrap().unwrap();
 
         // Zero ahead commits -> None.
         assert_eq!(landing_summary(&paths, &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, "run1").await.unwrap(), None);
@@ -2287,10 +2092,7 @@ mod tests {
         std::fs::write(wt.team_dir.join("added.txt"), "one\ntwo\n").unwrap();
         snapshot_seat(&paths, &wt.team_dir, None, "work", &[".env".into()]).await.unwrap();
 
-        let summary = landing_summary(&paths, &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, "run1")
-            .await
-            .unwrap()
-            .unwrap();
+        let summary = landing_summary(&paths, &wt.repo_root, &wt.branch, &wt.base_branch, &wt.base_commit, "run1").await.unwrap().unwrap();
         assert_eq!(summary.status, LandingStatus::Ready);
         assert_eq!(summary.files_changed, 2);
         assert_eq!(summary.insertions, 3);
@@ -2515,10 +2317,7 @@ mod tests {
         std::fs::write(wt.team_dir.join("README.md"), "team conflicting change\n").unwrap();
         snapshot_seat(&paths, &wt.team_dir, None, "team edit", &[".env".into()]).await.unwrap();
 
-        let summary = landing_summary(&paths, &repo, &wt.branch, &wt.base_branch, &wt.base_commit, "run2")
-            .await
-            .unwrap()
-            .unwrap();
+        let summary = landing_summary(&paths, &repo, &wt.branch, &wt.base_branch, &wt.base_commit, "run2").await.unwrap().unwrap();
         assert_eq!(summary.remote_label.as_deref(), Some("online"));
 
         // Apply hits conflict and aborts cleanly so repo keeps host content without markers.
@@ -2799,14 +2598,20 @@ mod tests {
 
         // gh not signed in: the same page, and gh asked nothing else.
         let out = scratch.path().join("out");
-        assert_eq!(open(stand_ins(&out, 1).await, "umbratic/land/task-2").await, Ok(Some("https://github.com/acme/demo/compare/main...umbratic/land/task-2?expand=1".to_owned())));
+        assert_eq!(
+            open(stand_ins(&out, 1).await, "umbratic/land/task-2").await,
+            Ok(Some("https://github.com/acme/demo/compare/main...umbratic/land/task-2?expand=1".to_owned()))
+        );
         assert_eq!(std::fs::read_to_string(out.join("gh.log")).unwrap(), "auth status --hostname github.com\n");
 
         // gh signed in: its pull request.
         let signed = scratch.path().join("in");
         assert_eq!(open(stand_ins(&signed, 0).await, "umbratic/land/task-3").await, Ok(Some("https://github.com/acme/demo/pull/7".to_owned())));
         let asked = std::fs::read_to_string(signed.join("gh.log")).unwrap();
-        assert!(asked.ends_with("pr create --repo github.com/acme/demo --base main --head umbratic/land/task-3 --title Add a --body Please add a.\n"), "{asked}");
+        assert!(
+            asked.ends_with("pr create --repo github.com/acme/demo --base main --head umbratic/land/task-3 --title Add a --body Please add a.\n"),
+            "{asked}"
+        );
 
         // A remote that is not on GitHub has no page for it.
         git_ok(&real, &repo, &["remote", "set-url", "origin", "https://git.example.com/acme/demo.git"]).await;

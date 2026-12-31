@@ -139,7 +139,8 @@ mod tests {
     use super::*;
 
     fn question() -> String {
-        json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "git push", "description": "Allow pushing to origin?"}}).to_string()
+        json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "git push", "description": "Allow pushing to origin?"}})
+            .to_string()
     }
 
     #[tokio::test]

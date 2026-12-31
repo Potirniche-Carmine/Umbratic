@@ -15,22 +15,44 @@ use crate::model::{Automation, Environment, Project, Settings, TeamSetup};
 #[derive(Deserialize)]
 #[serde(tag = "verb", content = "params", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(super) enum Alone {
-    Snapshot { fast: Option<bool> },
+    Snapshot {
+        fast: Option<bool>,
+    },
     Board {},
-    Browse { path: Option<String>, files: Option<bool> },
-    Steps { channel_id: String, run_id: String, handle: String, limit: Option<usize>, before_id: Option<i64> },
+    Browse {
+        path: Option<String>,
+        files: Option<bool>,
+    },
+    Steps {
+        channel_id: String,
+        run_id: String,
+        handle: String,
+        limit: Option<usize>,
+        before_id: Option<i64>,
+    },
     Send(super::chats::Said),
     #[serde(rename = "send.now")]
-    SendNow { channel_id: String },
+    SendNow {
+        channel_id: String,
+    },
     #[serde(rename = "send.cancel")]
-    SendCancel { channel_id: String, message_id: Option<String> },
-    Stop { channel_id: String, task_id: Option<String> },
+    SendCancel {
+        channel_id: String,
+        message_id: Option<String>,
+    },
+    Stop {
+        channel_id: String,
+        task_id: Option<String>,
+    },
     #[serde(rename = "settings.set")]
     SetSettings(Map<String, Value>),
     #[serde(rename = "team.set")]
     SetTeam(TeamChange),
     #[serde(rename = "images.read")]
-    ReadImage { path: String, max_px: Option<u32> },
+    ReadImage {
+        path: String,
+        max_px: Option<u32>,
+    },
     #[serde(rename = "computer.list")]
     Computers {},
     #[serde(rename = "app.reset")]
@@ -38,7 +60,11 @@ pub(super) enum Alone {
     #[serde(rename = "logs.read")]
     ReadLogs {},
     #[serde(rename = "feedback.send")]
-    SendFeedback { kind: String, message: String, logs: Option<bool> },
+    SendFeedback {
+        kind: String,
+        message: String,
+        logs: Option<bool>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -136,13 +162,25 @@ pub(super) enum Updates {
 #[serde(tag = "verb", content = "params", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(super) enum Environments {
     List {},
-    Connect { id: String },
-    ServerUpdate { id: String },
-    Disconnect { id: String },
-    Resolve { host: String },
+    Connect {
+        id: String,
+    },
+    ServerUpdate {
+        id: String,
+    },
+    Disconnect {
+        id: String,
+    },
+    Resolve {
+        host: String,
+    },
     /// What the person answered a question `ssh` asked (`serverprompt`); null for Cancel. `remember` keeps a password
     /// or passphrase in the system's store of passwords.
-    Answer { id: String, answer: Option<String>, remember: Option<bool> },
+    Answer {
+        id: String,
+        answer: Option<String>,
+        remember: Option<bool>,
+    },
 }
 
 impl Engine {
@@ -154,7 +192,9 @@ impl Engine {
                 }
                 self.reading(|engine| engine.snapshot()).await
             }
-            Alone::Board {} => self.reading(|engine| Ok(BoardResult { tasks: engine.store.board_tasks_view(crate::store::now() - BOARD_KEEPS, BOARD_MOST)? })).await,
+            Alone::Board {} => {
+                self.reading(|engine| Ok(BoardResult { tasks: engine.store.board_tasks_view(crate::store::now() - BOARD_KEEPS, BOARD_MOST)? })).await
+            }
             Alone::Browse { path, files } => self.reading(move |_| browse(path.as_deref(), files == Some(true))).await,
             Alone::Steps { channel_id, run_id, handle, limit, before_id } => {
                 self.flush_steps().await;
@@ -304,7 +344,9 @@ impl Engine {
             automation.next_run = match automation.schedule {
                 // A one-time run resumed after its time runs now.
                 Schedule::Once { at, until } if !rescheduled && until.is_none_or(|end| end <= now) => at,
-                Schedule::Once { .. } | Schedule::Daily { .. } | Schedule::Weekly { .. } | Schedule::Every { .. } => automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or("That time has passed.")?,
+                Schedule::Once { .. } | Schedule::Daily { .. } | Schedule::Weekly { .. } | Schedule::Every { .. } => {
+                    automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or("That time has passed.")?
+                }
             };
         }
         self.store.put_automation(&automation)?;

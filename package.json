@@ -36,7 +36,7 @@
     "test": "npm run typecheck && npm run check:version && npm run check:architecture && npm run test:rust && npm run test:ui && npm run test:native && npm run test:release",
     "lint": "npm run lint:ts && npm run lint:rust",
     "lint:ts": "oxlint --type-aware packages/app/src apps/web/src",
-    "lint:rust": "cargo clippy --workspace -- -D warnings",
+    "lint:rust": "cargo fmt --all --check && cargo clippy --workspace -- -D warnings",
     "test:rust": "cargo test --workspace",
     "test:ui": "node tests/app/run.mjs",
     "test:native": "node scripts/test-native.mjs",

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -373,11 +373,7 @@ impl BridgeResponse {
     }
 
     pub fn with_image(text: impl Into<String>, data: String, mime_type: impl Into<String>) -> Self {
-        BridgeResponse {
-            ok: true,
-            text: text.into(),
-            image: Some(BridgeImage { data, mime_type: mime_type.into() }),
-        }
+        BridgeResponse { ok: true, text: text.into(), image: Some(BridgeImage { data, mime_type: mime_type.into() }) }
     }
 }
 
@@ -529,10 +525,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<O
             return Err(format!("MCP frame exceeds {MAX_FRAME_BYTES} byte limit."));
         }
         let mut buf = vec![0u8; length];
-        reader
-            .read_exact(&mut buf)
-            .await
-            .map_err(|error| format!("Could not read MCP body: {error}."))?;
+        reader.read_exact(&mut buf).await.map_err(|error| format!("Could not read MCP body: {error}."))?;
         let text = String::from_utf8(buf).map_err(|error| format!("MCP frame is not valid UTF-8: {error}."))?;
         return Ok(Some((text, true)));
     }
@@ -540,17 +533,10 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<O
     Ok(Some((first.trim().to_owned(), false)))
 }
 
-async fn read_limited_line<R: AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    out: &mut String,
-    limit: usize,
-) -> Result<usize, String> {
+async fn read_limited_line<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, out: &mut String, limit: usize) -> Result<usize, String> {
     let mut buf = Vec::new();
     loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .map_err(|error| format!("MCP stdin read failed: {error}."))?;
+        let available = reader.fill_buf().await.map_err(|error| format!("MCP stdin read failed: {error}."))?;
         if available.is_empty() {
             if buf.is_empty() {
                 return Ok(0);
@@ -584,19 +570,9 @@ fn parse_content_length(line: &str) -> Option<usize> {
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, reply: &Value, content_length: bool) -> Result<(), String> {
     let json = serde_json::to_string(reply).map_err(|error| error.to_string())?;
-    let bytes = if content_length {
-        format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
-    } else {
-        format!("{json}\n")
-    };
-    writer
-        .write_all(bytes.as_bytes())
-        .await
-        .map_err(|error| format!("MCP stdout write failed: {error}."))?;
-    writer
-        .flush()
-        .await
-        .map_err(|error| format!("MCP stdout flush failed: {error}."))?;
+    let bytes = if content_length { format!("Content-Length: {}\r\n\r\n{}", json.len(), json) } else { format!("{json}\n") };
+    writer.write_all(bytes.as_bytes()).await.map_err(|error| format!("MCP stdout write failed: {error}."))?;
+    writer.flush().await.map_err(|error| format!("MCP stdout flush failed: {error}."))?;
     Ok(())
 }
 
@@ -619,12 +595,8 @@ async fn handle_payload(payload: &str, config: &BridgeConfig, conn: &mut Option<
 
     let response = match request.method.as_str() {
         "initialize" => {
-            let version = request
-                .params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .filter(|version| !version.is_empty())
-                .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
+            let version =
+                request.params.get("protocolVersion").and_then(Value::as_str).filter(|version| !version.is_empty()).unwrap_or(SUPPORTED_PROTOCOL_VERSION);
             let server_name = match config {
                 BridgeConfig::Ready { tools: Tools::Computer, .. } => COMPUTER_SERVER_NAME,
                 _ => SERVER_NAME,
@@ -993,17 +965,15 @@ fn peer_tools() -> Vec<Value> {
 }
 
 fn dm_tools(allow_subagents: bool) -> Value {
-    let mut tools = vec![
-        json!({
-            "name": "umbratic_list_providers",
-            "description": "List all coding agent CLIs known to Umbratic, their connection status, available models, and default model.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }),
-    ];
+    let mut tools = vec![json!({
+        "name": "umbratic_list_providers",
+        "description": "List all coding agent CLIs known to Umbratic, their connection status, available models, and default model.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })];
     if allow_subagents {
         tools.push(json!({
             "name": "umbratic_spawn_agents",
@@ -1207,12 +1177,8 @@ fn lead_tools() -> Value {
 pub fn bridge_tool_names() -> &'static [String] {
     static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
-        let mut names: Vec<String> = [lead_tools(), dm_tools(true)]
-            .iter()
-            .filter_map(Value::as_array)
-            .flatten()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect();
+        let mut names: Vec<String> =
+            [lead_tools(), dm_tools(true)].iter().filter_map(Value::as_array).flatten().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
         names.sort_unstable();
         names.dedup();
         names
@@ -1322,11 +1288,7 @@ fn peer_request(name: &str, arguments: &Value, token: &str) -> Option<Result<Bri
             _ => return Some(Err("`umbratic_save_artifact` needs `title` and `path`.".to_owned())),
         },
         "umbratic_write_notes" => match arguments["content"].as_str() {
-            Some(content) => Ok(BridgeRequest::WriteNotes {
-                token,
-                content: content.to_owned(),
-                append: arguments["append"].as_bool().unwrap_or(false),
-            }),
+            Some(content) => Ok(BridgeRequest::WriteNotes { token, content: content.to_owned(), append: arguments["append"].as_bool().unwrap_or(false) }),
             None => return Some(Err("`umbratic_write_notes` needs `content`.".to_owned())),
         },
         _ => return None,
@@ -1340,14 +1302,9 @@ fn computer_request(name: &str, arguments: &Value, token: &str) -> Result<Bridge
     Ok(match name {
         "computer_list_windows" => BridgeRequest::ComputerListWindows { token },
         "computer_open_app" => {
-            let args = arguments["args"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                .unwrap_or_default();
-            let env = arguments["env"]
-                .as_object()
-                .map(|obj| obj.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect())
-                .unwrap_or_default();
+            let args = arguments["args"].as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            let env =
+                arguments["env"].as_object().map(|obj| obj.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default();
             BridgeRequest::ComputerOpenApp {
                 token,
                 command: needs("command")?,
@@ -1419,11 +1376,9 @@ fn computer_request(name: &str, arguments: &Value, token: &str) -> Result<Bridge
             key: needs("key")?,
             screenshot: arguments["screenshot"].as_bool().unwrap_or(true),
         },
-        "computer_wait" => BridgeRequest::ComputerWait {
-            token,
-            session_id: needs("session_id")?,
-            ms: arguments["ms"].as_u64().unwrap_or(1000).clamp(50, 10_000),
-        },
+        "computer_wait" => {
+            BridgeRequest::ComputerWait { token, session_id: needs("session_id")?, ms: arguments["ms"].as_u64().unwrap_or(1000).clamp(50, 10_000) }
+        }
         "computer_close" => BridgeRequest::ComputerClose { token, session_id: needs("session_id")? },
         other => return Err(format!("Unknown computer-use tool `{other}`.")),
     })
@@ -1493,18 +1448,12 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
                 return tool_result("`agents` must contain at least one subagent.".to_owned(), true);
             }
             if parsed.agents.len() > MAX_AGENTS_PER_CALL {
-                return tool_result(
-                    format!("At most {MAX_AGENTS_PER_CALL} subagents can be spawned per call."),
-                    true,
-                );
+                return tool_result(format!("At most {MAX_AGENTS_PER_CALL} subagents can be spawned per call."), true);
             }
             if parsed.agents.iter().any(|agent| agent.prompt.trim().is_empty()) {
                 return tool_result("Every subagent must include a non-empty `prompt`.".to_owned(), true);
             }
-            BridgeRequest::SpawnAgents {
-                token: token.clone(),
-                agents: parsed.agents,
-            }
+            BridgeRequest::SpawnAgents { token: token.clone(), agents: parsed.agents }
         }
         other => {
             return tool_result(format!("Unknown Umbratic tool `{other}`."), true);
@@ -1519,22 +1468,15 @@ async fn call_tool(params: CallToolParams, config: &BridgeConfig, conn: &mut Opt
 
 async fn send_on_conn(conn: &mut BridgeConn, line: &[u8]) -> Result<BridgeResponse, String> {
     let (reader, writer) = conn;
-    writer
-        .write_all(line)
-        .await
-        .map_err(|error| format!("Failed sending request to Umbratic bridge: {error}."))?;
-    writer
-        .flush()
-        .await
-        .map_err(|error| format!("Failed flushing request to Umbratic bridge: {error}."))?;
+    writer.write_all(line).await.map_err(|error| format!("Failed sending request to Umbratic bridge: {error}."))?;
+    writer.flush().await.map_err(|error| format!("Failed flushing request to Umbratic bridge: {error}."))?;
 
     let mut reply = String::new();
     let bytes = read_limited_line(reader, &mut reply, MAX_FRAME_BYTES).await?;
     if bytes == 0 {
         return Err("Umbratic engine closed the bridge connection before replying.".to_owned());
     }
-    serde_json::from_str::<BridgeResponse>(reply.trim())
-        .map_err(|error| format!("Invalid reply from Umbratic bridge: {error}."))
+    serde_json::from_str::<BridgeResponse>(reply.trim()).map_err(|error| format!("Invalid reply from Umbratic bridge: {error}."))
 }
 
 async fn forward_to_engine(port: u16, request: &BridgeRequest, conn: &mut Option<BridgeConn>) -> Result<BridgeResponse, String> {
@@ -1572,9 +1514,7 @@ mod tests {
 
     async fn roundtrip_ndjson(input: &str, config: BridgeConfig) -> Vec<Value> {
         let mut out = Vec::new();
-        serve_stdio(input.as_bytes(), &mut out, config)
-            .await
-            .expect("serve_stdio should succeed");
+        serve_stdio(input.as_bytes(), &mut out, config).await.expect("serve_stdio should succeed");
         String::from_utf8(out)
             .expect("valid UTF-8")
             .lines()
@@ -1626,9 +1566,7 @@ mod tests {
         let body = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}).to_string();
         let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
         let mut out = Vec::new();
-        serve_stdio(framed.as_bytes(), &mut out, BridgeConfig::Unavailable("inactive".into()))
-            .await
-            .expect("content-length frame succeeds");
+        serve_stdio(framed.as_bytes(), &mut out, BridgeConfig::Unavailable("inactive".into())).await.expect("content-length frame succeeds");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.starts_with("Content-Length: "));
         let (_, json_body) = text.split_once("\r\n\r\n").expect("header separator");
@@ -1651,12 +1589,7 @@ mod tests {
         let replies = roundtrip_ndjson(&input, BridgeConfig::Unavailable("Only active in Direct mode.".into())).await;
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["result"]["isError"], true);
-        assert!(
-            replies[0]["result"]["content"][0]["text"]
-                .as_str()
-                .expect("text")
-                .contains("Direct mode")
-        );
+        assert!(replies[0]["result"]["content"][0]["text"].as_str().expect("text").contains("Direct mode"));
     }
 
     #[tokio::test]
@@ -1674,11 +1607,9 @@ mod tests {
                 reader.read_line(&mut line).await.expect("read line");
                 let req: BridgeRequest = serde_json::from_str(line.trim()).expect("BridgeRequest");
                 let response = match &req {
-                    BridgeRequest::ListProviders { token } => BridgeResponse {
-                        ok: ct_eq(token.as_bytes(), b"secret-123"),
-                        text: "grok (connected)".into(),
-                        image: None,
-                    },
+                    BridgeRequest::ListProviders { token } => {
+                        BridgeResponse { ok: ct_eq(token.as_bytes(), b"secret-123"), text: "grok (connected)".into(), image: None }
+                    }
                     BridgeRequest::SpawnAgents { token, agents } => BridgeResponse {
                         ok: ct_eq(token.as_bytes(), b"secret-123") && agents.len() == 1,
                         text: format!("ran {} subagent(s)", agents.len()),
@@ -1721,15 +1652,7 @@ mod tests {
         .join("\n")
             + "\n";
 
-        let replies = roundtrip_ndjson(
-            &input,
-            BridgeConfig::Ready {
-                port,
-                token: "secret-123".into(),
-                tools: Tools::Dm,
-            },
-        )
-        .await;
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port, token: "secret-123".into(), tools: Tools::Dm }).await;
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["result"]["isError"], false);
         assert_eq!(replies[0]["result"]["content"][0]["text"], "grok (connected)");
@@ -1768,12 +1691,7 @@ mod tests {
                 }
                 let _req: BridgeRequest = serde_json::from_str(line.trim()).expect("BridgeRequest");
                 handled += 1;
-                let mut out = serde_json::to_string(&BridgeResponse {
-                    ok: true,
-                    text: format!("call-{handled}"),
-                    image: None,
-                })
-                .expect("json");
+                let mut out = serde_json::to_string(&BridgeResponse { ok: true, text: format!("call-{handled}"), image: None }).expect("json");
                 out.push('\n');
                 write_half.write_all(out.as_bytes()).await.expect("write");
                 write_half.flush().await.expect("flush");
@@ -1795,15 +1713,7 @@ mod tests {
             .join("\n")
             + "\n";
 
-        let replies = roundtrip_ndjson(
-            &input,
-            BridgeConfig::Ready {
-                port,
-                token: "keep-alive-token".into(),
-                tools: Tools::Dm,
-            },
-        )
-        .await;
+        let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port, token: "keep-alive-token".into(), tools: Tools::Dm }).await;
         assert_eq!(replies.len(), 3);
         assert_eq!(replies[0]["result"]["content"][0]["text"], "call-1");
         assert_eq!(replies[1]["result"]["content"][0]["text"], "call-2");
@@ -1817,7 +1727,8 @@ mod tests {
         let call = |id: u32, arguments: Value| {
             json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "umbratic_name_chat", "arguments": arguments}}).to_string()
         };
-        let input = [json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(), call(2, json!({})), call(3, json!({"title": "  "}))].join("\n") + "\n";
+        let input =
+            [json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(), call(2, json!({})), call(3, json!({"title": "  "}))].join("\n") + "\n";
         for tools in [Tools::Dm, Tools::Lead] {
             let replies = roundtrip_ndjson(&input, BridgeConfig::Ready { port: 1, token: "t".into(), tools }).await;
             let tool = replies[0]["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "umbratic_name_chat").cloned().expect("the tool");

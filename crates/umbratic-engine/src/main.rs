@@ -52,7 +52,8 @@ fn data_folder() -> PathBuf {
 fn only_engine(data: &Path) -> Result<Option<File>, String> {
     std::fs::create_dir_all(data).map_err(|error| format!("The data folder {} could not be made: {error}.", data.display()))?;
     let lock = data.join("engine.lock");
-    let file = File::options().create(true).truncate(false).write(true).open(&lock).map_err(|error| format!("{} could not be opened: {error}.", lock.display()))?;
+    let file =
+        File::options().create(true).truncate(false).write(true).open(&lock).map_err(|error| format!("{} could not be opened: {error}.", lock.display()))?;
     let until = Instant::now() + HANDOVER;
     loop {
         match file.try_lock() {
@@ -120,7 +121,10 @@ async fn run(key: Result<Key, String>, data: PathBuf) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|error| format!("Port {port} on this computer cannot be used: {error}."))?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     umbratic_engine::log_info!("main", "listening on 127.0.0.1:{port} (owned={owned})");
-    println!("{}", serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme(), "version": env!("CARGO_PKG_VERSION")}));
+    println!(
+        "{}",
+        serde_json::json!({"url": format!("ws://127.0.0.1:{port}/ws"), "key": key.hex(), "theme": engine.initial_theme(), "version": env!("CARGO_PKG_VERSION")})
+    );
     // Only for a person who started it: an app (the Linux one runs it `--owned --web`) may keep what it prints in a log.
     if web.is_some() && !owned {
         eprintln!("Umbratic is at http://127.0.0.1:{port}/#{}", key.hex());
@@ -277,10 +281,7 @@ fn main() -> ExitCode {
     } else {
         runtime_builder.worker_threads(available.clamp(2, 4));
     }
-    let runtime = runtime_builder
-        .enable_all()
-        .build()
-        .expect("Failed to start Tokio runtime");
+    let runtime = runtime_builder.enable_all().build().expect("Failed to start Tokio runtime");
     let ended = runtime.block_on(run(key, data));
     // Whatever the teams' CLIs were doing ends with the engine.
     providers::stop_all();

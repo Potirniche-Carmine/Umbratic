@@ -25,9 +25,9 @@ use tokio::sync::{broadcast, oneshot, OnceCell};
 use tokio::task::JoinHandle;
 
 use super::{b64, held};
-use std::sync::OnceLock;
 use crate::engine::BroadcastEvent;
 use crate::model::Environment;
+use std::sync::OnceLock;
 
 /// What the server runs, sent to it on standard input: nothing needs to be on the server beforehand but bash and curl.
 const SETUP: &str = include_str!("../../../../scripts/install-linux.sh");
@@ -66,9 +66,7 @@ impl Keychain {
 
 impl Vault for Keychain {
     fn works(&self) -> bool {
-        *self.works.get_or_init(|| {
-            Self::entry("umbratic-probe").is_some_and(|entry| matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry)))
-        })
+        *self.works.get_or_init(|| Self::entry("umbratic-probe").is_some_and(|entry| matches!(entry.get_password(), Ok(_) | Err(keyring::Error::NoEntry))))
     }
 
     fn get(&self, id: &str) -> HashMap<String, String> {
@@ -156,7 +154,8 @@ impl Servers {
     }
 
     fn with_vault(events: broadcast::Sender<BroadcastEvent>, vault: Arc<dyn Vault>) -> Servers {
-        let asks = Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default(), vault, program: "ssh".to_owned() };
+        let asks =
+            Asks { events, door: OnceCell::new(), runs: Mutex::default(), waiting: Mutex::default(), kept: Mutex::default(), vault, program: "ssh".to_owned() };
         Servers { open: Mutex::default(), opening: Mutex::default(), asks: Arc::new(asks) }
     }
 
@@ -250,7 +249,11 @@ impl Drop for Servers {
 
 /// The kind of question: whether to go on (`confirm`, answered yes or no), or something to type unseen (`secret`).
 fn kind(question: &str) -> &'static str {
-    if question.contains("(yes/no") { "confirm" } else { "secret" }
+    if question.contains("(yes/no") {
+        "confirm"
+    } else {
+        "secret"
+    }
 }
 
 /// Whether a secret is one to remember: a password or a key's passphrase, not a code that changes each time.
@@ -849,7 +852,10 @@ mod tests {
         let (servers, _heard) = servers_with_ssh(folder.path(), &format!("touch '{}'\nexec sleep 60", started.display()));
         let servers = Arc::new(servers);
         let server = Environment { id: "s1".into(), name: "Box".into(), pairing: Value::Null, ssh: Some("me@box".into()), identity: None, clis: Vec::new() };
-        let opening = tokio::spawn({ let servers = servers.clone(); async move { servers.open(&server).await } });
+        let opening = tokio::spawn({
+            let servers = servers.clone();
+            async move { servers.open(&server).await }
+        });
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -891,14 +897,23 @@ exit 255"#;
         let told = format!("{port}:{word}:{}", first.word);
         let question = "me@mini-pc's password: ";
 
-        let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
+        let asking = tokio::spawn({
+            let told = told.clone();
+            async move { askpass(&told, question).await }
+        });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
-        assert_eq!((event["data"]["name"].as_str(), event["data"]["kind"].as_str(), event["data"]["again"].as_bool()), (Some("Mini PC"), Some("secret"), Some(false)));
+        assert_eq!(
+            (event["data"]["name"].as_str(), event["data"]["kind"].as_str(), event["data"]["again"].as_bool()),
+            (Some("Mini PC"), Some("secret"), Some(false))
+        );
         assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("hunter2".into()), false));
         assert_eq!(asking.await.unwrap().as_deref(), Some("hunter2"));
 
         // The same run asking again: the answer was wrong, so the person is asked.
-        let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
+        let asking = tokio::spawn({
+            let told = told.clone();
+            async move { askpass(&told, question).await }
+        });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!(event["data"]["again"].as_bool(), Some(true));
         assert!(servers.answer(event["data"]["id"].as_str().unwrap(), Some("right one".into()), false));
@@ -971,7 +986,10 @@ exit 255"#;
         assert!(heard.try_recv().is_err(), "nothing was asked");
 
         // Wrong (the run asks again): forgotten, and the person asked; not remembered this time.
-        let asking = tokio::spawn({ let told = told.clone(); async move { askpass(&told, question).await } });
+        let asking = tokio::spawn({
+            let told = told.clone();
+            async move { askpass(&told, question).await }
+        });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert_eq!(event["data"]["again"].as_bool(), Some(true));
         assert!(vault.get("pi").is_empty());
@@ -983,7 +1001,10 @@ exit 255"#;
         drop(second);
         again.close("pi");
         let third = Run::new(&again.asks, &target);
-        let asking = tokio::spawn({ let told = format!("{port2}:{word2}:{}", third.word); async move { askpass(&told, question).await } });
+        let asking = tokio::spawn({
+            let told = format!("{port2}:{word2}:{}", third.word);
+            async move { askpass(&told, question).await }
+        });
         let event: Value = serde_json::from_str(&heard.recv().await.unwrap().line).unwrap();
         assert!(again.answer(event["data"]["id"].as_str().unwrap(), Some("changed".into()), true));
         assert_eq!(asking.await.unwrap().as_deref(), Some("changed"));

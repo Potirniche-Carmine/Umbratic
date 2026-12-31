@@ -134,7 +134,9 @@ fn error(status: StatusCode, code: &str) -> Response {
 /// Whether a request is signed by the computer the relay answers to, as the page says a computer signs.
 fn signed(relay: &Shared, headers: &HeaderMap, method: &str, path: &str, body: &[u8]) -> bool {
     let Some(owner) = lock(relay).owner else { return false };
-    let Some(proof) = headers.get("authorization").and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Umbratic ")) else { return false };
+    let Some(proof) = headers.get("authorization").and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Umbratic ")) else {
+        return false;
+    };
     let parts: Vec<&str> = proof.split('.').collect();
     let [key, time, signature] = parts.as_slice() else { return false };
     let (Some(key), Some(signature)) = (unb64(key), unb64(signature).and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())) else { return false };
@@ -394,7 +396,10 @@ async fn http(origin: &str, method: &str, path: &str, body: &Value) -> (u16, Val
     let host = origin.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
     let body = body.to_string();
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).await.unwrap();
@@ -466,7 +471,8 @@ impl Phone {
 
     /// Message 1, sent: the state that reads message 2.
     async fn hello(&mut self, kind: u8, psk: Option<&[u8; 32]>) -> (Vec<u8>, noise::Initiating) {
-        let (frame, state) = noise::initiate(kind, &self.pairing, &self.session, &self.computer, psk, None, br#"{"v":1,"name":"Test iPhone","batch":true}"#).unwrap();
+        let (frame, state) =
+            noise::initiate(kind, &self.pairing, &self.session, &self.computer, psk, None, br#"{"v":1,"name":"Test iPhone","batch":true}"#).unwrap();
         self.socket.as_mut().unwrap().send(Message::Binary(frame.clone().into())).await.unwrap();
         (frame, state)
     }
@@ -733,7 +739,12 @@ async fn a_phone_drives_the_engine_through_the_relay() {
         assert_eq!((refused["ok"].clone(), refused["error"].clone()), (json!(false), json!("Not available from another device.")), "{method}");
     }
     // A phone can edit a channel's team and list skills.
-    assert_eq!(phone.ask("team.set", json!({"channelId": channel["id"], "lead": null, "workers": [null, null], "reviewer": null, "review": false, "access": "auto"})).await["ok"], true);
+    assert_eq!(
+        phone
+            .ask("team.set", json!({"channelId": channel["id"], "lead": null, "workers": [null, null], "reviewer": null, "review": false, "access": "auto"}))
+            .await["ok"],
+        true
+    );
     assert_eq!(phone.ask("skills.list", json!({})).await["ok"], true);
     let opened = phone.ask("send", json!({"channelId": dm, "body": "x", "images": [{"uri": "/etc/hosts"}]})).await;
     assert_eq!(opened["error"], "Not available from another device.");
@@ -861,7 +872,17 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     let seen = lock(&relay).seen.clone();
     assert!(seen.len() > 20);
     let secret_text = b64(&secret);
-    for needle in ["marigold", "violet lighthouse", "Phone-approved", "Ask before writing", "orchid", "Test iPhone\",\"batch", secret_text.as_str(), "snapshot", "channels.allow"] {
+    for needle in [
+        "marigold",
+        "violet lighthouse",
+        "Phone-approved",
+        "Ask before writing",
+        "orchid",
+        "Test iPhone\",\"batch",
+        secret_text.as_str(),
+        "snapshot",
+        "channels.allow",
+    ] {
         assert!(!seen.iter().any(|bytes| bytes.windows(needle.len()).any(|window| window == needle.as_bytes())), "the relay saw {needle}");
     }
     assert!(!seen.iter().any(|bytes| bytes.windows(32).any(|window| window == secret)), "the relay saw the secret");
@@ -877,7 +898,10 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     // To anyone without this computer's signature its relay is not there.
     assert_eq!(http(&own, "GET", "/api/relay", &json!({})).await.0, 404);
     assert_eq!(http(&own, "GET", "/api/pairings", &json!({})).await.0, 404);
-    assert_eq!(http(&own, "POST", "/api/pairings/AAAAAAAAAAAAAAAAAAAAAA/claim", &json!({"claim": b64(&[1; 32]), "publicKey": b64(&[2; 32]), "name": "x"})).await.0, 404);
+    assert_eq!(
+        http(&own, "POST", "/api/pairings/AAAAAAAAAAAAAAAAAAAAAA/claim", &json!({"claim": b64(&[1; 32]), "publicKey": b64(&[2; 32]), "name": "x"})).await.0,
+        404
+    );
     let pairing = call(&engine, "remote.pair", json!({})).await;
     let link = pairing["pairing"]["link"].as_str().unwrap().to_owned();
     assert_eq!(link_parts(&link)["r"], own);
@@ -940,7 +964,8 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     assert_eq!(laptop.claim(&phrase_secret).await, 200);
     let joined = laptop.join().await;
     laptop.wait_for_computer(joined).await;
-    let (frame1, init) = noise::initiate_phrase(&phrase_id, &laptop.session, &phrase_secret, None, br#"{"v":1,"name":"Test Laptop","batch":true,"kind":"computer"}"#).unwrap();
+    let (frame1, init) =
+        noise::initiate_phrase(&phrase_id, &laptop.session, &phrase_secret, None, br#"{"v":1,"name":"Test Laptop","batch":true,"kind":"computer"}"#).unwrap();
     laptop.socket.as_mut().unwrap().send(Message::Binary(frame1.into())).await.unwrap();
     let frame2 = laptop.binary(Duration::from_secs(10)).await.expect("PHRASE_REPLY");
     let (learned_key, said, frame3, channel) = init.finish(&frame2, b"").unwrap();
@@ -951,7 +976,10 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     laptop.socket.as_mut().unwrap().send(Message::Binary(frame3.into())).await.unwrap();
     assert_eq!(laptop.ask("snapshot", json!({})).await["ok"], true);
     assert_eq!(laptop.ask("remote.get", json!({})).await["ok"], false, "pairing controls stay local even with computer role");
-    let paired_laptop = until(&engine, "laptop paired via 16-word phrase", |state| state["phones"].as_array().unwrap().len() == 1 && state["phones"][0]["name"] == "Test Laptop").await;
+    let paired_laptop = until(&engine, "laptop paired via 16-word phrase", |state| {
+        state["phones"].as_array().unwrap().len() == 1 && state["phones"][0]["name"] == "Test Laptop"
+    })
+    .await;
     assert_eq!(paired_laptop["phones"][0]["id"], phrase_id);
     // Subsequent reconnect uses plain Noise_IK with the learned computer key and preserves computer role.
     laptop.close().await;

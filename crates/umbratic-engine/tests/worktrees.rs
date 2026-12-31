@@ -330,10 +330,7 @@ async fn worktree_isolation_end_to_end() {
     let stubborn = task_id(&tasks(ws1.clone()).await, "Stubborn");
     assert_eq!(verdicts(&msgs, &stubborn), ["fail", "fail"]);
     let prompts = std::fs::read_to_string(state.join("prompts")).unwrap();
-    assert!(
-        prompts.contains(&format!("task {stubborn} 'Stubborn' is done after 2 checks, with what reviewer still found open:")),
-        "{prompts}"
-    );
+    assert!(prompts.contains(&format!("task {stubborn} 'Stubborn' is done after 2 checks, with what reviewer still found open:")), "{prompts}");
     assert_eq!(msgs.last().unwrap()["body"], "@You Stubborn is in.");
 
     // 3. With the reviewer off, nothing is reviewed even when files change.

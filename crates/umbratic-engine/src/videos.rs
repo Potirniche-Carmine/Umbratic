@@ -15,7 +15,9 @@ const STILL_LIMIT: Duration = Duration::from_secs(5);
 
 /// Whether a file is a video by its name. The interface has the same list (`isVideo` in `documents.ts`).
 pub fn is_video(path: &Path) -> bool {
-    path.extension().and_then(|ending| ending.to_str()).is_some_and(|ending| ["mp4", "m4v", "mov", "webm"].iter().any(|known| ending.eq_ignore_ascii_case(known)))
+    path.extension()
+        .and_then(|ending| ending.to_str())
+        .is_some_and(|ending| ["mp4", "m4v", "mov", "webm"].iter().any(|known| ending.eq_ignore_ascii_case(known)))
 }
 
 /// What FFmpeg calls the container a file really holds, whatever its name says.

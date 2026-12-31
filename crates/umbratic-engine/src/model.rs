@@ -1068,10 +1068,14 @@ impl Settings {
             return Err("Those shortcuts cannot be kept.".to_owned());
         }
         let named = |text: &str, longest: usize| !text.is_empty() && text.len() <= longest;
-        if self.efforts.len() > Self::MOST_EFFORTS || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD)) {
+        if self.efforts.len() > Self::MOST_EFFORTS
+            || !self.efforts.iter().all(|(model, effort)| named(model, Self::LONGEST_MODEL) && named(effort, Self::LONGEST_CHORD))
+        {
             return Err("Those efforts cannot be kept.".to_owned());
         }
-        if self.last_chats.len() > Self::MOST_LAST_CHATS || !self.last_chats.iter().all(|(model, chat)| named(model, Self::LONGEST_MODEL) && named(chat, Self::LONGEST_NAME)) {
+        if self.last_chats.len() > Self::MOST_LAST_CHATS
+            || !self.last_chats.iter().all(|(model, chat)| named(model, Self::LONGEST_MODEL) && named(chat, Self::LONGEST_NAME))
+        {
             return Err("Those chats cannot be kept.".to_owned());
         }
         if self.dm_models.len() > Self::MOST_DM_MODELS

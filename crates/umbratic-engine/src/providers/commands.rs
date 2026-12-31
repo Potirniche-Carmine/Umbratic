@@ -144,9 +144,9 @@ fn reads(words: &[String]) -> bool {
         "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() < 2,
         "tree" => !letter("oR") && !starts(&["--o"]),
         "file" => !letter("C") && !starts(&["--c"]),
-        "find" => !args.iter().any(|arg| {
-            matches!(arg.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") || arg.starts_with("-fprint") || arg.starts_with("-fls")
-        }),
+        "find" => !args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") || arg.starts_with("-fprint") || arg.starts_with("-fls")),
         "sed" => sed_reads(args),
         "git" => git_reads(args),
         _ => false,
@@ -174,13 +174,27 @@ fn git_reads(mut args: &[String]) -> bool {
     }
     let only = |allowed: &[&str]| rest.iter().all(|arg| allowed.contains(&arg.as_str()));
     match command {
-        "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "blame" | "shortlog" | "describe" | "merge-base" | "cat-file"
-        | "grep" => true,
+        "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "blame" | "shortlog" | "describe" | "merge-base"
+        | "cat-file" | "grep" => true,
         "reflog" => !rest.iter().any(|arg| matches!(arg.as_str(), "expire" | "delete" | "drop" | "write")),
         "branch" => rest.iter().all(|arg| {
             matches!(
                 arg.as_str(),
-                "-a" | "-r" | "-v" | "-vv" | "-av" | "-avv" | "-rv" | "-l" | "--all" | "--remotes" | "--verbose" | "--list" | "--show-current" | "--merged" | "--no-merged" | "--no-color"
+                "-a" | "-r"
+                    | "-v"
+                    | "-vv"
+                    | "-av"
+                    | "-avv"
+                    | "-rv"
+                    | "-l"
+                    | "--all"
+                    | "--remotes"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--no-color"
             ) || arg.starts_with("--sort=")
                 || arg.starts_with("--format=")
         }),
@@ -283,7 +297,20 @@ mod tests {
         assert_eq!(split("git show HEAD@{1}"), words(&[&["git", "show", "HEAD@{1}"]]));
         // A quoted 2 is a word, and what follows it a file for the shell to write.
         assert_eq!(split(r#"uniq a "2">/dev/null"#), words(&[&["uniq", "a", "2"]]));
-        for unclear in ["echo 'open", "echo \"$HOME\"", "echo $x", "echo $'a'", "ls > a", "ls >/dev/nullx", "ls >&a", "(ls)", "cat < a", "find . -{delete,x}", "ls # '\nrm x '", "echo \"`ls`\""] {
+        for unclear in [
+            "echo 'open",
+            "echo \"$HOME\"",
+            "echo $x",
+            "echo $'a'",
+            "ls > a",
+            "ls >/dev/nullx",
+            "ls >&a",
+            "(ls)",
+            "cat < a",
+            "find . -{delete,x}",
+            "ls # '\nrm x '",
+            "echo \"`ls`\"",
+        ] {
             assert_eq!(split(unclear), None, "{unclear}");
         }
         // Where cmd or PowerShell may read the line, quotes hide nothing and a backslash escapes nothing.

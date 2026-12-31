@@ -97,12 +97,7 @@ pub fn is_agent_hidden(msg: &Message) -> bool {
 /// Returns `None` when no public answers remain.
 pub fn public_answers_json(body: &str) -> Option<String> {
     let answered: serde_json::Value = serde_json::from_str(body).ok()?;
-    let public: Vec<serde_json::Value> = answered["questions"]
-        .as_array()?
-        .iter()
-        .filter(|item| item["private"].as_bool() != Some(true))
-        .cloned()
-        .collect();
+    let public: Vec<serde_json::Value> = answered["questions"].as_array()?.iter().filter(|item| item["private"].as_bool() != Some(true)).cloned().collect();
     (!public.is_empty()).then(|| serde_json::json!({"questions": public}).to_string())
 }
 
@@ -189,11 +184,7 @@ fn assemble_bounded(sections: Vec<(&str, String)>) -> String {
         if body.is_empty() {
             continue;
         }
-        let block = if heading.is_empty() {
-            body.to_owned()
-        } else {
-            format!("{heading}:\n{body}")
-        };
+        let block = if heading.is_empty() { body.to_owned() } else { format!("{heading}:\n{body}") };
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -207,11 +198,7 @@ pub fn build_bounded_handoff(prior_summary: Option<&str>, messages: &[Message], 
     let prior = prior_summary.map(|text| clip_head_tail(text, MAX_PRIOR_SUMMARY_CHARS)).unwrap_or_default();
     let diff = diff_stat.map(|text| clip_head(text, MAX_DIFF_STAT_CHARS)).unwrap_or_default();
     let turns = format_messages_section(messages, true).join("\n");
-    assemble_bounded(vec![
-        ("Earlier summary", prior),
-        ("Workspace diff stat", diff),
-        ("Recent turns", turns),
-    ])
+    assemble_bounded(vec![("Earlier summary", prior), ("Workspace diff stat", diff), ("Recent turns", turns)])
 }
 
 #[cfg(test)]
@@ -260,11 +247,7 @@ mod tests {
         let mut notice = msg(2, AUTOMATION, "GPT Missing isn't signed in, so the team ran this.");
         notice.author = None;
         notice.kind = MessageKind::Message;
-        let messages = vec![
-            msg(1, USER, "Check the build"),
-            notice,
-            msg(3, "lead", "The build passed."),
-        ];
+        let messages = vec![msg(1, USER, "Check the build"), notice, msg(3, "lead", "The build passed.")];
         let handoff = build_bounded_handoff(None, &messages, None);
         assert!(handoff.contains("Check the build"));
         assert!(handoff.contains("The build passed."));
@@ -275,11 +258,7 @@ mod tests {
 
     #[test]
     fn bounded_handoff_skips_private_answers_and_keeps_regular_answers() {
-        let private_answer = msg(
-            2,
-            ANSWERS,
-            r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#,
-        );
+        let private_answer = msg(2, ANSWERS, r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#);
         let mixed_answer = msg(
             3,
             ANSWERS,
@@ -300,11 +279,7 @@ mod tests {
         notice.kind = MessageKind::Message;
         assert_eq!(agent_visible_body(&notice), None);
 
-        let only_private = msg(
-            2,
-            ANSWERS,
-            r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#,
-        );
+        let only_private = msg(2, ANSWERS, r#"{"questions":[{"question":"Which should run it?","answer":"Claude Haiku 5.5","private":true}]}"#);
         assert_eq!(agent_visible_body(&only_private), None);
 
         let mixed = msg(

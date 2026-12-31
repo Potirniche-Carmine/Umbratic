@@ -402,9 +402,7 @@ impl Browsers {
 
 /// Whether a logged step looks like a Playwright MCP tool call, used to wake the probe immediately.
 pub fn is_browser_step(body: &str, detail: Option<&str>) -> bool {
-    body.contains("umbratic_browser")
-        || body.contains("browser_")
-        || detail.is_some_and(|text| text.contains("umbratic_browser") || text.contains("browser_"))
+    body.contains("umbratic_browser") || body.contains("browser_") || detail.is_some_and(|text| text.contains("umbratic_browser") || text.contains("browser_"))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -489,9 +487,7 @@ fn content_length(head: &str) -> Option<usize> {
 
 fn is_chunked(head: &str) -> bool {
     head.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked")
-        })
+        line.split_once(':').is_some_and(|(name, value)| name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked"))
     })
 }
 
@@ -642,13 +638,7 @@ async fn drive_session(
                                 old.stop();
                             }
                             let stop = Arc::new(Notify::new());
-                            let task = tokio::spawn(stream_target(
-                                Arc::clone(&inner),
-                                id.clone(),
-                                port,
-                                page.ws_path.clone(),
-                                Arc::clone(&stop),
-                            ));
+                            let task = tokio::spawn(stream_target(Arc::clone(&inner), id.clone(), port, page.ws_path.clone(), Arc::clone(&stop)));
                             streamer = Some(Streamer { ws_path: page.ws_path, stop, task: Some(task) });
                         }
                     } else if let Some(old) = streamer.take() {
@@ -851,14 +841,8 @@ fn record_frame(inner: &Inner, id: &str, data: &str, width: u32, height: u32) ->
         return None;
     }
     let entry = state.sessions.get_mut(id)?;
-    let frame = BrowserFrame {
-        id: entry.id.clone(),
-        uri: format!("data:image/jpeg;base64,{data}"),
-        width,
-        height,
-        url: entry.url.clone(),
-        title: entry.title.clone(),
-    };
+    let frame =
+        BrowserFrame { id: entry.id.clone(), uri: format!("data:image/jpeg;base64,{data}"), width, height, url: entry.url.clone(), title: entry.title.clone() };
     entry.last_frame = Some(frame.clone());
     Some(frame)
 }
@@ -895,12 +879,8 @@ mod tests {
 
     #[test]
     fn picks_non_blank_loopback_page_and_rejects_external_ws() {
-        let target = |kind: &str, url: &str, ws_url: &str| CdpTarget {
-            kind: kind.to_owned(),
-            title: url.to_owned(),
-            url: url.to_owned(),
-            ws_url: ws_url.to_owned(),
-        };
+        let target =
+            |kind: &str, url: &str, ws_url: &str| CdpTarget { kind: kind.to_owned(), title: url.to_owned(), url: url.to_owned(), ws_url: ws_url.to_owned() };
         let list = vec![
             target("service_worker", "https://example.com/sw.js", "ws://127.0.0.1:9222/devtools/page/sw"),
             target("page", "devtools://devtools/bundled/inspector.html", "ws://127.0.0.1:9222/devtools/page/dt"),
@@ -952,10 +932,7 @@ mod tests {
                             "url": "http://127.0.0.1:3000/app",
                             "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/p1"),
                         }]);
-                        (
-                            [(axum::http::header::CONTENT_TYPE, "application/json")],
-                            payload.to_string(),
-                        )
+                        ([(axum::http::header::CONTENT_TYPE, "application/json")], payload.to_string())
                     }),
                 )
                 .route(

@@ -42,24 +42,15 @@ pub fn describe(command: &str, args: &[String], env: &HashMap<String, String>, l
         Some(known) => {
             let whole = known.installed && known.own_args == args.len() && env.is_empty();
             let identity = known.installed.then(|| known.identity.to_string_lossy().into_owned()).filter(|id| !id.is_empty());
-            Described {
-                app: AskApp { name: known.name, icon: known.icon, command: (!whole).then_some(line) },
-                identity,
-            }
+            Described { app: AskApp { name: known.name, icon: known.icon, command: (!whole).then_some(line) }, identity }
         }
-        None => Described {
-            app: AskApp { name: file_name(command), icon: None, command: Some(line) },
-            identity: None,
-        },
+        None => Described { app: AskApp { name: file_name(command), icon: None, command: Some(line) }, identity: None },
     }
 }
 
 /// A question about an app that could not be looked up in time.
 pub fn unknown(command: &str, line: String) -> Described {
-    Described {
-        app: AskApp { name: file_name(command.trim()), icon: None, command: Some(line) },
-        identity: None,
-    }
+    Described { app: AskApp { name: file_name(command.trim()), icon: None, command: Some(line) }, identity: None }
 }
 
 /// The app that owns an open desktop window, resolved from its process (`pid -> program -> bundle`), never from its
@@ -434,7 +425,10 @@ mod tests {
         std::fs::create_dir_all(share.join("icons/hicolor/48x48/apps")).unwrap();
         std::fs::write(share.join("icons/hicolor/48x48/apps/office.png"), b"png").unwrap();
         let entry = |file: &str, name: &str, rest: &str| {
-            let text = format!("[Desktop Entry]\nName={name}\nName[ro]=Birou\nIcon=office\nExec=\"{}\" {rest}\n[Desktop Action new]\nName=New Window\n", office.display());
+            let text = format!(
+                "[Desktop Entry]\nName={name}\nName[ro]=Birou\nIcon=office\nExec=\"{}\" {rest}\n[Desktop Action new]\nName=New Window\n",
+                office.display()
+            );
             std::fs::write(share.join("applications").join(file), text).unwrap();
         };
         entry("a.desktop", "Office", "%U");
@@ -444,7 +438,10 @@ mod tests {
         let find = |path: &Path, args: &[&str]| system::find(path, &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), &data);
 
         let plain = find(&office, &[]).unwrap();
-        assert_eq!(plain, Known { name: "Office".to_owned(), icon: Some("data:image/png;base64,cG5n".to_owned()), own_args: 0, installed: false, identity: office.clone() });
+        assert_eq!(
+            plain,
+            Known { name: "Office".to_owned(), icon: Some("data:image/png;base64,cG5n".to_owned()), own_args: 0, installed: false, identity: office.clone() }
+        );
         let writer = find(&office, &["--writer", "a.odt"]).unwrap();
         assert_eq!((writer.name.as_str(), writer.own_args), ("Office Writer", 1));
         // The same file name somewhere else is another program.

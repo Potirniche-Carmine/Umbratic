@@ -12,8 +12,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Automation, Author, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, Project, ProviderId, Role, Seat, Settings, Step, StepAct, StepKind, Task,
-    TaskLanding, TaskStatus, TeamSetup, Verdict, Waiting, ANSWERS, AUTOMATION, LEAD, USER,
+    Author, Automation, ChannelKind, ImageAttachment, Landing, Message, MessageImage, MessageKind, Project, ProviderId, Role, Seat, Settings, Step, StepAct,
+    StepKind, Task, TaskLanding, TaskStatus, TeamSetup, Verdict, Waiting, ANSWERS, AUTOMATION, LEAD, USER,
 };
 use crate::providers::{Did, Seen, STEP_PICTURE_BYTES};
 use crate::team;
@@ -65,11 +65,7 @@ fn sqlite_profile(low_mem: bool) -> SqliteProfile {
 /// Parses `MemTotal:` in KiB from Linux `/proc/meminfo` text.
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_meminfo_kib(contents: &str) -> Option<u64> {
-    contents
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|num| num.parse::<u64>().ok())
+    contents.lines().find_map(|line| line.strip_prefix("MemTotal:")).and_then(|rest| rest.split_whitespace().next()).and_then(|num| num.parse::<u64>().ok())
 }
 
 fn detect_low_memory() -> bool {
@@ -344,11 +340,7 @@ const MIGRATIONS: &[Migration] = &[
         // hold projects or chats. A brand-new database has `first_channel = 'due'` and skips it.
         let fresh: bool = tx.query_row("select exists(select 1 from settings where key = 'first_channel')", [], |row| row.get(0))?;
         if !fresh {
-            let has_data: bool = tx.query_row(
-                "select exists(select 1 from projects) or exists(select 1 from channels)",
-                [],
-                |row| row.get(0),
-            )?;
+            let has_data: bool = tx.query_row("select exists(select 1 from projects) or exists(select 1 from channels)", [], |row| row.get(0))?;
             if has_data {
                 tx.execute("insert or replace into settings (key, value) values ('fresh_start_0_5_1', 'due')", [])?;
             }
@@ -373,10 +365,7 @@ fn migrate_v40(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
            packed_at integer not null
          ) strict, without rowid;",
     )?;
-    tx.execute(
-        "update channels set archived_at = ?1 where archived = 1 and archived_at is null",
-        [now()],
-    )?;
+    tx.execute("update channels set archived_at = ?1 where archived = 1 and archived_at is null", [now()])?;
     Ok(())
 }
 
@@ -473,27 +462,24 @@ fn decompress_archive(format: i64, data: &[u8]) -> Result<ArchivedPayload> {
     }
     let mut decoder = flate2::read::ZlibDecoder::new(data);
     let mut raw = Vec::new();
-    decoder
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("This archived chat's saved copy could not be read: {e}."))?;
-    serde_json::from_slice(&raw)
-        .map_err(|e| format!("This archived chat's saved copy could not be decoded: {e}."))
+    decoder.read_to_end(&mut raw).map_err(|e| format!("This archived chat's saved copy could not be read: {e}."))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("This archived chat's saved copy could not be decoded: {e}."))
 }
 
 /// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
 fn path_basename(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or("General")
-        .to_owned()
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("General").to_owned()
 }
 
 /// A folder path without trailing separators, for comparing folders during migration. Keeps roots like `/` and `C:\`.
 fn folder_key(path: &str) -> &str {
     let trimmed = path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
-        if path.is_empty() { "" } else { &path[..1] }
+        if path.is_empty() {
+            ""
+        } else {
+            &path[..1]
+        }
     } else if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' && path.len() > 2 {
         &path[..3]
     } else {
@@ -518,21 +504,23 @@ fn migrate_v35(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
          create index channels_by_project on channels (project_id);",
     )?;
 
-    let insert_project = |tx: &rusqlite::Transaction<'_>, name: &str, folder: Option<&str>, extra_folders: &str, position: i64, created_at: i64| -> rusqlite::Result<String> {
-        let id: String = tx.query_row("select lower(hex(randomblob(8)))", [], |row| row.get(0))?;
-        let seed: String = tx.query_row("select lower(hex(randomblob(8)))", [], |row| row.get(0))?;
-        tx.execute(
-            "insert into projects (id, name, folder, extra_folders, seed, picture, position, created_at)
+    let insert_project =
+        |tx: &rusqlite::Transaction<'_>, name: &str, folder: Option<&str>, extra_folders: &str, position: i64, created_at: i64| -> rusqlite::Result<String> {
+            let id: String = tx.query_row("select lower(hex(randomblob(8)))", [], |row| row.get(0))?;
+            let seed: String = tx.query_row("select lower(hex(randomblob(8)))", [], |row| row.get(0))?;
+            tx.execute(
+                "insert into projects (id, name, folder, extra_folders, seed, picture, position, created_at)
              values (?1, ?2, ?3, ?4, ?5, null, ?6, ?7)",
-            params![id, name, folder, extra_folders, seed, position, created_at],
-        )?;
-        Ok(id)
-    };
+                params![id, name, folder, extra_folders, seed, position, created_at],
+            )?;
+            Ok(id)
+        };
 
     // For channels sharing a non-null folder, the oldest one supplies the project's name, extra folders and age.
     let mut oldest_by_folder: HashMap<String, (String, String, i64)> = HashMap::new();
     {
-        let mut stmt = tx.prepare("select folder, name, extra_folders, created_at from channels where kind = 0 and folder is not null order by created_at, rowid")?;
+        let mut stmt =
+            tx.prepare("select folder, name, extra_folders, created_at from channels where kind = 0 and folder is not null order by created_at, rowid")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let folder: String = row.get(0)?;
@@ -542,7 +530,9 @@ fn migrate_v35(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
 
     let mut team_channels: Vec<(String, String, Option<String>, String, i64)> = Vec::new();
     {
-        let mut stmt = tx.prepare("select id, name, folder, extra_folders, created_at from channels where kind = 0 order by position is null, position, created_at, rowid")?;
+        let mut stmt = tx.prepare(
+            "select id, name, folder, extra_folders, created_at from channels where kind = 0 order by position is null, position, created_at, rowid",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             team_channels.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
@@ -1411,7 +1401,8 @@ fn col_opt_str<'a>(row: &'a Row, idx: usize) -> rusqlite::Result<Option<&'a str>
 
 const INSERT_STEP: &str = "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at, call_id, within_call, act, images)
      values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
-const UPSERT_LAST_TOOL_STEP: &str = "insert into agent_last_steps (channel_id, handle, step_id, run_id, after_seq, body, detail, at, call_id, within_call, act, images)
+const UPSERT_LAST_TOOL_STEP: &str =
+    "insert into agent_last_steps (channel_id, handle, step_id, run_id, after_seq, body, detail, at, call_id, within_call, act, images)
      values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
      on conflict (channel_id, handle) do update set
        step_id = excluded.step_id, run_id = excluded.run_id, after_seq = excluded.after_seq,
@@ -1645,10 +1636,7 @@ impl Store {
              pragma mmap_size = {};
              pragma wal_autocheckpoint = {};
              pragma journal_size_limit = {};",
-            profile.writer_cache_kib,
-            profile.writer_mmap_bytes,
-            profile.wal_autocheckpoint,
-            profile.journal_size_limit
+            profile.writer_cache_kib, profile.writer_mmap_bytes, profile.wal_autocheckpoint, profile.journal_size_limit
         ))?;
         if existed {
             // Reads the file's header: one that is no database fails here.
@@ -1671,13 +1659,7 @@ impl Store {
             let provider: i64 = row.get(3).map_err(failed)?;
             let model: String = row.get(4).map_err(failed)?;
             let effort: String = row.get(5).map_err(failed)?;
-            let key = AuthorKey {
-                name: name.clone(),
-                role: role as u8,
-                provider: provider as u8,
-                model: model.clone(),
-                effort: effort.clone(),
-            };
+            let key = AuthorKey { name: name.clone(), role: role as u8, provider: provider as u8, model: model.clone(), effort: effort.clone() };
             let author = Author {
                 name,
                 role: role_from_code(role),
@@ -1762,9 +1744,7 @@ impl Store {
         let mut db = Self::connect(file)?;
         let version: i64 = db.query_row("pragma user_version", [], |row| row.get(0))?;
         if version > target {
-            return Err(Opening::Failed(format!(
-                "This data was saved by a newer version of Umbratic (schema v{version}). Update Umbratic to open it."
-            )));
+            return Err(Opening::Failed(format!("This data was saved by a newer version of Umbratic (schema v{version}). Update Umbratic to open it.")));
         }
         // Reads the schema's pages: a file whose schema is damaged fails here.
         let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0))?;
@@ -1927,9 +1907,10 @@ impl Store {
                 }
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
                 // A folder changed since (or of unknown age) may belong to a channel or project made after `live` was read.
-                let old = entry.metadata().and_then(|meta| meta.modified()).is_ok_and(|changed| {
-                    changed < before && (sub == "tmp" || set_aside.is_none_or(|at| changed > at))
-                });
+                let old = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|changed| changed < before && (sub == "tmp" || set_aside.is_none_or(|at| changed > at)));
                 let kept = live_channels.contains(&name) || (sub == "images" && live_projects.contains(&name));
                 if old && !kept {
                     remove_own_folder(&root, &path);
@@ -1953,7 +1934,8 @@ impl Store {
         self.data_dir.join("automations").join(id)
     }
 
-    const PROJECTS_ALL: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at, notes from projects order by position is null, position, created_at, rowid";
+    const PROJECTS_ALL: &'static str =
+        "select id, name, folder, extra_folders, seed, picture, created_at, notes from projects order by position is null, position, created_at, rowid";
     const PROJECT_ONE: &'static str = "select id, name, folder, extra_folders, seed, picture, created_at, notes from projects where id = ?1";
 
     fn project_row(row: &Row) -> rusqlite::Result<StoredProject> {
@@ -2172,11 +2154,7 @@ impl Store {
         limit: Option<usize>,
     ) -> Result<(OpenedChannel, Option<OpenChannelWrite>)> {
         self.ensure_unpacked(id)?;
-        let cached_current: Option<Option<String>> = if set_current {
-            self.snapshot_read().as_ref().map(|snap| snap.current.clone())
-        } else {
-            None
-        };
+        let cached_current: Option<Option<String>> = if set_current { self.snapshot_read().as_ref().map(|snap| snap.current.clone()) } else { None };
         let (read_seq, unread_count, last_seq, messages, has_more, prev_current, last, tasks) = {
             let db = self.read_lock();
             let tx = db.unchecked_transaction().map_err(failed)?;
@@ -2216,13 +2194,7 @@ impl Store {
             || messages.iter().any(|message| message.main && ![USER, AUTOMATION, ANSWERS].contains(&message.from.as_str()) && message.seq > read_seq);
         let need_current = set_current && prev_current.as_deref() != Some(id);
         let need_read_seq = max_seq > read_seq || unread_count > 0;
-        let pending = (need_current || need_read_seq).then(|| OpenChannelWrite {
-            id: id.to_owned(),
-            need_current,
-            need_read_seq,
-            max_seq,
-            has_unread,
-        });
+        let pending = (need_current || need_read_seq).then(|| OpenChannelWrite { id: id.to_owned(), need_current, need_read_seq, max_seq, has_unread });
         Ok((OpenedChannel { messages, has_more, last, tasks, changed: false, unread_cleared: false }, pending))
     }
 
@@ -2307,14 +2279,7 @@ impl Store {
     }
 
     /// Keeps a new project. If `picture_source` is given, it is checked and copied into `images/<project_id>/`.
-    pub fn add_project(
-        &self,
-        name: &str,
-        folder: Option<&str>,
-        extra_folders: &[String],
-        seed: &str,
-        picture_source: Option<&str>,
-    ) -> Result<StoredProject> {
+    pub fn add_project(&self, name: &str, folder: Option<&str>, extra_folders: &[String], seed: &str, picture_source: Option<&str>) -> Result<StoredProject> {
         let id = random_id(8);
         let picture = match picture_source {
             Some(source) => Some(self.save_project_picture(&id, source)?),
@@ -2490,7 +2455,15 @@ impl Store {
     }
 
     /// Keeps a new chat or direct chat in `project_id`. One with no folder gets its scratch folder.
-    pub fn add_channel(&self, project_id: &str, kind: ChannelKind, name: &str, folder: Option<&str>, model: Option<&Seat>, worktree: bool) -> Result<StoredChannel> {
+    pub fn add_channel(
+        &self,
+        project_id: &str,
+        kind: ChannelKind,
+        name: &str,
+        folder: Option<&str>,
+        model: Option<&Seat>,
+        worktree: bool,
+    ) -> Result<StoredChannel> {
         self.add_channel_kind(project_id, kind, name, folder, model, worktree, false)
     }
 
@@ -2664,10 +2637,12 @@ impl Store {
         automation: bool,
     ) -> Result<StoredChannel> {
         let created_at = now();
-        db.prepare_cached("insert into channels (id, project_id, kind, name, folder, model, worktree, automation, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")
-            .map_err(failed)?
-            .execute(params![id, project_id, channel_kind_code(kind), name, folder, raw_model, worktree, automation, created_at])
-            .map_err(failed)?;
+        db.prepare_cached(
+            "insert into channels (id, project_id, kind, name, folder, model, worktree, automation, created_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .map_err(failed)?
+        .execute(params![id, project_id, channel_kind_code(kind), name, folder, raw_model, worktree, automation, created_at])
+        .map_err(failed)?;
         Ok(StoredChannel {
             id,
             project_id: project_id.to_owned(),
@@ -2737,7 +2712,10 @@ impl Store {
     pub fn begin_chat(&self, id: &str, name: Option<&str>) -> Result<()> {
         let at = now();
         let db = self.lock();
-        db.prepare_cached("update channels set created_at = ?2, name = coalesce(?3, name) where id = ?1").map_err(failed)?.execute(params![id, at, name]).map_err(failed)?;
+        db.prepare_cached("update channels set created_at = ?2, name = coalesce(?3, name) where id = ?1")
+            .map_err(failed)?
+            .execute(params![id, at, name])
+            .map_err(failed)?;
         self.patch_channel(id, |channel| {
             channel.created_at = at;
             if let Some(name) = name {
@@ -2825,11 +2803,9 @@ impl Store {
         let mut changed = Vec::new();
         {
             let mut update = if archived {
-                tx.prepare_cached("update channels set archived = 1, archived_at = ?2 where id = ?1 and archived = 0")
-                    .map_err(failed)?
+                tx.prepare_cached("update channels set archived = 1, archived_at = ?2 where id = ?1 and archived = 0").map_err(failed)?
             } else {
-                tx.prepare_cached("update channels set archived = 0, archived_at = null, unarchived_at = ?2 where id = ?1 and archived = 1")
-                    .map_err(failed)?
+                tx.prepare_cached("update channels set archived = 0, archived_at = null, unarchived_at = ?2 where id = ?1 and archived = 1").map_err(failed)?
             };
             for id in ids {
                 if update.execute(params![id, at]).map_err(failed)? > 0 {
@@ -3088,11 +3064,7 @@ impl Store {
             }
         }
         if !payload.steps.is_empty() {
-            let max_existing: Option<i64> = tx
-                .prepare_cached("select max(id) from steps")
-                .map_err(failed)?
-                .query_row([], |row| row.get(0))
-                .map_err(failed)?;
+            let max_existing: Option<i64> = tx.prepare_cached("select max(id) from steps").map_err(failed)?.query_row([], |row| row.get(0)).map_err(failed)?;
             let mut has_collision = false;
             if let Some(max_id) = max_existing {
                 if payload.steps.first().is_some_and(|s| s.id <= max_id) {
@@ -3136,9 +3108,7 @@ impl Store {
                         .map_err(failed)?;
                     id_map.push((s.id, new_id));
                 }
-                let mut remap = tx
-                    .prepare_cached("update agent_last_steps set step_id = ?3 where channel_id = ?1 and step_id = ?2")
-                    .map_err(failed)?;
+                let mut remap = tx.prepare_cached("update agent_last_steps set step_id = ?3 where channel_id = ?1 and step_id = ?2").map_err(failed)?;
                 for (old_id, new_id) in id_map {
                     remap.execute(params![channel_id, old_id, new_id]).map_err(failed)?;
                 }
@@ -3181,9 +3151,7 @@ impl Store {
                  where c.archived = 0",
             )
             .map_err(failed)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
-            .map_err(failed)?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))).map_err(failed)?;
         let mut out = HashMap::new();
         for row in rows {
             let (id, at) = row.map_err(failed)?;
@@ -3197,9 +3165,7 @@ impl Store {
     /// Channel ids that have any task currently working (0), paused (5), queued (6), or reviewing (7).
     pub fn open_task_channel_ids(&self) -> Result<HashSet<String>> {
         let db = self.read_lock();
-        let mut stmt = db
-            .prepare_cached("select distinct channel_id from tasks where status in (0, 5, 6, 7)")
-            .map_err(failed)?;
+        let mut stmt = db.prepare_cached("select distinct channel_id from tasks where status in (0, 5, 6, 7)").map_err(failed)?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?;
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
@@ -3207,9 +3173,7 @@ impl Store {
     /// Channel ids that own at least one automation (which would cascade-delete with the channel).
     pub fn automation_channel_ids(&self) -> Result<HashSet<String>> {
         let db = self.read_lock();
-        let mut stmt = db
-            .prepare_cached("select distinct channel_id from automations")
-            .map_err(failed)?;
+        let mut stmt = db.prepare_cached("select distinct channel_id from automations").map_err(failed)?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(failed)?;
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
@@ -3299,10 +3263,7 @@ impl Store {
             }
         }
         let db = self.lock();
-        db.prepare_cached("update channels set draft = ?2 where id = ?1")
-            .map_err(failed)?
-            .execute(params![id, value])
-            .map_err(failed)?;
+        db.prepare_cached("update channels set draft = ?2 where id = ?1").map_err(failed)?.execute(params![id, value]).map_err(failed)?;
         self.patch_channel(id, |ws| ws.draft = value.map(str::to_owned));
         Ok(())
     }
@@ -3350,20 +3311,11 @@ impl Store {
                 .map_err(failed)?
                 .execute(params![id, data])
                 .map_err(failed)?;
-                tx.prepare_cached("update channels set has_draft_images = 1 where id = ?1")
-                    .map_err(failed)?
-                    .execute([id])
-                    .map_err(failed)?;
+                tx.prepare_cached("update channels set has_draft_images = 1 where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
             }
             None => {
-                tx.prepare_cached("delete from channel_draft_images where channel_id = ?1")
-                    .map_err(failed)?
-                    .execute([id])
-                    .map_err(failed)?;
-                tx.prepare_cached("update channels set has_draft_images = 0 where id = ?1")
-                    .map_err(failed)?
-                    .execute([id])
-                    .map_err(failed)?;
+                tx.prepare_cached("delete from channel_draft_images where channel_id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
+                tx.prepare_cached("update channels set has_draft_images = 0 where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
             }
         }
         tx.commit().map_err(failed)?;
@@ -3406,10 +3358,7 @@ impl Store {
             None => None,
         };
         let db = self.lock();
-        db.prepare_cached("update channels set landing = ?2 where id = ?1")
-            .map_err(failed)?
-            .execute(params![id, raw])
-            .map_err(failed)?;
+        db.prepare_cached("update channels set landing = ?2 where id = ?1").map_err(failed)?.execute(params![id, raw]).map_err(failed)?;
         self.patch_channel(id, |ws| ws.landing = landing.cloned());
         Ok(())
     }
@@ -3417,10 +3366,7 @@ impl Store {
     /// Updates the message `seq` boundary marking the start of the active conversation session.
     pub fn set_session_boundary(&self, id: &str, seq: i64) -> Result<()> {
         let db = self.lock();
-        db.prepare_cached("update channels set session_boundary_seq = ?2 where id = ?1")
-            .map_err(failed)?
-            .execute(params![id, seq])
-            .map_err(failed)?;
+        db.prepare_cached("update channels set session_boundary_seq = ?2 where id = ?1").map_err(failed)?.execute(params![id, seq]).map_err(failed)?;
         self.patch_channel(id, |ws| ws.session_boundary_seq = seq);
         Ok(())
     }
@@ -3629,34 +3575,37 @@ impl Store {
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;
         let (author_id, new_author) = self.resolve_author_in_tx(&tx, author)?;
-        tx.prepare_cached(
-            "update tasks set handle = ?3, author_id = ?4, author_speed = ?5, status = 0, updated_at = ?6 where channel_id = ?1 and id = ?2",
-        )
-        .map_err(failed)?
-        .execute(params![channel_id, task_id, handle, author_id, author.speed, at])
-        .map_err(failed)?;
+        tx.prepare_cached("update tasks set handle = ?3, author_id = ?4, author_speed = ?5, status = 0, updated_at = ?6 where channel_id = ?1 and id = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, task_id, handle, author_id, author.speed, at])
+            .map_err(failed)?;
         tx.commit().map_err(failed)?;
         self.sync_paused_task_in(&db, channel_id);
         self.cache_author(new_author);
         Ok(())
     }
 
-    const TASKS_BY_CHANNEL: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+    const TASKS_BY_CHANNEL: &'static str =
+        "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where channel_id = ?1 order by id";
     const TASK_ONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where channel_id = ?1 and id = ?2";
-    const BOARD_TASKS_OPEN: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+    const BOARD_TASKS_OPEN: &'static str =
+        "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where status in (0, 1, 5, 6, 7) order by updated_at desc limit ?1";
-    const BOARD_TASKS_DONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+    const BOARD_TASKS_DONE: &'static str =
+        "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            session, worktree, base, reviews, channel_id, land_from, land_to, landing, resumes_at, seat, skills from tasks
            where status in (2, 3, 4) and updated_at >= ?2 order by updated_at desc limit ?1";
-    const BOARD_VIEW_OPEN: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+    const BOARD_VIEW_OPEN: &'static str =
+        "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            channel_id, landing, resumes_at from tasks
            where status in (0, 1, 5, 6, 7) order by updated_at desc limit ?1";
-    const BOARD_VIEW_DONE: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
+    const BOARD_VIEW_DONE: &'static str =
+        "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
            channel_id, landing, resumes_at from tasks
            where status in (2, 3, 4) and updated_at >= ?2 order by updated_at desc limit ?1";
     const TASKS_PAUSED: &'static str = "select id, handle, title, status, writes, request, author_id, author_speed, replies, root_seq, created_at, updated_at,
@@ -3727,9 +3676,7 @@ impl Store {
     }
 
     fn channel_paused_task_in(db: &Connection, channel_id: &str) -> Result<Option<i64>> {
-        let mut query = db
-            .prepare_cached("select min(coalesce(resumes_at, 0)) from tasks where channel_id = ?1 and status = 5")
-            .map_err(failed)?;
+        let mut query = db.prepare_cached("select min(coalesce(resumes_at, 0)) from tasks where channel_id = ?1 and status = 5").map_err(failed)?;
         query.query_row([channel_id], |row| row.get(0)).map_err(failed)
     }
 
@@ -3789,10 +3736,7 @@ impl Store {
             "update tasks set status = ?3, resumes_at = null, landing = case when json_extract(landing, '$.status') = 'blocked' then null else landing end, updated_at = ?4 where channel_id = ?1 and id = ?2"
         };
         let db = self.lock();
-        db.prepare_cached(sql)
-            .map_err(failed)?
-            .execute(params![channel_id, task_id, task_status_code(status), now()])
-            .map_err(failed)?;
+        db.prepare_cached(sql).map_err(failed)?.execute(params![channel_id, task_id, task_status_code(status), now()]).map_err(failed)?;
         self.sync_paused_task_in(&db, channel_id);
         Ok(())
     }
@@ -4044,11 +3988,7 @@ impl Store {
         // A quiet line in the main chat, as a skill saved, is not a reply: the person has nothing new to read or answer.
         // Nor is an automation's run, which asks the lead as the person would, nor the person's answers to its questions.
         let reply = draft.main && !matches!(draft.kind, MessageKind::Skill | MessageKind::Automation | MessageKind::Scheduled) && draft.from != ANSWERS;
-        let next_waiting = if reply && draft.from != USER {
-            team::waiting(draft.kind, draft.body)
-        } else {
-            None
-        };
+        let next_waiting = if reply && draft.from != USER { team::waiting(draft.kind, draft.body) } else { None };
         let next_question = (next_waiting == Some(Waiting::Question)).then(|| team::question_line(draft.body));
         let recipients_encoded = encode_recipients(&draft.to);
         let images_json = (!draft.images.is_empty()).then(|| serde_json::to_string(&draft.images).ok()).flatten();
@@ -4091,9 +4031,7 @@ impl Store {
                  returning last_seq, unread_count",
             )
             .map_err(failed)?
-            .query_row(params![draft.channel_id, at, next_waiting.map(waiting_code), next_question.as_deref()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(params![draft.channel_id, at, next_waiting.map(waiting_code), next_question.as_deref()], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()
             .map_err(failed)?
             .ok_or_else(|| "That channel no longer exists.".to_owned())?
@@ -4114,10 +4052,7 @@ impl Store {
             .ok_or_else(|| "That channel no longer exists.".to_owned())?
         };
         if draft.main && draft.from == USER && self.may_have_draft_images(draft.channel_id) {
-            tx.prepare_cached("delete from channel_draft_images where channel_id = ?1")
-                .map_err(failed)?
-                .execute([draft.channel_id])
-                .map_err(failed)?;
+            tx.prepare_cached("delete from channel_draft_images where channel_id = ?1").map_err(failed)?.execute([draft.channel_id]).map_err(failed)?;
         }
 
         tx.prepare_cached(
@@ -4812,7 +4747,9 @@ impl Store {
         let db = self.read_lock();
         // Literal `act in (0, 1) and detail is not null` matches the `steps_files_touched` partial index.
         let mut query = db
-            .prepare_cached("select detail from steps where channel_id = ?1 and act in (0, 1) and detail is not null and instr(detail, ?2) > 0 order by id desc")
+            .prepare_cached(
+                "select detail from steps where channel_id = ?1 and act in (0, 1) and detail is not null and instr(detail, ?2) > 0 order by id desc",
+            )
             .map_err(failed)?;
         let rows = query.query_map(params![channel_id, name], |row| row.get::<_, String>(0)).map_err(failed)?;
         let details = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(failed)?;
@@ -5077,12 +5014,7 @@ impl Store {
 
     /// Removes one kept "Always allow" rule by id. Returns whether a row was deleted.
     pub fn remove_approval(&self, id: &str) -> Result<bool> {
-        let deleted = self
-            .lock()
-            .prepare_cached("delete from approvals where id = ?1")
-            .map_err(failed)?
-            .execute([id])
-            .map_err(failed)?;
+        let deleted = self.lock().prepare_cached("delete from approvals where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
         Ok(deleted > 0)
     }
 
@@ -5216,10 +5148,11 @@ impl Store {
                 )
                 .map_err(failed)?
                 .execute(params![channel_id, handle, provider.as_str(), session, model, roster]),
-            None => db
-                .prepare_cached("delete from sessions where channel_id = ?1 and handle = ?2 and provider = ?3")
-                .map_err(failed)?
-                .execute(params![channel_id, handle, provider.as_str()]),
+            None => db.prepare_cached("delete from sessions where channel_id = ?1 and handle = ?2 and provider = ?3").map_err(failed)?.execute(params![
+                channel_id,
+                handle,
+                provider.as_str()
+            ]),
         }
         .map_err(failed)?;
         if handle == LEAD {
@@ -5256,7 +5189,10 @@ impl Store {
     /// Forgets every CLI session of one agent of a channel, on whichever CLI it was.
     pub fn clear_session(&self, channel_id: &str, handle: &str) -> Result<()> {
         let db = self.lock();
-        db.prepare_cached("delete from sessions where channel_id = ?1 and handle = ?2").map_err(failed)?.execute(params![channel_id, handle]).map_err(failed)?;
+        db.prepare_cached("delete from sessions where channel_id = ?1 and handle = ?2")
+            .map_err(failed)?
+            .execute(params![channel_id, handle])
+            .map_err(failed)?;
         if handle == LEAD {
             self.mutate_snapshot(|slot| {
                 if let Some(cached) = slot.as_mut() {
@@ -5467,7 +5403,9 @@ impl Store {
                 };
                 let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
                 match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &data)) {
-                    Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height, video: None }),
+                    Ok(()) => {
+                        Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height, video: None })
+                    }
                     Err(error) => {
                         crate::log_debug!("store", "could not keep a picture: {error}");
                         None
@@ -5823,7 +5761,10 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         let kept = store.steps("c1", "r1", "lead").unwrap();
         assert_eq!(kept[0].images, steps[0].images);
-        assert!(kept[0].images.iter().all(|image| image.media_type == "image/png" && store.read_image(&image.path).unwrap().starts_with("data:image/png;base64,")));
+        assert!(kept[0]
+            .images
+            .iter()
+            .all(|image| image.media_type == "image/png" && store.read_image(&image.path).unwrap().starts_with("data:image/png;base64,")));
         assert!(serde_json::to_value(&kept[1]).unwrap().get("images").is_none());
 
         let one = store.add_step("c1", "r1", "lead", 0, looked(vec![Seen::Bytes { data: png, media_type: "image/png".to_owned() }])).unwrap();
@@ -5840,7 +5781,19 @@ mod tests {
     }
 
     fn user_message<'a>(channel_id: &'a str, body: &'a str, images: Vec<MessageImage>) -> Draft<'a> {
-        Draft { channel_id, run_id: "r1", from: "user", to: vec![LEAD.to_owned()], kind: MessageKind::Message, main: true, body, images, verdict: None, author: None, thread: None }
+        Draft {
+            channel_id,
+            run_id: "r1",
+            from: "user",
+            to: vec![LEAD.to_owned()],
+            kind: MessageKind::Message,
+            main: true,
+            body,
+            images,
+            verdict: None,
+            author: None,
+            thread: None,
+        }
     }
 
     /// A database of an earlier schema is backed up and replaced by a fresh one, and the worktrees its channels had
@@ -6006,7 +5959,8 @@ mod tests {
         assert!(error.starts_with("Umbratic could not read or write its data"), "{error}");
         {
             let store = Store::open_with(&db_path, &[]).unwrap();
-            let columns: i64 = store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
+            let columns: i64 =
+                store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
             assert_eq!(columns, 0);
         }
 
@@ -6050,7 +6004,8 @@ mod tests {
         // A fresh database runs the migrations after the baseline too, and has nothing to back up.
         let fresh = tempfile::tempdir().unwrap();
         let store = Store::open_with(&fresh.path().join("umbratic.sqlite"), &migrations).unwrap();
-        let columns: i64 = store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
+        let columns: i64 =
+            store.read_lock().query_row("select count(*) from pragma_table_info('channels') where name = 'color'", [], |row| row.get(0)).unwrap();
         assert_eq!(columns, 1);
         assert!(!fresh.path().join("backups").exists());
     }
@@ -6175,7 +6130,8 @@ mod tests {
         let kept = store.channel(&dm.id).unwrap();
         assert!(kept.created_at >= before);
         assert_eq!(kept.name, "Fix the parser");
-        let stored: (i64, String) = store.lock().query_row("select created_at, name from channels where id = ?1", [&dm.id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        let stored: (i64, String) =
+            store.lock().query_row("select created_at, name from channels where id = ?1", [&dm.id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
         assert_eq!(stored, (kept.created_at, "Fix the parser".to_owned()));
         // With no name to give, the one it has stays.
         store.begin_chat(&dm.id, None).unwrap();
@@ -6235,7 +6191,10 @@ mod tests {
 
         store.set_channel_git(&id, "umbratic/general", "release/1.2", "deadbeef").unwrap();
         let kept = store.channel(&id).unwrap();
-        assert_eq!((kept.branch.as_deref(), kept.base_branch.as_deref(), kept.base_commit.as_deref()), (Some("umbratic/general"), Some("release/1.2"), Some("deadbeef")));
+        assert_eq!(
+            (kept.branch.as_deref(), kept.base_branch.as_deref(), kept.base_commit.as_deref()),
+            (Some("umbratic/general"), Some("release/1.2"), Some("deadbeef"))
+        );
         assert_eq!(store.snapshot_data("settings", "current").unwrap().channels[0].branch.as_deref(), Some("umbratic/general"));
 
         let landing = Landing {
@@ -6262,7 +6221,10 @@ mod tests {
         let snap = store.snapshot_data("settings", "current").unwrap();
         let providers = snap.lead_sessions.get(&id).unwrap();
         assert!(providers.contains("claude") && providers.contains("codex"));
-        assert_eq!(store.session_info(&id, LEAD, ProviderId::Codex).unwrap(), Some(StoredSession { session: "codex-s1".into(), model: "gpt".into(), roster: Some(String::new()) }));
+        assert_eq!(
+            store.session_info(&id, LEAD, ProviderId::Codex).unwrap(),
+            Some(StoredSession { session: "codex-s1".into(), model: "gpt".into(), roster: Some(String::new()) })
+        );
         store.set_session(&id, LEAD, ProviderId::Codex, None, "", "").unwrap();
         assert_eq!(store.session_info(&id, LEAD, ProviderId::Codex).unwrap(), None);
         store.clear_sessions(&id).unwrap();
@@ -6273,28 +6235,86 @@ mod tests {
         assert_eq!(store.snapshot_data("settings", "current").unwrap().channels[0].session_boundary_seq, 7);
 
         // Tasks are numbered per channel; the lead's prompt and follow-ups and user messages are not replies; subagent messages are.
-        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: Some(142.5) };
+        let author = Author {
+            name: "worker-1".into(),
+            role: crate::model::Role::Worker,
+            provider: ProviderId::Codex,
+            model: "gpt".into(),
+            effort: None,
+            speed: Some(142.5),
+        };
         let first = store.add_task(&id, "worker-1", "Fix login", true, "Fix the login.", &author, 4, &[]).unwrap();
         let second = store.add_task(&id, "worker-2", "Read docs", false, "Read the docs.", &author, 4, &[]).unwrap();
         assert_eq!((first.task.id.as_str(), second.task.id.as_str()), ("1", "2"));
         store
-            .post(Draft { channel_id: &id, run_id: "task-1", from: LEAD, to: vec!["worker-1".into()], kind: MessageKind::Task, main: false, body: "Fix the login.", images: Vec::new(), verdict: None, author: None, thread: Some("1") })
+            .post(Draft {
+                channel_id: &id,
+                run_id: "task-1",
+                from: LEAD,
+                to: vec!["worker-1".into()],
+                kind: MessageKind::Task,
+                main: false,
+                body: "Fix the login.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: Some("1"),
+            })
             .unwrap();
         store
-            .post(Draft { channel_id: &id, run_id: "task-1", from: LEAD, to: vec!["worker-1".into()], kind: MessageKind::Message, main: false, body: "Also check tests.", images: Vec::new(), verdict: None, author: None, thread: Some("1") })
+            .post(Draft {
+                channel_id: &id,
+                run_id: "task-1",
+                from: LEAD,
+                to: vec!["worker-1".into()],
+                kind: MessageKind::Message,
+                main: false,
+                body: "Also check tests.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: Some("1"),
+            })
             .unwrap();
         store
-            .post(Draft { channel_id: &id, run_id: "task-1", from: USER, to: vec!["worker-1".into()], kind: MessageKind::Message, main: false, body: "Make sure it is fast.", images: Vec::new(), verdict: None, author: None, thread: Some("1") })
+            .post(Draft {
+                channel_id: &id,
+                run_id: "task-1",
+                from: USER,
+                to: vec!["worker-1".into()],
+                kind: MessageKind::Message,
+                main: false,
+                body: "Make sure it is fast.",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: Some("1"),
+            })
             .unwrap();
         assert_eq!(store.task(&id, "1").unwrap().unwrap().task.replies, 0);
         store
-            .post(Draft { channel_id: &id, run_id: "task-1", from: "worker-1", to: vec![LEAD.into()], kind: MessageKind::Report, main: false, body: "Fixed.", images: Vec::new(), verdict: None, author: Some(author.clone()), thread: Some("1") })
+            .post(Draft {
+                channel_id: &id,
+                run_id: "task-1",
+                from: "worker-1",
+                to: vec![LEAD.into()],
+                kind: MessageKind::Report,
+                main: false,
+                body: "Fixed.",
+                images: Vec::new(),
+                verdict: None,
+                author: Some(author.clone()),
+                thread: Some("1"),
+            })
             .unwrap();
         store.set_task_status(&id, "1", TaskStatus::Waiting).unwrap();
         store.set_task_session(&id, "1", Some("codex-w1")).unwrap();
         store.set_task_worktree(&id, "1", Some("/tmp/wt"), Some("abc")).unwrap();
         let kept = store.task(&id, "1").unwrap().unwrap();
-        assert_eq!((kept.task.status, kept.task.replies, kept.session.as_deref(), kept.base.as_deref()), (TaskStatus::Waiting, 1, Some("codex-w1"), Some("abc")));
+        assert_eq!(
+            (kept.task.status, kept.task.replies, kept.session.as_deref(), kept.base.as_deref()),
+            (TaskStatus::Waiting, 1, Some("codex-w1"), Some("abc"))
+        );
         assert_eq!(kept.task.author, author);
         assert_eq!(store.tasks(&id).unwrap().len(), 2);
         assert_eq!(store.messages(&id).unwrap()[0].thread.as_deref(), Some("1"));
@@ -6312,7 +6332,8 @@ mod tests {
         let p = test_project(&store);
         let one = store.add_channel(&p, ChannelKind::Channel, "one", Some("/tmp/one"), None, false).unwrap().id;
         let two = store.add_channel(&p, ChannelKind::Channel, "two", Some("/tmp/two"), None, false).unwrap().id;
-        let author = Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+        let author =
+            Author { name: "Codex".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
         for (channel, title) in [(&one, "Open"), (&one, "Done lately"), (&two, "Waiting"), (&two, "Done long ago"), (&two, "Old but open")] {
             store.add_task(channel, "worker-1", title, true, "Do it.", &author, 0, &["weekly-update".to_owned()]).unwrap();
         }
@@ -6320,7 +6341,10 @@ mod tests {
         store.set_task_status(&two, "1", TaskStatus::Waiting).unwrap();
         store.set_task_status(&two, "2", TaskStatus::Failed).unwrap();
         let long_ago = now() - 30 * 24 * 60 * 60 * 1000;
-        store.lock().execute("update tasks set updated_at = ?1 where (channel_id = ?2 and id = 2) or (channel_id = ?2 and id = 3)", params![long_ago, two]).unwrap();
+        store
+            .lock()
+            .execute("update tasks set updated_at = ?1 where (channel_id = ?2 and id = 2) or (channel_id = ?2 and id = 3)", params![long_ago, two])
+            .unwrap();
 
         let board = store.board_tasks(now() - 7 * 24 * 60 * 60 * 1000, 200).unwrap();
         let mut titles: Vec<&str> = board.iter().map(|kept| kept.task.title.as_str()).collect();
@@ -6341,7 +6365,19 @@ mod tests {
         let id = store.add_channel(&p, ChannelKind::Channel, "one", None, None, false).unwrap().id;
         let offered = |store: &Store| (store.channel(&id).unwrap().suggestion, store.channels().unwrap()[0].suggestion.clone());
         let say = |store: &Store, from: &str, body: &str| {
-            let draft = Draft { channel_id: &id, run_id: "r1", from, to: vec!["user".into()], kind: MessageKind::Message, main: true, body, images: Vec::new(), verdict: None, author: None, thread: None };
+            let draft = Draft {
+                channel_id: &id,
+                run_id: "r1",
+                from,
+                to: vec!["user".into()],
+                kind: MessageKind::Message,
+                main: true,
+                body,
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            };
             store.post(draft).unwrap()
         };
         let run = Some("Run the tests".to_owned());
@@ -6368,7 +6404,19 @@ mod tests {
         let store = Store::open(&data.path().join("umbratic.sqlite")).unwrap();
         let p = test_project(&store);
         let id = store.add_channel(&p, ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
-        let lead = |kind, body| Draft { channel_id: &id, run_id: "r1", from: LEAD, to: vec!["user".into()], kind, main: true, body, images: Vec::new(), verdict: None, author: None, thread: None };
+        let lead = |kind, body| Draft {
+            channel_id: &id,
+            run_id: "r1",
+            from: LEAD,
+            to: vec!["user".into()],
+            kind,
+            main: true,
+            body,
+            images: Vec::new(),
+            verdict: None,
+            author: None,
+            thread: None,
+        };
         store.post(lead(MessageKind::Message, "Two ways.\n\nQUESTION: Ship it today?\n- Yes\n- No")).unwrap();
         let cached = (*store.snapshot_data("settings", "current").unwrap().channels[0]).clone();
         assert_eq!((cached.waiting, cached.question.as_deref(), cached.unread), (Some(Waiting::Question), Some("Ship it today?"), 1));
@@ -6413,7 +6461,15 @@ mod tests {
         let ws = store.add_channel(&p, ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let mut ids = Vec::new();
         for i in 1..=12 {
-            let step = store.add_step(&ws, "r1", "worker-1", 1, Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).unwrap();
+            let step = store
+                .add_step(
+                    &ws,
+                    "r1",
+                    "worker-1",
+                    1,
+                    Did { kind: StepKind::Tool, body: format!("step {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() },
+                )
+                .unwrap();
             ids.push(step.id);
         }
         // Reader connection sees WAL writes immediately and returns pages oldest-first.
@@ -6465,11 +6521,29 @@ mod tests {
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
         let allowed = [
-            "agent_last_steps", "approvals", "authors", "automations", "channel_archives", "channel_draft_images", "channels", "messages", "projects", "sessions", "settings", "sqlite_sequence",
-            "sqlite_stat1", "sqlite_stat4", "steps", "tasks", "worktree_seats",
+            "agent_last_steps",
+            "approvals",
+            "authors",
+            "automations",
+            "channel_archives",
+            "channel_draft_images",
+            "channels",
+            "messages",
+            "projects",
+            "sessions",
+            "settings",
+            "sqlite_sequence",
+            "sqlite_stat1",
+            "sqlite_stat4",
+            "steps",
+            "tasks",
+            "worktree_seats",
         ];
         for table in &tables {
-            assert!(allowed.contains(&table.as_str()), "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite.");
+            assert!(
+                allowed.contains(&table.as_str()),
+                "Unexpected SQLite table `{table}`; credentials, limits, accounts, and CLI extensions must stay out of SQLite."
+            );
         }
         // Verify no column stores credentials, secrets, limits, accounts, or CLI extensions.
         for table in tables.iter().filter(|name| !name.starts_with("sqlite_")) {
@@ -6618,7 +6692,10 @@ mod tests {
         assert!(warm.channels.is_empty());
         let (first_project, first) = store.add_first_channel("General", "New chat").unwrap().expect("a brand-new database gets its first channel");
         assert_eq!((first_project.name.as_str(), first_project.folder.as_deref()), ("General", None));
-        assert_eq!((first.name.as_str(), first.kind, first.folder.as_deref(), first.project_id.as_str()), ("New chat", ChannelKind::Channel, None, first_project.id.as_str()));
+        assert_eq!(
+            (first.name.as_str(), first.kind, first.folder.as_deref(), first.project_id.as_str()),
+            ("New chat", ChannelKind::Channel, None, first_project.id.as_str())
+        );
         assert!(store.scratch(&first.id).is_dir());
         let cached: Vec<String> = store.snapshot_data("settings", "current").unwrap().channels.iter().map(|kept| kept.id.clone()).collect();
         assert_eq!(cached, std::slice::from_ref(&first.id));
@@ -6846,10 +6923,14 @@ mod tests {
         let ws = store.add_channel(&p, ChannelKind::Channel, "general", Some("/tmp/repo"), None, false).unwrap().id;
         let dm = store.add_channel(&p, ChannelKind::Dm, "New chat", None, Some(&seat()), false).unwrap().id;
 
-        let old_batch: Vec<Did> = (0..600).map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
+        let old_batch: Vec<Did> = (0..600)
+            .map(|i| Did { kind: StepKind::Tool, body: format!("old {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() })
+            .collect();
         let kept_old = store.add_steps_batch(&ws, "old-run", LEAD, 1, old_batch).unwrap();
         assert_eq!(kept_old.len(), 600);
-        let new_batch: Vec<Did> = (0..100).map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
+        let new_batch: Vec<Did> = (0..100)
+            .map(|i| Did { kind: StepKind::Tool, body: format!("new {i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() })
+            .collect();
         store.add_steps_batch(&ws, "active-run", LEAD, 2, new_batch).unwrap();
 
         // 700 > max(100) + 500 -> prunes oldest steps from `old-run` while preserving `active-run`.
@@ -6886,7 +6967,9 @@ mod tests {
         let w2 = store.add_channel(&p, ChannelKind::Channel, "W2", Some("/tmp/f2"), None, false).unwrap().id;
         let big = "x".repeat(4000);
         for ws in [&w1, &w2] {
-            let batch: Vec<Did> = (0..300).map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None, act: None, seen: Vec::new() }).collect();
+            let batch: Vec<Did> = (0..300)
+                .map(|_| Did { kind: StepKind::Output, body: big.clone(), detail: None, call: None, within: None, act: None, seen: Vec::new() })
+                .collect();
             store.add_steps_batch(ws, "r1", LEAD, 1, batch).unwrap();
         }
         store.close_cleanly();
@@ -6961,20 +7044,42 @@ mod tests {
 
         // Split open: read on reader pool, then apply deferred write. If a new unread reply arrives in between,
         // `finish_open_channel` keeps the new unread count in SQLite and the snapshot cache.
-        store.post(Draft {
-            channel_id: &c1, run_id: "r1", from: LEAD, to: vec![USER.into()], kind: MessageKind::Message,
-            main: true, body: "first", images: Vec::new(), verdict: None, author: None, thread: None,
-        }).unwrap();
+        store
+            .post(Draft {
+                channel_id: &c1,
+                run_id: "r1",
+                from: LEAD,
+                to: vec![USER.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "first",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
         assert_eq!(store.channel(&c1).unwrap().unread, 1);
         let (opened, write) = store.read_channel_since(&c1, "current", false, true, None, Some(50)).unwrap();
         assert_eq!(opened.messages.len(), 1);
         let write = write.expect("expected deferred write");
         assert!(write.has_unread);
         // Another unread message arrives before deferred finish runs.
-        store.post(Draft {
-            channel_id: &c1, run_id: "r1", from: LEAD, to: vec![USER.into()], kind: MessageKind::Message,
-            main: true, body: "second", images: Vec::new(), verdict: None, author: None, thread: None,
-        }).unwrap();
+        store
+            .post(Draft {
+                channel_id: &c1,
+                run_id: "r1",
+                from: LEAD,
+                to: vec![USER.into()],
+                kind: MessageKind::Message,
+                main: true,
+                body: "second",
+                images: Vec::new(),
+                verdict: None,
+                author: None,
+                thread: None,
+            })
+            .unwrap();
         store.finish_open_channel("current", write).unwrap();
         assert_eq!(store.channel(&c1).unwrap().unread, 1);
         let snap = store.snapshot_data("settings", "current").unwrap();
@@ -7020,7 +7125,8 @@ mod tests {
         let a = store.add_channel(&p, ChannelKind::Channel, "a", None, None, true).unwrap();
         let b = store.add_channel(&p, ChannelKind::Channel, "b", None, None, true).unwrap();
         let c = store.add_channel(&p, ChannelKind::Channel, "c", None, None, true).unwrap();
-        let author = Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
+        let author =
+            Author { name: "worker-1".into(), role: crate::model::Role::Worker, provider: ProviderId::Codex, model: "gpt".into(), effort: None, speed: None };
 
         // Channel a: a task waiting on the lead is not paused.
         let t_a = store.add_task(&a.id, "worker-1", "Ask lead", true, "Need choice", &author, 1, &[]).unwrap();
@@ -7151,11 +7257,14 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let mut notes: Vec<(String, String)> = store.projects().unwrap().into_iter().map(|project| (project.name, project.notes)).collect();
         notes.sort();
-        assert_eq!(notes, [
-            ("App".to_owned(), "## App\n\nUse tabs.\n\n## Server\n\nPort 4100.".to_owned()),
-            ("Bare".to_owned(), String::new()),
-            ("Site".to_owned(), "Ships Fridays.".to_owned()),
-        ]);
+        assert_eq!(
+            notes,
+            [
+                ("App".to_owned(), "## App\n\nUse tabs.\n\n## Server\n\nPort 4100.".to_owned()),
+                ("Bare".to_owned(), String::new()),
+                ("Site".to_owned(), "Ships Fridays.".to_owned()),
+            ]
+        );
         assert!(store.channels().unwrap().iter().all(|channel| channel.auto_continue));
     }
 
@@ -7265,15 +7374,8 @@ mod tests {
         let mut stmt = db
             .prepare("explain query plan select detail from steps where channel_id = ?1 and act in (0, 1) and detail is not null and instr(detail, ?2) > 0 order by id desc")
             .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map(params![ch, "notes.md"], |row| row.get::<_, String>(3))
-            .unwrap()
-            .map(std::result::Result::unwrap)
-            .collect();
-        assert!(
-            plan.iter().any(|line| line.contains("steps_files_touched")),
-            "expected steps_files_touched partial index in plan: {plan:?}"
-        );
+        let plan: Vec<String> = stmt.query_map(params![ch, "notes.md"], |row| row.get::<_, String>(3)).unwrap().map(std::result::Result::unwrap).collect();
+        assert!(plan.iter().any(|line| line.contains("steps_files_touched")), "expected steps_files_touched partial index in plan: {plan:?}");
     }
 
     #[test]
@@ -7302,7 +7404,10 @@ mod tests {
         store
             .set_draft_images(
                 &ch,
-                &[ImageAttachment { uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==".into(), media_type: Some("image/png".into()) }],
+                &[ImageAttachment {
+                    uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==".into(),
+                    media_type: Some("image/png".into()),
+                }],
             )
             .unwrap();
 
@@ -7559,15 +7664,7 @@ mod tests {
 
         // Insert steps in c2 reusing the freed step ids.
         let batch2: Vec<Did> = (0..8)
-            .map(|i| Did {
-                kind: StepKind::Output,
-                body: format!("other-{i}"),
-                detail: None,
-                call: None,
-                within: None,
-                act: None,
-                seen: Vec::new(),
-            })
+            .map(|i| Did { kind: StepKind::Output, body: format!("other-{i}"), detail: None, call: None, within: None, act: None, seen: Vec::new() })
             .collect();
         let c2_steps = store.add_steps_batch(&c2, "r2", LEAD, 1, batch2).unwrap();
         let c2_ids: HashSet<i64> = c2_steps.iter().map(|s| s.id).collect();
@@ -7637,15 +7734,7 @@ mod tests {
         let big = "the quick brown fox jumps over the lazy dog ".repeat(90);
         for ws in [&w1, &w2] {
             let batch: Vec<Did> = (0..300)
-                .map(|i| Did {
-                    kind: StepKind::Output,
-                    body: format!("{i}: {big}"),
-                    detail: None,
-                    call: None,
-                    within: None,
-                    act: None,
-                    seen: Vec::new(),
-                })
+                .map(|i| Did { kind: StepKind::Output, body: format!("{i}: {big}"), detail: None, call: None, within: None, act: None, seen: Vec::new() })
                 .collect();
             store.add_steps_batch(ws, "r1", LEAD, 1, batch).unwrap();
         }
@@ -7696,10 +7785,7 @@ mod tests {
         assert!(store.pack_channel(&ch).unwrap());
 
         // Corrupt the compressed blob.
-        store
-            .lock()
-            .execute("update channel_archives set data = x'deadbeef' where channel_id = ?1", [&ch])
-            .unwrap();
+        store.lock().execute("update channel_archives set data = x'deadbeef' where channel_id = ?1", [&ch]).unwrap();
 
         assert!(store.unpack_channel(&ch).is_err());
         assert!(store.messages(&ch).is_err());

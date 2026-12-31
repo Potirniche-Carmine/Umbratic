@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::json;
-use umbratic_engine::model::{
-    Access, Author, ChannelKind, MessageKind, ProviderId, Role, StepKind, LEAD, USER,
-};
+use umbratic_engine::model::{Access, Author, ChannelKind, MessageKind, ProviderId, Role, StepKind, LEAD, USER};
 use umbratic_engine::providers::{self, Did, Heard, Paths, Turn};
 use umbratic_engine::store::{Draft, Store};
 
@@ -75,8 +73,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
     drop(store);
 
     let conn = Connection::open(db_path).expect("open raw conn");
-    conn.execute_batch("pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;")
-        .expect("pragmas");
+    conn.execute_batch("pragma journal_mode = wal; pragma synchronous = normal; pragma foreign_keys = on;").expect("pragmas");
     let tx = conn.unchecked_transaction().expect("begin tx");
     tx.execute_batch(
         "insert into authors (id, name, role, provider, model, effort) values
@@ -90,7 +87,8 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
     let reviewer_author: i64 = 3;
 
     let long_reply = "Implemented the requested changes across the storage layer and verified every check passes. ".repeat(16);
-    let long_question = format!("{long_reply}\nQUESTION: Should we also enable incremental cleanup on startup?\n- Yes, keep it automatic (Recommended)\n- No, leave it manual");
+    let long_question =
+        format!("{long_reply}\nQUESTION: Should we also enable incremental cleanup on startup?\n- Yes, keep it automatic (Recommended)\n- No, leave it manual");
     let tool_detail = "crates/umbratic-engine/src/store.rs -- lines 1..800 with index analysis and query plan verification ".repeat(6);
     let cmd_output = "running 42 tests\ntest store::tests::steps_page ... ok\ntest result: ok. 42 passed; 0 failed\n".repeat(12);
 
@@ -116,9 +114,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                  values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, null)",
             )
             .unwrap();
-        let mut ins_sess = tx
-            .prepare("insert into sessions (channel_id, handle, provider, session, roster, model) values (?1, ?2, ?3, ?4, ?5, ?6)")
-            .unwrap();
+        let mut ins_sess = tx.prepare("insert into sessions (channel_id, handle, provider, session, roster, model) values (?1, ?2, ?3, ?4, ?5, ?6)").unwrap();
         let mut ins_step = tx
             .prepare(
                 "insert into steps (channel_id, run_id, handle, after_seq, kind, body, detail, at)
@@ -156,9 +152,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                 let wid = format!("ws-{idx:03}");
                 let read_seq = if idx % 3 == 0 { 360 } else { 400 };
                 let draft = if idx % 5 == 0 { Some("WIP follow-up prompt") } else { None };
-                ins_ws
-                    .execute(rusqlite::params![wid, format!("Channel {idx}"), folder, read_seq, base_ts + idx as i64, draft])
-                    .unwrap();
+                ins_ws.execute(rusqlite::params![wid, format!("Channel {idx}"), folder, read_seq, base_ts + idx as i64, draft]).unwrap();
                 ws_ids.push(wid.clone());
 
                 // 20 tasks per channel (1,000 total: mix of working/waiting/paused/done/failed)
@@ -277,12 +271,8 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                 }
 
                 // 2 sessions per channel (lead + worker-1)
-                ins_sess
-                    .execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", "opus"])
-                    .unwrap();
-                ins_sess
-                    .execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", "gemini"])
-                    .unwrap();
+                ins_sess.execute(rusqlite::params![wid, LEAD, "claude", format!("sess-lead-{idx}"), "roster", "opus"]).unwrap();
+                ins_sess.execute(rusqlite::params![wid, "worker-1", "antigravity", format!("sess-w1-{idx}"), "roster", "gemini"]).unwrap();
 
                 // 1,600 steps per channel: 20 runs × 4 handles × 20 steps (mix of tool, output, text)
                 for run in 30..50 {
@@ -298,9 +288,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
                                 _ => (0, "Analyzing query plans and index selectivity before making edits.", None),
                             };
                             let step_at = ts + s as i64 * 50;
-                            ins_step
-                                .execute(rusqlite::params![wid, run_id, handle, after_seq, kind, body, detail, step_at])
-                                .unwrap();
+                            ins_step.execute(rusqlite::params![wid, run_id, handle, after_seq, kind, body, detail, step_at]).unwrap();
                             if kind == 1 {
                                 last_tool = Some((tx.last_insert_rowid(), step_at));
                             }
@@ -317,8 +305,7 @@ fn seed_realistic_db(db_path: &Path) -> Vec<String> {
             }
         }
     }
-    tx.execute("insert or replace into settings (key, value) values (?1, ?2)", rusqlite::params![CURRENT_KEY, ws_ids[0]])
-        .unwrap();
+    tx.execute("insert or replace into settings (key, value) values (?1, ?2)", rusqlite::params![CURRENT_KEY, ws_ids[0]]).unwrap();
     tx.commit().expect("commit seed");
     drop(conn);
 
@@ -351,18 +338,9 @@ fn bench_database() {
     }
     open_times.sort();
     cold_snap_times.sort();
-    println!(
-        "  First open:                          {:>10}",
-        fmt_us(first_open)
-    );
-    println!(
-        "  Cold Store::open (p50):              {:>10}",
-        fmt_us(percentile(&open_times, 0.5))
-    );
-    println!(
-        "  Cold snapshot_data (p50):            {:>10}",
-        fmt_us(percentile(&cold_snap_times, 0.5))
-    );
+    println!("  First open:                          {:>10}", fmt_us(first_open));
+    println!("  Cold Store::open (p50):              {:>10}", fmt_us(percentile(&open_times, 0.5)));
+    println!("  Cold snapshot_data (p50):            {:>10}", fmt_us(percentile(&cold_snap_times, 0.5)));
 
     let store = Arc::new(Store::open(&db_path).expect("open bench store"));
     let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
@@ -372,10 +350,7 @@ fn bench_database() {
     for _ in 0..500 {
         let _ = store.snapshot_data(SETTINGS_KEY, CURRENT_KEY).unwrap();
     }
-    println!(
-        "  Warm snapshot_data cache hit (avg):  {:>10}",
-        fmt_us(t0.elapsed() / 500)
-    );
+    println!("  Warm snapshot_data cache hit (avg):  {:>10}", fmt_us(t0.elapsed() / 500));
 
     // 1c. User sends message + sidebar snapshot refresh (post + snapshot_data)
     let mut send_refresh = Vec::with_capacity(50);
@@ -401,11 +376,7 @@ fn bench_database() {
         send_refresh.push(t0.elapsed());
     }
     send_refresh.sort();
-    println!(
-        "  Send msg + snapshot_data (p50/p95):  {:>10} / {:>10}",
-        fmt_us(percentile(&send_refresh, 0.5)),
-        fmt_us(percentile(&send_refresh, 0.95))
-    );
+    println!("  Send msg + snapshot_data (p50/p95):  {:>10} / {:>10}", fmt_us(percentile(&send_refresh, 0.5)), fmt_us(percentile(&send_refresh, 0.95)));
 
     // 1d. Lead replies + sidebar snapshot refresh
     let lead_author = Author { name: "Claude".into(), role: Role::Lead, provider: ProviderId::Claude, model: "opus".into(), effort: None, speed: None };
@@ -432,11 +403,7 @@ fn bench_database() {
         reply_refresh.push(t0.elapsed());
     }
     reply_refresh.sort();
-    println!(
-        "  Lead reply + snapshot_data (p50/p95):{:>10} / {:>10}",
-        fmt_us(percentile(&reply_refresh, 0.5)),
-        fmt_us(percentile(&reply_refresh, 0.95))
-    );
+    println!("  Lead reply + snapshot_data (p50/p95):{:>10} / {:>10}", fmt_us(percentile(&reply_refresh, 0.5)), fmt_us(percentile(&reply_refresh, 0.95)));
 
     // 1e. Switching channels (`open_channel`, 400+ msgs, clearing unread)
     let mut switch_times = Vec::with_capacity(50);
@@ -447,11 +414,7 @@ fn bench_database() {
         assert!(opened.messages.len() >= 400);
     }
     switch_times.sort();
-    println!(
-        "  Switch channel open (p50/p95):       {:>10} / {:>10}",
-        fmt_us(percentile(&switch_times, 0.5)),
-        fmt_us(percentile(&switch_times, 0.95))
-    );
+    println!("  Switch channel open (p50/p95):       {:>10} / {:>10}", fmt_us(percentile(&switch_times, 0.5)), fmt_us(percentile(&switch_times, 0.95)));
 
     // 1f. Opening & paginating agent activity log (`steps_page`)
     // Seed one heavy run with 2,000 steps for realistic log pagination
@@ -472,11 +435,7 @@ fn bench_database() {
         assert_eq!(earlier.len(), 40);
     }
     step_page_times.sort();
-    println!(
-        "  Agent log tail+prev page (p50/p95):  {:>10} / {:>10}",
-        fmt_us(percentile(&step_page_times, 0.5)),
-        fmt_us(percentile(&step_page_times, 0.95))
-    );
+    println!("  Agent log tail+prev page (p50/p95):  {:>10} / {:>10}", fmt_us(percentile(&step_page_times, 0.5)), fmt_us(percentile(&step_page_times, 0.95)));
 
     // 1g. Handoff queries (`latest_main_seq_before`, `main_messages_between`)
     let mut handoff_times = Vec::with_capacity(200);
@@ -489,11 +448,7 @@ fn bench_database() {
         assert!(!msgs.is_empty());
     }
     handoff_times.sort();
-    println!(
-        "  Handoff queries (p50/p95):           {:>10} / {:>10}",
-        fmt_us(percentile(&handoff_times, 0.5)),
-        fmt_us(percentile(&handoff_times, 0.95))
-    );
+    println!("  Handoff queries (p50/p95):           {:>10} / {:>10}", fmt_us(percentile(&handoff_times, 0.5)), fmt_us(percentile(&handoff_times, 0.95)));
 
     // 1h. Parallel 4-worker step storm (4 × 250 = 1,000 steps) + concurrent UI reads
     let stop = Arc::new(AtomicBool::new(false));
@@ -540,11 +495,7 @@ fn bench_database() {
     let (mut snap_lat, mut open_lat) = ui_thread.join().unwrap();
     snap_lat.sort();
     open_lat.sort();
-    println!(
-        "  4-worker storm (1,000 steps total):  {:>10} ({:.0} steps/s)",
-        fmt_us(storm_elapsed),
-        1000.0 / storm_elapsed.as_secs_f64()
-    );
+    println!("  4-worker storm (1,000 steps total):  {:>10} ({:.0} steps/s)", fmt_us(storm_elapsed), 1000.0 / storm_elapsed.as_secs_f64());
     println!(
         "    Concurrent UI snapshot (p50/p95/max): {:>9} / {:>9} / {:>9} (n={})",
         fmt_us(percentile(&snap_lat, 0.5)),
@@ -570,11 +521,7 @@ fn bench_database() {
         assert!(!rows.is_empty());
     }
     board_times.sort();
-    println!(
-        "  Board tasks query (p50/p95):         {:>10} / {:>10}",
-        fmt_us(percentile(&board_times, 0.5)),
-        fmt_us(percentile(&board_times, 0.95))
-    );
+    println!("  Board tasks query (p50/p95):         {:>10} / {:>10}", fmt_us(percentile(&board_times, 0.5)), fmt_us(percentile(&board_times, 0.95)));
 
     // 1g3. Last tool step per agent (`last_steps`)
     let mut last_step_times = Vec::with_capacity(200);
@@ -586,11 +533,7 @@ fn bench_database() {
         assert!(!last.is_empty());
     }
     last_step_times.sort();
-    println!(
-        "  Last tool steps per ch (p50/p95):    {:>10} / {:>10}",
-        fmt_us(percentile(&last_step_times, 0.5)),
-        fmt_us(percentile(&last_step_times, 0.95))
-    );
+    println!("  Last tool steps per ch (p50/p95):    {:>10} / {:>10}", fmt_us(percentile(&last_step_times, 0.5)), fmt_us(percentile(&last_step_times, 0.95)));
 
     // 1g4. Prune old steps (`prune_steps` keeping latest 200 steps on 10 channels)
     let mut prune_times = Vec::with_capacity(10);
@@ -600,11 +543,7 @@ fn bench_database() {
         prune_times.push(t0.elapsed());
     }
     prune_times.sort();
-    println!(
-        "  Prune steps per channel (p50/p95):   {:>10} / {:>10}",
-        fmt_us(percentile(&prune_times, 0.5)),
-        fmt_us(percentile(&prune_times, 0.95))
-    );
+    println!("  Prune steps per channel (p50/p95):   {:>10} / {:>10}", fmt_us(percentile(&prune_times, 0.5)), fmt_us(percentile(&prune_times, 0.95)));
 
     // 1i. Disk footprint before & after deleting half the channels
     let before_del_bytes = db_disk_bytes(&db_path);
@@ -615,10 +554,7 @@ fn bench_database() {
     let del_elapsed = del_start.elapsed();
     drop(store);
     let after_del_bytes = db_disk_bytes(&db_path);
-    println!(
-        "  Delete 25 channels (50% data):       {:>10}",
-        fmt_us(del_elapsed)
-    );
+    println!("  Delete 25 channels (50% data):       {:>10}", fmt_us(del_elapsed));
     println!(
         "  Disk footprint (seed -> pre-del -> post-del): {:.2} MiB -> {:.2} MiB -> {:.2} MiB",
         initial_bytes as f64 / (1024.0 * 1024.0),
@@ -657,11 +593,7 @@ fn bench_engine_rpc() {
         }
         snap_times.sort();
         snap_wire_times.sort();
-        println!(
-            "  RPC snapshot + wire JSON (p50/p95):  {:>10} / {:>10}",
-            fmt_us(percentile(&snap_times, 0.5)),
-            fmt_us(percentile(&snap_times, 0.95))
-        );
+        println!("  RPC snapshot + wire JSON (p50/p95):  {:>10} / {:>10}", fmt_us(percentile(&snap_times, 0.5)), fmt_us(percentile(&snap_times, 0.95)));
         println!(
             "  RPC snapshot call_wire (p50/p95):    {:>10} / {:>10}",
             fmt_us(percentile(&snap_wire_times, 0.5)),
@@ -702,11 +634,7 @@ fn bench_engine_rpc() {
         open_wire_times.sort();
         open_paged_times.sort();
         open_delta_times.sort();
-        println!(
-            "  RPC channels.open + wire (p50/p95):  {:>10} / {:>10}",
-            fmt_us(percentile(&open_times, 0.5)),
-            fmt_us(percentile(&open_times, 0.95))
-        );
+        println!("  RPC channels.open + wire (p50/p95):  {:>10} / {:>10}", fmt_us(percentile(&open_times, 0.5)), fmt_us(percentile(&open_times, 0.95)));
         println!(
             "  RPC channels.open call_wire (p50/p95):{:>9} / {:>10}",
             fmt_us(percentile(&open_wire_times, 0.5)),
@@ -740,11 +668,7 @@ fn bench_engine_rpc() {
         }
         board_times.sort();
         board_wire_times.sort();
-        println!(
-            "  RPC board + wire JSON (p50/p95):     {:>10} / {:>10}",
-            fmt_us(percentile(&board_times, 0.5)),
-            fmt_us(percentile(&board_times, 0.95))
-        );
+        println!("  RPC board + wire JSON (p50/p95):     {:>10} / {:>10}", fmt_us(percentile(&board_times, 0.5)), fmt_us(percentile(&board_times, 0.95)));
         println!(
             "  RPC board call_wire (p50/p95):       {:>10} / {:>10}",
             fmt_us(percentile(&board_wire_times, 0.5)),
@@ -941,26 +865,15 @@ fn bench_images() {
     let (thumb_step, _) = store.read_image_bytes(&kept.path, Some(512)).unwrap();
     let d_step = t_step.elapsed();
 
-    println!(
-        "  keep_shown 2560x1440 ({:.1} KiB):     {:>10}",
-        raw_png.len() as f64 / 1024.0,
-        fmt_us(d_keep)
-    );
-    println!(
-        "  Legacy full base64 RPC ({:.1} KiB):   {:>10}",
-        full_b64.len() as f64 / 1024.0,
-        fmt_us(d_legacy)
-    );
+    println!("  keep_shown 2560x1440 ({:.1} KiB):     {:>10}", raw_png.len() as f64 / 1024.0, fmt_us(d_keep));
+    println!("  Legacy full base64 RPC ({:.1} KiB):   {:>10}", full_b64.len() as f64 / 1024.0, fmt_us(d_legacy));
     println!(
         "  Reply thumb 1280px cold ({:.1} KiB):  {:>10} ({:.1}x smaller vs b64)",
         thumb_reply.len() as f64 / 1024.0,
         fmt_us(d_cold),
         full_b64.len() as f64 / thumb_reply.len() as f64
     );
-    println!(
-        "  Reply thumb 1280px warm cache (avg): {:>10}",
-        fmt_us(d_warm)
-    );
+    println!("  Reply thumb 1280px warm cache (avg): {:>10}", fmt_us(d_warm));
     println!(
         "  Step thumb 512px cold ({:.1} KiB):    {:>10} ({:.1}x smaller vs b64)",
         thumb_step.len() as f64 / 1024.0,
@@ -997,10 +910,7 @@ fn bench_images() {
         assert!(!scaled.is_empty());
     }
     scale_times.sort();
-    println!(
-        "  scale_png 1280x800->640x400 (p50):   {:>10}",
-        fmt_us(percentile(&scale_times, 0.5))
-    );
+    println!("  scale_png 1280x800->640x400 (p50):   {:>10}", fmt_us(percentile(&scale_times, 0.5)));
 }
 
 fn make_pdf_bytes(pages: usize) -> Vec<u8> {

@@ -199,11 +199,7 @@ async fn landing_flow_end_to_end() {
     std::fs::write(state.join("brain"), BRAIN).unwrap();
 
     let prev_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
-    let real_git = prev_path
-        .split(':')
-        .map(|dir| Path::new(dir).join("git"))
-        .find(|path| path.is_file())
-        .expect("git should be on PATH");
+    let real_git = prev_path.split(':').map(|dir| Path::new(dir).join("git")).find(|path| path.is_file()).expect("git should be on PATH");
     let git_stand_in = format!(
         "#!/bin/sh\nif [ -f \"$UMBRATIC_STAND_IN/fail_land\" ]; then\n  case \"$*\" in\n    *commit-tree*) echo 'simulated commit-tree failure' >&2; exit 1 ;;\n  esac\nfi\nexec \"{}\" \"$@\"\n",
         real_git.display()
@@ -320,7 +316,10 @@ async fn landing_flow_end_to_end() {
     assert_eq!(opened["landing"]["prUrl"], "https://github.com/acme/demo/pull/9");
     let asked = std::fs::read_to_string(state.join("gh.log")).unwrap();
     let id = protected["id"].as_str().unwrap();
-    assert!(asked.contains(&format!("pr create --repo github.com/acme/demo --base release/1.2 --head umbratic/general/task-{id} --title Protected --body ")), "{asked}");
+    assert!(
+        asked.contains(&format!("pr create --repo github.com/acme/demo --base release/1.2 --head umbratic/general/task-{id} --title Protected --body ")),
+        "{asked}"
+    );
 
     // 6. The person's unsaved edit of a file the task changes: nothing changes, the task waits for the lead, who
     // reads why in finish_task's answer, with no error written to the person, and Try again lands it once the edit is gone.
@@ -348,7 +347,10 @@ async fn landing_flow_end_to_end() {
     run_prompt(&engine, &loose, "Edit plain").await;
     let landed = task(&engine, &loose, "Plain").await;
     assert_eq!(std::fs::read_to_string(plain.join("plain.txt")).unwrap(), "plain\n");
-    assert_eq!((&landed["landing"]["status"], &landed["landing"]["commit"], &landed["landing"]["files"]), (&json!("applied"), &Value::Null, &json!(["plain.txt"])));
+    assert_eq!(
+        (&landed["landing"]["status"], &landed["landing"]["commit"], &landed["landing"]["files"]),
+        (&json!("applied"), &Value::Null, &json!(["plain.txt"]))
+    );
     assert!(engine.call("tasks.undo", &json!({"channelId": loose, "taskId": landed["id"]})).await.is_err());
 
     // 8. A land_task error during background review records a blocked landing, visible to both channel and Board;
@@ -362,12 +364,8 @@ async fn landing_flow_end_to_end() {
     let error = failing["landing"]["error"].as_str().unwrap();
     assert!(error.contains("simulated commit-tree failure"), "{error}");
     let board = ask(&engine, "board", json!({})).await;
-    let board_task = board["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["channelId"] == ws && t["id"] == failing["id"])
-        .expect("failing task should appear on the board");
+    let board_task =
+        board["tasks"].as_array().unwrap().iter().find(|t| t["channelId"] == ws && t["id"] == failing["id"]).expect("failing task should appear on the board");
     assert_eq!((&board_task["status"], &board_task["landing"]["status"]), (&json!("waiting"), &json!("blocked")));
     let messages = ask(&engine, "channels.open", json!({"id": ws})).await["messages"].clone();
     assert!(!messages.as_array().unwrap().iter().any(|m| m["thread"] == failing["id"] && m["kind"] == "error"));
@@ -378,11 +376,7 @@ async fn landing_flow_end_to_end() {
     let resumed = task(&engine, &ws, "Failing").await;
     assert_eq!((&resumed["status"], &resumed["landing"]), (&json!("waiting"), &Value::Null));
     let board = ask(&engine, "board", json!({})).await;
-    let board_task = board["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["channelId"] == ws && t["id"] == failing["id"])
-        .expect("resumed task should appear on the board");
+    let board_task =
+        board["tasks"].as_array().unwrap().iter().find(|t| t["channelId"] == ws && t["id"] == failing["id"]).expect("resumed task should appear on the board");
     assert_eq!((&board_task["status"], &board_task["landing"]), (&json!("waiting"), &Value::Null));
 }

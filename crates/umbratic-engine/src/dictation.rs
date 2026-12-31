@@ -471,9 +471,7 @@ impl Dictation {
         }
         let loaded = local.dictation_loaded().await;
         let warm_local = local.clone();
-        let warm = (!loaded).then(move || {
-            move || async move { warm_local.warm_dictation().await }
-        });
+        let warm = (!loaded).then(move || move || async move { warm_local.warm_dictation().await });
         let ask = move |recording: Vec<u8>| {
             let local = local.clone();
             async move { local.transcribe(&recording).await }
@@ -765,7 +763,16 @@ mod tests {
             }
         };
         let source = Played { pieces: pieces.into(), fails };
-        let task = tokio::spawn(write(7, source, stop.clone(), None::<fn() -> std::future::Ready<Result<(), String>>>, ask, move |dictated| held(&telling).push(dictated), move || listened, QUICK));
+        let task = tokio::spawn(write(
+            7,
+            source,
+            stop.clone(),
+            None::<fn() -> std::future::Ready<Result<(), String>>>,
+            ask,
+            move |dictated| held(&telling).push(dictated),
+            move || listened,
+            QUICK,
+        ));
         let began = Instant::now();
         while !task.is_finished() && !until(&held(&told)) && began.elapsed() < Duration::from_secs(10) {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -835,7 +842,10 @@ mod tests {
 
         let (text, told, _) = dictate(vec![tone(0.5, 0.2)], Some("The microphone stopped: unplugged.".into()), true, |_| false).await;
         assert_eq!(text, "5 tenths.");
-        assert_eq!(told.last(), Some(&Dictated { id: 7, text: "5 tenths.".into(), loading: false, done: true, error: Some("The microphone stopped: unplugged.".into()) }));
+        assert_eq!(
+            told.last(),
+            Some(&Dictated { id: 7, text: "5 tenths.".into(), loading: false, done: true, error: Some("The microphone stopped: unplugged.".into()) })
+        );
 
         let (text, told, asked) = dictate(vec![tone(0.5, 0.2), tone(0.8, 0.2)], None, true, |_| false).await;
         assert_eq!((text.as_str(), asked), ("5 tenths.", vec![5, 13]));

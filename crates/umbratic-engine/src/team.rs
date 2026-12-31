@@ -86,7 +86,9 @@ pub fn suggestion(reply: &str) -> (String, Option<String>) {
 /// with characters that do not show, or a command of the CLI's.
 fn offerable(said: &str) -> Option<String> {
     let said = said.trim().trim_matches(['"', '`', '“', '”']).trim();
-    let hidden = |ch: char| ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}');
+    let hidden = |ch: char| {
+        ch.is_control() || matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+    };
     let shown = !said.is_empty() && said.chars().count() <= SUGGESTED_MOST && !said.contains(hidden);
     (shown && !said.starts_with(['/', '!'])).then(|| said.to_owned())
 }
@@ -102,11 +104,7 @@ pub fn before_suggestion(text: &str) -> &str {
 /// `subagent-*`).
 pub fn user_handle(user_name: &str) -> String {
     let first = user_name.split_whitespace().next().unwrap_or("");
-    let cleaned: String = first
-        .trim_start_matches('@')
-        .chars()
-        .filter(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
-        .collect();
+    let cleaned: String = first.trim_start_matches('@').chars().filter(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-')).collect();
     let lower = cleaned.to_ascii_lowercase();
     let collides = lower == LEAD || lower == REVIEWER || lower.starts_with("worker-") || lower.starts_with("subagent-");
     if !collides && cleaned.chars().next().is_some_and(char::is_alphabetic) {
@@ -327,19 +325,31 @@ pub fn lead_brief(brief: &LeadBrief) -> String {
 /// A project's notes as an agent's brief says them, after a blank line; empty when there are none.
 pub fn project_notes(notes: &str) -> String {
     let notes = notes.trim();
-    if notes.is_empty() { String::new() } else { format!("\n\nThe project's notes, which the person wrote for every agent in it. Follow them:\n{notes}") }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nThe project's notes, which the person wrote for every agent in it. Follow them:\n{notes}")
+    }
 }
 
 /// What a session that goes on after the project's notes changed is told, once.
 pub fn notes_changed(notes: &str) -> String {
     let notes = notes.trim();
-    if notes.is_empty() { "The project's notes were cleared.".to_owned() } else { format!("The project's notes changed. Follow them as they are now:\n{notes}") }
+    if notes.is_empty() {
+        "The project's notes were cleared.".to_owned()
+    } else {
+        format!("The project's notes changed. Follow them as they are now:\n{notes}")
+    }
 }
 
 /// What a session was last told of its team and of the project's notes, as one text kept with it.
 pub fn heard(roster: &str, notes: &str) -> String {
     let notes = notes.trim();
-    if notes.is_empty() { roster.to_owned() } else { format!("{roster}{NOTES_FROM}{notes}") }
+    if notes.is_empty() {
+        roster.to_owned()
+    } else {
+        format!("{roster}{NOTES_FROM}{notes}")
+    }
 }
 
 /// The team and the notes that `heard` put together.
@@ -364,7 +374,11 @@ pub const BROWSER: &str = "You have Playwright browser tools, under the MCP serv
 
 /// `brief` with the line on the browser tools after it when `browser` is on.
 pub fn with_browser(brief: String, browser: bool) -> String {
-    if browser { format!("{brief}\n\n{BROWSER}") } else { brief }
+    if browser {
+        format!("{brief}\n\n{BROWSER}")
+    } else {
+        brief
+    }
 }
 
 /// What an agent with Computer use on is told of it, in its brief.
@@ -372,7 +386,11 @@ pub const COMPUTER: &str = "You have background computer-use tools under the MCP
 
 /// `brief` with the line on the computer-use tools after it when `computer` is on.
 pub fn with_computer(brief: String, computer: bool) -> String {
-    if computer { format!("{brief}\n\n{COMPUTER}") } else { brief }
+    if computer {
+        format!("{brief}\n\n{COMPUTER}")
+    } else {
+        brief
+    }
 }
 
 /// What a lead's session that goes on after its team changed is told, once: its brief named the team as it was, and
@@ -437,14 +455,27 @@ pub fn with_sandbox(brief: String, sandbox: Option<Sandboxed>) -> String {
         let folders: Vec<&str> = sandbox.writes.iter().map(String::as_str).collect();
         format!("You work in a sandbox: you can write only in {}, and in $TMPDIR for scratch files (not /tmp).", listed(&folders))
     };
-    if sandbox.internet { format!("{brief}\n\n{place}") } else { format!("{brief}\n\n{place} {OFFLINE}") }
+    if sandbox.internet {
+        format!("{brief}\n\n{place}")
+    } else {
+        format!("{brief}\n\n{place} {OFFLINE}")
+    }
 }
 
 /// What a worker is told at the start of its task. Ordered static-first (shared rules → skills) and
 /// variable-last (handle, worktree path, task prompt) so local KV caches and provider prompt caches share the prefix
 /// across parallel and consecutive worker tasks.
 #[allow(clippy::too_many_arguments)]
-pub fn worker_brief(handle: &str, folder: &str, extra_folders: &[String], worktree: bool, writes: bool, notes: &str, prompt: &str, skills: &[SkillText]) -> String {
+pub fn worker_brief(
+    handle: &str,
+    folder: &str,
+    extra_folders: &[String],
+    worktree: bool,
+    writes: bool,
+    notes: &str,
+    prompt: &str,
+    skills: &[SkillText],
+) -> String {
     let place = if !writes {
         format!("You work in {folder}. Read and research without editing anything.")
     } else if worktree {
@@ -490,7 +521,8 @@ pub const PEER_COMMS: &str = "Other chats and direct chats may be working in thi
      `umbratic_message_peer` to ask or update one of them directly (it wakes that chat and returns its reply, or delivers without waiting when `wait` is false).";
 
 /// How a chat's lead or a direct chat's agent is told about reading and writing the project's Notes.
-pub const NOTES_TOOL: &str = "This project has shared Notes across its chats. You can read them with `umbratic_read_notes` and update them with `umbratic_write_notes` \
+pub const NOTES_TOOL: &str =
+    "This project has shared Notes across its chats. You can read them with `umbratic_read_notes` and update them with `umbratic_write_notes` \
      (`content`, optional `append: true`), ONLY when the person explicitly asks you to write, add to, edit, or clear Notes. \
      Never write to Notes on your own as a scratchpad.";
 
@@ -506,12 +538,21 @@ pub const NAME_CHAT: &str = "As soon as you have understood the first request, c
      say nothing about it in your reply.";
 
 /// How an agent that writes to the person is told to show pictures.
-pub const PICTURES: &str = "To show a picture that is a file on this computer, such as a screenshot, write `![what it shows](/full/path.png)` on a line of its own in your reply: \
+pub const PICTURES: &str =
+    "To show a picture that is a file on this computer, such as a screenshot, write `![what it shows](/full/path.png)` on a line of its own in your reply: \
      it is drawn there, on the person's phone too. PNG, JPEG, GIF and WebP work. \
      Show a video the same way: MP4, MOV and WebM up to 64 MB play when the person presses them.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
-pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connected_providers: &[&str], self_provider: &str, self_model: &str, allow_subagents: bool) -> String {
+pub fn direct_brief(
+    folder: &str,
+    extra_folders: &[String],
+    person: &str,
+    connected_providers: &[&str],
+    self_provider: &str,
+    self_model: &str,
+    allow_subagents: bool,
+) -> String {
     let delegation = if allow_subagents {
         let providers_note = if connected_providers.is_empty() {
             "Use `umbratic_list_providers` to check available CLIs and models.".to_owned()
@@ -536,7 +577,8 @@ pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connec
              end with your own answer to what {person} asked, from everything they found."
         )
     } else {
-        "Subagent spawning is disabled for this local model in Settings › Local models. Handle requests directly yourself without spawning subagents.".to_owned()
+        "Subagent spawning is disabled for this local model in Settings › Local models. Handle requests directly yourself without spawning subagents."
+            .to_owned()
     };
     format!(
         "You are assisting {person} directly in the folder {folder}.{also}\n\n\
@@ -615,10 +657,13 @@ pub fn applied(branch: &str, commit: &str) -> String {
 /// clears the way and finishes it again. The person is asked only about edits of their own.
 pub fn not_applied(branch: &str, reason: &str, person: &str, work: Option<&str>) -> String {
     let branch = if branch.is_empty() { "the folder".to_owned() } else { branch.to_owned() };
-    let by_hand = work.map(|commit| format!(" When both changed the same places, run `git merge {}` in the folder and resolve it.", short(commit))).unwrap_or_default();
-    format!("Its changes are not applied to {branch} yet: {reason} The task waits for you: clear the way, then call `finish_task` again. \
+    let by_hand =
+        work.map(|commit| format!(" When both changed the same places, run `git merge {}` in the folder and resolve it.", short(commit))).unwrap_or_default();
+    format!(
+        "Its changes are not applied to {branch} yet: {reason} The task waits for you: clear the way, then call `finish_task` again. \
          Commit the unsaved changes if they are yours.{by_hand} \
-         Never discard or commit edits you did not make: ask {person} about those, and about nothing else here.")
+         Never discard or commit edits you did not make: ask {person} about those, and about nothing else here."
+    )
 }
 
 /// What the lead reads when the person lands a task's changes that were held up.
@@ -809,9 +854,8 @@ pub fn asks_lead(report: &str) -> bool {
     if let Some(after) = rest.strip_prefix('@') {
         let len = after.find(|letter: char| !(letter.is_ascii_alphanumeric() || letter == '-')).unwrap_or(after.len());
         if after[..len].eq_ignore_ascii_case(LEAD) {
-            rest = after[len..].trim_start_matches(|letter: char| {
-                letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>' | ':' | ',' | '-' | '—' | '–')
-            });
+            rest = after[len..]
+                .trim_start_matches(|letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>' | ':' | ',' | '-' | '—' | '–'));
         }
     }
     let Some(after_q) = rest.get(..8).filter(|prefix| prefix.eq_ignore_ascii_case("QUESTION")).map(|_| &rest[8..]) else {
@@ -1195,18 +1239,36 @@ mod tests {
         assert!(both.contains(" worker-1 and worker-2 have no internet: they cannot look anything up"), "{both}");
         assert!(both.contains("When a task for them needs facts"), "{both}");
         let lead = roster(&team[0], &team, &offline(&["lead"]));
-        assert!(lead.ends_with(
-            " You have no internet yourself: you cannot look anything up. worker-1 and worker-2 have it: when work needs facts from the web, \
+        assert!(
+            lead.ends_with(
+                " You have no internet yourself: you cannot look anything up. worker-1 and worker-2 have it: when work needs facts from the web, \
              documentation or a package, start a task for one of them to find them first."
-        ), "{lead}");
+            ),
+            "{lead}"
+        );
         let mixed = roster(&team[0], &team, &offline(&["lead", "worker-2"]));
-        assert!(mixed.contains("worker-1 has it: when work needs facts from the web, documentation or a package, start a task for it to find them first."), "{mixed}");
+        assert!(
+            mixed.contains("worker-1 has it: when work needs facts from the web, documentation or a package, start a task for it to find them first."),
+            "{mixed}"
+        );
         assert!(mixed.ends_with(" worker-2 has none either: put everything it needs from that research into its tasks."), "{mixed}");
         let nobody = roster(&team[0], &team, &offline(&["lead", "worker-1", "worker-2"]));
         assert!(nobody.ends_with(" Nobody on the team has internet: work from what is on this computer, and say what needs looking up."), "{nobody}");
         // The reviewer is handed no work by the lead: whether it has internet is not the lead's to know.
         assert_eq!(roster(&team[0], &team, &offline(&["reviewer"])), all);
-        let brief = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &offline(&["worker-2"]), notes: "", big_jobs: BigJobs::Ask });
+        let brief = lead_brief(&LeadBrief {
+            person: "Carmine",
+            channel: "general",
+            folder: "/work",
+            extra_folders: &[],
+            team: &team,
+            open_tasks: &[],
+            recent: "",
+            skills: &[],
+            offline: &offline(&["worker-2"]),
+            notes: "",
+            big_jobs: BigJobs::Ask,
+        });
         assert!(brief.contains("worker-2 has no internet"), "{brief}");
     }
 
@@ -1215,7 +1277,8 @@ mod tests {
     fn a_lead_asks_who_builds_a_big_job() {
         let seat = |provider| Seat { provider, model: "m".to_owned(), effort: String::new(), fast: false };
         let made = |worker, big_jobs| {
-            let team = agents(&Seating { lead: seat(ProviderId::Claude), workers: vec![seat(worker)], reviewer: None, access: Access::Auto }, |_| String::new());
+            let team =
+                agents(&Seating { lead: seat(ProviderId::Claude), workers: vec![seat(worker)], reviewer: None, access: Access::Auto }, |_| String::new());
             making(&team, big_jobs, "Carmine")
         };
         let other = made(ProviderId::Codex, BigJobs::Ask);
@@ -1289,7 +1352,19 @@ mod tests {
     #[test]
     fn briefs_are_unhobbled() {
         let team = team();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
+        let lead = lead_brief(&LeadBrief {
+            person: "Carmine",
+            channel: "general",
+            folder: "/work",
+            extra_folders: &[],
+            team: &team,
+            open_tasks: &[],
+            recent: "",
+            skills: &[],
+            offline: &[],
+            notes: "",
+            big_jobs: BigJobs::Ask,
+        });
         let worker = worker_brief("worker-1", "/work/wt", &[], true, true, "", "Build it.", &[]);
         let reviewer = reviewer_brief("/work", &[]);
         for text in [&lead, &worker, &reviewer] {
@@ -1379,7 +1454,19 @@ mod tests {
         let team = team();
         let extra = ["/work/docs".to_owned(), "/work/api".to_owned()];
         let line = "The folders /work/docs, /work/api are part of the job too.";
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &extra, team: &team, open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
+        let lead = lead_brief(&LeadBrief {
+            person: "Carmine",
+            channel: "general",
+            folder: "/work",
+            extra_folders: &extra,
+            team: &team,
+            open_tasks: &[],
+            recent: "",
+            skills: &[],
+            offline: &[],
+            notes: "",
+            big_jobs: BigJobs::Ask,
+        });
         assert!(lead.contains(&format!("on the folder /work. {line} Carmine talks only to you")), "{lead}");
         let worker = worker_brief("worker-1", "/work/wt", &extra, true, true, "", "Build it.", &[]);
         assert!(worker.contains(&format!("Commit nothing: lead brings your work in when the task is done. {line}")), "{worker}");
@@ -1400,9 +1487,20 @@ mod tests {
         assert!(worker.find("Follow the skill triage-bug:").unwrap() < worker.find("Your handle is worker-1.").unwrap(), "{worker}");
 
         let team = team();
-        let many: Vec<UmbraticSkill> =
-            (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}.") }).collect();
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &team, open_tasks: &[], recent: "", skills: &many, offline: &[], notes: "", big_jobs: BigJobs::Ask });
+        let many: Vec<UmbraticSkill> = (0..45).map(|n| UmbraticSkill { name: format!("skill-{n:02}"), description: format!("Does {n}.") }).collect();
+        let lead = lead_brief(&LeadBrief {
+            person: "Carmine",
+            channel: "general",
+            folder: "/work",
+            extra_folders: &[],
+            team: &team,
+            open_tasks: &[],
+            recent: "",
+            skills: &many,
+            offline: &[],
+            notes: "",
+            big_jobs: BigJobs::Ask,
+        });
         assert!(lead.contains("- skill-39: Does 39.\n- and 5 more, which `read_skill` names"), "{lead}");
         assert!(!lead.contains("skill-40"), "{lead}");
     }
@@ -1410,8 +1508,10 @@ mod tests {
     /// The Board shows the line of a lead's reply that asks the person.
     #[test]
     fn the_question_line_is_read_from_the_reply() {
-        assert_eq!(question_line("@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging\n- Production"),
-            "Should part six target prod or staging?");
+        assert_eq!(
+            question_line("@You We need your call.\n\nQUESTION: Should part six target prod or staging?\n- Staging\n- Production"),
+            "Should part six target prod or staging?"
+        );
         assert_eq!(question_line("Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), "Which date?");
         assert_eq!(question_line("I read it.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON"), "Should the export be CSV or JSON?");
         assert_eq!(question_line("**Which profile?** (Both work)\n- Dedicated\n- Main"), "Which profile? (Both work)");
@@ -1426,7 +1526,19 @@ mod tests {
             subagent_brief("subagent-1", "/work", false),
             worker_brief("worker-1", "/work", &[], true, true, "", "Fix it.", &[]),
             reviewer_brief("/work", &[]),
-            lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask }),
+            lead_brief(&LeadBrief {
+                person: "Carmine",
+                channel: "general",
+                folder: "/work",
+                extra_folders: &[],
+                team: &[],
+                open_tasks: &[],
+                recent: "",
+                skills: &[],
+                offline: &[],
+                notes: "",
+                big_jobs: BigJobs::Ask,
+            }),
         ] {
             assert!(!brief.contains("umbratic_browser"));
             let on = with_browser(brief.clone(), true);
@@ -1449,7 +1561,19 @@ mod tests {
         assert!(direct.contains("in this same folder"));
         // Both a direct chat's agent and a team chat's lead are told to name their chat.
         assert!(direct.ends_with(NAME_CHAT) && NAME_CHAT.contains("umbratic_name_chat"));
-        let lead = lead_brief(&LeadBrief { person: "Carmine", channel: "general", folder: "/work", extra_folders: &[], team: &[], open_tasks: &[], recent: "", skills: &[], offline: &[], notes: "", big_jobs: BigJobs::Ask });
+        let lead = lead_brief(&LeadBrief {
+            person: "Carmine",
+            channel: "general",
+            folder: "/work",
+            extra_folders: &[],
+            team: &[],
+            open_tasks: &[],
+            recent: "",
+            skills: &[],
+            offline: &[],
+            notes: "",
+            big_jobs: BigJobs::Ask,
+        });
         assert!(lead.contains(NAME_CHAT) && lead.contains("umbratic_name_chat"));
         assert!(direct.contains(SUGGEST) && lead.contains(SUGGEST));
 
@@ -1482,7 +1606,10 @@ mod tests {
             `![code](code.png)` [a link](link.png) ![web](https://example.com/x.png) ![data](data:image/png;base64,AA==)\n\
             ```md\n![fenced](fenced.png)\n```\n![open](never.png";
         assert_eq!(pictures(body), ["/work/build/rail.png", "shots/dark (1).png", "my shots/a b.png", "/home/ada/My Shot.webp", "b.png", "C:\\shots\\c.png"]);
-        assert_eq!(pictures("- **Video:** [sample.mp4](<file:///tmp/my film.mp4>) and [notes](notes.md)\n![Film](a.mov) [again](a.mov) [![x](b.png)](c.webm)"), ["/tmp/my film.mp4", "a.mov", "b.png"]);
+        assert_eq!(
+            pictures("- **Video:** [sample.mp4](<file:///tmp/my film.mp4>) and [notes](notes.md)\n![Film](a.mov) [again](a.mov) [![x](b.png)](c.webm)"),
+            ["/tmp/my film.mp4", "a.mov", "b.png"]
+        );
         assert!(pictures("No pictures! Not `here` either ![").is_empty());
     }
 

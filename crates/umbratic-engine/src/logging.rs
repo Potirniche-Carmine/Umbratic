@@ -145,7 +145,10 @@ pub fn init(cli_level: Option<Level>, cli_file: Option<PathBuf>, data_dir: &Path
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let place = info.location().map(|at| format!(" at {}:{}", at.file(), at.line())).unwrap_or_default();
-        let what = info.payload().downcast_ref::<&str>().map(|text| text.to_string())
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "a panic".to_owned());
         let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
@@ -158,10 +161,14 @@ pub fn init(cli_level: Option<Level>, cli_file: Option<PathBuf>, data_dir: &Path
 /// so the text names no one: what Copy logs copies, and what Send feedback includes when asked to.
 pub fn tail(folder: &Path, max: usize) -> String {
     let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(folder)
-        .map(|entries| entries.flatten().map(|entry| entry.path())
-            .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".log") || name.ends_with(".log.1")))
-            .map(|path| (fs::metadata(&path).and_then(|meta| meta.modified()).unwrap_or(UNIX_EPOCH), path))
-            .collect())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(".log") || name.ends_with(".log.1")))
+                .map(|path| (fs::metadata(&path).and_then(|meta| meta.modified()).unwrap_or(UNIX_EPOCH), path))
+                .collect()
+        })
         .unwrap_or_default();
     files.sort();
     let mut text = String::new();

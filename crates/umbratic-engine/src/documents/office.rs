@@ -308,7 +308,11 @@ fn slides(package: &mut Package) -> Result<Vec<DocumentSection>, String> {
 
 /// The column of a cell reference such as `AB12`, the first being 0.
 fn column(reference: &str) -> usize {
-    reference.bytes().take_while(u8::is_ascii_alphabetic).fold(0usize, |n, b| n.saturating_mul(26).saturating_add(usize::from(b.to_ascii_uppercase() - b'A') + 1)).saturating_sub(1)
+    reference
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .fold(0usize, |n, b| n.saturating_mul(26).saturating_add(usize::from(b.to_ascii_uppercase() - b'A') + 1))
+        .saturating_sub(1)
 }
 
 /// A spreadsheet's day number as a date, with the time of day where it has one.
@@ -318,7 +322,13 @@ fn date(serial: f64) -> Option<String> {
     }
     let start = chrono::NaiveDate::from_ymd_opt(1899, 12, 30)?.and_hms_opt(0, 0, 0)?;
     let at = start + chrono::Duration::seconds((serial * 86_400.0).round() as i64);
-    let format = if serial < 1.0 { "%H:%M" } else if serial.fract() == 0.0 { "%Y-%m-%d" } else { "%Y-%m-%d %H:%M" };
+    let format = if serial < 1.0 {
+        "%H:%M"
+    } else if serial.fract() == 0.0 {
+        "%Y-%m-%d"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
     Some(at.format(format).to_string())
 }
 
@@ -326,11 +336,8 @@ fn date(serial: f64) -> Option<String> {
 fn date_styles(package: &mut Package) -> Vec<bool> {
     let Some(xml) = package.xml("xl/styles.xml") else { return Vec::new() };
     let Ok(document) = Document::parse(&xml) else { return Vec::new() };
-    let custom: HashMap<&str, &str> = document
-        .descendants()
-        .filter(|node| name(*node) == "numFmt")
-        .filter_map(|node| Some((attr(node, "numFmtId")?, attr(node, "formatCode")?)))
-        .collect();
+    let custom: HashMap<&str, &str> =
+        document.descendants().filter(|node| name(*node) == "numFmt").filter_map(|node| Some((attr(node, "numFmtId")?, attr(node, "formatCode")?))).collect();
     let Some(formats) = document.descendants().find(|node| name(*node) == "cellXfs") else { return Vec::new() };
     formats
         .children()
@@ -439,7 +446,9 @@ fn sheets(package: &mut Package) -> Result<Vec<DocumentSection>, String> {
                         match number {
                             Some(number) if styled => date(number).unwrap_or_else(|| stored.to_owned()),
                             // Fifteen digits, as a spreadsheet shows: 0.1+0.2 is 0.3.
-                            Some(number) if number.fract() != 0.0 => format!("{:.14e}", number).parse::<f64>().map_or_else(|_| stored.to_owned(), |n| n.to_string()),
+                            Some(number) if number.fract() != 0.0 => {
+                                format!("{:.14e}", number).parse::<f64>().map_or_else(|_| stored.to_owned(), |n| n.to_string())
+                            }
                             Some(number) if number.abs() < 1e15 => format!("{number:.0}"),
                             _ => stored.to_owned(),
                         }

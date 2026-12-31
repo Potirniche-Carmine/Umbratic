@@ -61,7 +61,11 @@ async fn served(port: u16, splash: bool) -> String {
     let Ok(out) = std::process::Command::new("/usr/bin/curl").args(["-s", "--max-time", "10", &url]).output() else { return "no answer".into() };
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     if splash {
-        format!("max_context_tokens={} kv={}", value["capabilities"]["max_context_tokens"], value.pointer("/capabilities/kv_format").unwrap_or(&value["kv_format"]))
+        format!(
+            "max_context_tokens={} kv={}",
+            value["capabilities"]["max_context_tokens"],
+            value.pointer("/capabilities/kv_format").unwrap_or(&value["kv_format"])
+        )
     } else {
         format!("n_ctx={} total_slots={}", value["default_generation_settings"]["n_ctx"], value["total_slots"])
     }
@@ -146,7 +150,10 @@ async fn local_import_e2e() {
     while local.list().models.iter().any(|model| model.id == id && model.state == umbratic_engine::model::LocalState::Downloading) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    say("ready", format!("in {:.2}s, listed for OpenCode: {}", started.elapsed().as_secs_f64(), local.ready_models().iter().any(|model| model.id.ends_with(&id))));
+    say(
+        "ready",
+        format!("in {:.2}s, listed for OpenCode: {}", started.elapsed().as_secs_f64(), local.ready_models().iter().any(|model| model.id.ends_with(&id))),
+    );
     // Imported twice, the same file is refused.
     say("imported again", format!("{:?}", local.import(&local.models_dir().join(gguf.file_name().unwrap())).err()));
 
@@ -162,7 +169,10 @@ async fn local_import_e2e() {
         let row = local.list().models.into_iter().find(|model| model.id == id).unwrap();
         say(
             "row",
-            format!("state {:?} fit {:?} needs {} context {} of {:?} kv {} of {:?} detail {:?} error {:?}", row.state, row.fit, row.needs, row.context, row.contexts, row.kv, row.kvs, row.detail, row.error),
+            format!(
+                "state {:?} fit {:?} needs {} context {} of {:?} kv {} of {:?} detail {:?} error {:?}",
+                row.state, row.fit, row.needs, row.context, row.contexts, row.kv, row.kvs, row.detail, row.error
+            ),
         );
         let file = format!("note{index}.txt");
         let _ = std::fs::remove_file(project.join(&file));
@@ -170,7 +180,14 @@ async fn local_import_e2e() {
         let prompt = format!("Create a file {file} containing the word ok, then read it back and tell me what it says.");
         let reply = turn(&paths, &data, &model, &project, session.as_deref(), &prompt).await;
         let written = std::fs::read_to_string(project.join(&file));
-        say("turn", format!("{:?} in {:.1}s, {file}: {written:?}", reply.as_ref().map(|reply| reply.text.chars().take(200).collect::<String>()), started.elapsed().as_secs_f64()));
+        say(
+            "turn",
+            format!(
+                "{:?} in {:.1}s, {file}: {written:?}",
+                reply.as_ref().map(|reply| reply.text.chars().take(200).collect::<String>()),
+                started.elapsed().as_secs_f64()
+            ),
+        );
         let reply = reply.unwrap();
         assert!(written.is_ok_and(|text| text.to_lowercase().contains("ok")));
         if let Some(kept) = reply.session.as_deref() {
@@ -208,7 +225,10 @@ async fn local_import_e2e() {
     say("stopped server", format!("{pid:?}"));
     local.remove(&id).await.unwrap();
     let kept = local.models_dir().join(gguf.file_name().unwrap());
-    say("deleted", format!("file there: {}, listed: {}, source there: {}", kept.exists(), local.list().models.iter().any(|model| model.id == id), gguf.exists()));
+    say(
+        "deleted",
+        format!("file there: {}, listed: {}, source there: {}", kept.exists(), local.list().models.iter().any(|model| model.id == id), gguf.exists()),
+    );
     assert!(!kept.exists() && gguf.exists());
     say("done", "");
 }

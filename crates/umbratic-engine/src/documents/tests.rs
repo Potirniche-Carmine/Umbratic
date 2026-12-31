@@ -93,17 +93,23 @@ async fn broken_and_oversized_files_say_so() {
 async fn a_word_document_reads_as_headings_lists_tables_and_pictures() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("a.docx");
-    archive(&path, &[
-        ("word/document.xml", r#"<w:document xmlns:w="w" xmlns:r="r" xmlns:a="a"><w:body>
+    archive(
+        &path,
+        &[
+            (
+                "word/document.xml",
+                r#"<w:document xmlns:w="w" xmlns:r="r" xmlns:a="a"><w:body>
             <w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Plan</w:t></w:r></w:p>
             <w:sdt><w:sdtContent><w:p><w:r><w:t xml:space="preserve">Hello </w:t></w:r><w:r><w:t>there</w:t></w:r></w:p></w:sdtContent></w:sdt>
             <w:p><w:pPr><w:numPr><w:ilvl w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
             <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
-        </w:body></w:document>"#),
-        ("word/_rels/document.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="media/p.png"/></Relationships>"#),
-        ("word/media/p.png", "png"),
-    ]);
+        </w:body></w:document>"#,
+            ),
+            ("word/_rels/document.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="media/p.png"/></Relationships>"#),
+            ("word/media/p.png", "png"),
+        ],
+    );
     let view = shown(&path).await;
     assert_eq!(view.kind, "document");
     assert_eq!(texts(&view), pairs(&[("heading", "Plan"), ("text", "Hello there"), ("item", "one"), ("table", "a|b"), ("image", "")]));
@@ -123,29 +129,44 @@ async fn slides_and_sheets_read_in_their_order() {
             </p:spTree></p:cSld></p:sld>"#
         )
     };
-    archive(&deck, &[
-        ("ppt/presentation.xml", r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst></p:presentation>"#),
-        ("ppt/_rels/presentation.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>"#),
-        ("ppt/slides/slide1.xml", &slide("Second")),
-        ("ppt/slides/slide2.xml", &slide("First")),
-    ]);
+    archive(
+        &deck,
+        &[
+            (
+                "ppt/presentation.xml",
+                r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId2"/><p:sldId id="257" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>"#,
+            ),
+            ("ppt/slides/slide1.xml", &slide("Second")),
+            ("ppt/slides/slide2.xml", &slide("First")),
+        ],
+    );
     let view = shown(&deck).await;
     assert_eq!(view.kind, "slides");
     assert_eq!(view.sections.iter().map(|s| s.title.clone().unwrap()).collect::<Vec<_>>(), ["First", "Second"]);
     assert_eq!(view.sections[0].blocks[0].kind, "item");
 
     let book = folder.path().join("a.xlsx");
-    archive(&book, &[
-        ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
-        ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#),
-        ("xl/sharedStrings.xml", "<sst><si><t>name</t></si></sst>"),
-        ("xl/styles.xml", r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>"#),
-        ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData>
+    archive(
+        &book,
+        &[
+            ("xl/workbook.xml", r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#),
+            ("xl/sharedStrings.xml", "<sst><si><t>name</t></si></sst>"),
+            ("xl/styles.xml", r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>"#),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData>
             <row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>n</t></is></c></row>
             <row r="2"><c r="A2" s="1"><v>45292</v></c><c r="C2"><v>0.30000000000000004</v></c><c r="D2"><v>135.0</v></c></row>
             <row r="900000"><c r="ZZ900000"><v>1</v></c></row>
-        </sheetData></worksheet>"#),
-    ]);
+        </sheetData></worksheet>"#,
+            ),
+        ],
+    );
     let view = shown(&book).await;
     assert_eq!((view.kind.as_str(), view.cut), ("sheets", true));
     assert_eq!(view.sections[0].title.as_deref(), Some("Costs"));
@@ -156,11 +177,17 @@ async fn slides_and_sheets_read_in_their_order() {
 async fn open_documents_read() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("a.odt");
-    archive(&path, &[("content.xml", r#"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:table="b"><office:body><office:text>
+    archive(
+        &path,
+        &[(
+            "content.xml",
+            r#"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:table="b"><office:body><office:text>
         <text:h text:outline-level="1">Top</text:h><text:p>a<text:s text:c="2"/>b</text:p>
         <text:list><text:list-item><text:p>one</text:p></text:list-item></text:list>
         <table:table><table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="1000000"/></table:table-row></table:table>
-        </office:text></office:body></office:document-content>"#)]);
+        </office:text></office:body></office:document-content>"#,
+        )],
+    );
     let view = shown(&path).await;
     assert_eq!(texts(&view), pairs(&[("heading", "Top"), ("text", "a  b"), ("item", "one"), ("table", "")]));
 }
@@ -169,7 +196,13 @@ async fn open_documents_read() {
 async fn bombs_and_entities_are_refused() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("entity.docx");
-    archive(&path, &[("word/document.xml", r#"<!DOCTYPE d [<!ENTITY x SYSTEM "file:///etc/passwd">]><w:document xmlns:w="w"><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>"#)]);
+    archive(
+        &path,
+        &[(
+            "word/document.xml",
+            r#"<!DOCTYPE d [<!ENTITY x SYSTEM "file:///etc/passwd">]><w:document xmlns:w="w"><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>"#,
+        )],
+    );
     assert_eq!(shown(&path).await.kind, "none");
 
     // A part that unpacks to far more than a part may.

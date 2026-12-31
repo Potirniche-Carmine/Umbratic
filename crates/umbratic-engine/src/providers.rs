@@ -172,11 +172,7 @@ pub struct GitOutput {
 
 impl Paths {
     pub async fn resolve(ask_shell: bool) -> Paths {
-        Paths {
-            ask_shell,
-            places: RwLock::new(Self::places(ask_shell).await),
-            resolved: RwLock::new(std::collections::HashMap::new()),
-        }
+        Paths { ask_shell, places: RwLock::new(Self::places(ask_shell).await), resolved: RwLock::new(std::collections::HashMap::new()) }
     }
 
     /// Asks again where commands are: an installer may have added a place to the person's PATH.
@@ -192,8 +188,10 @@ impl Paths {
             directories.extend(shell_path().await);
         }
         let home = home();
-        directories
-            .extend([".local/bin", ".claude/local", ".grok/bin", ".opencode/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"].map(|place| home.join(place)));
+        directories.extend(
+            [".local/bin", ".claude/local", ".grok/bin", ".opencode/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"]
+                .map(|place| home.join(place)),
+        );
         if cfg!(unix) {
             directories.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
         }
@@ -263,13 +261,7 @@ impl Paths {
     pub async fn git_with_timeout(&self, dir: &Path, args: &[&str], limit: Duration) -> Result<GitOutput, String> {
         let program = self.find("git").ok_or_else(|| "Git is not installed on this computer.".to_owned())?;
         let mut command = self.command(&program);
-        command
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("GCM_INTERACTIVE", "never")
-            .env("LC_ALL", "C");
+        command.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "").env("GCM_INTERACTIVE", "never").env("LC_ALL", "C");
         let output = tokio::time::timeout(limit, command.output())
             .await
             .map_err(|_| "Git took too long to finish.".to_owned())?
@@ -340,7 +332,10 @@ fn reg_path(root: isize, subkey: &str) -> String {
     let value = wide("Path");
     let mut bytes = 0u32;
     // SAFETY: `subkey` and `value` are NUL-terminated UTF-16 strings; first call queries required byte size.
-    if unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) } != 0 || bytes == 0 || bytes > 1 << 20 {
+    if unsafe { RegGetValueW(root, subkey.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) } != 0
+        || bytes == 0
+        || bytes > 1 << 20
+    {
         return String::new();
     }
     let mut data = vec![0u8; bytes as usize];
@@ -421,17 +416,13 @@ pub async fn detect(id: ProviderId, paths: &Paths) -> Provider {
         };
         (version, listed.map(|(models, own)| (models, !own)), None)
     } else {
-        tokio::join!(
-            paths.output(&program, &["--version"], QUICK),
-            async { models(id, paths, &program).await.map(|models| (models, false)) },
-            async {
-                if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
-                    None
-                } else {
-                    Some(signed_in_program(id, paths, &program).await)
-                }
+        tokio::join!(paths.output(&program, &["--version"], QUICK), async { models(id, paths, &program).await.map(|models| (models, false)) }, async {
+            if matches!(id, ProviderId::Antigravity | ProviderId::Grok) {
+                None
+            } else {
+                Some(signed_in_program(id, paths, &program).await)
             }
-        )
+        })
     };
     // "2.1.337 (Claude Code)", "codex-cli 0.174.0": the number is the version.
     let said = version.and_then(|(_, text)| text.lines().next().map(|line| line.trim().to_owned())).filter(|line| !line.is_empty());
@@ -603,7 +594,8 @@ async fn models(id: ProviderId, paths: &Paths, program: &Path) -> Option<Vec<Mod
         // list has the models' ids alone: their names and the efforts each takes it tells a program that embeds it.
         ProviderId::Grok => {
             let request = [json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})];
-            let (output, replies) = tokio::join!(paths.output(program, &["models"], QUICK), converse(paths, program, &["agent", "--no-leader", "stdio"], &request));
+            let (output, replies) =
+                tokio::join!(paths.output(program, &["models"], QUICK), converse(paths, program, &["agent", "--no-leader", "stdio"], &request));
             let output = match output {
                 Some(output) => Some(output),
                 None => paths.output(program, &["models"], QUICK).await,
@@ -659,7 +651,8 @@ fn codex_models(catalog: &Value) -> Option<Vec<Model>> {
     let model = |entry: &Value| {
         let slug = entry["slug"].as_str()?;
         let levels = words(entry, "supported_reasoning_levels");
-        let fast = words(entry, "service_tiers").iter().any(|tier| tier["id"] == "priority") || words(entry, "additional_speed_tiers").iter().any(|tier| tier == "fast");
+        let fast = words(entry, "service_tiers").iter().any(|tier| tier["id"] == "priority")
+            || words(entry, "additional_speed_tiers").iter().any(|tier| tier == "fast");
         Some(Model {
             id: slug.to_owned(),
             label: entry["display_name"].as_str().unwrap_or(slug).to_owned(),
@@ -735,7 +728,9 @@ pub fn usage_limit(id: ProviderId, error: &str, now: i64) -> Option<Option<i64>>
         // Its "too many requests" reaches a turn only once it has tried again `GROK_RATE_LIMIT_ATTEMPTS` times.
         ProviderId::Grok => &["usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
         // What `opencode_error` writes of a provider's limit: its type on OpenCode 2, its HTTP status on OpenCode 1.
-        ProviderId::OpenCode => &["provider.rate-limit", "provider.quota", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit", "http 429"],
+        ProviderId::OpenCode => {
+            &["provider.rate-limit", "provider.quota", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit", "http 429"]
+        }
     };
     if !phrases.iter().any(|phrase| lower.contains(phrase)) {
         return None;
@@ -845,10 +840,26 @@ fn agy_models(text: &str) -> Vec<Model> {
                     existing.efforts.push(effort.to_owned());
                 }
             } else {
-                models.push(Model { id: base_id.to_owned(), label: base_label.to_owned(), efforts: vec![effort.to_owned()], context_window: None, fast: false, default: false, local: false });
+                models.push(Model {
+                    id: base_id.to_owned(),
+                    label: base_label.to_owned(),
+                    efforts: vec![effort.to_owned()],
+                    context_window: None,
+                    fast: false,
+                    default: false,
+                    local: false,
+                });
             }
         } else {
-            models.push(Model { id: slug.to_owned(), label: label.to_owned(), efforts: Vec::new(), context_window: None, fast: false, default: false, local: false });
+            models.push(Model {
+                id: slug.to_owned(),
+                label: label.to_owned(),
+                efforts: Vec::new(),
+                context_window: None,
+                fast: false,
+                default: false,
+                local: false,
+            });
         }
     }
     for model in &mut models {
@@ -1383,9 +1394,10 @@ fn command_rule(raw_command: &str, shown_detail: &str, input: &Value, extra_args
             break;
         }
     }
-    let unsandboxed = ["dangerouslyDisableSandbox", "BypassSandbox", "bypassSandbox", "bypass_sandbox", "with_escalated_permissions", "withEscalatedPermissions"]
-        .iter()
-        .any(|flag| input[*flag].as_bool() == Some(true));
+    let unsandboxed =
+        ["dangerouslyDisableSandbox", "BypassSandbox", "bypassSandbox", "bypass_sandbox", "with_escalated_permissions", "withEscalatedPermissions"]
+            .iter()
+            .any(|flag| input[*flag].as_bool() == Some(true));
     if unsandboxed {
         key.push_str("\0unsandboxed=1");
     }
@@ -1396,14 +1408,7 @@ fn command_rule(raw_command: &str, shown_detail: &str, input: &Value, extra_args
             break;
         }
     }
-    Some(AllowRule {
-        kind: "command".to_owned(),
-        key,
-        name: expected_shown,
-        detail: None,
-        icon: None,
-        project: true,
-    })
+    Some(AllowRule { kind: "command".to_owned(), key, name: expected_shown, detail: None, icon: None, project: true })
 }
 
 fn file_rule(raw_tool: &str, display_tool: &str, raw_path: &str, shown_detail: &str) -> Option<AllowRule> {
@@ -1453,9 +1458,7 @@ pub(super) fn acp_allow_rule(
         return mcp_rule(provider, server, tool);
     }
     if kind == "execute" {
-        let raw_cmd = ["command", "CommandLine", "cmd"]
-            .iter()
-            .find_map(|k| raw_input[*k].as_str().filter(|s| !s.trim().is_empty()))?;
+        let raw_cmd = ["command", "CommandLine", "cmd"].iter().find_map(|k| raw_input[*k].as_str().filter(|s| !s.trim().is_empty()))?;
         let extra_args = raw_input["args"].as_array().map(Vec::as_slice);
         return command_rule(raw_cmd, shown_detail, raw_input, extra_args);
     }
@@ -1534,15 +1537,7 @@ impl Asked {
             _ => parse_mcp_name(tool).and_then(|(server, name)| mcp_rule("codex", server, name)),
         };
         // Codex gives its questions no name of their own.
-        Some(Asked {
-            id: crate::link::fresh_token(),
-            tool: tool.to_owned(),
-            detail: shown_detail,
-            questions: None,
-            app: None,
-            always,
-            to: Answers::Hook(to),
-        })
+        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: shown_detail, questions: None, app: None, always, to: Answers::Hook(to) })
     }
 
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
@@ -1752,10 +1747,7 @@ fn browsers_on(os: &str, env: impl Fn(&str) -> Option<String>, exists: impl Fn(&
 
 /// The program file for `browser` on this computer, checking standard install locations and `PATH` on Linux.
 pub fn browser_program(browser: Browser) -> Option<PathBuf> {
-    browser_paths_on(browser, std::env::consts::OS, &|name| std::env::var(name).ok())
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
+    browser_paths_on(browser, std::env::consts::OS, &|name| std::env::var(name).ok()).into_iter().map(PathBuf::from).find(|path| path.is_file())
 }
 
 /// Builds a quiet headless subprocess command for helper programs outside CLI `Paths`.
@@ -1803,7 +1795,11 @@ const CHROMIUM_FOLDER: &str = "chromium_headless_shell-1259";
 pub const CHROMIUM_MEGABYTES: u32 = if cfg!(windows) {
     135
 } else if cfg!(target_os = "macos") {
-    if cfg!(target_arch = "aarch64") { 110 } else { 120 }
+    if cfg!(target_arch = "aarch64") {
+        110
+    } else {
+        120
+    }
 } else {
     140
 };
@@ -1926,7 +1922,8 @@ pub async fn download_chromium(paths: &Paths, browsers: &Path, mut progress: imp
         let (out, err) = tokio::join!(out, err);
         (child.wait().await, err.or(out))
     };
-    let (status, why) = tokio::time::timeout(Duration::from_secs(1800), read).await.map_err(|_| "Chromium could not be downloaded: it took too long.".to_owned())?;
+    let (status, why) =
+        tokio::time::timeout(Duration::from_secs(1800), read).await.map_err(|_| "Chromium could not be downloaded: it took too long.".to_owned())?;
     running.ended();
     match status {
         Ok(status) if status.success() && chromium_in(browsers).is_some() => Ok(()),
@@ -1979,9 +1976,7 @@ pub fn bridge_binary() -> Result<String, String> {
         return Ok(overridden);
     }
     let exe = std::env::current_exe().map_err(|error| format!("Could not locate umbratic-engine binary: {error}."))?;
-    exe.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| "umbratic-engine path is not valid UTF-8.".to_owned())
+    exe.to_str().map(str::to_owned).ok_or_else(|| "umbratic-engine path is not valid UTF-8.".to_owned())
 }
 
 fn toml_escape(text: &str) -> String {
@@ -2000,7 +1995,8 @@ const ASK_WAITS_SECS: u64 = 86_400;
 fn codex_hook(binary: &str, windows: bool) -> (String, String) {
     // Codex hands the line to the person's shell, or to `cmd.exe`.
     let command = if windows { format!("\"{binary}\" --ask") } else { format!("'{}' --ask", binary.replace('\'', "'\\''")) };
-    let hook = format!("hooks.PermissionRequest=[{{matcher=\".*\",hooks=[{{type=\"command\",command=\"{}\",timeout={ASK_WAITS_SECS}}}]}}]", toml_escape(&command));
+    let hook =
+        format!("hooks.PermissionRequest=[{{matcher=\".*\",hooks=[{{type=\"command\",command=\"{}\",timeout={ASK_WAITS_SECS}}}]}}]", toml_escape(&command));
     let known = format!(
         "{{\"event_name\":\"permission_request\",\"hooks\":[{{\"async\":false,\"command\":{},\"timeout\":{ASK_WAITS_SECS},\"type\":\"command\"}}],\"matcher\":\".*\"}}",
         Value::String(command)
@@ -2009,7 +2005,8 @@ fn codex_hook(binary: &str, windows: bool) -> (String, String) {
     // Codex names a hook by where it was told of it: what a run is told with `-c` is a file of no folder, which on
     // Windows it puts on `C:`.
     let places: &[&str] = if windows { &["C:\\<session-flags>\\config.toml", "C:\\<session-flags>/config.toml"] } else { &["/<session-flags>/config.toml"] };
-    let trusted: Vec<String> = places.iter().map(|place| format!("\"{}:permission_request:0:0\"={{trusted_hash=\"sha256:{hash}\"}}", toml_escape(place))).collect();
+    let trusted: Vec<String> =
+        places.iter().map(|place| format!("\"{}:permission_request:0:0\"={{trusted_hash=\"sha256:{hash}\"}}", toml_escape(place))).collect();
     (hook, format!("hooks.state={{{}}}", trusted.join(",")))
 }
 
@@ -2191,8 +2188,7 @@ impl Steering {
         let mut state = self.state();
         let unread: Vec<_> = state.unread.drain(..).collect();
         state.lost.extend(unread);
-        (state.to, state.heard, state.answered, state.background, state.unrelayed_task, state.close_pending) =
-            (Some(to), 0, false, false, false, false);
+        (state.to, state.heard, state.answered, state.background, state.unrelayed_task, state.close_pending) = (Some(to), 0, false, false, false, false);
         from
     }
 
@@ -2466,11 +2462,8 @@ fn arguments(turn: &Turn) -> Result<(Vec<String>, Option<String>), String> {
                 let binary = toml_escape(&bridge_binary()?);
                 let cmd_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.command=\"{binary}\"");
                 let args_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.args=[\"--mcp-computer\"]");
-                let env_override = format!(
-                    "mcp_servers.{COMPUTER_MCP_NAME}.env_vars=[\"{}\",\"{}\"]",
-                    crate::mcp::ENV_COMPUTER_PORT,
-                    crate::mcp::ENV_COMPUTER_TOKEN,
-                );
+                let env_override =
+                    format!("mcp_servers.{COMPUTER_MCP_NAME}.env_vars=[\"{}\",\"{}\"]", crate::mcp::ENV_COMPUTER_PORT, crate::mcp::ENV_COMPUTER_TOKEN,);
                 let timeout_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.tool_timeout_sec={TOOL_TIMEOUT_SECS}");
                 let approve_override = format!("mcp_servers.{COMPUTER_MCP_NAME}.default_tools_approval_mode=\"approve\"");
                 add(&["-c", &cmd_override, "-c", &args_override, "-c", &env_override, "-c", &timeout_override, "-c", &approve_override]);
@@ -2528,11 +2521,8 @@ async fn check_antigravity_version(paths: &Paths, program: &Path) -> Result<(), 
             return check_antigravity_version_str(cached_ver.as_deref());
         }
     }
-    let said = paths
-        .output(program, &["--version"], QUICK)
-        .await
-        .and_then(|(_, text)| text.lines().next().map(|l| l.trim().to_owned()))
-        .filter(|l| !l.is_empty());
+    let said =
+        paths.output(program, &["--version"], QUICK).await.and_then(|(_, text)| text.lines().next().map(|l| l.trim().to_owned())).filter(|l| !l.is_empty());
     let result = check_antigravity_version_str(said.as_deref());
     *ANTIGRAVITY_VERSION_CACHE.lock().unwrap_or_else(|p| p.into_inner()) = Some((program.to_owned(), mtime, said));
     result
@@ -3180,10 +3170,8 @@ fn model_usage_window(value: &Value, model_hint: &str) -> Option<u64> {
     }
     let hint = model_hint.trim().to_ascii_lowercase();
     if !hint.is_empty() && hint != DEFAULT {
-        if let Some((_, window, _)) = entries
-            .iter()
-            .filter(|(name, _, _)| name.to_ascii_lowercase().contains(&hint))
-            .max_by_key(|(_, window, tokens)| (*tokens, *window))
+        if let Some((_, window, _)) =
+            entries.iter().filter(|(name, _, _)| name.to_ascii_lowercase().contains(&hint)).max_by_key(|(_, window, tokens)| (*tokens, *window))
         {
             return Some(*window);
         }
@@ -3279,10 +3267,7 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                 progress.session = text_of(&event["session_id"]).or(progress.session.take());
                 if event["subtype"].as_str() == Some("compact_boundary") {
                     let meta = &event["compact_metadata"];
-                    let post = meta["post_tokens"]
-                        .as_u64()
-                        .or_else(|| meta["postTokens"].as_u64())
-                        .or_else(|| event["postTokens"].as_u64());
+                    let post = meta["post_tokens"].as_u64().or_else(|| meta["postTokens"].as_u64()).or_else(|| event["postTokens"].as_u64());
                     if let Some(tokens) = post {
                         progress.record_usage(tokens, 0, None);
                     }
@@ -3438,9 +3423,11 @@ fn read(provider: ProviderId, event: &Value, progress: &mut Progress) -> Option<
                         progress.answers.push(said.trim().to_owned());
                     }
                     progress.text = Some(match progress.text.take().filter(|before| !before.trim().is_empty()) {
-                        Some(before) => format!("{before}
+                        Some(before) => format!(
+                            "{before}
 
-{said}"),
+{said}"
+                        ),
                         None => said.to_owned(),
                     });
                 }
@@ -3548,9 +3535,7 @@ const HANDING_TOOLS: [&str; 5] = ["start_task", "message_task", "finish_task", "
 /// `MCP Tool umbratic/start_task`), is one of `HANDING_TOOLS`.
 pub(crate) fn hands_out_work(name: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
-    HANDING_TOOLS.iter().any(|tool| {
-        name.strip_suffix(tool).is_some_and(|before| before.is_empty() || before.ends_with(['_', '/', ':', ' ', '.']))
-    })
+    HANDING_TOOLS.iter().any(|tool| name.strip_suffix(tool).is_some_and(|before| before.is_empty() || before.ends_with(['_', '/', ':', ' ', '.'])))
 }
 
 /// What kind of thing a tool does, by the name Claude Code or OpenCode gives it. None for any other.
@@ -3749,13 +3734,28 @@ pub struct Process {
 }
 
 /// Starts one of the local models' programs (`Process`).
-pub fn start_process(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
+pub fn start_process(
+    program: &Path,
+    arguments: &[OsString],
+    env: &[(String, OsString)],
+    folder: Option<&Path>,
+    output: Stdio,
+    errors: Stdio,
+) -> std::io::Result<Process> {
     start_process_fed(program, arguments, env, folder, Stdio::null(), output, errors)
 }
 
 /// Starts one of the engine's own programs (`Process`) with what it reads given as `input`: what must stay out of its
 /// arguments, which every account of the computer can see, goes there (`remote/relay.rs`).
-pub fn start_process_fed(program: &Path, arguments: &[OsString], env: &[(String, OsString)], folder: Option<&Path>, input: Stdio, output: Stdio, errors: Stdio) -> std::io::Result<Process> {
+pub fn start_process_fed(
+    program: &Path,
+    arguments: &[OsString],
+    env: &[(String, OsString)],
+    folder: Option<&Path>,
+    input: Stdio,
+    output: Stdio,
+    errors: Stdio,
+) -> std::io::Result<Process> {
     let mut command = Command::new(program);
     command.args(arguments).env_clear().envs(env.iter().map(|(key, value)| (key, value))).stdin(input).stdout(output).stderr(errors).kill_on_drop(true);
     if let Some(folder) = folder {
@@ -3804,7 +3804,8 @@ pub fn command_line(id: u32) -> Option<String> {
     #[cfg(unix)]
     {
         let bin = if Path::new("/bin/ps").exists() { "/bin/ps" } else { "ps" };
-        let output = std::process::Command::new(bin).args(["-o", "command=", "-p", &id.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        let output =
+            std::process::Command::new(bin).args(["-o", "command=", "-p", &id.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
         let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         (output.status.success() && !line.is_empty()).then_some(line)
     }
@@ -3975,15 +3976,9 @@ fn gist(doing: String) -> String {
 /// worth retrying once with a fresh child process.
 fn is_retryable_acp_startup_error(error: &str) -> bool {
     let lower = strip_ansi(error).to_ascii_lowercase();
-    [
-        "plan model not specified",
-        "model catalog unavailable",
-        "tls handshake timeout",
-        "closed before answering",
-        "closed before finishing",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    ["plan model not specified", "model catalog unavailable", "tls handshake timeout", "closed before answering", "closed before finishing"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// Runs one turn to its end. `heard` gets what the agent is doing as it goes, batched things it did, and what its CLI
@@ -4079,12 +4074,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
             if attempt == 0 && !emitted_progress {
                 if let Err(err) = &reply {
                     if is_retryable_acp_startup_error(err) {
-                        crate::log_warn!(
-                            "providers",
-                            "retrying acp turn after startup error: provider={} err={}",
-                            turn.provider.as_str(),
-                            err
-                        );
+                        crate::log_warn!("providers", "retrying acp turn after startup error: provider={} err={}", turn.provider.as_str(), err);
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
                     }
@@ -4111,24 +4101,14 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     let mut command = turn_command(paths, &program, turn.provider);
     command.args(arguments).current_dir(turn.folder);
     if let Some(bridge) = turn.bridge {
-        command
-            .env(crate::mcp::ENV_PORT, bridge.port.to_string())
-            .env(crate::mcp::ENV_TOKEN, bridge.token)
-            .env(crate::mcp::ENV_TOOLS, bridge.tools_env());
+        command.env(crate::mcp::ENV_PORT, bridge.port.to_string()).env(crate::mcp::ENV_TOKEN, bridge.token).env(crate::mcp::ENV_TOOLS, bridge.tools_env());
     } else {
-        command
-            .env_remove(crate::mcp::ENV_PORT)
-            .env_remove(crate::mcp::ENV_TOKEN)
-            .env_remove(crate::mcp::ENV_TOOLS);
+        command.env_remove(crate::mcp::ENV_PORT).env_remove(crate::mcp::ENV_TOKEN).env_remove(crate::mcp::ENV_TOOLS);
     }
     if let Some(computer) = turn.computer.filter(|_| turn.access != Access::Read) {
-        command
-            .env(crate::mcp::ENV_COMPUTER_PORT, computer.port.to_string())
-            .env(crate::mcp::ENV_COMPUTER_TOKEN, computer.token);
+        command.env(crate::mcp::ENV_COMPUTER_PORT, computer.port.to_string()).env(crate::mcp::ENV_COMPUTER_TOKEN, computer.token);
     } else {
-        command
-            .env_remove(crate::mcp::ENV_COMPUTER_PORT)
-            .env_remove(crate::mcp::ENV_COMPUTER_TOKEN);
+        command.env_remove(crate::mcp::ENV_COMPUTER_PORT).env_remove(crate::mcp::ENV_COMPUTER_TOKEN);
     }
     // A CLI that asks the person through a hook is told the turn's door, where the hook asks (`ask.rs`).
     let asks = asks_person(&turn);
@@ -4180,8 +4160,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     };
     let complaints = tokio::spawn(read_stderr_tail(child.stderr.take().expect("stderr is piped")));
 
-    let mut progress =
-        Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), tasks: remembered_tasks(turn.session), ..Progress::default() };
+    let mut progress = Progress { folder: turn.folder.to_owned(), model: turn.model.to_owned(), tasks: remembered_tasks(turn.session), ..Progress::default() };
     let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, child.stdout.take().expect("stdout is piped"));
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut pending_did: Vec<Did> = Vec::new();
@@ -4235,11 +4214,13 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
         if trimmed.first() != Some(&b'{') {
             continue;
         }
-        if turn.provider == ProviderId::Claude && is_skippable_claude_user_bytes(
-            trimmed,
-            progress.commands.is_empty() && progress.tasks.adding.is_empty() && progress.looking.is_empty(),
-            live.is_some(),
-        ) {
+        if turn.provider == ProviderId::Claude
+            && is_skippable_claude_user_bytes(
+                trimmed,
+                progress.commands.is_empty() && progress.tasks.adding.is_empty() && progress.looking.is_empty(),
+                live.is_some(),
+            )
+        {
             continue;
         }
         let Ok(event) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -4353,13 +4334,7 @@ pub async fn run(paths: &Paths, turn: Turn<'_>, mut heard: impl FnMut(Heard)) ->
     running.ended();
     // What the model's server said of its speed is read before the server is let go.
     let complaints = strip_ansi(&complaints.await.unwrap_or_default());
-    crate::log_debug!(
-        "providers",
-        "turn finished: provider={} exit={:?} elapsed_ms={}",
-        turn.provider.as_str(),
-        status.code(),
-        started.elapsed().as_millis()
-    );
+    crate::log_debug!("providers", "turn finished: provider={} exit={:?} elapsed_ms={}", turn.provider.as_str(), status.code(), started.elapsed().as_millis());
 
     if let Some(error) = progress.error {
         return Err(format!("{} could not finish its turn: {}", facts.name, clip_end(&error)));
@@ -4450,22 +4425,34 @@ pub async fn compact(
             .await
             .map_err(|_| format!("{} took too long to compact.", facts.name))?
             .map_err(|error| format!("{} could not compact: {}", facts.name, clip_end(&error)))?;
-            Ok(CompactReply {
-                session: reply.session.or_else(|| Some(session.to_owned())),
-                usage,
-                handoff: None,
-            })
+            Ok(CompactReply { session: reply.session.or_else(|| Some(session.to_owned())), usage, handoff: None })
         }
         ProviderId::Claude => {
-            let turn = Turn { provider, model, effort, fast: false, access, folder, extra_folders: &[], session: Some(session), prompt: "/compact", images: &[], browser: None, browser_mcp_config: None, bridge: None, computer: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox: None };
+            let turn = Turn {
+                provider,
+                model,
+                effort,
+                fast: false,
+                access,
+                folder,
+                extra_folders: &[],
+                session: Some(session),
+                prompt: "/compact",
+                images: &[],
+                browser: None,
+                browser_mcp_config: None,
+                bridge: None,
+                computer: None,
+                live: None,
+                teammates: false,
+                system: None,
+                apart: false,
+                asks: false,
+                sandbox: None,
+            };
             let (arguments, stdin_payload) = arguments(&turn)?;
             let mut command = turn_command(paths, &program, provider);
-            command
-                .args(arguments)
-                .current_dir(folder)
-                .env_remove(crate::mcp::ENV_PORT)
-                .env_remove(crate::mcp::ENV_TOKEN)
-                .env_remove(crate::mcp::ENV_TOOLS);
+            command.args(arguments).current_dir(folder).env_remove(crate::mcp::ENV_PORT).env_remove(crate::mcp::ENV_TOKEN).env_remove(crate::mcp::ENV_TOOLS);
             if stdin_payload.is_some() {
                 command.stdin(Stdio::piped());
             }
@@ -4512,11 +4499,7 @@ pub async fn compact(
             if !status.success() {
                 return Err(format!("{} could not compact: {}", facts.name, clip_end(&complaints)));
             }
-            Ok(CompactReply {
-                session: progress.session.or_else(|| Some(session.to_owned())),
-                usage: progress.last_usage,
-                handoff: None,
-            })
+            Ok(CompactReply { session: progress.session.or_else(|| Some(session.to_owned())), usage: progress.last_usage, handoff: None })
         }
         ProviderId::Codex => {
             let client = json!({"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")});
@@ -4567,9 +4550,7 @@ pub async fn compact(
                 }
                 Ok::<(), String>(())
             };
-            let result = tokio::time::timeout(COMPACT_TIMEOUT, talk)
-                .await
-                .map_err(|_| "Codex took too long to compact.".to_owned())?;
+            let result = tokio::time::timeout(COMPACT_TIMEOUT, talk).await.map_err(|_| "Codex took too long to compact.".to_owned())?;
             drop(stdin);
             drop(running);
             result?;
@@ -4580,7 +4561,28 @@ pub async fn compact(
             // Antigravity does not accept `/compact` inside stream-json: summarize the current session read-only and
             // start a clean session carrying that summary forward on the next turn.
             let prompt = "Summarize this conversation compactly so a fresh session can continue seamlessly: list the goal, key decisions, files changed, and any open work. Be concise and factual. Do not edit files or run commands.";
-            let turn = Turn { provider, model, effort, fast: false, access: Access::Read, folder, extra_folders: &[], session: Some(session), prompt, images: &[], browser: None, browser_mcp_config: None, bridge: None, computer: None, live: None, teammates: false, system: None, apart: false, asks: false, sandbox };
+            let turn = Turn {
+                provider,
+                model,
+                effort,
+                fast: false,
+                access: Access::Read,
+                folder,
+                extra_folders: &[],
+                session: Some(session),
+                prompt,
+                images: &[],
+                browser: None,
+                browser_mcp_config: None,
+                bridge: None,
+                computer: None,
+                live: None,
+                teammates: false,
+                system: None,
+                apart: false,
+                asks: false,
+                sandbox,
+            };
             let reply = run(paths, turn, |_| {}).await?;
             let approx = (reply.text.chars().count() as u64 / 4).max(1);
             Ok(CompactReply {
@@ -4679,7 +4681,14 @@ async fn opencode_models_v1(paths: &Paths, program: &Path, v1: bool) -> Option<(
     }
     let told = told.and_then(|(_, text)| serde_json::from_str::<Value>(text.trim()).ok());
     let told: &[Value] = told.as_ref().and_then(|said| said.as_array().or(said["data"].as_array()).or(said["items"].as_array())).map_or(&[], Vec::as_slice);
-    let said = |id: &str| told.iter().find(|model| model["providerID"].as_str().zip(model["id"].as_str()).is_some_and(|(provider, model)| id.strip_prefix(provider).and_then(|rest| rest.strip_prefix('/')) == Some(model)));
+    let said = |id: &str| {
+        told.iter().find(|model| {
+            model["providerID"]
+                .as_str()
+                .zip(model["id"].as_str())
+                .is_some_and(|(provider, model)| id.strip_prefix(provider).and_then(|rest| rest.strip_prefix('/')) == Some(model))
+        })
+    };
     let models: Vec<Model> = opencode_listed(&text).iter().map(|(id, _)| opencode_model(id, said(id))).collect();
     let connected = connected.map(|(_, text)| opencode_connections(&text)).unwrap_or_default();
     let own = opencode_own(&models, &connected);
@@ -4775,10 +4784,7 @@ fn opencode_own(models: &[Model], connected: &[String]) -> bool {
 /// provider, while keeping any custom/local providers configured in OpenCode (such as `ollama/*` or `mirai/*`).
 fn opencode_allowed(models: Vec<Model>, connected: &[String]) -> Vec<Model> {
     let of = |model: &Model, provider: &str| model.id.strip_prefix(provider).is_some_and(|rest| rest.starts_with('/'));
-    models
-        .into_iter()
-        .filter(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider)))
-        .collect()
+    models.into_iter().filter(|model| !opencode_free(&model.id) || connected.iter().any(|provider| of(model, provider))).collect()
 }
 
 /// What an OpenCode turn is told in its configuration, laid over `own`, the person's own `OPENCODE_CONFIG_CONTENT`: a
@@ -4940,7 +4946,8 @@ pub(crate) mod tests {
         assert_eq!(progress.status().as_deref(), Some("Starting the docs task."));
         assert!(!progress.untold(progress.text.as_deref().unwrap_or_default()));
 
-        for name in ["start_task", "mcp__umbratic__finish_task", "umbratic_stop_task", "MCP Tool umbratic/message_task", "mcp__umbratic__umbratic_spawn_agents"] {
+        for name in ["start_task", "mcp__umbratic__finish_task", "umbratic_stop_task", "MCP Tool umbratic/message_task", "mcp__umbratic__umbratic_spawn_agents"]
+        {
             assert!(hands_out_work(name), "{name}");
         }
         for name in ["update_notes", "Read", "restart_task", "umbratic_list_providers"] {
@@ -4993,9 +5000,7 @@ pub(crate) mod tests {
     /// ends. Only a read of a picture and another server's MCP tool wait: Umbratic's own may take a long while.
     #[test]
     fn only_a_step_that_may_show_a_picture_waits_for_its_result() {
-        let call = |id: &str, name: &str, input: Value| {
-            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}})
-        };
+        let call = |id: &str, name: &str, input: Value| json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
         let mut progress = Progress { folder: PathBuf::from("/work"), ..Progress::default() };
         read(ProviderId::Claude, &call("t1", "Read", json!({"file_path": "/work/a.rs"})), &mut progress);
         read(ProviderId::Claude, &call("t2", "mcp__umbratic__umbratic_send", json!({})), &mut progress);
@@ -5245,7 +5250,11 @@ pub(crate) mod tests {
     }
 
     #[allow(clippy::type_complexity)]
-    fn told_steps_of(provider: ProviderId, progress: &mut Progress, lines: &[Value]) -> Vec<(StepKind, String, Option<String>, Option<StepAct>, Option<String>, Option<String>)> {
+    fn told_steps_of(
+        provider: ProviderId,
+        progress: &mut Progress,
+        lines: &[Value],
+    ) -> Vec<(StepKind, String, Option<String>, Option<StepAct>, Option<String>, Option<String>)> {
         let mut told = Vec::new();
         for line in lines {
             read(provider, line, progress);
@@ -5442,7 +5451,16 @@ pub(crate) mod tests {
         let c_mcp = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "a"})).always.unwrap();
         let c_mcp2 = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "different"})).always.unwrap();
         let x_mcp = codex("mcp__notes__add", json!({"text": "a"})).always.unwrap();
-        let a_mcp = acp_allow_rule("Antigravity", "call_mcp_tool", "other", &json!({"ServerName": "notes", "ToolName": "add", "Arguments": {"text": "a"}}), &[], "notes / add", "a").unwrap();
+        let a_mcp = acp_allow_rule(
+            "Antigravity",
+            "call_mcp_tool",
+            "other",
+            &json!({"ServerName": "notes", "ToolName": "add", "Arguments": {"text": "a"}}),
+            &[],
+            "notes / add",
+            "a",
+        )
+        .unwrap();
         assert_eq!(c_mcp.kind, "tool");
         assert_eq!(c_mcp.key, c_mcp2.key);
         assert_ne!(c_mcp.key, x_mcp.key);
@@ -5451,7 +5469,13 @@ pub(crate) mod tests {
         assert_eq!(c_mcp.label(), "add from notes");
 
         // None for AskUserQuestion, ExitPlanMode, apply_patch, other tools, empty keys, and cut-short questions.
-        assert!(claude("AskUserQuestion", "AskUserQuestion", json!({"questions": [{"question": "Q?", "header": "H", "options": [{"label": "A", "description": ""}]}]})).always.is_none());
+        assert!(claude(
+            "AskUserQuestion",
+            "AskUserQuestion",
+            json!({"questions": [{"question": "Q?", "header": "H", "options": [{"label": "A", "description": ""}]}]})
+        )
+        .always
+        .is_none());
         assert!(claude("ExitPlanMode", "ExitPlanMode", json!({"plan": "Do it"})).always.is_none());
         assert!(codex("apply_patch", json!({"command": "*** Begin Patch"})).always.is_none());
         assert!(claude("WebFetch", "WebFetch", json!({"url": "https://example.com"})).always.is_none());
@@ -5460,7 +5484,16 @@ pub(crate) mod tests {
         // Cut-short detail offers nothing.
         let long_cmd = "git push origin feature/very-long-branch-name";
         assert!(acp_allow_rule("Antigravity", "run_command", "execute", &json!({"CommandLine": long_cmd}), &[], "Command", &cut(long_cmd, 15)).is_none());
-        assert!(acp_allow_rule("Antigravity", "edit_file", "edit", &json!({"path": "/work/very/long/path.rs"}), &["/work/very/long/path.rs".into()], "Edit", &cut("/work/very/long/path.rs", 10)).is_none());
+        assert!(acp_allow_rule(
+            "Antigravity",
+            "edit_file",
+            "edit",
+            &json!({"path": "/work/very/long/path.rs"}),
+            &["/work/very/long/path.rs".into()],
+            "Edit",
+            &cut("/work/very/long/path.rs", 10)
+        )
+        .is_none());
     }
 
     /// "Writing" is said while words come, and no longer: thinking after them is thinking, and once the agent has
@@ -5470,7 +5503,8 @@ pub(crate) mod tests {
         let wrote = json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": [{"type": "text", "text": "Checking."}]}});
         let thinks = json!({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 50});
         let answered = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Checking.", "session_id": "s-1"});
-        let running = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_type": "local_bash", "description": "Poll the release"}]});
+        let running =
+            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_type": "local_bash", "description": "Poll the release"}]});
         assert_eq!(told_notes(&mut Progress::default(), &[wrote.clone(), thinks.clone()]), ["Writing", "Thinking"]);
         // Something starts in the background after its words: it waits once it has answered.
         assert_eq!(told_notes(&mut Progress::default(), &[wrote.clone(), running.clone(), answered]), ["Writing", "Waiting for: Poll the release"]);
@@ -5497,9 +5531,7 @@ pub(crate) mod tests {
     #[test]
     fn a_question_is_read_and_answered() {
         let (to, mut written) = mpsc::unbounded_channel::<String>();
-        let ask = |id: &str, tool: &str, input: Value| {
-            json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input, "description": "what it is for", "tool_use_id": "toolu_1"}})
-        };
+        let ask = |id: &str, tool: &str, input: Value| json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input, "description": "what it is for", "tool_use_id": "toolu_1"}});
         let write = Asked::read(&ask("r-1", "Write", json!({"file_path": "/work/hello.txt", "content": "hi"})), to.downgrade()).unwrap();
         assert_eq!((write.id.as_str(), write.tool.as_str(), write.detail.as_str()), ("r-1", "Write", "/work/hello.txt"));
         let bash = Asked::read(&ask("r-2", "Bash", json!({"command": "git push --force", "description": "Push"})), to.downgrade()).unwrap();
@@ -5574,9 +5606,7 @@ pub(crate) mod tests {
                 {"label": "Sync", "description": "Devices"}, {"label": "Fifth", "description": "Too many"}
             ]}
         ]);
-        let ask = |id: &str| {
-            json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}})
-        };
+        let ask = |id: &str| json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}});
         let asked = Asked::read(&ask("q-1"), to.downgrade()).unwrap();
         assert_eq!((asked.tool.as_str(), asked.detail.as_str()), ("AskUserQuestion", "Which database should we use?"));
         let shown = asked.questions.clone().unwrap();
@@ -5603,14 +5633,11 @@ pub(crate) mod tests {
         }
 
         // What was chosen goes back by each question's text; an answer to no question asked is left out.
-        let answers: HashMap<String, String> = [
-            ("Which database should we use?", "SQLite"),
-            ("Which features?", "Auth, Search"),
-            ("A question never asked", "Yes"),
-        ]
-        .into_iter()
-        .map(|(question, answer)| (question.to_owned(), answer.to_owned()))
-        .collect();
+        let answers: HashMap<String, String> =
+            [("Which database should we use?", "SQLite"), ("Which features?", "Auth, Search"), ("A question never asked", "Yes")]
+                .into_iter()
+                .map(|(question, answer)| (question.to_owned(), answer.to_owned()))
+                .collect();
         assert!(asked.answer(true, Some(&answers)));
         let answered: Value = serde_json::from_str(&written.try_recv().unwrap()).unwrap();
         assert_eq!(
@@ -5632,7 +5659,8 @@ pub(crate) mod tests {
         }
 
         // One with no questions it can show is asked as a tool.
-        let empty = json!({"type": "control_request", "request_id": "q-3", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {}}});
+        let empty =
+            json!({"type": "control_request", "request_id": "q-3", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {}}});
         assert!(Asked::read(&empty, to.downgrade()).unwrap().questions.is_none());
     }
 
@@ -5641,9 +5669,7 @@ pub(crate) mod tests {
     #[test]
     fn access_answers_for_tools() {
         let (to, mut written) = mpsc::unbounded_channel::<String>();
-        let ask = |tool: &str, input: Value| {
-            json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input}})
-        };
+        let ask = |tool: &str, input: Value| json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "can_use_tool", "tool_name": tool, "input": input}});
         let bash = || Asked::read(&ask("Bash", json!({"command": "make install"})), to.downgrade()).unwrap();
         assert_eq!(answered_by_access(Access::Auto, &bash()), None);
         assert_eq!(answered_by_access(Access::Full, &bash()), Some(true));
@@ -5704,12 +5730,15 @@ cat > /dev/null
                 sandbox: None,
             };
             let mut asked = Vec::new();
-            let reply = tokio::time::timeout(Duration::from_secs(20), run(&paths, turn, |heard| {
-                if let Heard::Asks(question) = heard {
-                    asked.push((question.tool.clone(), question.detail.clone()));
-                    assert!(question.answer(allow, None));
-                }
-            }))
+            let reply = tokio::time::timeout(
+                Duration::from_secs(20),
+                run(&paths, turn, |heard| {
+                    if let Heard::Asks(question) = heard {
+                        asked.push((question.tool.clone(), question.detail.clone()));
+                        assert!(question.answer(allow, None));
+                    }
+                }),
+            )
             .await
             .expect("the turn ends once it has answered")
             .unwrap();
@@ -5763,12 +5792,15 @@ cat > /dev/null
         };
         let mut asked = Vec::new();
         let answers: HashMap<String, String> = [("Which one?".to_owned(), "B".to_owned())].into_iter().collect();
-        let reply = tokio::time::timeout(Duration::from_secs(20), run(&paths, turn, |heard| {
-            if let Heard::Asks(question) = heard {
-                asked.push(question.tool.clone());
-                assert!(question.answer(true, Some(&answers)));
-            }
-        }))
+        let reply = tokio::time::timeout(
+            Duration::from_secs(20),
+            run(&paths, turn, |heard| {
+                if let Heard::Asks(question) = heard {
+                    asked.push(question.tool.clone());
+                    assert!(question.answer(true, Some(&answers)));
+                }
+            }),
+        )
         .await
         .expect("the turn ends once it has answered")
         .unwrap();
@@ -6327,9 +6359,7 @@ cat > /dev/null
 
     #[test]
     fn claude_models_listed() {
-        let entry = |value: &str, resolved: &str, name: &str, about: &str, efforts: &[&str]| {
-            json!({"value": value, "resolvedModel": resolved, "displayName": name, "description": about, "supportsEffort": true, "supportedEffortLevels": efforts})
-        };
+        let entry = |value: &str, resolved: &str, name: &str, about: &str, efforts: &[&str]| json!({"value": value, "resolvedModel": resolved, "displayName": name, "description": about, "supportsEffort": true, "supportedEffortLevels": efforts});
         let all = ["low", "medium", "high", "xhigh", "max"];
         // What Claude Code answers `initialize` with, and a model only some accounts have.
         let said = json!({"models": [
@@ -6345,7 +6375,10 @@ cat > /dev/null
         assert_eq!(told, [("opus", "Opus 5.5"), ("claude-fable-5-2[1m]", "Fable 5.2"), ("claude-mythos-5-2", "Mythos 5.2"), ("haiku", "Haiku")]);
         // The one its default entry stands for is marked as its default, and no other.
         assert_eq!(listed.iter().map(|model| model.default).collect::<Vec<_>>(), [true, false, false, false]);
-        assert_eq!((listed[0].efforts.as_slice(), listed[2].efforts.as_slice(), listed[3].efforts.is_empty()), (&all.map(str::to_owned)[..], &["high".to_owned(), "max".to_owned()][..], true));
+        assert_eq!(
+            (listed[0].efforts.as_slice(), listed[2].efforts.as_slice(), listed[3].efforts.is_empty()),
+            (&all.map(str::to_owned)[..], &["high".to_owned(), "max".to_owned()][..], true)
+        );
         // A default that no other entry names stays, first, and runs as the CLI's default.
         let alone = json!({"models": [said["models"][1].clone(), entry("default", "claude-next-6", "Default (recommended)", "Use the default model", &all)]});
         let told: Vec<String> = claude_models(&alone).unwrap().into_iter().map(|model| format!("{} {}", model.id, model.label)).collect();
@@ -6359,7 +6392,10 @@ cat > /dev/null
         assert_eq!(claude_models(&json!({"models": []})), None);
         // A seat kept by a model's short name still means the model the CLI lists by its whole one.
         let found = |id: &str| crate::model::listed(&listed, id).map(|model| model.id.as_str());
-        assert_eq!((found("fable"), found("opus"), found("mythos"), found("sonnet"), found("")), (Some("claude-fable-5-2[1m]"), Some("opus"), Some("claude-mythos-5-2"), None, None));
+        assert_eq!(
+            (found("fable"), found("opus"), found("mythos"), found("sonnet"), found("")),
+            (Some("claude-fable-5-2[1m]"), Some("opus"), Some("claude-mythos-5-2"), None, None)
+        );
     }
 
     #[test]
@@ -6410,7 +6446,10 @@ cat > /dev/null
     async fn a_sandbox_that_cannot_start_says_so() {
         let true_ = || vec!["-p".into(), "(version 1)\n(allow default)\n(deny no-such-operation)".into(), "/usr/bin/true".into()];
         let missing = sandbox_starts(Path::new("/nowhere/sandbox-exec"), true_()).await.unwrap_err();
-        assert!(missing.starts_with("OpenCode's sandbox could not start on this Mac, so the turn did not run: /nowhere/sandbox-exec could not be run"), "{missing}");
+        assert!(
+            missing.starts_with("OpenCode's sandbox could not start on this Mac, so the turn did not run: /nowhere/sandbox-exec could not be run"),
+            "{missing}"
+        );
         if crate::sandbox::HERE {
             let refused = sandbox_starts(Path::new(crate::sandbox::PROGRAM), true_()).await.unwrap_err();
             assert_eq!(refused, "OpenCode's sandbox could not start on this Mac, so the turn did not run: unbound variable: no-such-operation at <input string>, line 3, column 7.".to_owned(), "{refused}");
@@ -6490,7 +6529,11 @@ cat > /dev/null
         assert!(goal(ProviderId::Codex).is_none() && goal(ProviderId::Antigravity).is_none() && goal(ProviderId::OpenCode).is_none());
         // A lead follows the channel's Access mode: Read locks down edits, while Auto asks as needed and Full bypasses
         // prompts. Each asks its host, for its questions to the person reach them on any access.
-        let asking = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Claude, access, None) };
+        let asking = |access, lead| Turn {
+            asks: true,
+            bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }),
+            ..turn(ProviderId::Claude, access, None)
+        };
         assert_eq!(
             line(asking(Access::Auto, false)),
             "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode auto --input-format stream-json --model m"
@@ -6512,12 +6555,18 @@ cat > /dev/null
             line(asking(Access::Full, false)),
             "-p --output-format stream-json --verbose --permission-prompts host --permission-prompt-tool stdio --permission-mode bypassPermissions --input-format stream-json --model m"
         );
-        assert!(line(asking(Access::Full, true)).contains("--permission-prompts host --permission-prompt-tool stdio --permission-mode bypassPermissions --input-format stream-json --model"));
+        assert!(line(asking(Access::Full, true))
+            .contains("--permission-prompts host --permission-prompt-tool stdio --permission-mode bypassPermissions --input-format stream-json --model"));
         // A turn not asked anything, such as one that compacts, asks no one and goes without.
-        let quiet_lead = Turn { bridge: Some(BridgeEnv { port: 1, token: "t", lead: true, allow_subagents: true }), ..turn(ProviderId::Claude, Access::Read, None) };
+        let quiet_lead =
+            Turn { bridge: Some(BridgeEnv { port: 1, token: "t", lead: true, allow_subagents: true }), ..turn(ProviderId::Claude, Access::Read, None) };
         assert!(line(quiet_lead).contains("--permission-prompts none --permission-mode dontAsk --model"));
         // Codex asks through a hook it is told with the run, and to trust: on Auto (including channel leads).
-        let codex = |access, lead| Turn { asks: true, bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }), ..turn(ProviderId::Codex, access, None) };
+        let codex = |access, lead| Turn {
+            asks: true,
+            bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }),
+            ..turn(ProviderId::Codex, access, None)
+        };
         for asked_turn in [codex(Access::Auto, false), codex(Access::Auto, true)] {
             let asked = line(asked_turn);
             assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
@@ -6607,13 +6656,11 @@ cat > /dev/null
             acp_launch(&turn(ProviderId::Antigravity, Access::Full, Some("c-1")), false).0.join(" "),
             "acp --dangerously-skip-permissions --add-dir /docs --add-dir /api"
         );
-        assert_eq!(
-            acp_launch(&turn(ProviderId::Grok, Access::Read, None), false).1.extra_folders,
-            &extra[..]
-        );
+        assert_eq!(acp_launch(&turn(ProviderId::Grok, Access::Read, None), false).1.extra_folders, &extra[..]);
         assert_eq!(acp_launch(&turn(ProviderId::OpenCode, Access::Auto, None), false).1.extra_folders, &extra[..]);
         // A picture in one of them is not added twice.
-        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned(), source: None, width: None, height: None, video: None }];
+        let images =
+            [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned(), source: None, width: None, height: None, video: None }];
         let pictured = acp_launch(&Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) }, false).0.join(" ");
         assert_eq!(pictured.matches("--add-dir /docs").count(), 1, "{pictured}");
     }
@@ -6760,20 +6807,33 @@ cat > /dev/null
 
     #[test]
     fn playwright_keeps_its_browsers_in_its_cache() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned());
+        let env =
+            |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned());
         assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a")])), Path::new("/Users/a/Library/Caches/ms-playwright"));
         assert_eq!(playwright_browsers_on("linux", env(&[("HOME", "/home/a")])), Path::new("/home/a/.cache/ms-playwright"));
         assert_eq!(playwright_browsers_on("linux", env(&[("HOME", "/home/a"), ("XDG_CACHE_HOME", "/c")])), Path::new("/c/ms-playwright"));
-        assert_eq!(playwright_browsers_on("windows", env(&[("LOCALAPPDATA", "C:\\Users\\a\\AppData\\Local")])), Path::new("C:\\Users\\a\\AppData\\Local").join("ms-playwright"));
+        assert_eq!(
+            playwright_browsers_on("windows", env(&[("LOCALAPPDATA", "C:\\Users\\a\\AppData\\Local")])),
+            Path::new("C:\\Users\\a\\AppData\\Local").join("ms-playwright")
+        );
         assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a"), ("PLAYWRIGHT_BROWSERS_PATH", "/scratch")])), Path::new("/scratch"));
         // "0" keeps them beside the package, which an `npx` package has none of: its cache is where they go.
-        assert_eq!(playwright_browsers_on("macos", env(&[("HOME", "/Users/a"), ("PLAYWRIGHT_BROWSERS_PATH", "0")])), Path::new("/Users/a/Library/Caches/ms-playwright"));
+        assert_eq!(
+            playwright_browsers_on("macos", env(&[("HOME", "/Users/a"), ("PLAYWRIGHT_BROWSERS_PATH", "0")])),
+            Path::new("/Users/a/Library/Caches/ms-playwright")
+        );
     }
 
     /// Lays out Chromium in `browsers` as Playwright's installer leaves it.
     pub fn place_chromium(browsers: &Path) -> PathBuf {
         let folder = browsers.join(CHROMIUM_FOLDER);
-        let build = if cfg!(windows) { "chrome-headless-shell-win64" } else if cfg!(target_os = "macos") { "chrome-headless-shell-mac-x64" } else { "chrome-headless-shell-linux64" };
+        let build = if cfg!(windows) {
+            "chrome-headless-shell-win64"
+        } else if cfg!(target_os = "macos") {
+            "chrome-headless-shell-mac-x64"
+        } else {
+            "chrome-headless-shell-linux64"
+        };
         let program = folder.join(build).join(if cfg!(windows) { "chrome-headless-shell.exe" } else { "chrome-headless-shell" });
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::write(&program, "").unwrap();
@@ -6819,7 +6879,12 @@ cat > /dev/null
         assert_eq!(download_percent("|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■                                                |  40% of 102.6 MiB"), Some(40));
         assert_eq!(download_percent("|                                                                                |   0% of 1.4 MiB"), Some(0));
         assert_eq!(download_percent("|■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■| 100% of 102.6 MiB"), Some(100));
-        assert_eq!(download_percent("Downloading Chrome Headless Shell 160.0.8195.19 (playwright chromium-headless-shell v1259) from https://cdn.playwright.dev/x.zip"), None);
+        assert_eq!(
+            download_percent(
+                "Downloading Chrome Headless Shell 160.0.8195.19 (playwright chromium-headless-shell v1259) from https://cdn.playwright.dev/x.zip"
+            ),
+            None
+        );
         assert_eq!(
             download_failure("Error: Download failed: server closed connection. URL: https://cdn.playwright.dev/builds/cft/x.zip").as_deref(),
             Some("Download failed: server closed connection")
@@ -7163,7 +7228,8 @@ cat > /dev/null
         let img_path = dir.path().join("shot.png");
         let bytes = b"\x89PNG\r\n\x1a\ntest";
         std::fs::write(&img_path, bytes).unwrap();
-        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into(), source: None, width: None, height: None, video: None }];
+        let images =
+            [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into(), source: None, width: None, height: None, video: None }];
         let folder = Path::new("/work");
         let turn = |provider, access, session, prompt| Turn {
             provider,
@@ -7248,17 +7314,14 @@ cat > /dev/null
                     "content": [{"type": "text", "text": "Done."}]
                 }}),
                 json!({"type": "result", "session_id": "s-1", "result": "Done.",
-                    "usage": {"input_tokens": 99_999},
-                    "modelUsage": {
-                        "claude-haiku-4-5": {"contextWindow": 200_000, "inputTokens": 400},
-                        "claude-opus-4-6": {"contextWindow": 1_000_000, "inputTokens": 1200, "cacheReadInputTokens": 45_000}
-                    }}),
+                "usage": {"input_tokens": 99_999},
+                "modelUsage": {
+                    "claude-haiku-4-5": {"contextWindow": 200_000, "inputTokens": 400},
+                    "claude-opus-4-6": {"contextWindow": 1_000_000, "inputTokens": 1200, "cacheReadInputTokens": 45_000}
+                }}),
             ],
         );
-        assert_eq!(
-            claude.last_usage,
-            Some(TurnUsage { context_tokens: 48_000, cached_tokens: 45_000, context_window: Some(1_000_000) })
-        );
+        assert_eq!(claude.last_usage, Some(TurnUsage { context_tokens: 48_000, cached_tokens: 45_000, context_window: Some(1_000_000) }));
         assert_eq!(context_window_for(ProviderId::Claude, "opus", &[]), 1_000_000);
         assert_eq!(context_window_for(ProviderId::Claude, "haiku", &[]), 200_000);
 
@@ -7269,10 +7332,7 @@ cat > /dev/null
         assert_eq!(compacted.last_usage, Some(TurnUsage { context_tokens: 6_400, cached_tokens: 0, context_window: None }));
 
         // Codex: its output adds up every call to the model, so it says nothing of the context.
-        let (codex, _) = feed(
-            ProviderId::Codex,
-            &[json!({"type": "turn.completed", "usage": {"input_tokens": 1_235_311, "cached_input_tokens": 1_199_012}})],
-        );
+        let (codex, _) = feed(ProviderId::Codex, &[json!({"type": "turn.completed", "usage": {"input_tokens": 1_235_311, "cached_input_tokens": 1_199_012}})]);
         assert_eq!(codex.last_usage, None);
 
         // Catalog lookup prefers model-specific window, then default model's window, then provider fallback.
@@ -7330,7 +7390,8 @@ cat > /dev/null
 
         // Full is told nothing more; Auto may not reach outside its folder; Read is denied edits and commands too.
         // MCP servers are passed per session over ACP `mcpServers`, not inside OPENCODE_CONFIG_CONTENT.
-        let config = |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let config =
+            |turn: &Turn, v1, own: Option<&str>| opencode_config(turn, v1, own, None).unwrap().map(|text| serde_json::from_str::<Value>(&text).unwrap());
         assert_eq!(config(&turn(Access::Full, None), false, None), None);
         assert_eq!(
             config(&turn(Access::Auto, None), false, None),
@@ -7344,14 +7405,16 @@ cat > /dev/null
                 {"action": "external_directory", "resource": "*", "effect": "deny"}
             ]}))
         );
-        assert_eq!(
-            config(&turn(Access::Read, None), true, None),
-            Some(json!({"permission": {"edit": "deny", "bash": "deny", "external_directory": "deny"}}))
-        );
+        assert_eq!(config(&turn(Access::Read, None), true, None), Some(json!({"permission": {"edit": "deny", "bash": "deny", "external_directory": "deny"}})));
 
         // A lead: read-only, no sub-agents of its own, Umbratic's tools allowed by rule, laid over the person's own.
         let browser_line = browser_command(Browser::Edge, Path::new(""), false);
-        let lead = Turn { bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true, allow_subagents: true }), teammates: true, browser: Some(&browser_line), ..turn(Access::Read, None) };
+        let lead = Turn {
+            bridge: Some(BridgeEnv { port: 43210, token: "t-1", lead: true, allow_subagents: true }),
+            teammates: true,
+            browser: Some(&browser_line),
+            ..turn(Access::Read, None)
+        };
         let own = r#"{"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}],"mcp":{"servers":{"mine":{"type":"local","command":["mine"]}}}}"#;
         let v2 = config(&lead, false, Some(own)).unwrap();
         assert_eq!(
@@ -7368,7 +7431,10 @@ cat > /dev/null
         assert_eq!(v2["mcp"]["servers"]["mine"]["command"], json!(["mine"]));
         assert!(v2["mcp"]["servers"].get(UMBRATIC_MCP_NAME).is_none());
         let v1 = config(&lead, true, None).unwrap();
-        assert_eq!(v1["permission"], json!({"edit": "deny", "bash": "deny", "external_directory": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"}));
+        assert_eq!(
+            v1["permission"],
+            json!({"edit": "deny", "bash": "deny", "external_directory": "deny", "task": "deny", format!("{UMBRATIC_MCP_NAME}_*"): "allow"})
+        );
         assert!(v1.get("mcp").is_none());
         // A DM's agent writes as it likes, uses Umbratic's subagent tool instead of OpenCode's internal one, and keeps the token off the command line.
         let dm = Turn { bridge: Some(BridgeEnv { port: 1, token: "secret", lead: false, allow_subagents: true }), ..turn(Access::Auto, None) };
@@ -7383,7 +7449,10 @@ cat > /dev/null
         );
         assert!(!acp_launch(&dm, false).0.join(" ").contains("secret"));
         // A person's own permission said in one word stays theirs, under Umbratic's.
-        assert_eq!(config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"], json!({"*": "ask", "edit": "deny", "bash": "deny", "external_directory": "deny"}));
+        assert_eq!(
+            config(&turn(Access::Read, None), true, Some(r#"{"permission":"ask"}"#)).unwrap()["permission"],
+            json!({"*": "ask", "edit": "deny", "bash": "deny", "external_directory": "deny"})
+        );
     }
 
     #[test]
@@ -7423,8 +7492,22 @@ cat > /dev/null
         // `opencode models`: a model a line, its id split at the first `/` only.
         let listed = opencode_listed("anthropic/claude-sonnet-5-5\nopencode/big-pickle\nopenrouter/anthropic/claude-sonnet-5.5\n");
         let models: Vec<Model> = listed.iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
-        assert_eq!(models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["anthropic/claude-sonnet-5-5", "opencode/big-pickle", "openrouter/anthropic/claude-sonnet-5.5"]);
-        assert_eq!(models[2], Model { id: "openrouter/anthropic/claude-sonnet-5.5".into(), label: "openrouter/anthropic/claude-sonnet-5.5".into(), efforts: vec![], context_window: None, fast: false, default: false, local: false });
+        assert_eq!(
+            models.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            ["anthropic/claude-sonnet-5-5", "opencode/big-pickle", "openrouter/anthropic/claude-sonnet-5.5"]
+        );
+        assert_eq!(
+            models[2],
+            Model {
+                id: "openrouter/anthropic/claude-sonnet-5.5".into(),
+                label: "openrouter/anthropic/claude-sonnet-5.5".into(),
+                efforts: vec![],
+                context_window: None,
+                fast: false,
+                default: false,
+                local: false
+            }
+        );
         // OpenCode 1's `--verbose` says each model's variants and context under it.
         let verbose = "opencode/big-pickle\n{\n  \"id\": \"big-pickle\",\n  \"limit\": {\n    \"context\": 200000,\n    \"output\": 32000\n  },\n  \"variants\": {}\n}\nanthropic/claude-sonnet-5-5\n{\n  \"id\": \"claude-sonnet-5-5\",\n  \"limit\": {\n    \"context\": 1000000\n  },\n  \"variants\": {\n    \"max\": {},\n    \"high\": {},\n    \"weird value\": {}\n  }\n}\n";
         let models: Vec<Model> = opencode_listed(verbose).iter().map(|(id, said)| opencode_model(id, said.as_ref())).collect();
@@ -7432,7 +7515,8 @@ cat > /dev/null
         assert_eq!((models[0].context_window, models[0].efforts.len()), (Some(200_000), 0));
         assert_eq!((models[1].context_window, models[1].efforts.clone()), (Some(1_000_000), vec!["high".to_owned(), "max".to_owned()]));
         // OpenCode 2's server says them as a list.
-        let told = json!({"id": "qwen3-coder", "providerID": "ollama", "variants": [{"id": "high"}, {"id": "low"}], "limit": {"context": 262144, "output": 8192}});
+        let told =
+            json!({"id": "qwen3-coder", "providerID": "ollama", "variants": [{"id": "high"}, {"id": "low"}], "limit": {"context": 262144, "output": 8192}});
         assert_eq!(opencode_model("ollama/qwen3-coder", Some(&told)).efforts, ["low", "high"]);
 
         // The free models alone are no sign the person connected a provider of their own; another provider's model,
@@ -7451,7 +7535,10 @@ cat > /dev/null
         assert_eq!(ids(opencode_allowed(mixed.clone(), &[])), ["mirai/qwen4"]);
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["github".to_owned()])), ["mirai/qwen4"]);
         assert_eq!(ids(opencode_allowed(mixed.clone(), &["opencode".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free"]);
-        assert_eq!(ids(opencode_allowed(mixed, &["opencode".to_owned(), "opencode-go".to_owned()])), ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free", "opencode-go/kimi-k3"]);
+        assert_eq!(
+            ids(opencode_allowed(mixed, &["opencode".to_owned(), "opencode-go".to_owned()])),
+            ["mirai/qwen4", "opencode/big-pickle", "opencode/flint-40b-free", "opencode-go/kimi-k3"]
+        );
     }
 
     #[test]

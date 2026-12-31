@@ -33,13 +33,8 @@ impl Connected<'_> {
 /// default (Claude Code's default when none is signed in), and each null worker or reviewer where the lead sits.
 pub fn seated(setup: &TeamSetup, connected: &[Connected]) -> Seating {
     let unseated = || Seat { provider: Claude, model: DEFAULT.to_owned(), effort: DEFAULT.to_owned(), fast: false };
-    let lead = setup.lead.clone().unwrap_or_else(|| {
-        ORDER
-            .iter()
-            .find_map(|id| connected.iter().find(|on| on.id == *id))
-            .map(|on| on.seat())
-            .unwrap_or_else(unseated)
-    });
+    let lead =
+        setup.lead.clone().unwrap_or_else(|| ORDER.iter().find_map(|id| connected.iter().find(|on| on.id == *id)).map(|on| on.seat()).unwrap_or_else(unseated));
     let workers: Vec<Seat> = setup.workers.iter().map(|worker| worker.clone().unwrap_or_else(|| lead.clone())).collect();
     let reviewer = setup.review.then(|| setup.reviewer.clone().unwrap_or_else(|| lead.clone()));
     Seating { lead, workers, reviewer, access: setup.access }
@@ -133,13 +128,8 @@ mod tests {
         let connected = [Connected { id: Claude, models: &claude }];
         let pinned_lead = Seat { provider: Codex, model: "c".into(), effort: "high".into(), fast: true };
         let pinned_worker = Seat { provider: Grok, model: "f".into(), effort: "low".into(), fast: false };
-        let theirs = TeamSetup {
-            lead: Some(pinned_lead.clone()),
-            workers: vec![None, Some(pinned_worker.clone())],
-            reviewer: None,
-            review: true,
-            access: Access::Read,
-        };
+        let theirs =
+            TeamSetup { lead: Some(pinned_lead.clone()), workers: vec![None, Some(pinned_worker.clone())], reviewer: None, review: true, access: Access::Read };
         let team = seated(&theirs, &connected);
         assert_eq!(team.lead, pinned_lead);
         assert_eq!(team.workers, vec![pinned_lead.clone(), pinned_worker]);

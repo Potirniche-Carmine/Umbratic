@@ -45,7 +45,8 @@ pub fn request_text(method: &str, path: &str, time: i64, body: &[u8]) -> String 
 
 /// The room's address for this computer.
 pub fn room(origin: &str, pairing_id: &str) -> String {
-    let socket = if let Some(rest) = origin.strip_prefix("https://") { format!("wss://{rest}") } else { format!("ws://{}", origin.trim_start_matches("http://")) };
+    let socket =
+        if let Some(rest) = origin.strip_prefix("https://") { format!("wss://{rest}") } else { format!("ws://{}", origin.trim_start_matches("http://")) };
     format!("{socket}/v1/rooms/{pairing_id}?role=desktop")
 }
 
@@ -209,7 +210,11 @@ impl Api {
             crate::log_warn!("remote", "the relay was not reached ({method} {})", path.split('/').take(3).collect::<Vec<_>>().join("/"));
             Failure::Network(why)
         })?;
-        let answer: Value = if said.trim().is_empty() { json!({}) } else { serde_json::from_str(&said).map_err(|_| Failure::Network(format!("an answer of {code} that is not JSON")))? };
+        let answer: Value = if said.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&said).map_err(|_| Failure::Network(format!("an answer of {code} that is not JSON")))?
+        };
         if (200..300).contains(&code) {
             return Ok(answer);
         }
@@ -252,7 +257,12 @@ mod tests {
 
     #[test]
     fn what_curl_reads_is_quoted_and_holds_what_is_sent() {
-        let config = configuration("POST", "https://r/api/x", &["Authorization: Bearer secret-token".to_owned()], Some(("application/json", &json!({"a": "q\"uote\\"}).to_string())));
+        let config = configuration(
+            "POST",
+            "https://r/api/x",
+            &["Authorization: Bearer secret-token".to_owned()],
+            Some(("application/json", &json!({"a": "q\"uote\\"}).to_string())),
+        );
         assert!(config.contains("header = \"Authorization: Bearer secret-token\"\n"));
         assert!(config.contains("header = \"Content-Type: application/json\"\n"));
         assert!(config.contains(r#"data-raw = "{\"a\":\"q\\\"uote\\\\\"}""#), "{config}");

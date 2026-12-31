@@ -65,11 +65,11 @@ impl axum::serve::Listener for NoDelayListener {
 
 pub async fn serve(engine: Arc<Engine>, listener: TcpListener, key: Key, web: Option<PathBuf>) -> std::io::Result<()> {
     let media_token = Arc::new(key.media_token());
-    let mut router = Router::new()
-        .route("/ws", get(open))
-        .route("/media", get(media))
-        .route("/preview", get(preview))
-        .with_state(Door { engine, key: Arc::new(key), media_token });
+    let mut router = Router::new().route("/ws", get(open)).route("/media", get(media)).route("/preview", get(preview)).with_state(Door {
+        engine,
+        key: Arc::new(key),
+        media_token,
+    });
     if let Some(web) = web {
         router = router.fallback_service(ServeDir::new(web));
     }
@@ -320,42 +320,22 @@ mod tests {
         let path_str = img_path.display().to_string();
 
         // Wrong token -> 403.
-        let bad_token = media(
-            State(door.clone()),
-            HeaderMap::new(),
-            Query(MediaQuery { p: path_str.clone(), t: "00".repeat(32), w: None }),
-        )
-        .await;
+        let bad_token = media(State(door.clone()), HeaderMap::new(), Query(MediaQuery { p: path_str.clone(), t: "00".repeat(32), w: None })).await;
         assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
 
         // Cross-origin request even with valid token -> 403.
         let cross_origin = HeaderMap::from_iter([(ORIGIN, "https://evil.example".parse().unwrap())]);
-        let bad_origin = media(
-            State(door.clone()),
-            cross_origin,
-            Query(MediaQuery { p: path_str.clone(), t: token.clone(), w: None }),
-        )
-        .await;
+        let bad_origin = media(State(door.clone()), cross_origin, Query(MediaQuery { p: path_str.clone(), t: token.clone(), w: None })).await;
         assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
         // Outside images/ -> 404.
         let outside = data.path().join("outside.png");
         std::fs::write(&outside, &png_bytes).unwrap();
-        let escaped = media(
-            State(door.clone()),
-            HeaderMap::new(),
-            Query(MediaQuery { p: outside.display().to_string(), t: token.clone(), w: None }),
-        )
-        .await;
+        let escaped = media(State(door.clone()), HeaderMap::new(), Query(MediaQuery { p: outside.display().to_string(), t: token.clone(), w: None })).await;
         assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
 
         // Valid token + kept image -> 200 with raw bytes and immutable/same-origin headers.
-        let ok = media(
-            State(door),
-            HeaderMap::new(),
-            Query(MediaQuery { p: path_str, t: token, w: Some(512) }),
-        )
-        .await;
+        let ok = media(State(door), HeaderMap::new(), Query(MediaQuery { p: path_str, t: token, w: Some(512) })).await;
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
         assert_eq!(ok.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
@@ -390,42 +370,23 @@ mod tests {
         let path_str = art_path.display().to_string();
 
         // Wrong token -> 403.
-        let bad_token = preview(
-            State(door.clone()),
-            HeaderMap::new(),
-            Query(PreviewQuery { p: path_str.clone(), t: "00".repeat(32), d: Some(0) }),
-        )
-        .await;
+        let bad_token = preview(State(door.clone()), HeaderMap::new(), Query(PreviewQuery { p: path_str.clone(), t: "00".repeat(32), d: Some(0) })).await;
         assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
 
         // Cross-origin request even with valid token -> 403.
         let cross_origin = HeaderMap::from_iter([(ORIGIN, "https://evil.example".parse().unwrap())]);
-        let bad_origin = preview(
-            State(door.clone()),
-            cross_origin,
-            Query(PreviewQuery { p: path_str.clone(), t: token.clone(), d: Some(0) }),
-        )
-        .await;
+        let bad_origin = preview(State(door.clone()), cross_origin, Query(PreviewQuery { p: path_str.clone(), t: token.clone(), d: Some(0) })).await;
         assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
 
         // Outside artifacts/ -> 404.
         let outside = data.path().join("outside.html");
         std::fs::write(&outside, "<h1>No</h1>").unwrap();
-        let escaped = preview(
-            State(door.clone()),
-            HeaderMap::new(),
-            Query(PreviewQuery { p: outside.display().to_string(), t: token.clone(), d: Some(0) }),
-        )
-        .await;
+        let escaped =
+            preview(State(door.clone()), HeaderMap::new(), Query(PreviewQuery { p: outside.display().to_string(), t: token.clone(), d: Some(0) })).await;
         assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
 
         // Valid token + cached artifact preview -> 200 with raw bytes and security headers.
-        let ok = preview(
-            State(door),
-            HeaderMap::new(),
-            Query(PreviewQuery { p: path_str, t: token, d: Some(0) }),
-        )
-        .await;
+        let ok = preview(State(door), HeaderMap::new(), Query(PreviewQuery { p: path_str, t: token, d: Some(0) })).await;
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("image/png"));
         assert_eq!(ok.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
@@ -494,7 +455,10 @@ mod tests {
         let first = next_sent(&mut out_rx).await;
         assert!(!first.answer);
         assert_eq!(first.subject.as_deref(), Some("stream\nc1\nlead"));
-        assert_eq!(serde_json::from_str::<Value>(&first.line).unwrap(), json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "text": "hi 😀"}}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&first.line).unwrap(),
+            json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "text": "hi 😀"}})
+        );
 
         // Rapid updates within 50 ms are held and coalesced into one UTF-16 delta ("hi 😀" = 5 UTF-16 code units).
         engine.emit_stream("c1", "lead", "hi 😀 wo");
@@ -504,14 +468,20 @@ mod tests {
         tokio::time::advance(STREAM_PACE).await;
         let delta = next_sent(&mut out_rx).await;
         assert_eq!(delta.subject, None, "deltas must have subject None");
-        assert_eq!(serde_json::from_str::<Value>(&delta.line).unwrap(), json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "at": 5, "add": " world"}}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&delta.line).unwrap(),
+            json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "at": 5, "add": " world"}})
+        );
 
         // Non-prefix text falls back to whole text with subject.
         engine.emit_stream("c1", "lead", "rewritten");
         tokio::time::advance(STREAM_PACE).await;
         let whole = next_sent(&mut out_rx).await;
         assert_eq!(whole.subject.as_deref(), Some("stream\nc1\nlead"));
-        assert_eq!(serde_json::from_str::<Value>(&whole.line).unwrap(), json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "text": "rewritten"}}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&whole.line).unwrap(),
+            json!({"event": "stream", "data": {"channelId": "c1", "handle": "lead", "text": "rewritten"}})
+        );
 
         // Empty text sends immediately without waiting 50 ms and drops remembered state.
         engine.emit_stream("c1", "lead", "rewritten more");

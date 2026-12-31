@@ -190,11 +190,7 @@ async fn say(paths: &Paths, program: &Path, arguments: &[&str], limit: Option<Du
     running.ended();
     match output {
         Err(error) => Err(format!("it could not be started: {error}.")),
-        Ok(output) => Ok(Said {
-            ok: output.status.success(),
-            out: into_clean_string(output.stdout),
-            err: into_clean_string(output.stderr),
-        }),
+        Ok(output) => Ok(Said { ok: output.status.success(), out: into_clean_string(output.stdout), err: into_clean_string(output.stderr) }),
     }
 }
 
@@ -257,9 +253,7 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     let command_folders: Vec<PathBuf> = ways.commands.iter().map(|folder| home.join(folder)).collect();
     // Run directory traversal off Tokio's async worker threads, skipping markdown body copies (individual skill bodies
     // are loaded lazily via `read_skill` only when a person inspects one).
-    let skills = tokio::task::spawn_blocking(move || discover_skills_inner(&skill_folders, &command_folders, &plugin_folders, false))
-        .await
-        .unwrap_or_default();
+    let skills = tokio::task::spawn_blocking(move || discover_skills_inner(&skill_folders, &command_folders, &plugin_folders, false)).await.unwrap_or_default();
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
@@ -325,14 +319,8 @@ pub fn read_skill(path: &str, allowed_paths: &[String]) -> Result<String, String
     }
     let home_dir = home();
     let known_roots = [".claude", ".codex", ".agents", ".gemini", ".grok"];
-    let under_known_root = known_roots
-        .iter()
-        .filter_map(|root| std::fs::canonicalize(home_dir.join(root)).ok())
-        .any(|root| canonical.starts_with(&root));
-    let listed_match = allowed_paths
-        .iter()
-        .filter_map(|known| std::fs::canonicalize(known).ok())
-        .any(|known| known == canonical);
+    let under_known_root = known_roots.iter().filter_map(|root| std::fs::canonicalize(home_dir.join(root)).ok()).any(|root| canonical.starts_with(&root));
+    let listed_match = allowed_paths.iter().filter_map(|known| std::fs::canonicalize(known).ok()).any(|known| known == canonical);
     if !under_known_root && !listed_match {
         return Err("That file is outside the CLI skill folders.".to_owned());
     }
@@ -439,13 +427,7 @@ async fn add_marketplace(id: ProviderId, paths: &Paths, program: &Path) -> bool 
 /// bundled, runtime, and curated remote catalogues in under a second without stalling like standalone `codex plugin list`.
 async fn codex_app_server_plugins(paths: &Paths, program: &Path) -> Option<(Vec<Found>, Vec<Market>)> {
     let mut command = paths.command(program);
-    command
-        .args(["app-server"])
-        .current_dir(std::env::temp_dir())
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+    command.args(["app-server"]).current_dir(std::env::temp_dir()).env("NO_COLOR", "1").stdin(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().ok()?;
@@ -488,9 +470,7 @@ async fn codex_app_server_plugins(paths: &Paths, program: &Path) -> Option<(Vec<
 async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>, Vec<PluginFolder>, Option<String>) {
     if id == ProviderId::Codex {
         if let Some((found, app_markets)) = codex_app_server_plugins(paths, program).await {
-            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &app_markets))
-                .await
-                .unwrap_or_default();
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &app_markets)).await.unwrap_or_default();
             return (plugins, folders, None);
         }
     }
@@ -522,9 +502,7 @@ async fn plugins(id: ProviderId, paths: &Paths, program: &Path) -> (Vec<Plugin>,
     match tokio::join!(listing, markets(id, paths, program)) {
         (Ok(found), markets) => {
             // Manifest and marketplace catalogue JSONs can be large: parse them off the async runtime threads.
-            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &markets))
-                .await
-                .unwrap_or_default();
+            let (plugins, folders) = tokio::task::spawn_blocking(move || told_with_folders(id, found, &markets)).await.unwrap_or_default();
             (plugins, folders, None)
         }
         (Err(why), _) => (Vec::new(), Vec::new(), Some(why)),
@@ -779,12 +757,24 @@ fn lenient_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
         fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
             Ok(Some(v))
         }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
             Ok(None)
@@ -804,13 +794,27 @@ fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<boo
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("any JSON value")
         }
-        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(Some(v)) }
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
             Ok(None)
@@ -858,12 +862,24 @@ impl<'de> Deserialize<'de> for RawAuthor {
                 }
                 Ok(RawAuthor(name.and_then(|s| non_empty(Some(&s)).map(str::to_owned))))
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawAuthor(None)) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawAuthor(None))
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawAuthor(None))
@@ -905,18 +921,34 @@ impl<'de> Deserialize<'de> for RawInterface {
                         "longDescription" => out.long_description = map.next_value::<LenientStr>()?.0,
                         "developerName" => out.developer_name = map.next_value::<LenientStr>()?.0,
                         "websiteURL" => out.website_url = map.next_value::<LenientStr>()?.0,
-                        _ => { let _: IgnoredAny = map.next_value()?; }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
                     }
                 }
                 Ok(out)
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawInterface::default()) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawInterface::default())
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawInterface::default())
@@ -976,17 +1008,31 @@ impl<'de> Deserialize<'de> for RawSource {
                         "url" => out.url = map.next_value::<LenientStr>()?.0,
                         "repo" => out.repo = map.next_value::<LenientStr>()?.0,
                         "value" => out.value = map.next_value::<LenientStr>()?.0,
-                        _ => { let _: IgnoredAny = map.next_value()?; }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
                     }
                 }
                 Ok(out)
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawSource::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawSource::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawSource::default()) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawSource::default())
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawSource::default())
@@ -1027,12 +1073,24 @@ impl<'de> Deserialize<'de> for RawRepositoryField {
                 }
                 Ok(RawRepositoryField { as_string: None, url })
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawRepositoryField::default()) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawRepositoryField::default())
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawRepositoryField::default())
@@ -1077,7 +1135,9 @@ fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = RawCatEntry;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("catalogue plugin entry") }
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("catalogue plugin entry")
+                }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut out = RawCatEntry::default();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
@@ -1089,18 +1149,34 @@ fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
                             "homepage" => out.homepage = map.next_value::<LenientStr>()?.0,
                             "repository" => out.repository = map.next_value()?,
                             "source" => out.source = map.next_value()?,
-                            _ => { let _: IgnoredAny = map.next_value()?; }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
                         }
                     }
                     Ok(out)
                 }
-                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
-                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawCatEntry::default()) }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(RawCatEntry::default())
+                }
                 fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                     while seq.next_element::<IgnoredAny>()?.is_some() {}
                     Ok(RawCatEntry::default())
@@ -1115,7 +1191,9 @@ fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = RawCat;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("marketplace catalogue") }
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("marketplace catalogue")
+                }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut plugins = Vec::new();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
@@ -1132,12 +1210,7 @@ fn catalogue_at(path: &Path, most: u64) -> Option<Vec<CatalogueEntry>> {
                                     .or_else(|| non_empty(raw.interface.short_description.as_deref()))
                                     .or_else(|| non_empty(raw.interface.long_description.as_deref()))
                                     .map(about);
-                                let author = raw
-                                    .author
-                                    .0
-                                    .as_deref()
-                                    .or_else(|| non_empty(raw.interface.developer_name.as_deref()))
-                                    .map(|name| clip(name, 80));
+                                let author = raw.author.0.as_deref().or_else(|| non_empty(raw.interface.developer_name.as_deref())).map(|name| clip(name, 80));
                                 let link = raw.source.repository_link().or_else(|| pages.into_iter().flatten().find_map(link));
                                 let is_local_source = raw.source.is_local();
                                 plugins.push(CatalogueEntry { name: raw.name, description, author, link, is_local_source });
@@ -1205,18 +1278,34 @@ impl<'de> Deserialize<'de> for RawPluginEntry {
                         "author" => out.author = map.next_value()?,
                         "interface" => out.interface = map.next_value()?,
                         "source" => out.source = map.next_value()?,
-                        _ => { let _: IgnoredAny = map.next_value()?; }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
                     }
                 }
                 Ok(out)
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(RawPluginEntry::default()) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawPluginEntry::default())
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(RawPluginEntry::default())
@@ -1245,7 +1334,9 @@ impl<'de> Deserialize<'de> for LenientEntryVec {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = LenientEntryVec;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("plugin list array") }
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plugin list array")
+            }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(CATALOGUE));
                 while let Some(entry) = seq.next_element::<RawPluginEntry>()? {
@@ -1255,13 +1346,27 @@ impl<'de> Deserialize<'de> for LenientEntryVec {
                 }
                 Ok(LenientEntryVec(entries))
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(LenientEntryVec(Vec::new())) }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientEntryVec(Vec::new()))
+            }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                 Ok(LenientEntryVec(Vec::new()))
@@ -1300,7 +1405,9 @@ impl<'de> Deserialize<'de> for RawPluginList {
                     match key.as_ref() {
                         "installed" => installed = map.next_value::<LenientEntryVec>()?.0,
                         "available" => available = map.next_value::<LenientEntryVec>()?.0,
-                        _ => { let _: IgnoredAny = map.next_value()?; }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
                     }
                 }
                 Ok(RawPluginList { installed, available })
@@ -1354,7 +1461,9 @@ fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Marke
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = RawAppMarket;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server marketplace") }
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("app-server marketplace")
+                }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut out = RawAppMarket::default();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
@@ -1362,7 +1471,9 @@ fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Marke
                             "name" => out.name = map.next_value::<LenientStr>()?.0,
                             "path" => out.path = map.next_value::<LenientStr>()?.0,
                             "plugins" => out.plugins = map.next_value::<LenientEntryVec>()?.0,
-                            _ => { let _: IgnoredAny = map.next_value()?; }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
                         }
                     }
                     Ok(out)
@@ -1381,7 +1492,9 @@ fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Marke
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = RawAppResult;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server plugin/list result") }
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("app-server plugin/list result")
+                }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut out = RawAppResult::default();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
@@ -1407,7 +1520,9 @@ fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Marke
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = RawAppReply;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("app-server json-rpc reply") }
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("app-server json-rpc reply")
+                }
                 fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                     let mut out = RawAppReply::default();
                     while let Some(key) = map.next_key::<Cow<'de, str>>()? {
@@ -1431,11 +1546,7 @@ fn codex_app_server_plugins_in_text(line: &str) -> Option<(Vec<Found>, Vec<Marke
     for market in result.marketplaces {
         let market_name = non_empty(market.name.as_deref()).map(str::to_owned);
         if let Some(ref name) = market_name {
-            markets.push(Market {
-                name: name.clone(),
-                root: market.path.as_deref().and_then(marketplace_root_from_path),
-                link: None,
-            });
+            markets.push(Market { name: name.clone(), root: market.path.as_deref().and_then(marketplace_root_from_path), link: None });
         }
         for mut entry in market.plugins {
             if entry.marketplace_name.is_none() && entry.marketplace.is_none() {
@@ -1471,10 +1582,7 @@ fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
     let mut plugins: Vec<Found> = Vec::with_capacity(total);
     let mut at: HashMap<String, usize> = HashMap::with_capacity(total);
     for (entry, there) in raw.installed.into_iter().map(|e| (e, true)).chain(raw.available.into_iter().map(|e| (e, false))) {
-        let Some(id) = non_empty(entry.plugin_id.as_deref())
-            .or_else(|| non_empty(entry.id.as_deref()))
-            .or_else(|| non_empty(entry.name.as_deref()))
-        else {
+        let Some(id) = non_empty(entry.plugin_id.as_deref()).or_else(|| non_empty(entry.id.as_deref())).or_else(|| non_empty(entry.name.as_deref())) else {
             continue;
         };
         // What is not a plugin's name is never put on a command line, so it is not offered. Claude Code also lists
@@ -1490,27 +1598,17 @@ fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
             _ => there,
         });
         // Codex also lists what a marketplace names and does not let anyone install.
-        if !installed
-            && non_empty(entry.install_policy.as_deref()).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable")
-        {
+        if !installed && non_empty(entry.install_policy.as_deref()).is_some_and(|policy| policy.to_lowercase().replace(['_', '-', ' '], "") == "notavailable") {
             continue;
         }
         let (short, market) = id.split_once('@').map_or((id, None), |(short, market)| (short, Some(market)));
         let within = entry.source.within();
         let enabled = installed && entry.enabled.unwrap_or_else(|| status_str.as_deref() != Some("disabled"));
-        let author = entry
-            .author
-            .0
-            .as_deref()
-            .or_else(|| non_empty(entry.interface.developer_name.as_deref()))
-            .map(|name| clip(name, 80));
+        let author = entry.author.0.as_deref().or_else(|| non_empty(entry.interface.developer_name.as_deref())).map(|name| clip(name, 80));
         let plugin = Plugin {
             id: id.to_owned(),
             name: non_empty(entry.name.as_deref()).unwrap_or(short).to_owned(),
-            from: non_empty(entry.marketplace_name.as_deref())
-                .or_else(|| non_empty(entry.marketplace.as_deref()))
-                .or(market)
-                .map(str::to_owned),
+            from: non_empty(entry.marketplace_name.as_deref()).or_else(|| non_empty(entry.marketplace.as_deref())).or(market).map(str::to_owned),
             version: non_empty(entry.version.as_deref())
                 .or_else(|| non_empty(entry.local_version.as_deref()))
                 .filter(|version| *version != "unknown")
@@ -1526,10 +1624,7 @@ fn plugins_from_raw(raw: RawPluginList) -> Vec<Found> {
             // What came with the CLI or was synced from an account is not the person's to uninstall.
             removable: installed && !matches!(market, Some("builtin" | "synced")),
         };
-        let folder = non_empty(entry.install_path.as_deref())
-            .or_else(|| non_empty(entry.installation_path.as_deref()))
-            .or(within)
-            .map(str::to_owned);
+        let folder = non_empty(entry.install_path.as_deref()).or_else(|| non_empty(entry.installation_path.as_deref())).or(within).map(str::to_owned);
         // Listed as installed and again as offered: one plugin, and the offer says what it is for.
         if let Some(known) = at.get(&plugin.id).map(|index| &mut plugins[*index]) {
             known.plugin.description = known.plugin.description.take().or(plugin.description);
@@ -1941,13 +2036,7 @@ fn skill_in(text: &str, folder: &str, path: Option<&Path>) -> Skill {
     skill_in_inner(text, folder, path, true, None)
 }
 
-fn skill_in_inner(
-    text: &str,
-    folder: &str,
-    path: Option<&Path>,
-    include_content: bool,
-    git_cache: Option<&mut HashMap<PathBuf, Option<String>>>,
-) -> Skill {
+fn skill_in_inner(text: &str, folder: &str, path: Option<&Path>, include_content: bool, git_cache: Option<&mut HashMap<PathBuf, Option<String>>>) -> Skill {
     let (head, body) = split_frontmatter(text);
     let mut name = None;
     let mut description = None;
@@ -2710,11 +2799,10 @@ mod tests {
             {"status": "disabled", "name": "lint", "marketplace": "xAI Official", "version": "0.2.0"},
         ]);
         let plugins = read(&grok);
-        assert_eq!(plugins.iter().map(|p| (p.name.as_str(), p.installed, p.enabled)).collect::<Vec<_>>(), [
-            ("git-tools", true, true),
-            ("lint", true, false),
-            ("vercel", false, false),
-        ]);
+        assert_eq!(
+            plugins.iter().map(|p| (p.name.as_str(), p.installed, p.enabled)).collect::<Vec<_>>(),
+            [("git-tools", true, true), ("lint", true, false), ("vercel", false, false),]
+        );
     }
 
     #[test]
@@ -2787,5 +2875,4 @@ mod tests {
         assert!(!found[1].plugin.installed);
         assert_eq!(found[1].plugin.from.as_deref(), Some("openai-curated-remote"));
     }
-
 }

@@ -54,11 +54,15 @@ pub fn in_tailnet(ip: Ipv4Addr) -> bool {
 
 /// Where Tailscale's own program is, on the systems it is installed in other places than the PATH.
 pub(super) fn tailscale_programs() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).map(|folder| folder.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).collect()).unwrap_or_default();
+    let mut found: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).map(|folder| folder.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).collect())
+        .unwrap_or_default();
     if cfg!(target_os = "macos") {
         found.extend(["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from));
     } else if cfg!(windows) {
-        found.push(std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Program Files")).join("Tailscale").join("tailscale.exe"));
+        found.push(
+            std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Program Files")).join("Tailscale").join("tailscale.exe"),
+        );
     } else {
         found.extend(["/usr/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from));
     }
@@ -393,7 +397,12 @@ impl Direct {
         let kept: Vec<KeptPairing> = std::fs::read_to_string(&path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         let pairings = kept
             .into_iter()
-            .filter_map(|kept| Some((kept.id, Pairing { phone_key: Some(key32(&kept.phone_key)?), phone_name: kept.phone_name, paired_at: kept.paired_at, ..Pairing::default() })))
+            .filter_map(|kept| {
+                Some((
+                    kept.id,
+                    Pairing { phone_key: Some(key32(&kept.phone_key)?), phone_name: kept.phone_name, paired_at: kept.paired_at, ..Pairing::default() },
+                ))
+            })
             .collect();
         Arc::new(Direct { owner, path, inner: Mutex::new(Inner { pairings, ..Inner::default() }) })
     }
@@ -420,7 +429,9 @@ impl Direct {
         let kept: Vec<KeptPairing> = inner
             .pairings
             .iter()
-            .filter_map(|(id, pairing)| Some(KeptPairing { id: id.clone(), phone_key: b64(&pairing.phone_key?), phone_name: pairing.phone_name.clone(), paired_at: pairing.paired_at }))
+            .filter_map(|(id, pairing)| {
+                Some(KeptPairing { id: id.clone(), phone_key: b64(&pairing.phone_key?), phone_name: pairing.phone_name.clone(), paired_at: pairing.paired_at })
+            })
             .collect();
         let text = serde_json::to_string(&kept).expect("the pairings serialize");
         if let Err(error) = write_private(&self.path, text.as_bytes(), false) {
@@ -443,7 +454,9 @@ impl Direct {
 
     /// Whether a request is signed by this computer, as a computer signs what it asks of a relay.
     fn signed(&self, headers: &HeaderMap, method: &str, path: &str, body: &[u8]) -> bool {
-        let Some(proof) = headers.get("authorization").and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Umbratic ")) else { return false };
+        let Some(proof) = headers.get("authorization").and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Umbratic ")) else {
+            return false;
+        };
         let parts: Vec<&str> = proof.split('.').collect();
         let [key, time, signature] = parts.as_slice() else { return false };
         let (Some(key), Some(signature)) = (key32(key), unb64(signature).and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())) else { return false };
@@ -459,7 +472,8 @@ impl Direct {
     /// When `preferred_id` is `Some`, uses that exact pairing id; otherwise generates a random 16-byte id.
     pub fn create_pairing(&self, claim_hash: &[u8; 32], preferred_id: Option<&str>) -> (String, i64) {
         let mut inner = held(self);
-        let mut waiting: Vec<(String, i64)> = inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_none()).map(|(id, pairing)| (id.clone(), pairing.made_at)).collect();
+        let mut waiting: Vec<(String, i64)> =
+            inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_none()).map(|(id, pairing)| (id.clone(), pairing.made_at)).collect();
         waiting.sort_by_key(|(_, made_at)| *made_at);
         for (id, _) in waiting.iter().take((waiting.len() + 1).saturating_sub(MAX_UNCLAIMED)) {
             self.forget(&mut inner, id);
@@ -514,7 +528,9 @@ async fn make(State(direct): State<Arc<Direct>>, headers: HeaderMap, body: axum:
         return if headers.contains_key("authorization") { unauthorized() } else { not_found() };
     }
     let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
-    let Some(claim_hash) = asked["claimHash"].as_str().and_then(key32) else { return refusal(StatusCode::BAD_REQUEST, "invalid", "claimHash must be 32 bytes in base64url.") };
+    let Some(claim_hash) = asked["claimHash"].as_str().and_then(key32) else {
+        return refusal(StatusCode::BAD_REQUEST, "invalid", "claimHash must be 32 bytes in base64url.");
+    };
     let (id, expires_at) = direct.create_pairing(&claim_hash, None);
     reply(StatusCode::OK, json!({"pairingId": id, "expiresAt": expires_at}))
 }
@@ -524,7 +540,12 @@ async fn list(State(direct): State<Arc<Direct>>, headers: HeaderMap) -> Response
         return if headers.contains_key("authorization") { unauthorized() } else { not_found() };
     }
     let inner = held(&direct);
-    let claimed: Vec<Value> = inner.pairings.iter().filter(|(_, pairing)| pairing.phone_key.is_some()).map(|(id, pairing)| json!({"pairingId": id, "phoneName": pairing.phone_name, "pairedAt": pairing.paired_at})).collect();
+    let claimed: Vec<Value> = inner
+        .pairings
+        .iter()
+        .filter(|(_, pairing)| pairing.phone_key.is_some())
+        .map(|(id, pairing)| json!({"pairingId": id, "phoneName": pairing.phone_name, "pairedAt": pairing.paired_at}))
+        .collect();
     reply(StatusCode::OK, json!({"pairings": claimed}))
 }
 
@@ -570,7 +591,12 @@ async fn claim(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, 
     reply(StatusCode::OK, json!({}))
 }
 
-async fn room(State(direct): State<Arc<Direct>>, UrlPath(id): UrlPath<String>, Query(query): Query<HashMap<String, String>>, upgrade: WebSocketUpgrade) -> Response {
+async fn room(
+    State(direct): State<Arc<Direct>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     let role = query.get("role").cloned().unwrap_or_default();
     if role != "desktop" && role != "phone" {
         return not_found();
@@ -632,7 +658,9 @@ async fn in_room(direct: Arc<Direct>, id: String, role: String, socket: WebSocke
             let key = if role == "desktop" { Some(direct.owner) } else { held(&direct).pairings.get(&id).and_then(|pairing| pairing.phone_key) };
             let signature = hello["signature"].as_str().and_then(unb64).and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
             match (key.and_then(|key| VerifyingKey::from_bytes(&key).ok()), signature) {
-                (Some(key), Some(signature)) if hello["type"] == "hello" => key.verify(noise::hello_text(&id, &role, &nonce).as_bytes(), &Signature::from_bytes(&signature)).is_ok(),
+                (Some(key), Some(signature)) if hello["type"] == "hello" => {
+                    key.verify(noise::hello_text(&id, &role, &nonce).as_bytes(), &Signature::from_bytes(&signature)).is_ok()
+                }
                 _ => false,
             }
         }
@@ -746,7 +774,9 @@ mod tests {
         let direct = Direct::new([7; 32], folder.path());
         {
             let mut inner = held(&direct);
-            inner.pairings.insert("claimed".into(), Pairing { phone_key: Some([9; 32]), phone_name: "Ada's iPhone".into(), paired_at: 5, ..Pairing::default() });
+            inner
+                .pairings
+                .insert("claimed".into(), Pairing { phone_key: Some([9; 32]), phone_name: "Ada's iPhone".into(), paired_at: 5, ..Pairing::default() });
             inner.pairings.insert("waiting".into(), Pairing { claim_hash: "x".into(), ..Pairing::default() });
             direct.save(&inner);
         }

@@ -50,7 +50,8 @@ pub fn private(provider: ProviderId, model: &str) -> bool {
 }
 
 /// The variables OpenCode finds its folders by, and the folder of OpenCode's own under each.
-const XDG: [(&str, &str); 4] = [("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache"), ("XDG_CONFIG_HOME", ".config")];
+const XDG: [(&str, &str); 4] =
+    [("XDG_DATA_HOME", ".local/share"), ("XDG_STATE_HOME", ".local/state"), ("XDG_CACHE_HOME", ".cache"), ("XDG_CONFIG_HOME", ".config")];
 
 /// Where the folders OpenCode keeps for local models are: under Umbratic's data folder, one for each of `XDG`.
 fn private_root(data: &Path) -> PathBuf {
@@ -151,7 +152,9 @@ const SECRETS: &[&str] = &[
 /// not handed. Such a model signs in nowhere, so it needs none of them.
 pub fn secret_variable(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "AUTH_SOCK", "GPG_AGENT"].iter().any(|part| name.contains(part))
+    ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "AUTH_SOCK", "GPG_AGENT"]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
 /// The variables of the engine's environment that `secret_variable` names.
@@ -239,7 +242,11 @@ pub fn profile(plan: &Plan) -> Profile {
         // works in, OpenCode's snapshots in the data folder among them, and gives up on one it cannot.
         let folders = hidden.replace("(subpath ", "(literal ");
         lines.push(format!("(allow file-read-metadata {folders})"));
-        rule(&mut lines, "allow file-read*", &[writable.as_str(), readable.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" "));
+        rule(
+            &mut lines,
+            "allow file-read*",
+            &[writable.as_str(), readable.as_str()].iter().filter(|part| !part.is_empty()).copied().collect::<Vec<_>>().join(" "),
+        );
     }
     rule(&mut lines, "deny file-read* file-write*", &secret);
     // Sockets on this computer: only the system's name lookup, and those the turn made itself where it writes.
@@ -326,7 +333,11 @@ pub fn plan(bounds: Bounds, turn: &Turn, home: &Path, tmp: &Path) -> Plan {
         writable.extend(opencode.iter().take(3).cloned());
         secret.extend(opencode.iter().map(|folder| folder.join("service.json")));
     }
-    let readable = if turn.access == Access::Read { std::iter::once(turn.folder).chain(turn.extra_folders.iter().map(Path::new)).map(Path::to_owned).collect() } else { Vec::new() };
+    let readable = if turn.access == Access::Read {
+        std::iter::once(turn.folder).chain(turn.extra_folders.iter().map(Path::new)).map(Path::to_owned).collect()
+    } else {
+        Vec::new()
+    };
     let ports: Vec<u16> = turn.model_port.into_iter().chain(turn.bridge_port).collect();
     // OpenCode is let reach its own server by its path, so only a program, not a script that starts one, can be: an
     // OpenCode started by a script reaches any port here, and so does all it starts.
@@ -455,7 +466,12 @@ mod tests {
 
     /// The paths a profile names under a rule, by the prefix of their parameters.
     fn named(profile: &Profile, prefix: &str) -> Vec<PathBuf> {
-        profile.parameters.iter().filter(|(name, _)| name.starts_with(prefix) && name[prefix.len()..].bytes().all(|b| b.is_ascii_digit())).map(|(_, path)| path.clone()).collect()
+        profile
+            .parameters
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix) && name[prefix.len()..].bytes().all(|b| b.is_ascii_digit()))
+            .map(|(_, path)| path.clone())
+            .collect()
     }
 
     #[test]
@@ -539,7 +555,8 @@ mod tests {
                 let profile = profile(&plan(bounds(&data, true), &turn(access, &folder, &[], port), &home, &tmp));
                 assert!(named(&profile, "S").contains(&data.join("remote")), "{access:?} {folder:?}");
                 // Its rule comes last, so nothing allowed before it reaches the folder.
-                let last = profile.text.lines().enumerate().filter(|(_, line)| line.starts_with("(deny file-read* file-write*")).map(|(at, _)| at).max().unwrap();
+                let last =
+                    profile.text.lines().enumerate().filter(|(_, line)| line.starts_with("(deny file-read* file-write*")).map(|(at, _)| at).max().unwrap();
                 let allows = profile.text.lines().enumerate().filter(|(_, line)| line.starts_with("(allow file-")).map(|(at, _)| at).max().unwrap();
                 assert!(last > allows, "{}", profile.text);
             }
@@ -558,7 +575,13 @@ mod tests {
         std::fs::write(home.join("plain.txt"), "PLAIN").unwrap();
         let sandbox = Sandbox::new(bounds(&data, false), &turn(Access::Auto, &home, &[], None), &home).unwrap();
         let script = "cat \"$H/plain.txt\"; echo; cat \"$D/remote/identity.json\" 2>/dev/null; echo; ls \"$D/remote\" 2>/dev/null; echo x > \"$D/remote/planted\" 2>/dev/null; echo x > \"$H/written\"";
-        let output = std::process::Command::new(PROGRAM).args(sandbox.arguments(Path::new("/bin/sh"))).args(["-c", script]).env("H", &home).env("D", &data).output().unwrap();
+        let output = std::process::Command::new(PROGRAM)
+            .args(sandbox.arguments(Path::new("/bin/sh")))
+            .args(["-c", script])
+            .env("H", &home)
+            .env("D", &data)
+            .output()
+            .unwrap();
         let said = String::from_utf8_lossy(&output.stdout);
         if !said.contains("PLAIN") {
             // A Mac where this test itself runs in a sandbox cannot start another one.

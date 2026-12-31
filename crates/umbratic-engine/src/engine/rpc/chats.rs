@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use super::super::{distinct_extra_folders, folder_at, held, named, Answer, EarlierMessagesResult, Engine, Item, OpenChannelResult, CURRENT, NEW_CHAT, SETTINGS, STILL_BUSY};
+use super::super::{
+    distinct_extra_folders, folder_at, held, named, Answer, EarlierMessagesResult, Engine, Item, OpenChannelResult, CURRENT, NEW_CHAT, SETTINGS, STILL_BUSY,
+};
 use super::{reply, Reply};
 use crate::model::{Channel, ChannelKind, ImageAttachment, LandingAction, ProviderId, Seat, DEFAULT};
 use crate::store::{SnapshotData, StoredChannel};
@@ -144,7 +146,10 @@ impl Engine {
             Channels::Open(opening) => self.open_chat(opening).await,
             Channels::Earlier { id, before_seq, limit } => {
                 let limit = limit.unwrap_or(100).clamp(1, MOST_MESSAGES);
-                self.reading(move |engine| engine.store.messages_before(&id, before_seq, limit).map(|(messages, has_more)| EarlierMessagesResult { messages, has_more })).await
+                self.reading(move |engine| {
+                    engine.store.messages_before(&id, before_seq, limit).map(|(messages, has_more)| EarlierMessagesResult { messages, has_more })
+                })
+                .await
             }
             Channels::Read { id } => self.changing(id, |engine, id| engine.store.mark_read(id)).await,
             Channels::Rename { id, name } => self.changing(id, move |engine, id| engine.store.rename_channel(id, &named(&name, "chat")?).map(|()| true)).await,
