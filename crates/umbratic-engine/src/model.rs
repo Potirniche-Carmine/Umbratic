@@ -1277,6 +1277,9 @@ pub struct MessageImage {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// The kept video this is a still of, which `files.read` opens. `path` is empty when no still could be made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1567,6 +1570,12 @@ pub struct DocumentView {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// A piece of a video, from the place asked, in base64. Empty past its end.
+#[derive(Clone, Debug, Serialize)]
+pub struct FilePart {
+    pub data: String,
 }
 
 /// A page's size in points.

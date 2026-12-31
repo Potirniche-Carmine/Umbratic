@@ -2561,6 +2561,7 @@ impl Engine {
                 let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
                 return encode(id, documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await);
             }
+            "files.part" => return encode(id, self.file_part(params).await),
             "files.find" => {
                 let channel_id = match given::<String>(params, "channelId") {
                     Ok(channel_id) => channel_id,
@@ -2840,6 +2841,7 @@ impl Engine {
                 let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
                 return answer(documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await?);
             }
+            "files.part" => return answer(self.file_part(params).await?),
             "files.find" => {
                 let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
                 let extra: Vec<PathBuf> = stored.extra_folders.iter().map(PathBuf::from).collect();
@@ -3711,6 +3713,10 @@ impl Engine {
 
     /// The file `reference` names for a channel: in its team's worktree once it has one, else in its folder.
     async fn channel_file(self: &Arc<Self>, channel: &str, reference: &str) -> Answer<WorkspaceFile> {
+        if let Some((path, name)) = self.store.kept_video(reference) {
+            let size = std::fs::metadata(&path).map_err(|_| format!("{name} could not be read."))?.len();
+            return Ok(WorkspaceFile { path, given: name.clone(), relative_path: name.clone(), name, size });
+        }
         let stored = self.store.channel(channel)?;
         let folder = self.folder_of(&stored);
         if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
@@ -3736,6 +3742,18 @@ impl Engine {
         }
         let path = self.store.files_touched(channel, wanted).ok()?.into_iter().find(|path| path.is_file())?;
         find_file(path.parent()?, path.to_str()?).ok()
+    }
+
+    /// The piece of a video that starts at `offset`, for the file viewer to play.
+    async fn file_part(self: &Arc<Self>, params: &Value) -> Answer<crate::model::FilePart> {
+        let file = self.channel_file(&given::<String>(params, "channelId")?, &given::<String>(params, "path")?).await?;
+        if documents::kind(&file.path) != Some(documents::Kind::Video) {
+            return Err("This file is not a video.".to_owned());
+        }
+        let offset = params["offset"].as_u64().unwrap_or(0);
+        tokio::task::spawn_blocking(move || crate::videos::part(&file.path, offset).map(|bytes| crate::model::FilePart { data: crate::store::encode_base64(&bytes) }))
+            .await
+            .map_err(|error| format!("Umbratic could not read that file: {error}."))?
     }
 
     fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
@@ -5665,6 +5683,9 @@ impl Engine {
                 let from_home = address.strip_prefix("~/").map(|rest| home.join(rest));
                 let mut places = from_home.into_iter().chain([&context.team_cwd, &context.folder].into_iter().map(|folder| folder.join(&address)));
                 let path = places.find(|path| path.is_file())?;
+                if crate::videos::is_video(&path) {
+                    return self.store.keep_video(&context.channel_id, &path, &address);
+                }
                 self.store.keep_shown(&context.channel_id, path, &address)
             })
             .collect()
@@ -11291,6 +11312,21 @@ mod tests {
         assert_eq!(pdf["name"], "My Deck.pdf");
         let picture = engine.call("files.read", &json!({"channelId": id, "path": "dot.png"})).await.unwrap();
         assert!(picture["document"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(engine.call("files.part", &json!({"channelId": id, "path": "dot.png", "offset": 0})).await.is_err());
+
+        // A video a reply links to is kept from outside the folder, and plays from the copy under its own name.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let film = elsewhere.path().join("my film.mp4");
+        std::fs::write(&film, b"\0\0\0\x20ftypisom0000").unwrap();
+        let shown = engine.store.keep_video(&id, &film, "my film.mp4").unwrap();
+        assert_eq!((shown.path.as_str(), shown.width), ("", None));
+        let kept = shown.video.unwrap();
+        std::fs::remove_file(&film).unwrap();
+        let view = engine.call("files.read", &json!({"channelId": id, "path": kept})).await.unwrap();
+        assert_eq!((view["name"].clone(), view["document"]["kind"].clone()), (json!("my film.mp4"), json!("video")));
+        let part = engine.call("files.part", &json!({"channelId": id, "path": kept, "offset": 4})).await.unwrap();
+        assert_eq!(part["data"], crate::store::encode_base64(b"ftypisom0000"));
+        assert!(engine.call("files.part", &json!({"channelId": id, "path": film.display().to_string(), "offset": 0})).await.is_err());
         for path in ["../outside.pdf".to_owned(), scratch.path().join("outside.pdf").display().to_string()] {
             let params = json!({"channelId": id, "path": path, "page": 0, "width": 400});
             assert!(engine.call("files.read", &params).await.is_err());

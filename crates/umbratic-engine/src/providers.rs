@@ -1760,12 +1760,19 @@ pub fn browser_program(browser: Browser) -> Option<PathBuf> {
 
 /// Builds a quiet headless subprocess command for helper programs outside CLI `Paths`.
 pub(crate) fn plain_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    let mut command = Command::from(plain_std_command(program));
+    command.kill_on_drop(true);
+    command
+}
+
+/// `plain_command` for a program that is waited for outside async code.
+pub(crate) fn plain_std_command(program: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
-    command.process_group(0);
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
     command
 }
 
@@ -6606,7 +6613,7 @@ cat > /dev/null
         );
         assert_eq!(acp_launch(&turn(ProviderId::OpenCode, Access::Auto, None), false).1.extra_folders, &extra[..]);
         // A picture in one of them is not added twice.
-        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned(), source: None, width: None, height: None }];
+        let images = [MessageImage { path: "/docs/shot.png".to_owned(), media_type: "image/png".to_owned(), source: None, width: None, height: None, video: None }];
         let pictured = acp_launch(&Turn { images: &images, ..turn(ProviderId::Antigravity, Access::Full, None) }, false).0.join(" ");
         assert_eq!(pictured.matches("--add-dir /docs").count(), 1, "{pictured}");
     }
@@ -7156,7 +7163,7 @@ cat > /dev/null
         let img_path = dir.path().join("shot.png");
         let bytes = b"\x89PNG\r\n\x1a\ntest";
         std::fs::write(&img_path, bytes).unwrap();
-        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into(), source: None, width: None, height: None }];
+        let images = [MessageImage { path: img_path.display().to_string(), media_type: "image/png".into(), source: None, width: None, height: None, video: None }];
         let folder = Path::new("/work");
         let turn = |provider, access, session, prompt| Turn {
             provider,
@@ -7284,7 +7291,7 @@ cat > /dev/null
     #[test]
     fn opencode_command_lines() {
         let folder = Path::new("/work");
-        let images = [MessageImage { path: "/tmp/shot.png".into(), media_type: "image/png".into(), source: None, width: None, height: None }];
+        let images = [MessageImage { path: "/tmp/shot.png".into(), media_type: "image/png".into(), source: None, width: None, height: None, video: None }];
         let turn = |access, session| Turn {
             provider: ProviderId::OpenCode,
             model: "ollama/qwen3-coder",

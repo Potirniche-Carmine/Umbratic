@@ -79,6 +79,8 @@ test('tokenizeCode handles CSS /*/ comments cleanly and guards ultra-long minifi
 test('namesFile accepts files, dotfiles, known extensionless files, and line-suffixed paths', () => {
   assert.equal(namesFile('App.tsx'), true);
   assert.equal(namesFile('src/engine.rs'), true);
+  assert.equal(namesFile('umbratic-promo-sample.mp4'), true);
+  assert.equal(namesFile('/tmp/my film.mov'), true);
   assert.equal(namesFile('CHANGELOG.md'), true);
   assert.equal(namesFile('C:\\Users\\dev\\App.tsx'), true);
 

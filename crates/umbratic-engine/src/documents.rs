@@ -119,6 +119,7 @@ static UNCONVERTED: LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> = LazyL
 pub enum Kind {
     Pdf,
     Picture(&'static str),
+    Video,
     Office(office::Format),
     /// The binary formats before 2007, which only LibreOffice reads.
     OldOffice,
@@ -134,6 +135,7 @@ pub fn kind(path: &Path) -> Option<Kind> {
         "gif" => Kind::Picture("image/gif"),
         "webp" => Kind::Picture("image/webp"),
         "bmp" => Kind::Picture("image/bmp"),
+        "mp4" | "m4v" | "mov" | "webm" => Kind::Video,
         "docx" => Kind::Office(office::Format::Word),
         "pptx" => Kind::Office(office::Format::Slides),
         "xlsx" => Kind::Office(office::Format::Sheets),
@@ -153,6 +155,7 @@ pub async fn view(kind: Kind, path: &Path, size: u64, cache: &Path) -> DocumentV
     let most = match kind {
         Kind::Pdf => MOST_PDF_BYTES,
         Kind::Picture(_) => MOST_PICTURE_BYTES,
+        Kind::Video => crate::videos::MOST_VIDEO_BYTES,
         Kind::Office(_) | Kind::OldOffice => MOST_OFFICE_BYTES,
     };
     if size > most {
@@ -172,6 +175,8 @@ pub async fn view(kind: Kind, path: &Path, size: u64, cache: &Path) -> DocumentV
                 _ => message("This picture could not be read."),
             }
         }
+        // The viewer asks for its bytes itself (`files.part`).
+        Kind::Video => DocumentView { kind: "video".to_owned(), ..DocumentView::default() },
         Kind::Office(format) => {
             if let Some(program) = soffice() {
                 if let Ok(pdf) = converted(&program, path, cache, CONVERT_LIMIT).await {

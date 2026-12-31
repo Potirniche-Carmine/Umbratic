@@ -3,8 +3,8 @@ import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, ty
 import {mono} from './colors';
 import {Button, CopyButton, Hoverable, IconButton, Segmented, SwapIcon, Tip} from './controls';
 import {useEscape} from './escape';
-import {previewKind, parseDelimited, svgDataUrl} from './documents';
-import {canShowPage, HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView} from './DocumentViews';
+import {isVideo, previewKind, parseDelimited, svgDataUrl} from './documents';
+import {canShowPage, HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView, VideoView} from './DocumentViews';
 import {canOpenDocument, copyText, noFocusRing, openDocument, openLink, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
@@ -15,6 +15,7 @@ import {detectLanguage, LANGUAGE_LABELS, parseFileRef, tokenizeCode, type Token,
 import {themed, useTheme} from './theme';
 
 const LINE_HEIGHT = 20;
+const HEADER_HEIGHT = 56;
 const VIRTUALIZE_AT = 120;
 const SYNC_TOKENIZE_LINES = 80;
 const TOKENIZE_CHUNK_LINES = 100;
@@ -95,6 +96,7 @@ type FileViewerProps = {
   reference: string;
   load: (channelId: string, path: string) => Promise<FileView>;
   loadPage: (channelId: string, path: string, page: number, width: number) => Promise<PageImage>;
+  loadPart: (channelId: string, path: string, offset: number) => Promise<string>;
   /** Whether the file is on this computer, where its own app can open it. */
   here: boolean;
   onOpenFile?: (path: string) => void;
@@ -248,7 +250,7 @@ function WrappedCode({tokenized, cells, charWidth, fallbackWidth, viewHeight, gu
   </ScrollView>;
 }
 
-function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile, directFile, link, from, onClose: onClosed}: FileViewerProps) {
+function FileViewerSheet({channelId, reference, load, loadPage, loadPart, here, onOpenFile, directFile, link, from, onClose: onClosed}: FileViewerProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const viewport = useViewport();
   const parsed = useMemo(() => parseFileRef(reference), [reference]);
@@ -314,6 +316,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
   const table = useMemo(() => (file && (preview === 'csv' || preview === 'tsv') ? parseDelimited(file.content, preview) : null), [file, preview]);
   const filePath = file?.path;
   const drawPage = useCallback((page: number, width: number) => loadPage(channelId, filePath ?? parsed.path, page, width), [loadPage, channelId, filePath, parsed.path]);
+  const readPart = useCallback((offset: number) => loadPart(channelId, filePath ?? parsed.path, offset), [loadPart, channelId, filePath, parsed.path]);
   useEffect(() => setNoWrapScrollY(0), [preview]);
 
   useEffect(() => {
@@ -457,8 +460,11 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
 
   // A page was made to be looked at in a window, and gets most of this one; what is read stays narrow.
   const page = hasPreview && kind === 'html';
-  const cardWidth = Math.min(page ? 1440 : 1080, Math.max(360, viewport.width - 56));
-  const cardHeight = Math.min(page ? 1080 : 780, Math.max(320, viewport.height - (page ? 56 : 72)));
+  // A video gets a widescreen one, known from its name so that the window does not change once it is read.
+  const video = isVideo(parsed.path);
+  const roomHeight = Math.max(320, viewport.height - (page ? 56 : 72));
+  const cardWidth = Math.min(page ? 1440 : 1080, Math.max(360, viewport.width - 56), video ? Math.max(360, (roomHeight - HEADER_HEIGHT) * 16 / 9) : Infinity);
+  const cardHeight = video ? Math.min(roomHeight, Math.round(cardWidth * 9 / 16) + HEADER_HEIGHT) : Math.min(page ? 1080 : 780, roomHeight);
   const left = (viewport.width - cardWidth) / 2, top = (viewport.height - cardHeight) / 2;
   const origin = from ? `${Math.round(from.x + from.width / 2 - left)}px ${Math.round(from.y + from.height / 2 - top)}px` : 'center';
   const bodyHeight = bodySize.height || Math.max(240, cardHeight - 54);
@@ -545,6 +551,7 @@ function FileViewerSheet({channelId, reference, load, loadPage, here, onOpenFile
         </View> : shown && shown.kind !== 'none' ? <View key="document" style={styles.body} onLayout={onBodyLayout}>
           {shown.kind === 'pdf' ? <PdfPages key={file!.path} view={shown} size={effectiveSize} load={drawPage} cacheKey={`${file!.path}:${file!.size}`} />
             : shown.kind === 'image' ? <PictureView uri={shown.url!} size={effectiveSize} />
+            : shown.kind === 'video' ? <VideoView key={file!.path} name={file!.name} size={file!.size} load={readPart} />
             : <SectionsView key={file!.path} view={shown} width={bodyWidth} />}
         </View> : shown ? <View style={styles.stateBox}>
           <Text selectable={false} style={styles.stateText}>{shown.message}</Text>
@@ -607,7 +614,7 @@ const useStyles = themed(colors => StyleSheet.create({
   center: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 20},
   card: {backgroundColor: colors.bg, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, overflow: 'hidden',
     shadowColor: colors.shadow, shadowOpacity: 0.24, shadowRadius: 34, shadowOffset: {width: 0, height: 14}},
-  header: {height: 56, flexDirection: 'row', alignItems: 'center', gap: 16, paddingLeft: 18, paddingRight: 12,
+  header: {height: HEADER_HEIGHT, flexDirection: 'row', alignItems: 'center', gap: 16, paddingLeft: 18, paddingRight: 12,
     borderBottomWidth: StyleSheet.hairlineWidth, borderColor: colors.hairline, zIndex: 2},
   titleStack: {flex: 1, minWidth: 0, alignItems: 'flex-start'},
   titleLine: {flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: '100%'},

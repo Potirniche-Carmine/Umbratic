@@ -2044,7 +2044,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
       onRemove={canRemoveSkill ? actions.removeSkill : undefined}
       onClose={() => setOpenSkillName(null)} /> : null}
     {(skillFile || fileRef) && <FileViewer channelId={fileRef?.channelId ?? channelId ?? ''} reference={skillFile?.path ?? fileRef!.path} directFile={skillFile ?? undefined} link={skillFile ? fileLink : undefined} from={skillFile ? fileFrom : undefined}
-      load={actions.readFile} loadPage={actions.readPage} here={!away} onOpenFile={fileOpener} onClose={closeViewer} />}
+      load={actions.readFile} loadPage={actions.readPage} loadPart={actions.readPart} here={!away} onOpenFile={fileOpener} onClose={closeViewer} />}
     {openBrowser && <BrowserViewer session={liveBrowser ?? openBrowser} live={!!liveBrowser} paused={settingsPaused}
       watch={actions.watchBrowser} listen={actions.onBrowserFrame} onShown={actions.shownBrowserFrame} onClose={closeBrowser} />}
     {openComputer && <ComputerViewer session={liveComputer ?? openComputer} live={!!liveComputer} paused={settingsPaused}

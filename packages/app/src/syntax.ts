@@ -110,7 +110,7 @@ export function parseFileRef(raw: string): FileRef {
 
 /** The endings of the files agents name. A bare `name.ext` is a file only with one of them: `event.type` has the
  * same shape. */
-const ENDING = /\.(?:[cm]?[jt]sx?|json[c5]?|rs|pyi?|ipynb|rb|go|java|kts?|gradle|swift|storyboard|xib|mm?|[ch](?:pp|xx)?|cc|hh|inl|def|asm|s|cs|s?css|sass|less|html?|xaml|xml|svg|mdx?|txt|tex|rst|toml|ya?ml|lock|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|sqlite|db|ini|conf|cfg|env|plist|proto|vue|svelte|php|lua|dart|zig|ex|exs|erl|hs|ml|r|jl|graphql|gql|prisma|tf|hcl|nix|cmake|dockerfile|csv|log|png|jpe?g|gif|webp|bmp|ico|icns|pdf|pptx?|docx?|xlsx?|od[tsp]|tsv|zip|gz|dmg|wasm|map|csproj|vcxproj|sln|props|targets|appxmanifest|wapproj|rc|entitlements|pbxproj|xcconfig|xcodeproj)$/i;
+const ENDING = /\.(?:[cm]?[jt]sx?|json[c5]?|rs|pyi?|ipynb|rb|go|java|kts?|gradle|swift|storyboard|xib|mm?|[ch](?:pp|xx)?|cc|hh|inl|def|asm|s|cs|s?css|sass|less|html?|xaml|xml|svg|mdx?|txt|tex|rst|toml|ya?ml|lock|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|sqlite|db|ini|conf|cfg|env|plist|proto|vue|svelte|php|lua|dart|zig|ex|exs|erl|hs|ml|r|jl|graphql|gql|prisma|tf|hcl|nix|cmake|dockerfile|csv|log|png|jpe?g|gif|webp|bmp|ico|icns|mp4|m4v|mov|webm|pdf|pptx?|docx?|xlsx?|od[tsp]|tsv|zip|gz|dmg|wasm|map|csproj|vcxproj|sln|props|targets|appxmanifest|wapproj|rc|entitlements|pbxproj|xcconfig|xcodeproj)$/i;
 /** Files that have no such ending, and dot-directories excluded when matching dotfiles. */
 const KNOWN = /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Gemfile|Podfile|Justfile|Rakefile|Procfile|Vagrantfile|Brewfile|CODEOWNERS|NOTICE|AUTHORS)$/;
 const DOTFILE = /^\.[A-Za-z][\w.-]*$/;
@@ -142,7 +142,7 @@ export function namesFile(code: string): boolean {
 }
 
 /** The endings of documents, whose names often hold spaces and letters of any alphabet. */
-const DOCUMENT = /\.(?:pdf|pptx?|docx?|xlsx?|od[tps]|csv|tsv|png|jpe?g|gif|webp|svg|bmp|html?|md)$/i;
+const DOCUMENT = /\.(?:pdf|pptx?|docx?|xlsx?|od[tps]|csv|tsv|png|jpe?g|gif|webp|svg|bmp|mp4|m4v|mov|webm|html?|md)$/i;
 
 /** First words that make text with spaces a command about a file rather than the file's name. */
 const COMMAND = /^(?:awk|bash|cat|cd|chmod|code|convert|cp|curl|diff|echo|file|find|git|grep|head|less|libreoffice|ls|make|mkdir|mv|nano|node|npm|npx|open|pandoc|pdflatex|pdftoppm|pdftotext|python3?|rm|run|sed|see|sh|soffice|start|tail|tar|touch|unzip|vim|wget|xdg-open|zip|zsh)$/i;

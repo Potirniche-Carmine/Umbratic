@@ -31,4 +31,5 @@ pub mod shell;
 pub mod skills;
 pub mod store;
 pub mod team;
+pub mod videos;
 pub mod worktrees;

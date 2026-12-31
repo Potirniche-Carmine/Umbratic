@@ -155,6 +155,12 @@ test('pictures are drawn where a reply shows them, and those with no place come 
   assert.deepEqual(placed('Before ![x](/shots/a.png) after', [a]), ['Before', ['x:kept/a.png'], 'after']);
   assert.deepEqual(placed('1. Home ![h](/shots/a.png)\n2. Next', [a]), [['1. Home'], ['h:kept/a.png'], ['2. Next']]);
   assert.deepEqual(placed('- ![h](/shots/a.png)\n- Next', [a]), [['h:kept/a.png'], ['• Next']]);
+  // A video that is linked to keeps its words and is shown once, after them; a picture linked to is only a link.
+  const film = {...image('/tmp/my film.mp4'), video: 'kept/1-my film.mp4'};
+  assert.deepEqual(placed('- **Video:** [film.mp4](file:///tmp/my%20film.mp4)\n- Next [again](</tmp/my film.mp4>)', [film]),
+    [['• **Video:** [film.mp4](file:///tmp/my%20film.mp4)'], ['film.mp4:kept/my film.mp4'], ['• Next [again](</tmp/my film.mp4>)']]);
+  assert.deepEqual(placed('![The film](/tmp/my film.mp4)', [film]), [['The film:kept/my film.mp4']]);
+  assert.deepEqual(placed('See [a](/shots/a.png). ![x](/shots/a.png)', [a]), ['See [a](/shots/a.png).', ['x:kept/a.png']]);
   // One in a table has no room of its own; one the engine did not keep stays a link in its words.
   assert.deepEqual(placed('> ![q](/c.png)\n\n![gone](/gone.png)', [c]), ['![q](/c.png)', '![gone](/gone.png)', [':kept/c.png']]);
   assert.deepEqual(groupMarkdownSections(placePictures(parseBlocks('One\n\n![x](/shots/a.png)\n\n![y](/c.png)\n\nTwo'), [a, c])).map(section => section.type), ['prose', 'pictures', 'prose']);

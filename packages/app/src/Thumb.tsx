@@ -1,7 +1,9 @@
 import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, StyleSheet, View, type ImageLoadEventData, type LayoutChangeEvent, type NativeSyntheticEvent} from 'react-native';
+import {brandColors} from './colors';
 import {Hoverable} from './controls';
 import {fileUri, secondaryProps, web} from './host';
+import {Icon} from './Icon';
 import {ImageContextMenu, openImageContextMenu, suggestedImageName} from './ImageLightbox';
 import {isControlClick, measure, type Rect} from './Menu';
 import type {MessageImage} from './protocol';
@@ -361,13 +363,40 @@ export const KeptThumb = memo(function KeptThumb({image, bounds, label, onPrevie
   </View>;
 });
 
+/** A video without a still takes this shape, and no more room than it needs. */
+const BARE_VIDEO: Size = {width: 320, height: 180};
+
+/** A video an agent shows: a still of it with a play button, pressed to play it (`onPlay`). Where nothing plays it, as
+ * on the phone, the still is a picture like any other. */
+const KeptVideo = memo(function KeptVideo({image, bounds, label, onPreview, onPlay}: {
+  image: MessageImage; bounds: PictureBounds; label: string; onPreview?: (preview: ImagePreview) => void; onPlay?: (path: string) => void;
+}) {
+  const styles = useStyles();
+  const initialSize = useMemo<Size | null>(() => (image.width && image.height ? {width: image.width, height: image.height} : null), [image.width, image.height]);
+  if (!onPlay) return image.path ? <KeptThumb image={image} bounds={bounds} label={label || 'View picture'} onPreview={onPreview} /> : null;
+  return <Hoverable accessibilityRole="button" accessibilityLabel={label ? `Play ${label}` : 'Play video'} onPress={() => onPlay(image.video!)}
+    style={({pressed}) => [styles.thumbPress, pressed && {opacity: 0.8}]}>
+    {({hovered}) => <>
+      {image.path ? <VideoStill path={image.path} bounds={bounds} initialSize={initialSize} /> : <View style={[styles.picture, styles.bareVideo, {maxWidth: bounds.width}]} />}
+      <View pointerEvents="none" style={styles.playPlace}>
+        <View style={[styles.play, hovered && styles.playHovered]}><View style={styles.playMark}><Icon name="play" size={22} color={brandColors.playMark} /></View></View>
+      </View>
+    </>}
+  </Hoverable>;
+});
+
+function VideoStill({path, bounds, initialSize}: {path: string; bounds: PictureBounds; initialSize: Size | null}) {
+  const {uri, failed, onFail} = useKeptPicture(path, bucketMaxPx(bounds));
+  return uri && !failed ? <Picture uri={uri} bounds={bounds} initialSize={initialSize} onError={onFail} /> : <PicturePlaceholder bounds={bounds} initialSize={initialSize} />;
+}
+
 /** `REPLY_PICTURE` for each narrower room, kept so a size known for one stays known (`KNOWN`). */
 const REPLY_BOUNDS = new Map<number, PictureBounds>();
 let replyRoom = REPLY_PICTURE.width;
 
-/** Pictures an agent shows in its reply, side by side where they fit, none wider than the reply. */
-export const ReplyPictures = memo(function ReplyPictures({pictures, marginTop, onPreview}: {
-  pictures: {image: MessageImage; label: string}[]; marginTop: number; onPreview?: (preview: ImagePreview) => void;
+/** Pictures and videos an agent shows in its reply, side by side where they fit, none wider than the reply. */
+export const ReplyPictures = memo(function ReplyPictures({pictures, marginTop, onPreview, onPlay}: {
+  pictures: {image: MessageImage; label: string}[]; marginTop: number; onPreview?: (preview: ImagePreview) => void; onPlay?: (path: string) => void;
 }) {
   const styles = useStyles();
   const [room, setRoom] = useState(replyRoom);
@@ -379,12 +408,21 @@ export const ReplyPictures = memo(function ReplyPictures({pictures, marginTop, o
   if (!bounds) REPLY_BOUNDS.set(room, bounds = {width: room, height: REPLY_PICTURE.height});
   const drawn = bounds;
   return <View onLayout={onLayout} style={[styles.replyPictures, {marginTop}]}>
-    {pictures.map(({image, label}, index) => <KeptThumb key={`${image.path}-${index}`} image={image} bounds={drawn} label={label || 'View picture'} onPreview={onPreview} />)}
+    {pictures.map(({image, label}, index) => image.video
+      ? <KeptVideo key={`${image.video}-${index}`} image={image} bounds={drawn} label={label} onPreview={onPreview} onPlay={onPlay} />
+      : <KeptThumb key={`${image.path}-${index}`} image={image} bounds={drawn} label={label || 'View picture'} onPreview={onPreview} />)}
   </View>;
 });
 
 const useStyles = themed(colors => StyleSheet.create({
   picture: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder, backgroundColor: colors.fill},
   thumbPress: {borderRadius: 8},
+  bareVideo: {...BARE_VIDEO, backgroundColor: brandColors.videoGround},
+  playPlace: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
+  play: {width: 56, height: 56, borderRadius: 28, alignItems: 'center', justifyContent: 'center', backgroundColor: brandColors.playGround,
+    borderWidth: 1, borderColor: brandColors.playEdge},
+  playHovered: {backgroundColor: brandColors.videoGround},
+  // A triangle looks centered a little to the right of where it is.
+  playMark: {marginLeft: 3},
   replyPictures: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
 }));

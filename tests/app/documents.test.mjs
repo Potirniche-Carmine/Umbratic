@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {pageLayout, pagePixels, pagesInView, parseDelimited, previewKind} from '../../packages/app/src/documents.ts';
+import {isVideo, pageLayout, pagePixels, pagesInView, parseDelimited, previewKind, videoPage, videoParts, videoType} from '../../packages/app/src/documents.ts';
 
 test('previewKind names the text files that have a preview', () => {
   assert.equal(previewKind('README.MD'), 'markdown');
@@ -28,4 +28,18 @@ test('pages are laid out down the view and only those near it are drawn', () => 
   assert.deepEqual(pagesInView(layout, 1e6, 500), [8, 9]);
   assert.equal(pagePixels(601, 2), 1300);
   assert.equal(pagePixels(5000, 2), 2400);
+});
+
+test('a video is read a piece at a time, and stops when the viewer is closed or nothing more comes', async () => {
+  assert.deepEqual(['a.MP4', 'b.mov', 'c.webm', 'd.mp4.txt', 'mp4'].map(isVideo), [true, true, true, false, false]);
+  assert.deepEqual(['a.mov', 'b.webm'].map(videoType), ['video/mp4', 'video/webm']);
+  const whole = Buffer.from('0123456789');
+  const load = async at => whole.subarray(at, at + 4).toString('base64');
+  const told = [];
+  const parts = await videoParts(10, load, done => told.push(done), () => false);
+  assert.equal(Buffer.concat(parts.map(part => Buffer.from(part, 'base64'))).toString(), '0123456789');
+  assert.deepEqual(told, [0.4, 0.8, 1]);
+  assert.equal(await videoParts(10, load, () => undefined, () => true), null);
+  await assert.rejects(videoParts(12, load, () => undefined, () => false), /could not be read/);
+  assert.match(videoPage(parts, 'video/mp4', '#000000', '#ffffff'), /\["MDEyMw==","NDU2Nw==","ODk="\]/);
 });

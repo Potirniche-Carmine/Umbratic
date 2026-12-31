@@ -1,5 +1,6 @@
 import {useEffect, useLayoutEffect, useMemo, useState} from 'react';
 import {AppState, Clipboard, Linking, NativeEventEmitter, NativeModules, Platform, type ViewStyle} from 'react-native';
+import {joined, UNPLAYABLE} from './documents';
 import {holdHover, releaseHover, settleHover} from './hover';
 import {installRandom, type RandomModule} from './remote/systemRandom';
 
@@ -370,8 +371,20 @@ export function createHtmlBlobUrl(html: string): string | null {
   return URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
 }
 
-/** Releases a Blob URL previously created by `createHtmlBlobUrl`. */
-export function revokeHtmlBlobUrl(url: string): void {
+/** A video's bytes, in pieces of base64, as an address a browser plays. */
+export function createVideoBlobUrl(parts: string[], type: string): string {
+  return URL.createObjectURL(new Blob([joined(parts)], {type}));
+}
+
+/** Why a browser cannot play a type of video; null when it can. Asked before there is a player: WebKit on Linux without
+ * GStreamer's plugins ends the whole page when it starts one. */
+export function whyNoVideo(type: string): string | null {
+  if (document.createElement('video').canPlayType(type)) return null;
+  return linux ? 'To play videos here, install GStreamer’s “good” and “libav” plugins.' : UNPLAYABLE;
+}
+
+/** Releases a Blob URL previously created here. */
+export function revokeBlobUrl(url: string): void {
   if (url.startsWith('blob:') && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
     URL.revokeObjectURL(url);
   }

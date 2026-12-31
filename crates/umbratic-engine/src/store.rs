@@ -5395,7 +5395,7 @@ impl Store {
                 cleanup(&saved);
                 return Err(format!("Could not write image: {error}."));
             }
-            saved.push(MessageImage { path: target.display().to_string(), media_type, source: None, width, height });
+            saved.push(MessageImage { path: target.display().to_string(), media_type, source: None, width, height, video: None });
         }
         Ok(saved)
     }
@@ -5414,6 +5414,45 @@ impl Store {
         self.keep_picture(channel_id, Seen::File(path), SHOWN_PICTURE_BYTES).map(|kept| MessageImage { source: Some(source.to_owned()), ..kept })
     }
 
+    /// Keeps a copy of a video a reply shows or links to by `source`, and a still of it to draw in the chat. The copy's
+    /// name ends in the video's own (`kept_video`).
+    pub fn keep_video(&self, channel_id: &str, path: &Path, source: &str) -> Option<MessageImage> {
+        if !crate::videos::playable(path) {
+            return None;
+        }
+        let dir = self.images_dir.join(channel_id);
+        let id = random_id(8);
+        let target = dir.join(format!("{id}-{}", path.file_name()?.to_str()?));
+        if let Err(error) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(path, &target)) {
+            let _ = std::fs::remove_file(&target);
+            crate::log_debug!("store", "could not keep a video: {error}");
+            return None;
+        }
+        let still = dir.join(format!("{id}.jpg"));
+        let size = crate::videos::make_still(&target, &still).then(|| std::fs::read(&still).ok().and_then(|bytes| crate::images::dimensions(&bytes))).flatten();
+        Some(MessageImage {
+            path: if size.is_some() { still.display().to_string() } else { String::new() },
+            media_type: "image/jpeg".to_owned(),
+            source: Some(source.to_owned()),
+            width: size.map(|(width, _)| width),
+            height: size.map(|(_, height)| height),
+            video: Some(target.display().to_string()),
+        })
+    }
+
+    /// A video `keep_video` kept, by its path, and the name it had. None for any other file.
+    pub fn kept_video(&self, path: &str) -> Option<(PathBuf, String)> {
+        if !Path::new(path).is_absolute() || !crate::videos::is_video(Path::new(path)) {
+            return None;
+        }
+        let target = std::fs::canonicalize(path).ok()?;
+        if !target.starts_with(self.canonical_images_root().ok()?) {
+            return None;
+        }
+        let name = target.file_name()?.to_str()?.split_once('-')?.1.to_owned();
+        Some((target, name))
+    }
+
     fn keep_picture(&self, channel_id: &str, picture: Seen, most: usize) -> Option<MessageImage> {
         let dir = self.images_dir.join(channel_id);
         match picture {
@@ -5428,7 +5467,7 @@ impl Store {
                 };
                 let target = dir.join(format!("{}.{}", random_id(8), extension_for_media_type(media_type)));
                 match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, &data)) {
-                    Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height }),
+                    Ok(()) => Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height, video: None }),
                     Err(error) => {
                         crate::log_debug!("store", "could not keep a picture: {error}");
                         None
@@ -5456,7 +5495,7 @@ impl Store {
                 }
                 match std::fs::copy(&path, &target) {
                     Ok(copied) if copied > 0 && copied <= most as u64 => {
-                        Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height })
+                        Some(MessageImage { path: target.display().to_string(), media_type: media_type.to_owned(), source: None, width, height, video: None })
                     }
                     Ok(_) => {
                         let _ = std::fs::remove_file(&target);

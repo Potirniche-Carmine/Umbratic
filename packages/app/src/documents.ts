@@ -77,3 +77,54 @@ export function pagePixels(width: number, ratio: number): number {
 export function svgDataUrl(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
+
+/** Whether a file is a video by its name. The engine has the same list (`videos.rs`). */
+export function isVideo(name: string): boolean {
+  return /\.(?:mp4|m4v|mov|webm)$/i.test(name);
+}
+
+/** What a player is told a video is. A `.mov` holds what an `.mp4` does, and a browser turns its own type away. */
+export function videoType(name: string): string {
+  return /\.webm$/i.test(name) ? 'video/webm' : 'video/mp4';
+}
+
+/** Reads a video of `size` bytes a piece at a time, telling how much of it is here, from 0 to 1. Null once `stopped`. */
+export async function videoParts(size: number, load: (offset: number) => Promise<string>, onProgress: (done: number) => void, stopped: () => boolean): Promise<string[] | null> {
+  const parts: string[] = [];
+  for (let at = 0; at < size;) {
+    const part = await load(at);
+    if (stopped()) return null;
+    const bytes = part.length / 4 * 3 - (part.endsWith('==') ? 2 : part.endsWith('=') ? 1 : 0);
+    if (!(bytes > 0)) throw new Error('This video could not be read.');
+    parts.push(part);
+    at += bytes;
+    onProgress(Math.min(1, at / size));
+  }
+  return parts;
+}
+
+/** The bytes of a video in one piece: WebKit never starts one whose Blob is made of several. `videoPage`
+ * does the same in its own script, as Hermes keeps no source of a function to hand over. */
+export function joined(parts: string[]): Uint8Array<ArrayBuffer> {
+  const pieces = parts.map(part => atob(part));
+  const bytes = new Uint8Array(pieces.reduce((sum, piece) => sum + piece.length, 0));
+  let at = 0;
+  for (const piece of pieces) for (let i = 0; i < piece.length; i++) bytes[at++] = piece.charCodeAt(i);
+  return bytes;
+}
+
+/** The page a native host plays a video in. It has no address to read a file from, so it holds the bytes itself. */
+export function videoPage(parts: string[], type: string, ground: string, ink: string): string {
+  return `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:${ground};overflow:hidden}
+video{width:100%;height:100%;outline:none}p{height:100%;margin:0;display:grid;place-items:center;font:13.5px system-ui;color:${ink}}</style>
+<video controls autoplay playsinline></video><script>
+const video=document.querySelector('video');
+video.onerror=()=>{const p=document.createElement('p');p.textContent=${JSON.stringify(UNPLAYABLE)};video.replaceWith(p)};
+const pieces=${JSON.stringify(parts)}.map(part=>atob(part));
+const bytes=new Uint8Array(pieces.reduce((sum,piece)=>sum+piece.length,0));
+let at=0;for(const piece of pieces)for(let i=0;i<piece.length;i++)bytes[at++]=piece.charCodeAt(i);
+video.src=URL.createObjectURL(new Blob([bytes],{type:${JSON.stringify(type)}}));
+</script>`;
+}
+
+export const UNPLAYABLE = 'This video could not be played here.';

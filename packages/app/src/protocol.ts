@@ -862,6 +862,8 @@ export type MessageImage = {
   width?: number;
   /** Intrinsic pixel height read from the image header when stored. */
   height?: number;
+  /** The kept video this is a still of, which `files.read` opens. `path` is empty when no still could be made. */
+  video?: string;
 };
 
 export type Message = {
@@ -1018,10 +1020,10 @@ export type FileView = {
 export type PageSize = {width: number; height: number};
 export type DocumentSection = {title: string | null; blocks: DocumentBlock[]};
 export type DocumentBlock = {kind: 'heading' | 'text' | 'item' | 'table' | 'image'; level?: number; text?: string; rows?: string[][]; url?: string};
-/** `pdf` has pages, drawn one at a time by `files.page`; `image` has a `url`; `slides`, `document` and `sheets` hold
+/** `pdf` has pages, drawn one at a time by `files.page`; `image` has a `url`; a `video`'s bytes come from `files.part`; `slides`, `document` and `sheets` hold
  * the content read from the file; `none` says why in `message`. */
 export type DocumentView = {
-  kind: 'pdf' | 'image' | 'slides' | 'document' | 'sheets' | 'none';
+  kind: 'pdf' | 'image' | 'video' | 'slides' | 'document' | 'sheets' | 'none';
   pages?: PageSize[];
   pageTotal?: number;
   url?: string;
@@ -1030,6 +1032,8 @@ export type DocumentView = {
   message?: string;
 };
 export type PageImage = {url: string; width: number; height: number};
+/** A piece of a video, in base64; empty past its end. */
+export type FilePart = {data: string};
 
 /** Every request: its params and its result. A change to what the snapshot holds is also sent as a `snapshot` event. */
 export type FeedbackKind = 'bug' | 'idea' | 'feedback';
@@ -1136,6 +1140,8 @@ export type Methods = {
   'files.read': {params: {channelId: string; path: string}; result: FileView};
   /** Page `page`, from 0, of a PDF or of the PDF a document converts to, about `width` pixels wide. */
   'files.page': {params: {channelId: string; path: string; page: number; width: number}; result: PageImage};
+  /** The piece of a video that starts at `offset`, for the file viewer to play. */
+  'files.part': {params: {channelId: string; path: string; offset: number}; result: FilePart};
   /** The files and folders of a channel's folder (and extra folders) that `query` names best, at most `most`, best first.
    * When `kind` is given and `query` is empty, returns the most recent files or shallowest folders. */
   'files.find': {params: {channelId: string; query: string; most: number; kind?: FoundKind}; result: Found[]};

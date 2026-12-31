@@ -179,6 +179,8 @@ export const brandColors = {
   badgeLight: '#ffffff',
   badgeDark: '#000000',
   onBrand: '#ffffff',
+  /** Behind a video, and the button on its still: the same in both themes, as the picture is. */
+  videoGround: '#000000', playGround: '#000000a8', playEdge: '#ffffff66', playMark: '#ffffff',
   /** A document's page, white in both themes, and words on it. */
   paper: '#ffffff',
   paperInk: '#6e6e73',

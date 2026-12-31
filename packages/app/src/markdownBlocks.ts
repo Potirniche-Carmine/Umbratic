@@ -362,11 +362,12 @@ export type MarkdownSection =
   | PicturesBlock
   | {type: 'table'; table: TableBlock; weight: number[]; word: number[]};
 
-const PICTURE = /!\[([^\]]*)\]\((<[^>]*>[^)]*|[^)]*)\)/g;
+const SHOWN = /(!\[[^\]]*|\[[^[\]]*)\]\((<[^>]*>[^)]*|[^)]*)\)/g;
 
 /**
  * Puts the pictures a reply shows among its blocks: a paragraph or a list is split where its text names one, and one
- * named where nothing can be drawn between the words (a table, a quote, a heading) comes last.
+ * named where nothing can be drawn between the words (a table, a quote, a heading) comes last. A video that is linked
+ * to, `[film.mp4](address)`, keeps its link in the words and is shown after them.
  */
 export function placePictures(blocks: Block[], images: MessageImage[]): Block[] {
   const bySource = new Map(images.flatMap(image => (image.source ? [[image.source, image] as const] : [])));
@@ -375,13 +376,20 @@ export function placePictures(blocks: Block[], images: MessageImage[]): Block[] 
   /** The words and the pictures of a text, in turn. */
   const parts = (text: string): (string | PicturesBlock)[] => {
     const out: (string | PicturesBlock)[] = [];
+    const linked: PicturesBlock = {type: 'pictures', pictures: []};
     let at = 0;
-    for (const match of text.matchAll(PICTURE)) {
+    for (const match of text.matchAll(SHOWN)) {
       const image = bySource.get(linkAddress(match[2]));
       if (!image) continue;
+      if (match[1][0] === '[') {
+        if (!image.video || placed.has(image.source!)) continue;
+        placed.add(image.source!);
+        linked.pictures.push({image, label: match[1].slice(1).trim()});
+        continue;
+      }
       const words = text.slice(at, match.index).trim();
       const last = out[out.length - 1];
-      const picture = {image, label: match[1].trim()};
+      const picture = {image, label: match[1].slice(2).trim()};
       if (!words && last && typeof last !== 'string') last.pictures.push(picture);
       else out.push(...(words ? [words] : []), {type: 'pictures' as const, pictures: [picture]});
       placed.add(image.source!);
@@ -389,6 +397,7 @@ export function placePictures(blocks: Block[], images: MessageImage[]): Block[] 
     }
     const rest = at ? text.slice(at).trim() : text;
     if (rest) out.push(rest);
+    if (linked.pictures.length) out.push(linked);
     return out;
   };
   const out: Block[] = [];

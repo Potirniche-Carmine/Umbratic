@@ -772,7 +772,13 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
     return pictures?.length ? groupMarkdownSections(placePictures(blocksOf(body, !streaming), pictures), ios) : sectionsOf(body, !streaming);
   }, [body, pictures, streaming]);
   const person = userHandle(userName);
-  const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress}), [person, onMentionPress, onFilePress]);
+  // A link to a video that is kept opens the copy: the file itself may be out of reach, or gone.
+  const openFile = useMemo(() => {
+    if (!onFilePress || !pictures?.some(image => image.video)) return onFilePress;
+    const kept = new Map(pictures.map(image => [image.source, image.video]));
+    return (path: string) => onFilePress(kept.get(path) ?? path);
+  }, [onFilePress, pictures]);
+  const press = useMemo<Press>(() => ({person, onMentionPress, onFilePress: openFile}), [person, onMentionPress, openFile]);
   const metrics = useMemo<Metrics>(() => {
     if (!style) return EMPTY_METRICS;
     const flat = StyleSheet.flatten(style) as TextStyle | undefined;
@@ -797,7 +803,7 @@ export const Markdown = memo(function Markdown({body, style, surface, userName, 
       if (section.type === 'list') {
         return <List key={sectionIndex} items={section.items} marginTop={gap} style={style} metrics={metrics} press={press} sectionIndex={sectionIndex} styles={styles} />;
       }
-      if (section.type === 'pictures') return <ReplyPictures key={sectionIndex} pictures={section.pictures} marginTop={gap} onPreview={onPreviewImage} />;
+      if (section.type === 'pictures') return <ReplyPictures key={sectionIndex} pictures={section.pictures} marginTop={gap} onPreview={onPreviewImage} onPlay={openFile} />;
       if (section.type === 'code') {
         return <CodeBlock key={sectionIndex} text={section.text} lang={section.lang} marginTop={gap}
           streaming={sectionStreaming} hideRun={streaming} />;

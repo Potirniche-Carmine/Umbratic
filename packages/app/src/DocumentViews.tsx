@@ -1,8 +1,8 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
-import {pageLayout, pagePixels, pagesInView} from './documents';
-import {createHtmlBlobUrl, noFocusRing, revokeHtmlBlobUrl, web} from './host';
+import {pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType} from './documents';
+import {createHtmlBlobUrl, createVideoBlobUrl, noFocusRing, revokeBlobUrl, web, whyNoVideo} from './host';
 import {Markdown} from './Markdown';
 import {NativePage} from './NativePage';
 import type {DocumentBlock, DocumentView, PageImage} from './protocol';
@@ -245,7 +245,7 @@ export function HtmlPreview({html, title}: {html: string; title: string}) {
   const styles = useStyles();
   const blobUrl = useMemo(() => (web ? createHtmlBlobUrl(html) : null), [html]);
   useEffect(() => () => {
-    if (blobUrl) revokeHtmlBlobUrl(blobUrl);
+    if (blobUrl) revokeBlobUrl(blobUrl);
   }, [blobUrl]);
   // Fall back to data: URI only when Blob URLs are unavailable; `sandbox` omits `allow-same-origin` so the frame gets an opaque origin.
   const src = useMemo(() => (web ? (blobUrl ?? `data:text/html;charset=utf-8,${encodeURIComponent(html)}`) : ''), [blobUrl, html]);
@@ -259,6 +259,33 @@ export function HtmlPreview({html, title}: {html: string; title: string}) {
   });
 }
 
+/** A video with the host's own controls, playing once all of it is here. */
+export function VideoView({name, size, load}: {name: string; size: number; load: (offset: number) => Promise<string>}) {
+  const styles = useStyles();
+  const [done, setDone] = useState(0);
+  const [source, setSource] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let gone = false;
+    let url: string | null = null;
+    const why = web ? whyNoVideo(videoType(name)) : null;
+    if (why) { setError(why); return; }
+    videoParts(size, load, setDone, () => gone).then(parts => {
+      if (!parts) return;
+      if (web) setSource(url = createVideoBlobUrl(parts, videoType(name)));
+      else if (NativePage) setSource(videoPage(parts, videoType(name), brandColors.videoGround, brandColors.playMark));
+      else setError(UNPLAYABLE);
+    }).catch(cause => { if (!gone) setError(cause instanceof Error ? cause.message : String(cause)); });
+    return () => { gone = true; if (url) revokeBlobUrl(url); };
+  }, [name, size, load]);
+  if (error || !source) return <View style={[styles.centered, styles.stage]}><Text selectable={false} style={styles.stageText}>{error ?? `Loading… ${Math.round(done * 100)}%`}</Text></View>;
+  if (NativePage) return <NativePage html={source} accessibilityLabel={name} style={[styles.fill, styles.stage]} />;
+  return React.createElement('video', {
+    src: source, controls: true, autoPlay: true, playsInline: true, 'aria-label': name, onError: () => setError(UNPLAYABLE),
+    style: {flex: 1, minHeight: 0, width: '100%', height: '100%', outline: 'none', background: brandColors.videoGround},
+  });
+}
+
 const useStyles = themed(colors => StyleSheet.create({
   fill: {flex: 1, minWidth: 0},
   paper: {flex: 1, minWidth: 0, backgroundColor: colors.panel},
@@ -267,6 +294,8 @@ const useStyles = themed(colors => StyleSheet.create({
   pageState: {fontSize: 13, color: brandColors.paperInk},
   more: {fontSize: 12, color: colors.muted, textAlign: 'center', paddingBottom: PAGE_GAP},
   centered: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 16},
+  stage: {backgroundColor: brandColors.videoGround},
+  stageText: {fontSize: 13.5, color: brandColors.playMark, textAlign: 'center', fontVariant: ['tabular-nums']},
   quiet: {fontSize: 13.5, color: colors.muted, textAlign: 'center'},
   sectionsPad: {padding: 16, alignItems: 'center', gap: 14},
   tablePad: {padding: 16},

@@ -507,7 +507,8 @@ pub const NAME_CHAT: &str = "As soon as you have understood the first request, c
 
 /// How an agent that writes to the person is told to show pictures.
 pub const PICTURES: &str = "To show a picture that is a file on this computer, such as a screenshot, write `![what it shows](/full/path.png)` on a line of its own in your reply: \
-     it is drawn there, on the person's phone too. PNG, JPEG, GIF and WebP work.";
+     it is drawn there, on the person's phone too. PNG, JPEG, GIF and WebP work. \
+     Show a video the same way: MP4, MOV and WebM up to 64 MB play when the person presses them.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
 pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connected_providers: &[&str], self_provider: &str, self_model: &str, allow_subagents: bool) -> String {
@@ -832,7 +833,7 @@ pub fn waiting(kind: MessageKind, body: &str) -> Option<Waiting> {
     }
 }
 
-/// The files a reply shows as pictures, `![what it shows](address)`, each address once, as the chat reads them
+/// The files a reply shows, `![what it shows](address)`, and the videos it links to, `[name](address)`, each address once, as the chat reads them
 /// (`linkAddress` in `syntax.ts`). One in code, or from the web, is not among them.
 pub fn pictures(body: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
@@ -854,13 +855,17 @@ pub fn pictures(body: &str) -> Vec<String> {
             }
         }
         let mut rest = line;
-        while let Some(at) = rest.find(['`', '!']) {
+        while let Some(at) = rest.find(['`', '!', '[']) {
             let here = &rest[at..];
             if let Some(code) = here.strip_prefix('`') {
                 rest = code.find('`').map_or(code, |end| &code[end + 1..]);
                 continue;
             }
-            let after = here.strip_prefix("![").and_then(|label| label.split_once("](")).filter(|(label, _)| !label.contains(']'));
+            let linked = here.starts_with('[');
+            let after = here
+                .strip_prefix(if linked { "[" } else { "![" })
+                .and_then(|label| label.split_once("]("))
+                .filter(|(label, _)| !label.contains(']') && !(linked && label.contains('[')));
             let Some((_, target)) = after else {
                 rest = &here[1..];
                 continue;
@@ -887,6 +892,9 @@ pub fn pictures(body: &str) -> Vec<String> {
                 None => inside,
             };
             let address = crate::store::percent_decode(address);
+            if linked && !crate::videos::is_video(std::path::Path::new(&address)) {
+                continue;
+            }
             if !address.is_empty() && !found.contains(&address) {
                 found.push(address);
             }
@@ -1474,6 +1482,7 @@ mod tests {
             `![code](code.png)` [a link](link.png) ![web](https://example.com/x.png) ![data](data:image/png;base64,AA==)\n\
             ```md\n![fenced](fenced.png)\n```\n![open](never.png";
         assert_eq!(pictures(body), ["/work/build/rail.png", "shots/dark (1).png", "my shots/a b.png", "/home/ada/My Shot.webp", "b.png", "C:\\shots\\c.png"]);
+        assert_eq!(pictures("- **Video:** [sample.mp4](<file:///tmp/my film.mp4>) and [notes](notes.md)\n![Film](a.mov) [again](a.mov) [![x](b.png)](c.webm)"), ["/tmp/my film.mp4", "a.mov", "b.png"]);
         assert!(pictures("No pictures! Not `here` either ![").is_empty());
     }
 
