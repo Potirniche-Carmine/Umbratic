@@ -170,7 +170,7 @@ struct PooledBrowser {
     child: tokio::process::Child,
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     session_id: String,
-    last_source: Option<PathBuf>,
+    last_source: Option<(PathBuf, Option<FileStamp>)>,
     last_dark: Option<bool>,
     next_id: u64,
     last_used: Instant,
@@ -385,13 +385,15 @@ impl PooledBrowser {
             self.last_dark = Some(dark);
         }
 
-        if self.last_source.as_deref() != Some(source) {
+        let source_key = (source.to_path_buf(), FileStamp::of(source));
+        if self.last_source.as_ref() != Some(&source_key) {
             let url = file_url(source);
             if !self.navigate_and_wait_load(&url).await {
                 self.last_source = None;
                 return None;
             }
-            self.last_source = Some(source.to_path_buf());
+            self.wait_for_paint(&sid).await;
+            self.last_source = Some(source_key);
         }
 
         let shot = self
@@ -413,6 +415,49 @@ impl PooledBrowser {
         let encoded = shot.get("data")?.as_str()?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
         (!bytes.is_empty()).then_some(bytes)
+    }
+
+    /// Waits briefly for inlined fonts, visible (including `loading="lazy"`) images, and a paint frame before
+    /// capturing, bounded so a broken or external resource can never stall the preview.
+    async fn wait_for_paint(&mut self, sid: &str) {
+        let script = r#"Promise.race([
+            (async () => {
+                if (document.fonts && document.fonts.ready) {
+                    try { await document.fonts.ready; } catch {}
+                }
+                const imgs = Array.from(document.images || []);
+                for (const img of imgs) {
+                    if (img.loading === 'lazy') {
+                        const r = img.getBoundingClientRect();
+                        if (r.top < window.innerHeight && r.bottom > 0 && r.left < window.innerWidth && r.right > 0) {
+                            img.loading = 'eager';
+                        }
+                    }
+                }
+                await Promise.all(imgs.map(img => {
+                    const r = img.getBoundingClientRect();
+                    if (r.top >= window.innerHeight || r.bottom <= 0 || r.left >= window.innerWidth || r.right <= 0) {
+                        return Promise.resolve();
+                    }
+                    if (img.complete) {
+                        return img.naturalWidth > 0 && img.decode ? img.decode().catch(() => {}) : Promise.resolve();
+                    }
+                    return new Promise(res => {
+                        img.addEventListener('load', () => (img.decode ? img.decode().catch(() => {}).finally(res) : res()), { once: true });
+                        img.addEventListener('error', res, { once: true });
+                    });
+                }));
+                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            })(),
+            new Promise(r => setTimeout(r, 2500))
+        ])"#;
+        let _ = self
+            .send_cmd(
+                Some(sid),
+                "Runtime.evaluate",
+                json!({ "expression": script, "awaitPromise": true, "returnByValue": true }),
+            )
+            .await;
     }
 }
 
@@ -1066,10 +1111,40 @@ mod tests {
 
     #[test]
     fn only_the_newest_pages_of_the_claude_account_are_read_ahead() {
-        let item = |day: usize, page| ClaudeArtifact { title: String::new(), url: format!("u{day}"), updated_at: format!("2026-12-{day:02}T00:00:00Z"), page };
+        let item = |day: usize, page| ClaudeArtifact { title: String::new(), url: format!("u{day}"), updated_at: format!("2026-12-{day:02}T00:00:00Z"), page, kind: String::new() };
         let newest = newest_pages((1..=20).map(|day| item(day, day != 20)).collect());
         assert_eq!(newest.len(), MAX_CLAUDE_WARM);
         assert_eq!((newest[0].url.as_str(), newest[11].url.as_str()), ("u19", "u8"));
+    }
+
+    #[tokio::test]
+    async fn whole_page_does_not_reuse_plain_page_preview() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("artifact");
+        std::fs::create_dir_all(&folder).unwrap();
+        let plain = folder.join("v1.html");
+        std::fs::write(&plain, "<link rel=\"stylesheet\" href=\"site.css\"><h1>Hi</h1>").unwrap();
+
+        let previews = Previews::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make = |calls: Arc<AtomicUsize>, byte: u8| {
+            move |_path: &Path, _dark: bool| async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some((vec![byte; 8], "image/png"))
+            }
+        };
+
+        let first = previews.render_with(&plain, false, make(calls.clone(), 1)).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Newer whole.html invalidates the preview made from plain.html by mtime even without clear().
+        std::thread::sleep(Duration::from_millis(20));
+        let whole = folder.join("v1.whole.html");
+        std::fs::write(&whole, "<style>h1{color:red}</style><h1>Hi</h1>").unwrap();
+
+        let second = previews.render_with(&whole, false, make(calls.clone(), 2)).await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

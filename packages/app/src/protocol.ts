@@ -983,7 +983,7 @@ export type GitState = {
 /** A page, document or picture an agent kept for the person, in its project. */
 export type Artifact = {id: string; projectId: string; channelId: string; title: string; path: string; provider: ProviderId | null; createdAt: number; updatedAt: number};
 /** An artifact on the person's Claude account. `page` is a web page, which can be shown here. */
-export type ClaudeArtifact = {title: string; url: string; updatedAt: string; page: boolean};
+export type ClaudeArtifact = {title: string; url: string; updatedAt: string; page: boolean; kind: string};
 /** The Claude account's artifacts as last listed; `at` is null when they never were. */
 export type ClaudeArtifacts = {at: number | null; items: ClaudeArtifact[]};
 

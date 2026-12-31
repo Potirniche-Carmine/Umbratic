@@ -4,7 +4,7 @@ import type {Artifact, ClaudeArtifact, ClaudeArtifacts, FileView, ProviderId} fr
 /** One row: a project's own has `artifact`, one of the Claude account `url` and `version`. */
 export type ArtifactItem = {
   key: string; title: string; at: number; page: boolean; provider: ProviderId | null;
-  artifact?: Artifact; url?: string; version?: string;
+  artifact?: Artifact; url?: string; version?: string; kind?: string;
 };
 
 /** The Claude account is asked again when it was last asked longer ago than this. */
@@ -16,7 +16,7 @@ export function stale(list: ClaudeArtifacts, now: number): boolean {
 
 export function newestFirst(list: (Artifact | ClaudeArtifact)[]): ArtifactItem[] {
   return list.map((item): ArtifactItem => ('url' in item
-    ? {key: item.url, title: item.title, at: Date.parse(item.updatedAt) || 0, page: item.page, provider: null, url: item.url, version: item.updatedAt}
+    ? {key: item.url, title: item.title, at: Date.parse(item.updatedAt) || 0, page: item.page, provider: null, url: item.url, version: item.updatedAt, kind: item.kind}
     : {key: item.id, title: item.title, at: item.updatedAt, page: true, provider: item.provider, artifact: item}))
     .sort((a, b) => b.at - a.at);
 }
