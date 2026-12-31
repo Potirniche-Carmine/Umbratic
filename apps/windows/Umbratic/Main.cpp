@@ -579,7 +579,7 @@ void umbratic::windows::SetCursorKind(std::string const& kind) {
   using Windows::UI::Core::CoreCursor;
   using Windows::UI::Core::CoreCursorType;
   CoreCursorType coreType = CoreCursorType::Arrow;
-  if (kind == "col-resize" || kind == "ew-resize") {
+  if (kind == "col-resize") {
     customCursor = LoadCursor(nullptr, IDC_SIZEWE);
     coreType = CoreCursorType::SizeWestEast;
   } else if (kind == "pointer") {

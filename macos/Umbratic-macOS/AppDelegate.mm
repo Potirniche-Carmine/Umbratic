@@ -151,12 +151,6 @@ static NSRect UmbraticSavedFrame(void)
 
 static __weak AppDelegate *UmbraticDelegate;
 
-// For native/macos/UmbraticUpdate.mm: the update helper replaces the bundle the engine runs from.
-void UmbraticStopEngine(void)
-{
-  [UmbraticDelegate stopEngine];
-}
-
 // For native/macos/UmbraticWindow.mm: the interface's Try again. Calls `completion` on the main thread.
 void UmbraticRestartEngine(void (^completion)(NSDictionary *engine))
 {

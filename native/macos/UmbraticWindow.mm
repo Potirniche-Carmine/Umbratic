@@ -438,7 +438,7 @@ RCT_EXPORT_METHOD(setCursor:(NSString *)kind)
 {
   [self clearCursorLock];
   NSCursor *cursor = nil;
-  if ([kind isEqualToString:@"col-resize"] || [kind isEqualToString:@"ew-resize"]) {
+  if ([kind isEqualToString:@"col-resize"]) {
     if (@available(macOS 15.0, *)) {
       cursor = [NSCursor columnResizeCursor];
     } else {

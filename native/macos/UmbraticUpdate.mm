@@ -5,9 +5,6 @@
 #include "../shared/UpdateRelease.h"
 #include <stdexcept>
 
-// macos/Umbratic-macOS/AppDelegate.mm: ends the engine and waits for it, before the app quits for an update.
-void UmbraticStopEngine(void);
-
 // The in-app updater, ported from Relua's module: the interface checks GitHub for a newer release, then asks
 // this module to download, verify and install it. Method names, arguments and results are Relua's.
 @interface UmbraticUpdate : NSObject <RCTBridgeModule>
