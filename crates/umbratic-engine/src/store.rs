@@ -35,7 +35,7 @@ use schema::{back_up, last_set_aside, move_aside, remove_old_database, Migration
 
 type Result<T> = std::result::Result<T, String>;
 
-/// Number of `prepare_cached` slots per SQLite connection (rusqlite defaults to 16).
+/// Number of `prepare_cached` slots per SQLite connection (rusqlite defaults to 16, which thrashes on ~94 queries).
 const STATEMENT_CACHE_CAPACITY: usize = 128;
 /// How long before `opened_at` a folder must have last changed to be swept, for file systems with coarse times.
 const SWEEP_MARGIN: Duration = Duration::from_secs(2);
@@ -83,6 +83,7 @@ fn sqlite_profile(low_mem: bool) -> SqliteProfile {
     }
 }
 
+/// Parses `MemTotal:` in KiB from Linux `/proc/meminfo` text.
 #[cfg(any(target_os = "linux", test))]
 fn parse_meminfo_kib(contents: &str) -> Option<u64> {
     contents.lines().find_map(|line| line.strip_prefix("MemTotal:")).and_then(|rest| rest.split_whitespace().next()).and_then(|num| num.parse::<u64>().ok())
@@ -147,7 +148,8 @@ pub struct QueuedStep {
     pub did: Did,
 }
 
-/// Deferred write portion of `channels.open` (`current` setting + `read_seq` / `unread_count`).
+/// Deferred write portion of `channels.open` (`current` setting + `read_seq` / `unread_count`), executed after
+/// returning the read-only payload so switching chats never waits behind the global SQLite writer mutex.
 pub struct OpenChannelWrite {
     pub id: String,
     pub need_current: bool,
@@ -192,31 +194,58 @@ pub struct StoredChannel {
     pub project_id: String,
     pub kind: ChannelKind,
     pub name: String,
+    /// The folder it works in; None works in its scratch folder.
     pub folder: Option<String>,
+    /// The model a DM chats with.
     pub model: Option<Seat>,
+    /// A DM works in a git worktree of its own.
     pub worktree: bool,
     pub unread: u32,
+    /// What the lead's latest reply to the person waits on them for, until they write back.
     pub waiting: Option<Waiting>,
+    /// The line of that reply that asks, while it waits on a question.
     pub question: Option<String>,
+    /// The message the person would likely send next, as that reply suggests it (`team::suggestion`).
     pub suggestion: Option<String>,
+    /// When the lead last replied to the person.
     pub replied_at: Option<i64>,
+    /// Saved unsent composer text for this channel, if any.
     pub draft: Option<String>,
+    /// Whether images pasted into the unsent draft are kept with it. The images themselves are only read on demand
+    /// (`Store::draft_images`), so the cached snapshot never holds their bytes.
     pub draft_images: bool,
+    /// Persistent git branch of the channel (`umbratic/<slug>`), set lazily on first isolated run.
     pub branch: Option<String>,
+    /// Starting branch (or detached short SHA) in the user's folder when branched.
     pub base_branch: Option<String>,
+    /// Initial commit SHA when the channel branched.
     pub base_commit: Option<String>,
+    /// Pending or completed end-of-task landing summary.
     pub landing: Option<Landing>,
+    /// Highest message `seq` before the latest manual `New session`.
     pub session_boundary_seq: i64,
+    /// Until when its lead is paused at a usage limit, in milliseconds since 1970.
     pub paused_until: Option<i64>,
+    /// The CLIs whose limits paused it.
     pub paused_by: Vec<ProviderId>,
+    /// What the paused lead reads when it goes on: each item's text, and whether the person wrote it.
     pub paused_items: Vec<(String, bool)>,
+    /// A chat (team channel or direct chat) put away: kept compressed with everything in it, but off the lists,
+    /// the dots and the Board. Deleted 30 days after `archived_at`.
     pub archived: bool,
+    /// When the chat was archived, in milliseconds since 1970, while it is archived.
     pub archived_at: Option<i64>,
+    /// When the chat was last brought back from archive, in milliseconds since 1970.
     pub unarchived_at: Option<i64>,
+    /// The folders its team may read and change besides `folder`, which stays the one it works and commits in.
     pub extra_folders: Vec<String>,
+    /// Per-channel team setup (lead, workers, reviewer, review), or None to inherit the global default team.
     pub team: Option<TeamSetup>,
+    /// A DM chat an automation made for itself: never one a new direct chat is made from.
     pub automation: bool,
+    /// Whether what a usage limit paused in it goes on by itself once the limit resets.
     pub auto_continue: bool,
+    /// Sequence number of the channel's newest message (0 before its first).
     pub last_seq: i64,
     pub created_at: i64,
 }
@@ -230,13 +259,16 @@ pub struct SnapshotData {
     pub fresh_start: bool,
     pub projects: Vec<Arc<StoredProject>>,
     pub channels: Vec<Arc<StoredChannel>>,
+    /// `channel_id -> set of provider strings` for channels holding saved lead CLI sessions.
     pub lead_sessions: Arc<HashMap<String, HashSet<String>>>,
+    /// `channel_id -> earliest resumes_at` for channels with at least one paused task (`status = 5`).
     pub paused_tasks: Arc<HashMap<String, i64>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredSession {
     pub session: String,
+    /// The model the session was started on.
     pub model: String,
     pub roster: Option<String>,
 }
@@ -245,13 +277,21 @@ pub struct StoredSession {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredTask {
     pub task: Task,
+    /// Its worker's CLI session.
     pub session: Option<String>,
+    /// The worktree a writing task works in.
     pub worktree: Option<String>,
+    /// The commit its worktree started from: what its diff is taken against.
     pub base: Option<String>,
+    /// How many times the reviewer has checked it.
     pub reviews: u32,
+    /// The channel's worktree before a writing task's work first came into it, and after it last did: what lands in the
+    /// person's folder is what changed between the two.
     pub land_from: Option<String>,
     pub land_to: Option<String>,
+    /// The seat its worker sits on since its work moved to another CLI at a usage limit, in place of its handle's.
     pub seat: Option<Seat>,
+    /// The names of Umbratic's skills the lead gave its worker, whose bodies go under its prompt.
     pub skills: Vec<String>,
 }
 
@@ -274,7 +314,9 @@ pub struct OpenedChannel {
     pub has_more: bool,
     pub last: Vec<Step>,
     pub tasks: Vec<Task>,
+    /// Whether opening changed `current` or cleared unread messages in SQLite.
     pub changed: bool,
+    /// Whether opening actually cleared unread messages for this channel (and warrants pushing a channel update).
     pub unread_cleared: bool,
 }
 
@@ -290,6 +332,7 @@ pub struct Draft<'a> {
     pub images: Vec<MessageImage>,
     pub verdict: Option<Verdict>,
     pub author: Option<Author>,
+    /// The task whose thread it goes in.
     pub thread: Option<&'a str>,
 }
 
@@ -298,24 +341,33 @@ pub struct Draft<'a> {
 // ---- Store
 
 pub struct Store {
-    /// Lazy WAL reader slots. Declared before `inner` so Rust drops readers first and lets `inner` run final close checkpoint.
-    /// Acquiring a write lock on `readers` drains all concurrent reads before `wal_checkpoint(truncate)`.
+    /// Lazy pool of read-only SQLite connections in WAL mode so concurrent `add_step` / `post` writes from parallel
+    /// workers never block UI reads (`open_channel`, `steps_page`, `snapshot_data`).
+    /// Declared before `inner` so Rust drops readers first and lets `inner` run SQLite's final close WAL checkpoint.
     readers: RwLock<Vec<Mutex<Option<Connection>>>>,
     next_reader: AtomicUsize,
     file: PathBuf,
     profile: SqliteProfile,
     inner: Mutex<Connection>,
-    /// Read-concurrent cache of snapshot metadata, invalidated on mutations.
-    /// Lock order: always acquire `inner` before `snapshot` write lock or `readers` write lock.
+    /// Read-concurrent cache of snapshot metadata (`channels`, `settings`, `team_setup`, `current`, `lead_sessions`).
+    /// Lock order: always acquire `inner` before `snapshot` write lock or `readers` write lock when mutating, so deadlocks are impossible.
     snapshot: RwLock<Option<Arc<SnapshotData>>>,
+    /// Monotonic mutation counter so a concurrent WAL reader cold-fill never installs stale data over a newer write.
     snapshot_epoch: AtomicU64,
+    /// In-memory cache of the normalized `authors` dictionary table so message & task queries avoid JSON parsing.
     authors: RwLock<HashMap<i64, Author>>,
+    /// Channel ids whose `messages` and `steps` rows are currently packed inside `channel_archives`.
     packed: RwLock<HashSet<String>>,
+    /// Cached canonical path of `images_dir` so image reads skip redundant `canonicalize` syscalls.
     canonical_images_dir: Mutex<Option<PathBuf>>,
+    /// Bounded LRU cache of generated thumbnails keyed by `(canonical_path, max_px_bucket)`.
     image_cache: Mutex<ImageCache>,
     data_dir: PathBuf,
     images_dir: PathBuf,
+    /// When `open` began. The orphan sweep only takes folders last changed before then, so a channel, run or image
+    /// made while it runs in the background is never taken for an orphan.
     opened_at: SystemTime,
+    /// Where the database went when it could not be read at open and a fresh one took its place.
     recovered: Option<PathBuf>,
 }
 
@@ -357,11 +409,22 @@ impl Store {
         Ok(reader)
     }
 
-    /// Opens the database in `file`, running any pending migrations after backing up.
+    /// Opens the database in `file`.
+    ///
+    /// - A brand-new one gets the baseline schema and every migration after it, and is marked as due its first
+    ///   channel, which the app's engine makes with `add_first_channel`.
+    /// - One at the baseline or after it is upgraded in place by the migrations it has not had, after a copy of it is
+    ///   made in `backups/`; what it has is kept.
+    /// - One from before the baseline is copied to `backups/` and replaced by a fresh one: nothing of it carries over,
+    ///   and the worktrees its channels had are left to the background `cleanup_orphans`.
+    /// - One that cannot be read as a database is moved to `backups/corrupt-<ms>.sqlite` and replaced by a fresh one;
+    ///   `recovered` says so.
+    /// - One of a newer schema is refused.
     pub fn open(file: &Path) -> Result<Store> {
         Self::open_with(file, MIGRATIONS)
     }
 
+    /// `open`, with the migrations after the baseline given.
     fn open_with(file: &Path, migrations: &[Migration]) -> Result<Store> {
         let opened_at = SystemTime::now();
         let (db, recovered) = match Self::ready(file, migrations) {
@@ -404,6 +467,7 @@ impl Store {
         })
     }
 
+    /// Connects to `file` and brings what it holds to the newest schema.
     fn ready(file: &Path, migrations: &[Migration]) -> std::result::Result<Connection, Opening> {
         let target = BASELINE + migrations.len() as i64;
         let mut db = Self::connect(file)?;
@@ -411,6 +475,7 @@ impl Store {
         if version > target {
             return Err(Opening::Failed(format!("This data was saved by a newer version of Umbratic (schema v{version}). Update Umbratic to open it.")));
         }
+        // Reads the schema's pages: a file whose schema is damaged fails here.
         let tables: i64 = db.query_row("select count(*) from sqlite_master where type = 'table'", [], |row| row.get(0))?;
         if version < BASELINE {
             if tables > 0 {
@@ -421,11 +486,14 @@ impl Store {
                 }
                 drop(db);
                 remove_old_database(file)?;
+                // The worktrees its channels had are orphans now: the background sweep after the engine
+                // listens (`cleanup_orphans`) removes them, so a large folder never delays the start.
                 crate::log_info!("store", "replaced the schema v{version} database with a fresh v{target} one");
                 db = Self::connect(file)?;
             }
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(SCHEMA)?;
+            // A fresh database starts with nothing in it, so it is due a first channel.
             tx.execute("insert into settings (key, value) values (?1, 'due')", [FIRST_CHANNEL])?;
             for migration in migrations {
                 migration(&tx)?;
@@ -453,6 +521,7 @@ impl Store {
         Ok(db)
     }
 
+    /// Where the database went when it could not be read at open and a fresh one took its place.
     pub fn recovered(&self) -> Option<&Path> {
         self.recovered.as_deref()
     }
@@ -482,6 +551,8 @@ impl Store {
         *self.snapshot.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
+    /// Reclaims freed SQLite pages when the freelist has accumulated pages (e.g. after deleting folders/channels
+    /// or pruning old steps), keeping `umbratic.sqlite` compact on disk.
     fn reclaim_freelist(db: &Connection, max_pages: Option<i64>) {
         let freelist: i64 = db.query_row("pragma freelist_count", [], |row| row.get(0)).unwrap_or(0);
         if freelist <= 0 {
@@ -489,13 +560,15 @@ impl Store {
         }
         let sql = format!("pragma incremental_vacuum({})", max_pages.unwrap_or(0));
         if let Ok(mut stmt) = db.prepare(&sql) {
+            // `PRAGMA incremental_vacuum` yields one row per reclaimed page; drain to SQLITE_DONE.
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(_)) = rows.next() {}
             }
         }
     }
 
-    /// Runs final maintenance (`incremental_vacuum`, `optimize`, and `wal_checkpoint(TRUNCATE)`) on shutdown.
+    /// Runs final maintenance (`incremental_vacuum`, `optimize`, and `wal_checkpoint(TRUNCATE)`) on shutdown so
+    /// updates and restarts always see a compact, single-file SQLite database.
     pub fn close_cleanly(&self) {
         let db = self.lock();
         let readers = self.readers.write().unwrap_or_else(|p| p.into_inner());
@@ -509,11 +582,18 @@ impl Store {
         crate::log_debug!("store", "checkpointed and optimized database on shutdown");
     }
 
-    /// Removes orphaned folders inside Umbratic's own data folder whose channel/project no longer exists in SQLite.
+    /// Removes orphaned image, worktree and scratch folders inside Umbratic's own data folder whose channel no longer
+    /// exists in SQLite (for example after an interrupted deletion or crash, or the worktrees of a database of an
+    /// earlier schema that was replaced). Safe to run in the background while channels and runs are made: only folders
+    /// last changed before this store was opened are taken, and a folder made since is never one of those.
+    ///
+    /// What was there when a database that could not be read was set aside is left alone, for as long as that database
+    /// is kept in `backups/`: its chats are not in this one, and their worktrees may hold work saved nowhere else.
     pub fn cleanup_orphans(&self) -> usize {
         self.cleanup_orphans_before(self.opened_at.checked_sub(SWEEP_MARGIN).unwrap_or(UNIX_EPOCH))
     }
 
+    /// `cleanup_orphans` for the folders last changed before `before`.
     fn cleanup_orphans_before(&self, before: SystemTime) -> usize {
         let (live_channels, live_projects) = self
             .with_reader(|db| {
@@ -527,6 +607,8 @@ impl Store {
             .unwrap_or_default();
         let set_aside = last_set_aside(&self.data_dir.join("backups"));
         let mut removed = 0usize;
+        // `tmp` holds the temporary folders of sandboxed turns (`sandbox.rs`), named for no channel: one left by an engine
+        // that stopped is old.
         for sub in ["images", "worktrees", "scratch", "automations", "tmp"] {
             let root = self.data_dir.join(sub);
             let Ok(entries) = std::fs::read_dir(&root) else { continue };
@@ -550,15 +632,18 @@ impl Store {
         removed
     }
 
+    /// The scratch folder of a channel with no folder of its own: `<data_dir>/scratch/<id>`.
     pub fn scratch(&self, id: &str) -> PathBuf {
         self.data_dir.join("scratch").join(id)
     }
 
+    /// Where a chat's automations keep what their later runs need: `<data_dir>/automations/<id>`, made by the first run.
     pub fn automation_files(&self, id: &str) -> PathBuf {
         self.data_dir.join("automations").join(id)
     }
 
-    /// Loads everything `Engine::snapshot` needs without acquiring the SQLite writer lock.
+    /// Loads everything `Engine::snapshot` needs without ever acquiring the SQLite writer lock:
+    /// cache hits take a shared read lock (zero SQLite I/O), and misses read on a WAL reader connection.
     pub fn snapshot_data(&self, settings_key: &str, current_key: &str) -> Result<Arc<SnapshotData>> {
         if let Some(cached) = self.snapshot_read().as_ref() {
             return Ok(Arc::clone(cached));
@@ -593,6 +678,7 @@ impl Store {
         Ok(data)
     }
 
+    /// Reads typed `Settings`, returning the in-memory cached snapshot copy when warm to avoid SQLite + JSON parsing.
     pub fn cached_settings(&self, settings_key: &str) -> Result<Settings> {
         if let Some(cached) = self.snapshot_read().as_ref() {
             return Ok((*cached.settings).clone());
@@ -600,6 +686,7 @@ impl Store {
         Ok(self.setting(settings_key)?.and_then(|kept| serde_json::from_str(&kept).ok()).unwrap_or_default())
     }
 
+    /// Reads the cached global `TeamSetup` when the snapshot is warm, avoiding SQLite + JSON parsing.
     pub fn cached_team_setup(&self, team_key: &str) -> Result<Arc<TeamSetup>> {
         if let Some(cached) = self.snapshot_read().as_ref() {
             return Ok(Arc::clone(&cached.team_setup));
@@ -630,7 +717,9 @@ impl Store {
         self.set_setting(key, &serialized)
     }
 
-    /// Wipes every table, vacuums compactly, removes old owned folders, and creates a fresh default project and chat.
+    /// Wipes every table, vacuums the database compactly, removes old owned data folders (including backups, images,
+    /// pictures, scratch, worktrees, automations, skills, and tmp), and creates a fresh `default_project` (without a
+    /// folder) holding one empty chat named `chat_name`.
     pub fn reset_all(&self, default_project: &str, chat_name: &str, current_key: &str) -> Result<(StoredProject, StoredChannel)> {
         let db = self.lock();
         let _readers = self.readers.write().unwrap_or_else(|p| p.into_inner());
@@ -964,7 +1053,8 @@ fn convert_to_png(_dir: &Path, _bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether `path` is a folder inside `root`: under it by name alone, and not `root` itself.
+/// Whether `path` is a folder inside `root`: under it by name alone, and not `root` itself. An id that is empty, is
+/// `..` or is a whole path of its own joins to somewhere else, and is not.
 pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|rest| {
         let mut parts = rest.components().peekable();
@@ -973,7 +1063,8 @@ pub(crate) fn is_inside(root: &Path, path: &Path) -> bool {
 }
 
 /// Removes a folder of Umbratic's own, with all in it: `path`, inside `root`. Every folder the engine removes goes
-/// through here (`scripts/ci/check-architecture.mjs` holds it to that).
+/// through here (`scripts/ci/check-architecture.mjs` holds it to that), so whatever led to `path`, nothing outside
+/// what Umbratic keeps for itself is removed.
 pub(crate) fn remove_own_folder(root: &Path, path: &Path) {
     if is_inside(root, path) {
         let _ = std::fs::remove_dir_all(path);

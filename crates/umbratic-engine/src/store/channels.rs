@@ -12,6 +12,8 @@ use super::{
     waiting_from_code, OpenChannelWrite, OpenedChannel, Result, SeatState, Store, StoredApproval, StoredChannel, StoredProject, StoredSession,
 };
 
+/// A channel with its maintained summary fields (`unread_count`, `waiting`, `question`, `replied_at`) read directly
+/// from `channels` without scanning `messages`.
 macro_rules! channel_select {
     ($tail:literal) => {
         concat!(
@@ -107,13 +109,17 @@ impl Store {
         Ok(changed)
     }
 
-    /// Loads messages, tasks (and optionally latest tool steps) for a channel on a WAL reader connection.
+    /// Loads messages, tasks (and optionally latest tool steps) for a channel on a WAL reader connection so concurrent
+    /// worker writes never stall UI opens; acquires the writer lock in one transaction only if `current` or `read_seq`
+    /// actually changes. When `set_current` is false (e.g. opening a secondary split pane), `current` is left untouched.
     #[expect(clippy::fn_params_excessive_bools, reason = "public signature kept for concurrent engine.rs and bench callers")]
     pub fn open_channel(&self, id: &str, current_key: &str, include_last: bool, set_current: bool) -> Result<OpenedChannel> {
         self.open_channel_since(id, current_key, include_last, set_current, None, None)
     }
 
-    /// Incremental and paginated variant of `open_channel`.
+    /// Incremental and paginated variant of `open_channel`: when `after_seq` is `Some(seq)`, only messages with
+    /// `seq > after_seq` are loaded; otherwise when `limit` is `Some(n)`, only the newest `n` messages are loaded
+    /// (with `has_more = true` when older rows remain in SQLite).
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     #[expect(clippy::fn_params_excessive_bools, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn open_channel_since(
@@ -134,7 +140,8 @@ impl Store {
         Ok(opened)
     }
 
-    /// Read-only phase of `open_channel_since`: executes all queries inside one WAL read transaction.
+    /// Read-only phase of `open_channel_since`: executes all queries inside a single WAL read transaction and returns
+    /// any deferred `current` / `read_seq` write so the caller can commit it asynchronously without blocking chat switches.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     #[expect(clippy::fn_params_excessive_bools, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn read_channel_since(
@@ -264,7 +271,10 @@ impl Store {
         Ok(inserted)
     }
 
-    /// Gives a fresh database its first project (`project_name`, without a folder) holding one empty chat named `chat_name`.
+    /// Gives a fresh database its first project (`project_name`, without a folder) holding one empty chat named
+    /// `chat_name`. Only once: the mark `Store::open` made with the database is taken in the same transaction, so a
+    /// later launch, or one after the person removed the project, adds nothing. A database that was kept as it was has
+    /// no mark.
     pub fn add_first_channel(&self, project_name: &str, chat_name: &str) -> Result<Option<(StoredProject, StoredChannel)>> {
         let due: bool = self.with_reader(|db| {
             db.prepare_cached("select exists(select 1 from settings where key = ?1)")
@@ -286,6 +296,7 @@ impl Store {
         Ok(Some(pair))
     }
 
+    /// Inserts a new channel's row. The caller holds the writer and drops the cached snapshot once it is kept.
     pub(super) fn insert_channel(db: &Connection, c: NewChannel<'_>) -> Result<StoredChannel> {
         let raw_model = c.model.map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
         let created_at = now();
@@ -335,13 +346,15 @@ impl Store {
         Ok(())
     }
 
-    /// A chat begins with its first message: it is dated from then, and takes `name` when given.
+    /// A chat begins with its first message, however long ago it was made and left empty: it is from then, and takes
+    /// `name`, when the message gives it one.
     pub fn begin_chat(&self, id: &str, name: Option<&str>) -> Result<()> {
         self.exec_channel("update channels set created_at = ?2, name = coalesce(?3, name) where id = ?1", params![id, now(), name])?;
         Ok(())
     }
 
-    /// Moves a channel to another folder, or to its scratch folder with `None`.
+    /// Moves a channel to another folder, or to its scratch folder with `None`. What it kept of the folder it worked
+    /// in goes: its branch and landing card. Its scratch folder is made on demand.
     pub fn set_channel_folder(&self, id: &str, folder: Option<&str>) -> Result<()> {
         if folder.is_none() {
             std::fs::create_dir_all(self.scratch(id)).map_err(|error| format!("Could not make a scratch folder: {error}."))?;
@@ -356,40 +369,48 @@ impl Store {
         Ok(())
     }
 
+    /// Sets the folders a channel's team may read and change besides the one it works in.
     pub fn set_extra_folders(&self, id: &str, folders: &[String]) -> Result<()> {
         let raw = serde_json::to_string(folders).map_err(|e| e.to_string())?;
         self.exec_channel("update channels set extra_folders = ?2 where id = ?1", params![id, raw])?;
         Ok(())
     }
 
+    /// Sets the model a DM chats with: its effort or fast mode, on the same model.
     pub fn set_channel_model(&self, id: &str, model: &Seat) -> Result<()> {
         let raw = serde_json::to_string(model).map_err(|e| e.to_string())?;
         self.exec_channel("update channels set model = ?2 where id = ?1", params![id, raw])?;
         Ok(())
     }
 
+    /// Sets the team setup (lead, workers, reviewer, review) for one channel.
     pub fn set_channel_team(&self, id: &str, team: &TeamSetup) -> Result<()> {
         let raw = serde_json::to_string(team).map_err(|e| e.to_string())?;
         self.exec_channel("update channels set team = ?2 where id = ?1", params![id, raw])?;
         Ok(())
     }
 
+    /// Sets whether a DM works in a worktree of its own.
     pub fn set_channel_worktree(&self, id: &str, worktree: bool) -> Result<()> {
         self.exec_channel("update channels set worktree = ?2 where id = ?1", params![id, worktree])?;
         Ok(())
     }
 
+    /// Persists the channel's git branch metadata (`branch`, `base_branch`, `base_commit`) once branched.
     pub fn set_channel_git(&self, id: &str, branch: &str, base_branch: &str, base_commit: &str) -> Result<()> {
         self.exec_channel("update channels set branch = ?2, base_branch = ?3, base_commit = ?4 where id = ?1", params![id, branch, base_branch, base_commit])?;
         Ok(())
     }
 
+    /// Persists or clears the channel's end-of-task landing card state.
     pub fn set_channel_landing(&self, id: &str, landing: Option<&Landing>) -> Result<()> {
         let raw = landing.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
         self.exec_channel("update channels set landing = ?2 where id = ?1", params![id, raw])?;
         Ok(())
     }
 
+    /// Pauses a channel's lead until `until` at the limits of `by`, with what it reads when it goes on; `None` lets
+    /// it go on.
     pub fn set_channel_paused(&self, id: &str, until: Option<i64>, by: &[ProviderId], items: &[(String, bool)]) -> Result<()> {
         let (by_raw, items_raw) = if until.is_some() {
             (Some(serde_json::to_string(by).map_err(|e| e.to_string())?), Some(serde_json::to_string(items).map_err(|e| e.to_string())?))
@@ -400,6 +421,7 @@ impl Store {
         Ok(())
     }
 
+    /// Whether what a usage limit paused in a channel goes on by itself once the limit resets.
     pub fn set_auto_continue(&self, id: &str, on: bool) -> Result<()> {
         self.exec_channel("update channels set auto_continue = ?2 where id = ?1", params![id, on])?;
         Ok(())
@@ -416,7 +438,8 @@ impl Store {
             > 0)
     }
 
-    /// Archives the given chats of either kind, or with `archived` false brings them back (unpacking any packed rows first).
+    /// Archives the given chats of either kind, or with `archived` false brings them back (unpacking any packed
+    /// rows first). Returns the ids that changed.
     pub fn set_archived(&self, ids: &[String], archived: bool) -> Result<Vec<String>> {
         self.set_archived_at(ids, archived, now())
     }
@@ -467,7 +490,8 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps the images pasted into a channel's unsent draft, or clears them with none.
+    /// Keeps the images pasted into a channel's unsent draft, or clears them with none. Each is kept as a `data:` URL,
+    /// so a pasted file that goes away later is still there. The cached snapshot only learns whether there are any.
     pub fn set_draft_images(&self, id: &str, attachments: &[ImageAttachment]) -> Result<()> {
         if attachments.len() > MAX_DRAFT_IMAGES {
             return Err(format!("A draft can keep at most {MAX_DRAFT_IMAGES} images."));
@@ -515,6 +539,8 @@ impl Store {
         Ok(())
     }
 
+    /// The images kept with a channel's unsent draft, as `data:` URLs with their media types; none for a channel that
+    /// has none or is gone.
     pub fn draft_images(&self, id: &str) -> Result<Vec<ImageAttachment>> {
         self.with_reader(|db| {
             let raw: Option<String> = db
@@ -527,7 +553,8 @@ impl Store {
         })
     }
 
-    /// Removes a channel's database rows and own folders immediately without stalling on vacuum/checkpoint.
+    /// Removes a channel's database rows and own folders immediately and updates the cached snapshot without stalling
+    /// on SQLite vacuum/checkpoint. Call `reclaim_removed_channel` on a background blocking thread afterwards.
     pub fn remove_channel_fast(&self, id: &str) -> Result<bool> {
         let deleted = self.exec_channel("delete from channels where id = ?1", [id])?;
         remove_own_folder(&self.images_dir, &self.images_dir.join(id));
@@ -540,14 +567,15 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Background SQLite cleanup after `remove_channel_fast` or `remove_project_fast`.
+    /// Background SQLite cleanup after `remove_channel_fast` or `remove_project_fast`: incrementally reclaims freed pages without locking out readers.
     pub fn reclaim_removed_channel(&self) {
         let db = self.lock();
         Self::reclaim_freelist(&db, Some(1024));
         let _ = db.execute_batch("pragma optimize; pragma wal_checkpoint(passive);");
     }
 
-    /// Removes a channel with everything kept for it and synchronously reclaims freed disk pages.
+    /// Removes a channel with everything kept for it: its messages, steps and sessions, its images and its scratch
+    /// folder, and synchronously reclaims freed disk pages.
     pub fn remove_channel(&self, id: &str) -> Result<()> {
         if self.remove_channel_fast(id)? {
             let db = self.lock();
@@ -558,7 +586,8 @@ impl Store {
         Ok(())
     }
 
-    /// Returns `channel_id -> max(messages.at)` for all non-archived channels with at least one message.
+    /// Returns `channel_id -> max(messages.at)` for all non-archived channels that have at least one message.
+    /// Uses one point lookup per active channel via `messages_by_channel (channel_id, seq)` instead of scanning all messages.
     pub fn latest_message_times(&self) -> Result<HashMap<String, i64>> {
         self.with_reader(|db| {
             let mut stmt = db
@@ -634,10 +663,13 @@ impl Store {
         })
     }
 
+    /// The CLI session an agent of a channel continues, when it was started by the same provider, and what the
+    /// agent was last told of its teammates (`team::roster`), when that is known.
     pub fn session(&self, channel_id: &str, handle: &str, provider: ProviderId) -> Result<Option<(String, Option<String>)>> {
         Ok(self.session_info(channel_id, handle, provider)?.map(|info| (info.session, info.roster)))
     }
 
+    /// Keeps an agent's CLI session, started on `model`, or forgets it with `None`.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn set_session(&self, channel_id: &str, handle: &str, provider: ProviderId, session: Option<&str>, model: &str, roster: &str) -> Result<()> {
         let db = self.lock();
@@ -662,6 +694,7 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets every CLI session of one agent of a channel, on whichever CLI it was.
     pub fn clear_session(&self, channel_id: &str, handle: &str) -> Result<()> {
         let db = self.lock();
         db.prepare_cached("delete from sessions where channel_id = ?1 and handle = ?2")
@@ -683,6 +716,7 @@ impl Store {
         })
     }
 
+    /// Removes every agent's saved CLI session for a channel so the next turn starts a fresh conversation.
     pub fn clear_sessions(&self, channel_id: &str) -> Result<()> {
         self.exec_channel("delete from sessions where channel_id = ?1", [channel_id])?;
         Ok(())
@@ -711,10 +745,13 @@ impl Store {
         rows.collect()
     }
 
+    /// Every kept "Always allow" rule, newest first.
     pub fn approvals(&self) -> Result<Vec<StoredApproval>> {
         self.with_reader(|db| Self::read_approvals(db).map_err(failed))
     }
 
+    /// Keeps an "Always allow" rule (upserting by `(kind, key, project_id)`), evicts the oldest past
+    /// `MAX_APPROVALS`, and returns the full newest-first list.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn add_approval(
         &self,
@@ -745,6 +782,7 @@ impl Store {
         Ok(all)
     }
 
+    /// Removes one kept "Always allow" rule by id. Returns whether a row was deleted.
     pub fn remove_approval(&self, id: &str) -> Result<bool> {
         let deleted = self.lock().prepare_cached("delete from approvals where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
         Ok(deleted > 0)
@@ -769,6 +807,7 @@ impl Store {
         })
     }
 
+    /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
         self.with_reader(|db| query_all(db, auto_select!("order by created_at, rowid"), [], Self::automation_row))
     }
@@ -777,6 +816,7 @@ impl Store {
         self.with_reader(|db| query_opt(db, auto_select!("where id = ?1"), [id], Self::automation_row)?.ok_or_else(|| format!("There is no automation {id}.")))
     }
 
+    /// Keeps an automation, new or changed.
     pub fn put_automation(&self, automation: &Automation) -> Result<()> {
         let schedule = serde_json::to_string(&automation.schedule).map_err(|e| e.to_string())?;
         let skills = serde_json::to_string(&automation.skills).map_err(|e| e.to_string())?;
@@ -808,6 +848,7 @@ impl Store {
         Ok(())
     }
 
+    /// Removes an automation. False when there was none of that id.
     pub fn remove_automation(&self, id: &str) -> Result<bool> {
         let removed = self.lock().prepare_cached("delete from automations where id = ?1").map_err(failed)?.execute([id]).map_err(failed)?;
         Ok(removed > 0)

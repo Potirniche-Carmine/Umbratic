@@ -70,6 +70,7 @@ impl Store {
         Ok(())
     }
 
+    /// Keeps a new task of a channel, numbered after its last one.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn add_task(
         &self,
@@ -85,6 +86,7 @@ impl Store {
         self.create_task(&NewTask { channel_id, handle, title, status: TaskStatus::Working, writes, request, author, root_seq, skills })
     }
 
+    /// Keeps a new queued task waiting for a free worker seat.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn add_queued_task(
         &self,
@@ -157,6 +159,7 @@ impl Store {
         })
     }
 
+    /// Assigns a queued task to the worker seat that picked it up and marks it working.
     pub fn assign_task_worker(&self, channel_id: &str, id: &str, handle: &str, author: &Author) -> Result<()> {
         self.exec_task(id, true, |db, tid| {
             let tx = db.unchecked_transaction().map_err(failed)?;
@@ -175,6 +178,7 @@ impl Store {
         query_all(db, task_select!("where channel_id = ?1 order by id"), [channel_id], |r| self.task_row(db, r))
     }
 
+    /// Every task of a channel, oldest first.
     pub fn tasks(&self, channel_id: &str) -> Result<Vec<StoredTask>> {
         self.with_reader(|db| self.tasks_in(db, channel_id))
     }
@@ -190,6 +194,7 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 
+    /// Every channel that has a task paused at a usage limit, with when the first of them may go on.
     pub fn paused_task_channels(&self) -> Result<HashMap<String, i64>> {
         self.with_reader(Self::paused_task_channels_in)
     }
@@ -199,10 +204,14 @@ impl Store {
         self.with_reader(|db| query_opt(db, task_select!("where channel_id = ?1 and id = ?2"), params![channel_id, tid], |r| self.task_row(db, r)))
     }
 
+    /// Slim variant of `board_tasks` returning only the fields sent to the Board UI, avoiding selecting and parsing
+    /// internal columns (`session`, `worktree`, `base`, `reviews`, `land_from`, `land_to`, `seat`, `skills`).
     pub fn board_tasks_view(&self, since: i64, most: usize) -> Result<Vec<Task>> {
         Ok(self.board_tasks(since, most)?.into_iter().map(|s| s.task).collect())
     }
 
+    /// What the Board shows, in every channel, newest change first: every task that is not over, and those over since
+    /// `since`, in milliseconds since 1970. At most `most` of each.
     pub fn board_tasks(&self, since: i64, most: usize) -> Result<Vec<StoredTask>> {
         self.with_reader(|db| {
             let mut out =
@@ -217,11 +226,14 @@ impl Store {
         })
     }
 
+    /// Every paused task, in every channel: what goes on at its time, also after a restart.
     pub fn paused_tasks(&self) -> Result<Vec<StoredTask>> {
         self.with_reader(|db| query_all(db, task_select!("where status = 5 and status in (0, 5, 6, 7)"), [], |r| self.task_row(db, r)))
     }
 
     pub fn set_task_status(&self, channel_id: &str, id: &str, status: TaskStatus) -> Result<()> {
+        // Clear a stale blocked landing when the task moves on (working, reviewing, or ended) so a later
+        // question for the lead is not mistaken for needing the person. Leave applied/pushed/undone intact.
         let sql = if matches!(status, TaskStatus::Waiting | TaskStatus::Paused) {
             "update tasks set status = ?3, resumes_at = null, updated_at = ?4 where channel_id = ?1 and id = ?2"
         } else {
@@ -230,6 +242,7 @@ impl Store {
         self.exec_task(id, true, |db, tid| exec(db, sql, params![channel_id, tid, task_status_code(status), now()]))
     }
 
+    /// Pauses a task until `resumes_at`, in milliseconds since 1970.
     pub fn pause_task(&self, channel_id: &str, id: &str, resumes_at: i64) -> Result<()> {
         self.exec_task(id, true, |db, tid| {
             exec(
@@ -240,6 +253,7 @@ impl Store {
         })
     }
 
+    /// Moves a task's worker onto `seat`, as `author`; `None` puts it back on its handle's seat.
     pub fn set_task_seat(&self, channel_id: &str, id: &str, seat: Option<&Seat>, author: &Author) -> Result<()> {
         let seat = seat.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
         self.exec_task(id, true, |db, tid| {
@@ -255,10 +269,12 @@ impl Store {
         })
     }
 
+    /// Keeps the CLI session a task's worker continues.
     pub fn set_task_session(&self, channel_id: &str, id: &str, session: Option<&str>) -> Result<()> {
         self.exec_task(id, false, |db, tid| exec(db, "update tasks set session = ?3 where channel_id = ?1 and id = ?2", params![channel_id, tid, session]))
     }
 
+    /// Keeps the worktree a writing task works in, and the commit its diff is taken against.
     pub fn set_task_worktree(&self, channel_id: &str, id: &str, worktree: Option<&str>, base: Option<&str>) -> Result<()> {
         self.exec_task(id, false, |db, tid| {
             exec(db, "update tasks set worktree = ?3, base = ?4 where channel_id = ?1 and id = ?2", params![channel_id, tid, worktree, base])
@@ -269,12 +285,14 @@ impl Store {
         self.exec_task(id, false, |db, tid| exec(db, "update tasks set reviews = ?3 where channel_id = ?1 and id = ?2", params![channel_id, tid, reviews]))
     }
 
+    /// Keeps where a writing task's work stands in the channel's worktree: `from` only the first time it is given.
     pub fn set_task_land_range(&self, channel_id: &str, id: &str, from: &str, to: &str) -> Result<()> {
         self.exec_task(id, false, |db, tid| {
             exec(db, "update tasks set land_from = coalesce(land_from, ?3), land_to = ?4 where channel_id = ?1 and id = ?2", params![channel_id, tid, from, to])
         })
     }
 
+    /// Keeps where a task's changes went.
     pub fn set_task_landing(&self, channel_id: &str, id: &str, landing: Option<&TaskLanding>) -> Result<()> {
         let raw = landing.map(serde_json::to_string).transpose().map_err(|e| e.to_string())?;
         self.exec_task(id, false, |db, tid| {
@@ -282,6 +300,7 @@ impl Store {
         })
     }
 
+    /// Points a task at the message of the main conversation its thread hangs from.
     pub fn set_task_root(&self, channel_id: &str, id: &str, root_seq: i64) -> Result<()> {
         self.exec_task(id, false, |db, tid| exec(db, "update tasks set root_seq = ?3 where channel_id = ?1 and id = ?2", params![channel_id, tid, root_seq]))
     }

@@ -94,17 +94,22 @@ impl Store {
         Ok(saved)
     }
 
-    /// Keeps a copy of each picture a step looked at in `images/<channel_id>/`.
+    /// Keeps a copy of each picture a step looked at in `images/<channel_id>/`, as a message's images are kept: the
+    /// bytes its tool's result held, or the file it read as it is now. One that is not a PNG, JPEG, GIF or WebP, is
+    /// larger than `STEP_PICTURE_BYTES`, or cannot be read or written is left out, and the step reads as it would
+    /// without it.
     pub(super) fn keep_pictures(&self, channel_id: &str, seen: Vec<Seen>) -> Vec<MessageImage> {
         seen.into_iter().filter_map(|picture| self.keep_picture(channel_id, picture, STEP_PICTURE_BYTES)).collect()
     }
 
-    /// Keeps a copy of a picture a reply shows by `source`.
+    /// Keeps a copy of a picture a reply shows by `source`, as `keep_pictures` does a step's: what the person sees stays
+    /// as it was, and a phone can be shown it without reading the computer's files.
     pub fn keep_shown(&self, channel_id: &str, path: PathBuf, source: &str) -> Option<MessageImage> {
         self.keep_picture(channel_id, Seen::File(path), SHOWN_PICTURE_BYTES).map(|kept| MessageImage { source: Some(source.to_owned()), ..kept })
     }
 
-    /// Keeps a copy of a video a reply shows or links to by `source`, and a still of it to draw in the chat.
+    /// Keeps a copy of a video a reply shows or links to by `source`, and a still of it to draw in the chat. The copy's
+    /// name ends in the video's own (`kept_video`).
     pub fn keep_video(&self, channel_id: &str, path: &Path, source: &str) -> Option<MessageImage> {
         if !crate::videos::playable(path) {
             return None;
@@ -197,7 +202,8 @@ impl Store {
     }
 
     /// Reads raw bytes and MIME type of a stored image inside Umbratic's `images/` folder.
-    /// When `max_px` is given, downscales oversized PNG/JPEG screenshots into a cached thumbnail.
+    /// When `max_px` is given, downscales oversized PNG/JPEG screenshots into a cached thumbnail so inline views and
+    /// remote links do not transfer multi-megabyte originals.
     pub fn read_image_bytes(&self, path: &str, max_px: Option<u32>) -> Result<(Arc<Vec<u8>>, &'static str)> {
         let root = self.canonical_images_root()?;
         let target = std::fs::canonicalize(path).map_err(|error| format!("Could not open image: {error}."))?;
@@ -223,7 +229,8 @@ impl Store {
         Ok((Arc::new(bytes), media_type_from_path(&target).unwrap_or("image/png")))
     }
 
-    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL, optionally downscaled.
+    /// Reads a stored image inside Umbratic's `images/` folder and returns a `data:` URL, optionally downscaled to fit
+    /// `max_px` on its longer side.
     pub fn read_image_resized(&self, path: &str, max_px: Option<u32>) -> Result<String> {
         let (bytes, media_type) = self.read_image_bytes(path, max_px)?;
         Ok(format!("data:{media_type};base64,{}", encode_base64(&bytes)))

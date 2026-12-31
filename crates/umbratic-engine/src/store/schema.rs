@@ -283,6 +283,7 @@ fn migrate_v42(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     )
 }
 
+/// The last path segment of a folder path (handling both `/` and `\`), or `"General"` when empty.
 fn path_basename(path: &str) -> String {
     path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("General").to_owned()
 }
@@ -486,7 +487,9 @@ fn companion(file: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Deletes a backed-up old database file with its WAL and shared-memory files, so a fresh one can be made in its place.
+/// Deletes a backed-up old database file with its WAL and shared-memory files, so a fresh one can be made in its
+/// place. One that cannot be deleted (on Windows, another process has it open) is a plain error rather than a fresh
+/// schema run against the old file.
 pub(super) fn remove_old_database(file: &Path) -> Result<()> {
     for suffix in ["", "-wal", "-shm"] {
         let path = companion(file, suffix);
@@ -501,6 +504,7 @@ pub(super) fn remove_old_database(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `backups/` beside the database `file`, made if need be and private to the person. None when it cannot be made.
 fn backups_dir(file: &Path) -> Option<PathBuf> {
     let dir = file.parent()?.join("backups");
     std::fs::create_dir_all(&dir).ok()?;
@@ -544,7 +548,9 @@ pub(super) fn prune_backups(dir: &Path, prefix: &str) {
     }
 }
 
-/// Copies `db` whole (with its WAL) to `backups/umbratic-v<version>-<ms>.sqlite` before schema changes.
+/// Copies the database `db` has open, whole and with what its WAL holds, to `backups/umbratic-v<version>-<ms>.sqlite`
+/// before its schema changes or it gives way to a fresh one. False when it could not be copied, and the database must
+/// stay as it is.
 pub(super) fn back_up(db: &Connection, file: &Path, version: i64) -> bool {
     let Some(dir) = backups_dir(file) else { return false };
     let dest = dir.join(format!("umbratic-v{version}-{}.sqlite", now()));
@@ -560,7 +566,8 @@ pub(super) fn back_up(db: &Connection, file: &Path, version: i64) -> bool {
     true
 }
 
-/// Moves an unreadable database (with its WAL and SHM) to `backups/corrupt-<ms>.sqlite`.
+/// Moves a database that cannot be read, with its WAL and shared-memory files, to `backups/corrupt-<ms>.sqlite`, so a
+/// fresh one can be made in its place and the old one is still there to look at. Where it went.
 pub(super) fn move_aside(file: &Path) -> Result<PathBuf> {
     let stuck = |error: &dyn std::fmt::Display| {
         format!("Umbratic could not read its data at {} and could not move it aside: {error}. Quit any other Umbratic and try again.", file.display())

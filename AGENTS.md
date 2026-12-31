@@ -10,6 +10,7 @@ Umbratic runs a team of coding agent CLIs (Claude Code, Codex, Antigravity, Grok
 - **Data before branches:** What differs per CLI, platform or kind is a row in a table, not an `if` at each use.
 - **No speculative code:** No helper with one caller that only renames it, no option nobody passes, no fast path without a benchmark in the repository that needs it, no wrapper around the standard library.
 - **Frozen shapes:** The wire (`protocol.ts`, `remote/`), the database schema and the files on disk are read by other versions: simplify the code behind them, not the shapes.
+- **Comments say why:** A CLI's quirk, a platform's, a race, what a number is in: that stays with the code when it moves or is rewritten. What the code says itself needs no comment.
 - **Never silence a rule:** No disable comments and no `#[allow]`; `#[expect(..., reason = "...")]` only for what the platform forces.
 
 ## Judgment calls (not enforced by `npm test`)

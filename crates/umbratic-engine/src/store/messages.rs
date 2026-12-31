@@ -97,17 +97,20 @@ impl Store {
         self.with_reader(|db| Ok(self.query_messages(db, channel_id, MessageQuery::All)?.0))
     }
 
+    /// Loads up to `limit` messages strictly before `before_seq` (oldest first), returning `(messages, has_more)`.
     pub fn messages_before(&self, channel_id: &str, before_seq: i64, limit: usize) -> Result<(Vec<Message>, bool)> {
         self.ensure_unpacked(channel_id)?;
         self.with_reader(|db| self.query_messages(db, channel_id, MessageQuery::Before { seq: before_seq, limit: limit.clamp(1, 2000) }))
     }
 
+    /// Every message in a specific task thread, oldest first, using the partial `messages_by_thread` index.
     pub fn thread_messages(&self, channel_id: &str, thread: &str) -> Result<Vec<Message>> {
         self.ensure_unpacked(channel_id)?;
         let Some(tid) = parse_task_id(thread) else { return Ok(Vec::new()) };
         self.with_reader(|db| Ok(self.query_messages(db, channel_id, MessageQuery::Thread(tid))?.0))
     }
 
+    /// Returns up to `limit` newest main-thread messages in `(after_seq, up_to_seq]`, ordered oldest first.
     pub fn main_messages_between(&self, channel_id: &str, after_seq: i64, up_to_seq: i64, limit: usize) -> Result<Vec<Message>> {
         if limit == 0 || up_to_seq <= after_seq {
             return Ok(Vec::new());
@@ -206,15 +209,19 @@ impl Store {
         Ok(seq)
     }
 
+    /// Removes one message from a channel (used when cancelling or editing a queued user message before a run reads it)
+    /// and returns its original body if it existed.
     pub fn delete_message(&self, channel_id: &str, message_id: &str) -> Result<Option<String>> {
         self.ensure_unpacked(channel_id)?;
         query_opt(&self.lock(), "delete from messages where channel_id = ?1 and id = ?2 returning body", params![channel_id, message_id], |r| r.get(0))
     }
 
+    /// The `seq` of a channel's newest message: 0 before its first. O(1) primary-key lookup on `channels`.
     pub fn newest(&self, channel_id: &str) -> Result<i64> {
         self.with_reader(|db| Ok(query_opt(db, "select last_seq from channels where id = ?1", [channel_id], |r| r.get(0))?.unwrap_or(0)))
     }
 
+    /// The words of the first message `sender` wrote in a channel, None before one.
     pub fn first_body(&self, channel_id: &str, sender: &str) -> Result<Option<String>> {
         self.ensure_unpacked(channel_id)?;
         self.with_reader(|db| {
@@ -237,6 +244,7 @@ impl Store {
         })
     }
 
+    /// The run of the channel's newest main message, if it has one.
     pub fn newest_main_run(&self, channel_id: &str) -> Result<Option<String>> {
         self.ensure_unpacked(channel_id)?;
         self.with_reader(|db| {

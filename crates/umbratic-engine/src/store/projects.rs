@@ -147,7 +147,8 @@ impl Store {
         Ok(())
     }
 
-    /// Removes a project and all its cascaded channels in one SQLite delete, and removes its own folders.
+    /// Removes a project and all its cascaded channels in one SQLite delete, updates the cached snapshot, and removes
+    /// its `images/<id>` folder along with every deleted channel's own folders (`images`, `scratch`, `automations`).
     pub fn remove_project_fast(&self, id: &str) -> Result<bool> {
         let (deleted, gone_channels) = {
             let db = self.lock();
@@ -180,7 +181,8 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    /// Puts the projects in the order of `ids`. One not named goes after them, by age.
+    /// Puts the projects in the order of `ids`. One not named goes after them, by age; an id that is no project's is
+    /// passed over.
     pub fn reorder_projects(&self, ids: &[String]) -> Result<()> {
         let db = self.lock();
         let tx = db.unchecked_transaction().map_err(failed)?;

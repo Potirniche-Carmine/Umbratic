@@ -25,6 +25,7 @@ const UPSERT_LAST_TOOL_STEP: &str =
       within_call = excluded.within_call, act = excluded.act, images = excluded.images
     where excluded.step_id > agent_last_steps.step_id";
 
+/// A step's pictures as its row keeps them: a JSON list, or nothing for none.
 fn images_json(images: &[MessageImage]) -> Option<String> {
     (!images.is_empty()).then(|| serde_json::to_string(images).ok()).flatten()
 }
@@ -153,7 +154,10 @@ impl Store {
         Ok(out.remove(0))
     }
 
-    /// Inserts a heterogeneous batch of steps in a single WAL transaction, falling back per-channel if one was deleted.
+    /// Inserts a heterogeneous batch of steps (across channels and agents) in a single SQLite WAL transaction.
+    /// Copies any referenced picture files to disk before acquiring the writer mutex. If the combined transaction
+    /// fails (for example, because one channel was deleted mid-turn), falls back per-channel so live channels' steps
+    /// are still persisted.
     pub fn add_steps_multi(&self, items: Vec<QueuedStep>) -> Vec<Step> {
         if items.is_empty() {
             return Vec::new();
@@ -164,6 +168,7 @@ impl Store {
         if let Ok(steps) = insert_steps_slice_tx(&db, &prepared, &all) {
             return steps;
         }
+        // Retry channel-by-channel so a single deleted channel cannot discard steps for concurrent live channels.
         let mut by_channel: HashMap<&str, Vec<usize>> = HashMap::new();
         for (idx, (item, _)) in prepared.iter().enumerate() {
             by_channel.entry(&item.channel_id).or_default().push(idx);
@@ -178,7 +183,7 @@ impl Store {
         ordered.into_iter().map(|(_, step)| step).collect()
     }
 
-    /// Keeps a batch of steps from one agent turn in a single SQLite transaction.
+    /// Keeps a batch of steps from one agent turn in a single SQLite transaction and lock acquisition.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for bench callers")]
     pub fn add_steps_batch(&self, channel_id: &str, run_id: &str, handle: &str, after: i64, items: Vec<Did>) -> Result<Vec<Step>> {
         self.ensure_unpacked(channel_id)?;
@@ -233,6 +238,7 @@ impl Store {
             else {
                 return Ok(0);
             };
+            // Each deleted step's pictures, so their copies go with it.
             let pictures: Vec<Option<String>> = match keep_run_id {
                 Some(keep) => db
                     .prepare_cached("delete from steps where channel_id = ?1 and id <= ?2 and run_id <> ?3 returning images")
@@ -260,6 +266,7 @@ impl Store {
             pictures
         };
         let deleted = pictures.len();
+        // Remove orphaned image files after releasing the SQLite writer mutex.
         for raw in pictures.into_iter().flatten() {
             for image in serde_json::from_str::<Vec<MessageImage>>(&raw).unwrap_or_default() {
                 let _ = std::fs::remove_file(&image.path);
@@ -271,7 +278,8 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Paginated step history for one agent in a run, always returned oldest-first.
+    /// Paginated step history for one agent in a run, always returned oldest-first. When `limit` is set, fetches the
+    /// newest `limit` steps (or those strictly before `before_id`) via a reverse index seek on `steps_by_agent`.
     #[expect(clippy::too_many_arguments, reason = "public signature kept for concurrent engine.rs callers")]
     pub fn steps_page(&self, channel_id: &str, run_id: &str, handle: &str, limit: Option<usize>, before_id: Option<i64>) -> Result<Vec<Step>> {
         self.ensure_unpacked(channel_id)?;
@@ -305,7 +313,8 @@ impl Store {
         })
     }
 
-    /// Files outside its folder that a chat's agents read or changed and whose path ends in `reference`, newest first.
+    /// The files outside its folder that a chat's agents read or changed and whose path ends in `reference`, by the full
+    /// paths their CLIs gave, the newest first.
     pub fn files_touched(&self, channel_id: &str, reference: &str) -> Result<Vec<PathBuf>> {
         self.ensure_unpacked(channel_id)?;
         let name = Path::new(reference).file_name().and_then(|n| n.to_str()).unwrap_or(reference);

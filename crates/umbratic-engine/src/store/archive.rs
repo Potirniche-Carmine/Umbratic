@@ -127,8 +127,10 @@ impl Store {
 
     /// Packs an archived chat's `messages` and `steps` into one zlib-compressed blob in `channel_archives` and
     /// deletes the raw rows in one transaction, after verifying the compressed blob reads back identically.
+    /// Reads and compresses without holding the writer lock, then re-checks row counts and max keys before deleting.
     pub fn pack_channel(&self, channel_id: &str) -> Result<bool> {
         if self.is_packed(channel_id) {
+            // Something changed while compressing off-lock; leave rows intact for a later sweep.
             return Ok(false);
         }
         let Some(snap) = self.read_pack_snapshot(channel_id)? else { return Ok(false) };
@@ -186,7 +188,8 @@ impl Store {
     }
 
     /// Restores a packed chat's `messages` and `steps` from `channel_archives`, remapping `steps.id` (and
-    /// `agent_last_steps.step_id`) when another chat has reused any of its old step ids.
+    /// `agent_last_steps.step_id`) when another chat has reused any of its old step ids. Never deletes the blob
+    /// if reading or decoding fails.
     pub fn unpack_channel(&self, channel_id: &str) -> Result<bool> {
         let blob: Option<(i64, Vec<u8>)> = self.with_reader(|db| {
             db.prepare_cached("select format, data from channel_archives where channel_id = ?1")
