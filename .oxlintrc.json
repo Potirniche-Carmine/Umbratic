@@ -56,6 +56,14 @@
   "overrides": [
     {
       "files": [
+        "packages/app/src/protocol.ts"
+      ],
+      "rules": {
+        "max-lines": "off"
+      }
+    },
+    {
+      "files": [
         "tests/**",
         "relay/test/**"
       ],

@@ -1,40 +1,22 @@
-/** Rebuilds whole `stream` texts from whole-text or UTF-16 delta wire events, kept per `(channelId, handle)`. */
+type Writer = {channelId: string; handle: string};
+export type StreamText = Writer & {text: string};
+/** A text so far whole, or what was added to it after its first `at` UTF-16 units. */
+export type StreamWire = StreamText | Writer & {at: number; add: string};
 
-export type StreamWire =
-  | {channelId: string; handle: string; text: string}
-  | {channelId: string; handle: string; at: number; add: string};
-
-export type StreamText = {channelId: string; handle: string; text: string};
-
-export type StreamStep =
-  | {ok: true; event: StreamText}
-  | {ok: false; channelId: string};
-
+/** Puts each agent's streamed text together again, kept until it is empty. */
 export class StreamTexts {
   private held = new Map<string, string>();
 
-  take(data: unknown): StreamStep | null {
-    if (!data || typeof data !== 'object') return null;
-    const item = data as {channelId?: unknown; handle?: unknown; text?: unknown; at?: unknown; add?: unknown};
-    if (typeof item.channelId !== 'string' || typeof item.handle !== 'string') return null;
-    const key = `${item.channelId}\0${item.handle}`;
-    if (typeof item.text === 'string') {
-      if (item.text === '') this.held.delete(key);
-      else this.held.set(key, item.text);
-      return {ok: true, event: {channelId: item.channelId, handle: item.handle, text: item.text}};
-    }
-    if (typeof item.at === 'number' && typeof item.add === 'string') {
-      const current = this.held.get(key) ?? '';
-      if (current.length !== item.at) return {ok: false, channelId: item.channelId};
-      const next = current + item.add;
-      if (next === '') this.held.delete(key);
-      else this.held.set(key, next);
-      return {ok: true, event: {channelId: item.channelId, handle: item.handle, text: next}};
-    }
-    return null;
+  /** The whole text, or null when something before it was missed. */
+  take(wire: StreamWire): StreamText | null {
+    const {channelId, handle} = wire;
+    const key = `${channelId}\0${handle}`;
+    const before = this.held.get(key) ?? '';
+    if ('at' in wire && before.length !== wire.at) return null;
+    const text = 'at' in wire ? before + wire.add : wire.text;
+    if (text) this.held.set(key, text); else this.held.delete(key);
+    return {channelId, handle, text};
   }
 
-  reset() {
-    this.held.clear();
-  }
+  reset() { this.held.clear(); }
 }

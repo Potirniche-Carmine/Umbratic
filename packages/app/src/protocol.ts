@@ -1403,5 +1403,5 @@ export type UpdateStep = 'check' | 'prepare' | 'restart' | 'open';
 export type ShellEvent = {id: string; output?: string; exit?: number | null};
 
 export type Request<M extends keyof Methods = keyof Methods> = {id: number; method: M; params: Methods[M]['params']};
-export type Response = {id: number; ok: true; result: unknown} | {id: number; ok: false; error: string};
-export type EngineEvent = {[E in keyof Events]: {event: E; data: Events[E]}}[keyof Events] | {event: 'behind'; data: null};
+/** `result` is what the method asked for answers with. */
+export type Response = {id: number; ok: true; result: never} | {id: number; ok: false; error: string};

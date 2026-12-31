@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::super::{find_file, held, Answer, Engine, WorkspaceFile};
 use super::{reply, Reply};
-use crate::model::{FilePart, FileView, Found};
+use crate::model::{ClaudeArtifact, FilePart, FileView, Found};
 use crate::providers::extensions;
 use crate::{artifacts, documents, finder, previews, skills};
 
@@ -113,11 +113,7 @@ impl Engine {
             Artifacts::Claude { refresh } => {
                 let listed = artifacts::claude(self.ready().await, &self.data_dir, refresh).await?;
                 if refresh {
-                    let engine = self.clone();
-                    previews::warm_claude(self.previews.clone(), self.data_dir.clone(), listed.items.clone(), self.preview_themes(), move |url, version| {
-                        let engine = engine.clone();
-                        async move { artifacts::claude_read(engine.paths(), &engine.data_dir, &url, &version).await }
-                    });
+                    self.warm_previews(listed.items.clone());
                 }
                 reply(listed)
             }
@@ -127,6 +123,15 @@ impl Engine {
             }
             Artifacts::ClaudePreview { url, version, dark } => reply(self.claude_preview(&url, &version, dark).await?),
         }
+    }
+
+    /// Draws the pictures of the newest pages ahead of being asked.
+    fn warm_previews(self: &Arc<Self>, items: Vec<ClaudeArtifact>) {
+        let engine = self.clone();
+        previews::warm_claude(self.previews.clone(), self.data_dir.clone(), items, self.preview_themes(), move |url, version| {
+            let engine = engine.clone();
+            async move { artifacts::claude_read(engine.paths(), &engine.data_dir, &url, &version).await }
+        });
     }
 
     /// Reading a page takes a little of the person's Claude plan: only the newest are read for their picture.

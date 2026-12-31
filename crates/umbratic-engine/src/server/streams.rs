@@ -88,8 +88,8 @@ impl Streams {
         (line, subject)
     }
 
-    fn line(&mut self, writer: Writer, text: Arc<String>) -> Option<Line> {
-        let before = self.sent.insert(writer.clone(), Arc::clone(&text));
+    fn line(&mut self, writer: &Writer, text: &Arc<String>) -> Option<Line> {
+        let before = self.sent.insert(writer.clone(), Arc::clone(text));
         let before = before.as_deref().map_or("", String::as_str);
         match text.strip_prefix(before) {
             Some("") => None,
@@ -97,7 +97,7 @@ impl Streams {
             Some(add) if self.delta && !before.is_empty() => {
                 Some((stream_line(&writer.0, &writer.1, Words::Added { at: before.encode_utf16().count(), add }), None))
             }
-            _ => Some((stream_line(&writer.0, &writer.1, Words::Whole { text: &text }), self.subject(&writer))),
+            _ => Some((stream_line(&writer.0, &writer.1, Words::Whole { text }), self.subject(writer))),
         }
     }
 
@@ -113,7 +113,7 @@ impl Streams {
             return Some((raw.to_owned(), None));
         }
         if self.held.is_empty() && self.last_flush.is_none_or(|at| at.elapsed() >= STREAM_PACE) {
-            let line = self.line(writer, text)?;
+            let line = self.line(&writer, &text)?;
             self.last_flush = Some(Instant::now());
             return Some(line);
         }
@@ -125,7 +125,7 @@ impl Streams {
     }
 
     pub(super) fn flush(&mut self) -> Vec<Line> {
-        let lines: Vec<Line> = std::mem::take(&mut self.held).into_iter().filter_map(|(writer, text)| self.line(writer, text)).collect();
+        let lines: Vec<Line> = std::mem::take(&mut self.held).into_iter().filter_map(|(writer, text)| self.line(&writer, &text)).collect();
         if !lines.is_empty() {
             self.last_flush = Some(Instant::now());
         }
