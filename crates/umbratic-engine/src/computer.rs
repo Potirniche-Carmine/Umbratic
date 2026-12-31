@@ -38,12 +38,11 @@ const MIN_DIM: u32 = 320;
 const MAX_DIM: u32 = 2560;
 /// Minimum interval between emitted frames (~7 FPS), applied via `Page.screencastFrameAck` backpressure.
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
-/// JPEG quality for window screenshots.
+/// JPEG quality for window screenshots; macOS's screencapture picks its own.
+#[cfg(not(target_os = "macos"))]
 const JPEG_QUALITY: u8 = 85;
 /// Maximum wait for a single `computer_wait` call.
 const MAX_WAIT_MS: u64 = 10_000;
-/// Maximum wait for a launched headless compositor to bind its Wayland & IPC sockets.
-const COMPOSITOR_READY_TIMEOUT: Duration = Duration::from_secs(6);
 /// Maximum wait for a launched app's first window to appear in the compositor tree.
 const WINDOW_APPEAR_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -66,16 +65,6 @@ fn next_id() -> String {
 
 fn clamp_dim(val: Option<u32>, default: u32) -> u32 {
     val.unwrap_or(default).clamp(MIN_DIM, MAX_DIM)
-}
-
-fn only_mine(folder: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
 }
 
 /// Summary of a visible desktop window returned by `computer_list_windows`.
@@ -202,12 +191,12 @@ impl Input {
     }
 }
 
+#[expect(dead_code, reason = "each system's launch reads only the fields it needs")]
 struct LaunchSpec<'a> {
     tmp_root: &'a Path,
     session_dir: &'a Path,
     command: &'a str,
     args: &'a [String],
-    #[cfg(target_os = "macos")]
     app_name: &'a str,
     cwd: Option<&'a Path>,
     extra_env: &'a HashMap<String, String>,
@@ -534,7 +523,6 @@ impl Computers {
         let app_label = app_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or_else(|| infer_app_name(&command));
 
         let (launch_cmd, launch_args, launch_root, launch_dir) = (command.clone(), args.clone(), tmp_root.clone(), session_dir.clone());
-        #[cfg(target_os = "macos")]
         let launch_app = app_label.clone();
         let backend = tokio::task::spawn_blocking(move || {
             platform::launch_background(&LaunchSpec {
@@ -542,7 +530,6 @@ impl Computers {
                 session_dir: &launch_dir,
                 command: &launch_cmd,
                 args: &launch_args,
-                #[cfg(target_os = "macos")]
                 app_name: &launch_app,
                 cwd: cwd.as_deref(),
                 extra_env: &env,
@@ -1095,7 +1082,11 @@ pub(crate) fn win_key_lparam(scancode: u32, flags: WinKeyFlags) -> isize {
 mod platform {
     use super::*;
     use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+
+    /// Maximum wait for a launched headless compositor to bind its Wayland & IPC sockets.
+    const COMPOSITOR_READY_TIMEOUT: Duration = Duration::from_secs(6);
 
     pub(super) enum Backend {
         HeadlessSway(HeadlessSway),
@@ -1758,7 +1749,7 @@ mod platform {
     pub(super) fn launch_background(spec: &LaunchSpec<'_>) -> Result<Backend, String> {
         let (tmp_root, session_dir, command, width, height) = (spec.tmp_root, spec.session_dir, spec.command, spec.width, spec.height);
         std::fs::create_dir_all(session_dir).map_err(|error| format!("Could not create computer-use directory: {error}"))?;
-        only_mine(session_dir);
+        let _ = std::fs::set_permissions(session_dir, std::fs::Permissions::from_mode(0o700));
 
         let config_path = session_dir.join("sway.cfg");
         let config = format!("output HEADLESS-1 resolution {width}x{height} position 0,0\ndefault_border none\ngaps inner 0\nxwayland enable\n");
@@ -2399,9 +2390,12 @@ mod platform {
 
     unsafe fn com_release(obj: *mut std::ffi::c_void) {
         if !obj.is_null() {
-            let vtable = *(obj as *const *const usize);
-            let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtable.add(2));
-            let _ = release(obj);
+            // SAFETY: the caller passes a live COM object, whose table of functions has `Release` third.
+            unsafe {
+                let vtable = *(obj as *const *const usize);
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtable.add(2));
+                let _ = release(obj);
+            }
         }
     }
 
@@ -2491,7 +2485,7 @@ mod platform {
                     job,
                     JobObjectExtendedLimitInformation,
                     (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
                 );
                 if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
                     CloseHandle(job.cast());
@@ -2750,11 +2744,9 @@ mod platform {
     }
 
     unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: isize) -> BOOL {
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
         let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect) == 0 {
+        // SAFETY: Windows hands this callback a live window, and `rect` and `pid` are ours to write.
+        if unsafe { IsWindowVisible(hwnd) == 0 || GetWindowRect(hwnd, &mut rect) == 0 } {
             return 1;
         }
         let width = rect.right - rect.left;
@@ -2764,9 +2756,11 @@ mod platform {
         }
         let title = window_title(hwnd);
         let mut pid: u32 = 0;
-        let _ = GetWindowThreadProcessId(hwnd, &mut pid);
+        // SAFETY: as above.
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         let app = if pid != 0 { process_app_name(pid) } else { "App".to_owned() };
-        let list = &mut *(lparam as *mut Vec<(WindowInfo, u32)>);
+        // SAFETY: `lparam` is the list `EnumWindows` was called with, which outlives the call.
+        let list = unsafe { &mut *(lparam as *mut Vec<(WindowInfo, u32)>) };
         list.push((
             WindowInfo {
                 id: (hwnd as isize).to_string(),

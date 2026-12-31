@@ -714,7 +714,7 @@ pub(super) fn macos_version() -> Option<String> {
 #[cfg(target_os = "macos")]
 fn memory() -> u64 {
     let mut bytes: u64 = 0;
-    let mut length = std::mem::size_of::<u64>();
+    let mut length = size_of::<u64>();
     // SAFETY: hw.memsize is a 64-bit integer, written into `bytes` of that size.
     let said = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut bytes as *mut u64).cast(), &mut length, std::ptr::null_mut(), 0) };
     if said == 0 {
@@ -743,7 +743,7 @@ fn memory() -> u64 {
         fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     }
     let mut status = MemoryStatus {
-        length: std::mem::size_of::<MemoryStatus>() as u32,
+        length: size_of::<MemoryStatus>() as u32,
         load: 0,
         total_physical: 0,
         available_physical: 0,

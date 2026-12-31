@@ -257,7 +257,7 @@ pub async fn list_plugins_and_skills(id: ProviderId, paths: &Paths, refresh: boo
     // The installed ones lead the list.
     let offered = plugins.iter().filter(|plugin| !plugin.installed).count();
     let shown = plugins[..plugins.len() - offered + offered.min(FIRST)].to_vec();
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // Return freed bulk JSON parsing pages from glibc thread arenas back to the OS.
         libc::malloc_trim(0);
