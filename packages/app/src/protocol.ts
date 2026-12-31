@@ -799,11 +799,11 @@ export type Snapshot = {
 export type MessageKind = 'message' | 'task' | 'report' | 'review' | 'error' | 'moved' | 'skill' | 'automation' | 'scheduled';
 
 /** When an automation runs. Times of day are local to the computer, "09:00"; days are 'mon' … 'sun'; `every` is at
- * least 60 minutes. */
+ * least 60 minutes. `until` draws a random moment in `[time, until]` (or `[at, until]`) for each run. */
 export type Schedule =
-  | {kind: 'once'; at: number}
-  | {kind: 'daily'; time: string}
-  | {kind: 'weekly'; days: string[]; time: string}
+  | {kind: 'once'; at: number; until?: number}
+  | {kind: 'daily'; time: string; until?: string}
+  | {kind: 'weekly'; days: string[]; time: string; until?: string}
   | {kind: 'every'; minutes: number};
 
 /** Work a channel's lead (or a single model) is given on a schedule. The lead makes one when the person asks it in the chat. */

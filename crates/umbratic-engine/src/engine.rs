@@ -5940,7 +5940,7 @@ impl Engine {
         let now = (self.clock)();
         let once = matches!(automation.schedule, Schedule::Once { .. });
         if scheduled {
-            match automations::next_run(&automation.schedule, now).filter(|_| !once) {
+            match automations::next_run_after(&automation.schedule, now, Some(now)).filter(|_| !once) {
                 Some(next) => automation.next_run = next,
                 None => automation.paused = true,
             }
@@ -6214,11 +6214,15 @@ impl Engine {
         if let Some(model) = params.get("model") {
             automation.model = automations::read_model(model.clone())?;
         }
-        let mut again = false;
+        let mut schedule_changed = false;
         if !params["schedule"].is_null() {
-            automation.schedule = automations::read(params["schedule"].clone())?;
-            again = true;
+            let next_schedule = automations::read(params["schedule"].clone())?;
+            if next_schedule != automation.schedule {
+                automation.schedule = next_schedule;
+                schedule_changed = true;
+            }
         }
+        let mut again = schedule_changed;
         if let Some(paused) = params["paused"].as_bool() {
             again |= automation.paused && !paused;
             automation.paused = paused;
@@ -6226,8 +6230,15 @@ impl Engine {
         if again {
             automation.next_run = match automation.schedule {
                 // A one-time run resumed after its time runs now.
-                Schedule::Once { at } if params["schedule"].is_null() => at,
-                _ => automations::next_run(&automation.schedule, now).ok_or_else(|| "That time has passed.".to_owned())?,
+                Schedule::Once { at, until: None } if !schedule_changed => at,
+                Schedule::Once { at, until: Some(end) } if !schedule_changed => {
+                    if end <= now {
+                        at
+                    } else {
+                        automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or_else(|| "That time has passed.".to_owned())?
+                    }
+                }
+                _ => automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or_else(|| "That time has passed.".to_owned())?,
             };
         }
         self.store.put_automation(&automation)?;
@@ -11470,8 +11481,8 @@ mod tests {
 
         // A one-time automation runs once and is gone.
         let now = time.load(Ordering::SeqCst);
-        let once = engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at: now + 3_600_000 }, Vec::new(), None).unwrap();
-        assert!(engine.add_automation(&id, "Too late", "Check it.", Schedule::Once { at: now - 1 }, Vec::new(), None).is_err());
+        let once = engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at: now + 3_600_000, until: None }, Vec::new(), None).unwrap();
+        assert!(engine.add_automation(&id, "Too late", "Check it.", Schedule::Once { at: now - 1, until: None }, Vec::new(), None).is_err());
         time.store(now + 7_200_000, Ordering::SeqCst);
         engine.run_due_automations();
         assert_eq!(automation_runs(&engine, &id).last().unwrap()["title"], "Reminder");
@@ -11480,6 +11491,88 @@ mod tests {
         // Removed by the lead, it is gone; another channel's is not the lead's to remove.
         assert_eq!(engine.lead_unschedules(&context, &kept.id).unwrap(), "Removed 'Friday update' and its skills weekly-update.");
         assert_eq!(engine.lead_lists_schedules(&context).unwrap(), "This channel has no automations.");
+        engine.stop(&id, false).await;
+    }
+
+    /// A windowed automation draws inside its window, keeps the drawn time across restart, title/prompt edits and
+    /// "Run now", never runs twice in the same window, handles late runs, and only uses what is left of today's window
+    /// on resume when it has not run in it already.
+    #[tokio::test]
+    async fn windowed_automations_keep_their_draw_and_never_run_twice_in_one_window() {
+        use chrono::{Local, NaiveDate, TimeZone};
+        let local_ms = |year: i32, month: u32, day: u32, hour: u32, min: u32| {
+            let dt = NaiveDate::from_ymd_opt(year, month, day).unwrap().and_hms_opt(hour, min, 0).unwrap();
+            Local.from_local_datetime(&dt).earliest().unwrap().timestamp_millis()
+        };
+        let day1_before = local_ms(2026, 12, 15, 6, 0);
+        let day1_lo = local_ms(2026, 12, 15, 7, 0);
+        let day1_hi = local_ms(2026, 12, 15, 8, 0);
+        let day2_lo = local_ms(2026, 12, 16, 7, 0);
+        let day2_hi = local_ms(2026, 12, 16, 8, 0);
+        let day3_lo = local_ms(2026, 12, 17, 7, 0);
+        let day3_hi = local_ms(2026, 12, 17, 8, 0);
+
+        let (scratch, project, engine, time) = started_at(day1_before).await;
+        let id = channel_in(&engine, &project).await;
+        let schedule = Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) };
+        let kept = engine.add_automation(&id, "Morning brief", "Write it.", schedule.clone(), Vec::new(), None).unwrap();
+        assert!((day1_lo..=day1_hi).contains(&kept.next_run), "first draw {} outside [{day1_lo}, {day1_hi}]", kept.next_run);
+
+        // Restart keeps the drawn time from the store.
+        let read_clock = time.clone();
+        let restarted = Engine::start_with_clock(&scratch.path().join("data"), false, std::sync::Arc::new(move || read_clock.load(Ordering::SeqCst))).unwrap();
+        restarted.ready().await;
+        assert_eq!(restarted.store.automation(&kept.id).unwrap().next_run, kept.next_run);
+        drop(restarted);
+
+        // Editing title/prompt (even while sending the unchanged schedule) does not redraw.
+        let edited = engine
+            .call(
+                "automations.set",
+                &json!({"id": kept.id, "title": "Daily brief", "prompt": "Write it briefly.", "schedule": {"kind": "daily", "time": "7:00", "until": "8:00"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited["nextRun"].as_i64().unwrap(), kept.next_run);
+
+        // "Run now" leaves the scheduled `next_run` untouched.
+        engine.call("automations.run", &json!({"id": kept.id})).await.unwrap();
+        assert_eq!(engine.store.automation(&kept.id).unwrap().next_run, kept.next_run);
+        assert_eq!(automation_runs(&engine, &id).len(), 1);
+
+        // Scheduled run inside day 1's window advances `next_run` into day 2's window, never again in day 1's.
+        let fire_at = kept.next_run.min(day1_hi - 1_000);
+        let mut stored = engine.store.automation(&kept.id).unwrap();
+        stored.next_run = fire_at;
+        engine.store.put_automation(&stored).unwrap();
+        time.store(fire_at, Ordering::SeqCst);
+        engine.run_due_automations();
+        engine.run_due_automations();
+        let after_day1 = engine.store.automation(&kept.id).unwrap();
+        assert_eq!(automation_runs(&engine, &id).len(), 2);
+        assert!((day2_lo..=day2_hi).contains(&after_day1.next_run), "next draw {} outside day 2 [{day2_lo}, {day2_hi}]", after_day1.next_run);
+
+        // Pausing and resuming while still inside day 1's window does not schedule a second run today because `last_run` is in day 1's window.
+        let mid_day1 = (fire_at + 500).min(day1_hi - 100);
+        time.store(mid_day1, Ordering::SeqCst);
+        engine.call("automations.set", &json!({"id": kept.id, "paused": true})).await.unwrap();
+        let resumed_after_run = engine.call("automations.set", &json!({"id": kept.id, "paused": false})).await.unwrap();
+        let resumed_next = resumed_after_run["nextRun"].as_i64().unwrap();
+        assert!((day2_lo..=day2_hi).contains(&resumed_next), "resumed draw {resumed_next} outside day 2 [{day2_lo}, {day2_hi}]");
+
+        // A second automation that has NOT run in day 1's window uses what is left of day 1's window when resumed mid-window.
+        let fresh = engine.add_automation(&id, "Fresh brief", "Write it.", schedule, Vec::new(), None).unwrap();
+        engine.call("automations.set", &json!({"id": fresh.id, "paused": true})).await.unwrap();
+        let resumed_fresh = engine.call("automations.set", &json!({"id": fresh.id, "paused": false})).await.unwrap();
+        let fresh_next = resumed_fresh["nextRun"].as_i64().unwrap();
+        assert!(fresh_next > mid_day1 && fresh_next <= day1_hi, "fresh resumed draw {fresh_next} outside ({mid_day1}, {day1_hi}]");
+
+        // Late run: computer wakes past day 2's window (09:30 on day 2); it runs once and schedules into day 3's window.
+        let day2_late = local_ms(2026, 12, 16, 9, 30);
+        time.store(day2_late, Ordering::SeqCst);
+        engine.run_due_automations();
+        let after_late = engine.store.automation(&kept.id).unwrap();
+        assert!((day3_lo..=day3_hi).contains(&after_late.next_run), "late next draw {} outside day 3 [{day3_lo}, {day3_hi}]", after_late.next_run);
         engine.stop(&id, false).await;
     }
 
@@ -11498,7 +11591,7 @@ mod tests {
         std::fs::write(scratch.path().join("data/automations"), "in the way").unwrap();
         let seat = super::Seat { provider: ProviderId::Claude, model: "opus".into(), effort: "default".into(), fast: false };
         let hourly = engine.add_automation(&id, "Hourly", "Look.", Schedule::Every { minutes: 60 }, Vec::new(), Some(seat)).unwrap();
-        let once = engine.add_automation(&id, "Reminder", "Check it.", Schedule::Once { at: hourly.next_run }, Vec::new(), None).unwrap();
+        let once = engine.add_automation(&id, "Reminder", "Check it.", Schedule::Once { at: hourly.next_run, until: None }, Vec::new(), None).unwrap();
         let errors = || engine.store.messages(&id).unwrap().into_iter().filter(|message| message.kind == MessageKind::Error).map(|message| message.body).collect::<Vec<_>>();
         let chats = || engine.store.channels().unwrap().len();
         let before = chats();
@@ -11545,7 +11638,7 @@ mod tests {
         for name in ["only-one", "shared", "unrelated"] {
             engine.call("skills.save", &json!({"name": name, "description": "Does it.", "body": "Do it."})).await.unwrap();
         }
-        let daily = || Schedule::Daily { time: "09:00".into() };
+        let daily = || Schedule::Daily { time: "09:00".into(), until: None };
         let first = engine.add_automation(&id, "First", "Do it.", daily(), vec!["only-one".into(), "shared".into()], None).unwrap();
         let second = engine.add_automation(&id, "Second", "Do it.", daily(), vec!["shared".into()], None).unwrap();
         let names = || crate::skills::list(&engine.skills_folder()).into_iter().map(|skill| skill.name).collect::<Vec<_>>();
@@ -11561,10 +11654,10 @@ mod tests {
         let (_scratch, project, engine, time) = started_at(crate::store::now()).await;
         let id = channel_in(&engine, &project).await;
         let at = time.load(Ordering::SeqCst) + 3_600_000;
-        engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at }, Vec::new(), None).unwrap();
+        engine.add_automation(&id, "Reminder", "Check the release.", Schedule::Once { at, until: None }, Vec::new(), None).unwrap();
         time.store(at, Ordering::SeqCst);
         // Changing an automation has the scheduler look again: by now the reminder is due.
-        engine.add_automation(&id, "Later", "Check again.", Schedule::Daily { time: "09:00".into() }, Vec::new(), None).unwrap();
+        engine.add_automation(&id, "Later", "Check again.", Schedule::Daily { time: "09:00".into(), until: None }, Vec::new(), None).unwrap();
         for _ in 0..100 {
             if !automation_runs(&engine, &id).is_empty() {
                 break;
@@ -11585,8 +11678,8 @@ mod tests {
         let other = channel_in(&engine, &project).await;
         let until = time.load(Ordering::SeqCst) + 3_600_000;
         engine.store.set_channel_paused(&id, Some(until), &[ProviderId::Claude], &[("Earlier".into(), true)]).unwrap();
-        let automation = engine.add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into() }, vec!["weekly-update".into()], None).unwrap();
-        engine.add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into() }, Vec::new(), None).unwrap();
+        let automation = engine.add_automation(&id, "Weekly update", "Draft it.", Schedule::Daily { time: "09:00".into(), until: None }, vec!["weekly-update".into()], None).unwrap();
+        engine.add_automation(&other, "Nightly check", "Check the dependencies.", Schedule::Daily { time: "02:00".into(), until: None }, Vec::new(), None).unwrap();
         engine.call("automations.run", &json!({"id": automation.id})).await.unwrap();
         let stored = engine.store.channel(&id).unwrap();
         assert_eq!(stored.paused_until, Some(until));
@@ -11658,10 +11751,10 @@ mod tests {
         engine.store.post(super::written(&personal_id, "r0", "Working on a feature", Vec::new())).unwrap();
 
         let bugs = engine
-            .add_automation(&channel_id, "Daily bug hunt", "Hunt bugs.", Schedule::Daily { time: "07:00".into() }, Vec::new(), Some(seat.clone()))
+            .add_automation(&channel_id, "Daily bug hunt", "Hunt bugs.", Schedule::Daily { time: "07:00".into(), until: None }, Vec::new(), Some(seat.clone()))
             .unwrap();
         let scout = engine
-            .add_automation(&channel_id, "Daily feature scout", "Scout features.", Schedule::Daily { time: "08:00".into() }, Vec::new(), Some(seat.clone()))
+            .add_automation(&channel_id, "Daily feature scout", "Scout features.", Schedule::Daily { time: "08:00".into(), until: None }, Vec::new(), Some(seat.clone()))
             .unwrap();
 
         // First run of `bugs` creates its own dedicated DM in the automation's project and leaves `personal` untouched.
@@ -11691,7 +11784,7 @@ mod tests {
 
         // A legacy automation whose `last_channel_id` previously pointed to a personal chat migrates to its own DM.
         let mut legacy = engine
-            .add_automation(&channel_id, "Weekly summary", "Summarize.", Schedule::Daily { time: "09:00".into() }, Vec::new(), Some(seat))
+            .add_automation(&channel_id, "Weekly summary", "Summarize.", Schedule::Daily { time: "09:00".into(), until: None }, Vec::new(), Some(seat))
             .unwrap();
         legacy.last_channel_id = Some(personal_id.clone());
         engine.store.put_automation(&legacy).unwrap();

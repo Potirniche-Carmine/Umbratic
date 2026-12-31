@@ -25,21 +25,52 @@ function dateWords(at: Date): string {
   return `${MONTHS[at.getMonth()]} ${at.getDate()}`;
 }
 
-/** A schedule in words: "Fridays at 9:00 AM", "Every day at 8:30 AM", "Every 2 hours", "Once, Dec 19 at 3:00 PM". */
+/** "7:00 and 8:00 AM" when both are in the same half of the day, "11:30 AM and 1:00 PM" otherwise. */
+function clockRange(h1: number, m1: number, h2: number, m2: number): string {
+  const p1 = h1 < 12 ? 'AM' : 'PM';
+  const p2 = h2 < 12 ? 'AM' : 'PM';
+  const left = `${h1 % 12 || 12}:${String(m1).padStart(2, '0')}`;
+  return p1 === p2 ? `${left} and ${clock(h2, m2)}` : `${left} ${p1} and ${clock(h2, m2)}`;
+}
+
+/** "at 9:00 AM", or "between 7:00 and 8:00 AM" when `until` is set. */
+function whenWords(time: string, until?: string): string {
+  if (!until || until === time) return `at ${timeWords(time)}`;
+  const [h1, m1] = time.split(':').map(Number);
+  const [h2, m2] = until.split(':').map(Number);
+  if (Number.isFinite(h1) && Number.isFinite(m1) && Number.isFinite(h2) && Number.isFinite(m2)) {
+    return `between ${clockRange(h1, m1, h2, m2)}`;
+  }
+  return `between ${timeWords(time)} and ${timeWords(until)}`;
+}
+
+/** One hour after a "09:00" or typed time, as "10:00 AM". */
+export function nextHourWords(text: string): string {
+  const parsed = readTime(text);
+  if (!parsed) return '10:00 AM';
+  const [hours, minutes] = parsed.split(':').map(Number);
+  return clock((hours + 1) % 24, minutes);
+}
+
+/** A schedule in words: "Fridays at 9:00 AM", "Every day between 7:00 and 8:00 AM", "Every 2 hours", "Once, Dec 19 between 3:00 and 4:00 PM". */
 export function scheduleWords(schedule: Schedule): string {
   switch (schedule.kind) {
     case 'once': {
       const at = new Date(schedule.at);
+      if (schedule.until !== undefined && schedule.until > schedule.at) {
+        const end = new Date(schedule.until);
+        return `Once, ${dateWords(at)} between ${clockRange(at.getHours(), at.getMinutes(), end.getHours(), end.getMinutes())}`;
+      }
       return `Once, ${dateWords(at)} at ${clock(at.getHours(), at.getMinutes())}`;
     }
-    case 'daily': return `Every day at ${timeWords(schedule.time)}`;
+    case 'daily': return `Every day ${whenWords(schedule.time, schedule.until)}`;
     case 'weekly': {
       const picked = DAYS.map((day, index) => (schedule.days.includes(day) ? index : -1)).filter(index => index >= 0);
       const key = picked.join();
       const named = key === '0,1,2,3,4' ? 'Weekdays' : key === '5,6' ? 'Weekends' : key === '0,1,2,3,4,5,6' ? 'Every day'
         : picked.length > 1 ? `${picked.slice(0, -1).map(day => PLURAL[day]).join(', ')} and ${PLURAL[picked[picked.length - 1]]}`
         : PLURAL[picked[0]] ?? 'Never';
-      return `${named} at ${timeWords(schedule.time)}`;
+      return `${named} ${whenWords(schedule.time, schedule.until)}`;
     }
     case 'every':
       if (schedule.minutes % 60) return `Every ${schedule.minutes} minutes`;
@@ -112,6 +143,10 @@ export type ScheduleForm = {
   kind: Schedule['kind'];
   /** "9:00 AM". */
   time: string;
+  /** True when the schedule draws a random time between `time` and `until`. */
+  window: boolean;
+  /** "10:00 AM": the end of the window when `window` is true. */
+  until: string;
   days: string[];
   /** "Dec 19", "2026-12-19" or "12/19": a one-time run's day. */
   date: string;
@@ -120,14 +155,22 @@ export type ScheduleForm = {
 
 /** The picker as it starts for a schedule. */
 export function scheduleForm(schedule: Schedule, now = Date.now()): ScheduleForm {
-  const base: ScheduleForm = {kind: schedule.kind, time: '9:00 AM', days: ['fri'], date: dateWords(new Date(now + DAY)), hours: '2'};
+  const base: ScheduleForm = {kind: schedule.kind, time: '9:00 AM', window: false, until: '10:00 AM', days: ['fri'], date: dateWords(new Date(now + DAY)), hours: '2'};
   switch (schedule.kind) {
     case 'once': {
       const at = new Date(schedule.at);
-      return {...base, date: dateWords(at), time: clock(at.getHours(), at.getMinutes())};
+      const hasWindow = schedule.until !== undefined && schedule.until > schedule.at;
+      const end = hasWindow ? new Date(schedule.until!) : new Date(schedule.at + 60 * 60 * 1000);
+      return {...base, date: dateWords(at), time: clock(at.getHours(), at.getMinutes()), window: hasWindow, until: clock(end.getHours(), end.getMinutes())};
     }
-    case 'daily': return {...base, time: timeWords(schedule.time)};
-    case 'weekly': return {...base, days: schedule.days, time: timeWords(schedule.time)};
+    case 'daily': {
+      const hasWindow = Boolean(schedule.until && schedule.until !== schedule.time);
+      return {...base, time: timeWords(schedule.time), window: hasWindow, until: hasWindow ? timeWords(schedule.until!) : nextHourWords(schedule.time)};
+    }
+    case 'weekly': {
+      const hasWindow = Boolean(schedule.until && schedule.until !== schedule.time);
+      return {...base, days: schedule.days, time: timeWords(schedule.time), window: hasWindow, until: hasWindow ? timeWords(schedule.until!) : nextHourWords(schedule.time)};
+    }
     case 'every': return {...base, hours: String(Math.round((schedule.minutes / 60) * 100) / 100)};
   }
 }
@@ -175,15 +218,28 @@ export function formSchedule(form: ScheduleForm, now = Date.now()): Schedule | s
   }
   const time = readTime(form.time);
   if (!time) return 'Write the time as 9:00 AM.';
-  if (form.kind === 'daily') return {kind: 'daily', time};
+  let until: string | undefined;
+  if (form.window) {
+    const end = readTime(form.until);
+    if (!end) return 'Write the time as 9:00 AM.';
+    if (end !== time) until = end;
+  }
+  if (form.kind === 'daily') return until ? {kind: 'daily', time, until} : {kind: 'daily', time};
   if (form.kind === 'weekly') {
     const days = DAYS.filter(day => form.days.includes(day));
-    return days.length ? {kind: 'weekly', days: [...days], time} : 'Pick at least one day.';
+    if (!days.length) return 'Pick at least one day.';
+    return until ? {kind: 'weekly', days: [...days], time, until} : {kind: 'weekly', days: [...days], time};
   }
   const date = readDate(form.date, now);
   if (!date) return 'Write the day as Dec 19.';
   const [hours, minutes] = time.split(':').map(Number);
   const at = new Date(date.year, date.month, date.day, hours, minutes).getTime();
+  if (until) {
+    const [endHours, endMinutes] = until.split(':').map(Number);
+    let end = new Date(date.year, date.month, date.day, endHours, endMinutes).getTime();
+    if (end <= at) end = new Date(date.year, date.month, date.day + 1, endHours, endMinutes).getTime();
+    return end > now ? {kind: 'once', at, until: end} : 'That time has passed.';
+  }
   return at > now ? {kind: 'once', at} : 'That time has passed.';
 }
 
