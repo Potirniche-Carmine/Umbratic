@@ -9,7 +9,7 @@ import {ModelPicker} from './ModelPicker';
 import {Portal} from './Portal';
 import {ProviderMark} from './ProviderMark';
 import type {Automation, Provider, Schedule, Seat, UmbraticSkill} from './protocol';
-import {DAY_LETTERS, DAYS, formSchedule, scheduleForm, type ScheduleForm} from './schedules';
+import {DAY_LETTERS, DAYS, formSchedule, nextHourWords, readTime, scheduleForm, type ScheduleForm} from './schedules';
 import {automationRunnerLabel} from './team';
 import {themed, useTheme} from './theme';
 
@@ -36,6 +36,12 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
 
   const change = (part: Partial<ScheduleForm>) => { setForm(was => ({...was, ...part})); setRefused(null); };
   const toggle = (day: string) => change({days: form.days.includes(day) ? form.days.filter(each => each !== day) : [...form.days, day]});
+  const toggleWindow = () => {
+    if (form.window) { change({window: false}); return; }
+    const start = readTime(form.time);
+    const end = readTime(form.until);
+    change({window: true, until: !end || (start && end === start) ? nextHourWords(form.time) : form.until});
+  };
   const parsed = formSchedule(form);
   const valid = !!title.trim() && !!prompt.trim() && typeof parsed !== 'string';
 
@@ -48,6 +54,7 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
   const openPicker = () => { measure(runnerRef).then(setPicker); };
   const field = {placeholderTextColor: colors.faint, selectionColor: windows ? undefined : colors.selection};
   const time = <SingleLineInput value={form.time} onChangeText={value => change({time: value})} placeholder="9:00 AM" accessibilityLabel="Time" style={styles.short} />;
+  const until = <SingleLineInput value={form.until} onChangeText={value => change({until: value})} placeholder="10:00 AM" accessibilityLabel="End time" style={styles.short} />;
 
   return <>
     <DialogSheet title="Edit automation" onClose={onClose} style={styles.card} actions={<>
@@ -83,7 +90,14 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
             <Text selectable={false} style={styles.words}>Every</Text>
             <SingleLineInput value={form.hours} onChangeText={value => change({hours: value})} keyboardType="numeric" accessibilityLabel="Hours" style={styles.hours} />
             <Text selectable={false} style={styles.words}>hours</Text>
-          </> : <><Text selectable={false} style={styles.words}>at</Text>{time}</>}
+          </> : <View style={styles.range}>
+            <Hoverable accessibilityRole="button" accessibilityLabel={form.window ? 'Use an exact time' : 'Use a time window'} onPress={toggleWindow}
+              style={({hovered, pressed}) => [styles.mode, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
+              <Text selectable={false} style={styles.words}>{form.window ? 'between' : 'at'}</Text>
+            </Hoverable>
+            {time}
+            {form.window ? <><Text selectable={false} style={styles.words}>and</Text>{until}</> : null}
+          </View>}
         </View>
       </View>
       <View style={styles.group}>
@@ -143,9 +157,11 @@ const useStyles = themed(colors => StyleSheet.create({
   days: {flexDirection: 'row', gap: 4},
   day: {width: 30, height: 30, borderRadius: 15, borderWidth: 1, borderColor: colors.inputBorder, alignItems: 'center', justifyContent: 'center'},
   dayText: {fontSize: 13, fontWeight: '500', color: colors.secondary},
-  when: {flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 36, marginTop: 4},
+  when: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 10, rowGap: 8, minHeight: 36, marginTop: 4},
+  range: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  mode: {paddingHorizontal: 6, paddingVertical: 4, marginHorizontal: -6, borderRadius: 6},
   words: {fontSize: 14, color: colors.secondary},
-  short: {width: 108},
+  short: {width: 96},
   hours: {width: 64},
   skills: {gap: 6},
   skillPill: {borderRadius: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder,

@@ -1157,7 +1157,7 @@ fn lead_tools() -> Value {
                     "prompt": { "type": "string", "description": "What to do at each run, standing on its own." },
                     "schedule": {
                         "type": "object",
-                        "description": "One of {\"kind\":\"once\",\"at\":<ms since 1970>}, {\"kind\":\"daily\",\"time\":\"09:00\"}, {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}, at least 60 minutes."
+                        "description": "One of {\"kind\":\"once\",\"at\":<ms since 1970>}, {\"kind\":\"daily\",\"time\":\"09:00\"}, {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}, at least 60 minutes. `daily`, `weekly` and `once` take an optional `until` (\"08:00\", or ms since 1970 for `once`) that makes each run start at a different random time in that window; use it when the person asks for \"between\", \"around\", \"sometime\" or a random time, rather than picking a fixed time yourself."
                     },
                     "skills": { "type": "array", "items": { "type": "string" }, "description": "Names of Umbratic skills its task follows." },
                     "model": {
