@@ -1494,6 +1494,9 @@ pub struct ClaudeArtifact {
     pub updated_at: String,
     /// A web page, which can be shown here; anything else opens on claude.ai.
     pub page: bool,
+    /// The kind claude.ai listed it as (e.g. "web page", "Design", "Docs").
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// The person's Claude artifacts as they were last listed; `at` is none when they never were.

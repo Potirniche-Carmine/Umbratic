@@ -16,7 +16,7 @@ export function stale(list: ClaudeArtifacts, now: number): boolean {
 
 export function newestFirst(list: (Artifact | ClaudeArtifact)[]): ArtifactItem[] {
   return list.map((item): ArtifactItem => ('url' in item
-    ? {key: item.url, title: item.title, at: Date.parse(item.updatedAt) || 0, page: item.page, provider: null, url: item.url, version: item.updatedAt}
+    ? {key: item.url, title: item.title, at: Date.parse(item.updatedAt) || 0, page: item.page, provider: null, url: item.url, version: item.updatedAt, kind: item.kind}
     : {key: item.id, title: item.title, at: item.updatedAt, page: true, provider: item.provider, artifact: item}))
     .sort((a, b) => b.at - a.at);
 }
