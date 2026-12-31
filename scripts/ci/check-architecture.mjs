@@ -400,7 +400,7 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
     // documents.rs the person's own LibreOffice to show a document, `program` likewise,
     // apps.rs what macOS and Windows read an app's name and icon with,
     // shell.rs the user's shell, and computer.rs the OS window-control and background compositor helpers).
-    const isProvider = rel === 'crates/umbratic-engine/src/providers.rs' || rel === 'crates/umbratic-engine/src/providers/extensions.rs';
+    const isProvider = /^crates\/umbratic-engine\/src\/providers(\/(run|extensions))?\.rs$/.test(rel);
     if (!isProvider) {
       for (const m of prod.matchAll(/Command::new\(([^)]+)\)/g)) {
         const arg = m[1].trim();

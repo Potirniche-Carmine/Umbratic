@@ -1,26 +1,24 @@
-//! Shared Agent Client Protocol (ACP v1) client for CLIs that speak JSON-RPC 2.0 over stdio
-//! (`agy acp`, `grok agent --no-leader stdio`, `opencode acp`).
-//!
-//! One process runs per turn: `initialize`, then `session/new` or `session/resume` (or `session/load`, ignoring
-//! replayed history), then optional `session/set_mode` / `session/set_config_option`, then `session/prompt`.
-//! Streamed `session/update` notifications and `session/request_permission` requests are translated into the same
-//! `Heard` events and `Reply` that every turn already uses, so nothing above `providers::run` changes.
+//! Shared Agent Client Protocol (ACP v1) client (`agy acp`, `grok agent --no-leader stdio`, `opencode acp`).
+//! Parses ACP `session/update` notifications into the shared `Event` enum consumed by `Progress::apply`.
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{Access, MessageImage, StepAct};
+use crate::providers::events::{null_default, Event, ToolMode};
 use crate::providers::{
-    act_of, additive_usage, bridge_binary, clip, clip_end, encode_image, gist, given, hands_out_work, may_show, named_act, picture_path, pictures_in,
-    read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, u64_of, whole, Asked, BridgeEnv, ComputerEnv, Did, Doing, Heard,
-    McpCommand, Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH, STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
+    acp_allow_rule, act_of, additive_usage, bridge_binary, clip, clip_end, contains_bytes, encode_image, gist, given, hands_out_work, may_show, named_act,
+    picture_path, pictures_in, read_stderr_tail, remember_tasks, remembered_tasks, strip_ansi, text_of, todos, trim_ascii_bytes, u64_of, whole, Asked,
+    BridgeEnv, ComputerEnv, Did, Doing, Heard, McpCommand, Progress, Reply, Running, Seen, BROWSER_MCP_NAME, COMPUTER_MCP_NAME, MAX_STEP_BATCH,
+    STDOUT_BUF_BYTES, UMBRATIC_MCP_NAME,
 };
 
 /// How long `initialize`, `session/new`, `session/resume`, `session/load` and config calls may take.
@@ -59,28 +57,32 @@ pub(super) struct Launch<'a> {
     pub local: Option<&'a crate::local::Lease>,
 }
 
-#[derive(Default, Debug)]
-struct Capabilities {
-    load_session: bool,
-    resume_session: bool,
-    additional_directories: bool,
-    system_prompt_append: bool,
-    prompt_image: bool,
-}
+const CAP_LOAD: u8 = 1 << 0;
+const CAP_RESUME: u8 = 1 << 1;
+const CAP_EXTRA_DIRS: u8 = 1 << 2;
+const CAP_SYS_PROMPT: u8 = 1 << 3;
+const CAP_IMAGE: u8 = 1 << 4;
 
-impl Capabilities {
-    fn from_init(result: &Value) -> Self {
-        let caps = &result["agentCapabilities"];
-        let sess = &caps["sessionCapabilities"];
-        let prompt = &caps["promptCapabilities"];
-        Self {
-            load_session: caps["loadSession"].as_bool().unwrap_or(false),
-            resume_session: sess.get("resume").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
-            additional_directories: sess.get("additionalDirectories").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
-            system_prompt_append: sess.get("systemPrompt").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)),
-            prompt_image: prompt["image"].as_bool().unwrap_or(false),
-        }
+fn parse_caps(result: &Value) -> u8 {
+    let (caps, sess) = (&result["agentCapabilities"], &result["agentCapabilities"]["sessionCapabilities"]);
+    let on = |v: Option<&Value>| v.is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    let mut bits = 0u8;
+    if caps["loadSession"].as_bool() == Some(true) {
+        bits |= CAP_LOAD;
     }
+    if on(sess.get("resume")) {
+        bits |= CAP_RESUME;
+    }
+    if on(sess.get("additionalDirectories")) {
+        bits |= CAP_EXTRA_DIRS;
+    }
+    if on(sess.get("systemPrompt")) {
+        bits |= CAP_SYS_PROMPT;
+    }
+    if caps["promptCapabilities"]["image"].as_bool() == Some(true) {
+        bits |= CAP_IMAGE;
+    }
+    bits
 }
 
 /// Shared cancellation state so dropping an in-flight turn future immediately sends `session/cancel` and
@@ -100,10 +102,6 @@ struct CancelGuard {
 }
 
 impl CancelGuard {
-    fn new(state: Arc<Mutex<CancelState>>, write_tx: mpsc::UnboundedSender<String>, child: tokio::process::Child, running: Running) -> Self {
-        Self { state, write_tx, child: Some(child), running: Some(running) }
-    }
-
     fn finish(mut self) -> (tokio::process::Child, Running) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).finished = true;
         (self.child.take().expect("child present"), self.running.take().expect("running present"))
@@ -118,24 +116,13 @@ impl Drop for CancelGuard {
         }
         state.finished = true;
         for id in state.pending_permissions.drain(..) {
-            let reply = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {"outcome": {"outcome": "cancelled"}}
-            });
-            let _ = self.write_tx.send(format!("{reply}\n"));
+            let _ = self.write_tx.send(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}})));
         }
         if let Some(sid) = state.session_id.take() {
-            let cancel = json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": {"sessionId": sid}
-            });
-            let _ = self.write_tx.send(format!("{cancel}\n"));
+            let _ = self.write_tx.send(format!("{}\n", json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})));
         }
         drop(state);
-        let child = self.child.take();
-        let running = self.running.take();
+        let (child, running) = (self.child.take(), self.running.take());
         if child.is_some() || running.is_some() {
             // Give the writer task and CLI a brief window to receive `session/cancel` and cancelled permission
             // outcomes before `kill_on_drop` / `Running::drop` kills the process group.
@@ -159,7 +146,6 @@ struct ToolState {
     raw_input: Value,
     locations: Vec<String>,
     logged: bool,
-    is_command: bool,
     is_background: bool,
     within: Option<String>,
     act: Option<StepAct>,
@@ -193,255 +179,152 @@ pub(super) async fn run_child(mut child: tokio::process::Child, launch: Launch<'
         let _ = stdin.shutdown().await;
     });
 
-    let guard = CancelGuard::new(Arc::clone(&state), write_tx.clone(), child, running);
-    let outcome = run_io(stdout, write_tx, state, &launch, heard).await;
+    let guard = CancelGuard { state: Arc::clone(&state), write_tx: write_tx.clone(), child: Some(child), running: Some(running) };
+    let outcome = Box::pin(run_io(stdout, write_tx, state, &launch, heard)).await;
     let (mut child, running) = guard.finish();
     let _ = stdin_task.await;
 
     // Close stdin cleanly and give the ACP server a short moment to exit on EOF before stopping its process group.
-    let status = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        Ok(Ok(status)) => Some(status),
-        _ => {
-            drop(running);
-            child.wait().await.ok()
-        }
-    };
+    if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+        drop(running);
+        let _ = child.wait().await;
+    }
     let complaints = strip_ansi(&complaints.await.unwrap_or_default());
-
     match outcome {
         Ok(reply) => Ok(reply),
-        Err(error) => {
-            if !complaints.trim().is_empty() && error.contains("closed before") {
-                Err(format!("{} could not run: {}", launch.name, clip_end(&complaints)))
-            } else if status.is_some_and(|s| !s.success()) && !complaints.trim().is_empty() && !error.contains(&complaints) {
-                Err(error)
-            } else {
-                Err(error)
-            }
+        Err(error) if !complaints.trim().is_empty() && error.contains("closed before") => {
+            Err(format!("{} could not run: {}", launch.name, clip_end(&complaints)))
         }
+        Err(error) => Err(error),
     }
 }
 
+fn send_rpc(tx: &mpsc::UnboundedSender<String>, name: &str, msg: &Value) -> Result<(), String> {
+    tx.send(format!("{msg}\n")).map_err(|_| format!("{name} closed its input."))
+}
+
+fn build_session_params(launch: &Launch<'_>, caps: u8, existing: Option<&str>) -> Result<Value, String> {
+    let mut params = Map::new();
+    if let Some(sid) = existing {
+        params.insert("sessionId".into(), json!(sid));
+    }
+    params.insert("cwd".into(), json!(absolute_path(launch.folder)));
+    params.insert("mcpServers".into(), Value::Array(build_mcp_servers(launch)?));
+    let extra_dirs: Vec<String> = launch.extra_folders.iter().map(|d| absolute_path(Path::new(d))).collect();
+    if caps & CAP_EXTRA_DIRS != 0 && !extra_dirs.is_empty() {
+        params.insert("additionalDirectories".into(), json!(extra_dirs));
+    }
+    if caps & CAP_SYS_PROMPT != 0 {
+        if let Some(system) = launch.system.filter(|s| !s.trim().is_empty()) {
+            params.insert("systemPrompt".into(), json!({"mode": "append", "content": [{"type": "text", "text": system}]}));
+        }
+    }
+    if let Some(meta) = launch.session_meta.as_ref().filter(|m| !m.is_empty()) {
+        params.insert("_meta".into(), Value::Object(meta.clone()));
+    }
+    Ok(Value::Object(params))
+}
+
+async fn negotiate_session<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    line_buf: &mut Vec<u8>,
+    write_tx: &mpsc::UnboundedSender<String>,
+    launch: &Launch<'_>,
+    next_id: &mut u64,
+) -> Result<(u8, String, Value), String> {
+    let mut call = |method: &str, params: Value| -> Result<u64, String> {
+        let id = *next_id;
+        *next_id += 1;
+        send_rpc(write_tx, launch.name, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
+        Ok(id)
+    };
+    // 1. initialize
+    let init_id = call(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "umbratic", "title": "Umbratic", "version": env!("CARGO_PKG_VERSION")}}),
+    )?;
+    let caps = parse_caps(&wait_response(reader, line_buf, write_tx, init_id, launch.name).await?);
+
+    // 2. session/new or session/resume or session/load
+    let (method, existing) = match launch.session {
+        Some(sid) if caps & CAP_RESUME != 0 => ("session/resume", Some(sid)),
+        Some(sid) if caps & CAP_LOAD != 0 => ("session/load", Some(sid)),
+        Some(_) => return Err(format!("{} does not support resuming sessions.", launch.name)),
+        None => ("session/new", None),
+    };
+    let sess_id_req = call(method, build_session_params(launch, caps, existing)?)?;
+    // `wait_response` ignores `session/update` notifications while waiting for `session/load`,
+    // preventing replayed conversation history from duplicating messages or steps.
+    let session_res = wait_response(reader, line_buf, write_tx, sess_id_req, launch.name).await?;
+    let session_id = match (text_of(&session_res["sessionId"]), existing) {
+        (Some(sid), _) => sid,
+        (None, Some(sid)) => sid.to_owned(),
+        (None, None) => return Err(format!("{} did not return a session ID.", launch.name)),
+    };
+
+    // 3. Configure mode, model, and effort via ACP session methods when advertised.
+    let mut config_options = session_res["configOptions"].as_array().cloned().unwrap_or_default();
+    if let Some(mode_id) = pick_mode(&session_res, &config_options, &launch.mode_candidates) {
+        if current_mode(&session_res, &config_options).as_deref() != Some(mode_id.as_str()) {
+            let id = call("session/set_mode", json!({"sessionId": &session_id, "modeId": mode_id}))?;
+            let _ = wait_response(reader, line_buf, write_tx, id, launch.name).await;
+        }
+    }
+    if let Some(wanted_model) = launch.model.as_deref() {
+        if let Some((config_id, value_id)) = find_config_choice(&config_options, "model", &["model"], wanted_model, true) {
+            if config_current_value(&config_options, &config_id).as_deref() != Some(value_id.as_str()) {
+                let id = call("session/set_config_option", json!({"sessionId": &session_id, "configId": config_id, "value": value_id}))?;
+                if let Ok(res) = wait_response(reader, line_buf, write_tx, id, launch.name).await {
+                    if let Some(updated) = res["configOptions"].as_array() {
+                        config_options = updated.clone();
+                    }
+                }
+            }
+        } else if let Some(models) = session_res.get("models").filter(|v| v.is_object()) {
+            let resolved = pick_available_model(models, wanted_model, launch.effort.as_deref())
+                .ok_or_else(|| format!("{} model catalog unavailable on startup.", launch.name))?;
+            if text_of(&models["currentModelId"]).as_deref() != Some(resolved.as_str()) {
+                let id = call("session/set_model", json!({"sessionId": &session_id, "modelId": &resolved}))?;
+                let _ = wait_response(reader, line_buf, write_tx, id, launch.name).await;
+            }
+        } else if launch.name == "Antigravity" && (launch.session.is_none() || caps & CAP_RESUME != 0) {
+            return Err(format!("{} model catalog unavailable on startup.", launch.name));
+        }
+    }
+    if let Some(wanted_effort) = launch.effort.as_deref() {
+        if let Some((config_id, value_id)) = find_config_choice(&config_options, "thought_level", &["thought_level", "effort", "variant"], wanted_effort, false)
+        {
+            if config_current_value(&config_options, &config_id).as_deref() != Some(value_id.as_str()) {
+                let id = call("session/set_config_option", json!({"sessionId": &session_id, "configId": config_id, "value": value_id}))?;
+                let _ = wait_response(reader, line_buf, write_tx, id, launch.name).await;
+            }
+        }
+    }
+    Ok((caps, session_id, session_res))
+}
+
 /// Core ACP JSON-RPC driver over arbitrary async read/write streams (tested directly with `tokio::io::duplex`).
-async fn run_io<R>(
+async fn run_io<R: AsyncRead + Unpin>(
     stdout: R,
     write_tx: mpsc::UnboundedSender<String>,
     cancel_state: Arc<Mutex<CancelState>>,
     launch: &Launch<'_>,
     mut heard: impl FnMut(Heard),
-) -> Result<Reply, String>
-where
-    R: AsyncRead + Unpin,
-{
+) -> Result<Reply, String> {
     let mut reader = BufReader::with_capacity(STDOUT_BUF_BYTES, stdout);
     let mut line_buf = Vec::with_capacity(4096);
-    let mut next_id: u64 = 1;
-    let mut alloc_id = || {
-        let id = next_id;
-        next_id += 1;
-        id
-    };
+    let mut next_id = 1u64;
 
-    let send = |tx: &mpsc::UnboundedSender<String>, msg: &Value| -> Result<(), String> {
-        tx.send(format!("{msg}\n")).map_err(|_| format!("{} closed its input.", launch.name))
-    };
-
-    // 1. initialize
-    let init_id = alloc_id();
-    send(
-        &write_tx,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": init_id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "umbratic",
-                    "title": "Umbratic",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }
-        }),
-    )?;
-    let init_res = wait_response(&mut reader, &mut line_buf, &write_tx, init_id, launch.name, SETUP_TIMEOUT).await?;
-    let caps = Capabilities::from_init(&init_res);
-
-    // 2. session/new or session/resume or session/load
-    let cwd = absolute_path(launch.folder);
-    let mcp_servers = build_mcp_servers(launch)?;
-    let extra_dirs: Vec<String> = launch.extra_folders.iter().map(|dir| absolute_path(Path::new(dir))).collect();
-
-    let (session_id, session_res) = if let Some(existing) = launch.session {
-        let method = if caps.resume_session {
-            "session/resume"
-        } else if caps.load_session {
-            "session/load"
-        } else {
-            return Err(format!("{} does not support resuming sessions.", launch.name));
-        };
-        let req_id = alloc_id();
-        let mut params = Map::new();
-        params.insert("sessionId".into(), json!(existing));
-        params.insert("cwd".into(), json!(cwd));
-        params.insert("mcpServers".into(), Value::Array(mcp_servers));
-        if caps.additional_directories && !extra_dirs.is_empty() {
-            params.insert("additionalDirectories".into(), json!(extra_dirs));
-        }
-        if caps.system_prompt_append {
-            if let Some(system) = launch.system.filter(|s| !s.trim().is_empty()) {
-                params.insert("systemPrompt".into(), json!({"mode": "append", "content": [{"type": "text", "text": system}]}));
-            }
-        }
-        if let Some(meta) = &launch.session_meta {
-            if !meta.is_empty() {
-                params.insert("_meta".into(), Value::Object(meta.clone()));
-            }
-        }
-        send(&write_tx, &json!({"jsonrpc": "2.0", "id": req_id, "method": method, "params": Value::Object(params)}))?;
-        // Note: `wait_response` ignores `session/update` notifications while waiting for `session/load`,
-        // preventing replayed conversation history from duplicating messages or steps.
-        let res = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await?;
-        let sid = text_of(&res["sessionId"]).unwrap_or_else(|| existing.to_owned());
-        (sid, res)
-    } else {
-        let req_id = alloc_id();
-        let mut params = Map::new();
-        params.insert("cwd".into(), json!(cwd));
-        params.insert("mcpServers".into(), Value::Array(mcp_servers));
-        if caps.additional_directories && !extra_dirs.is_empty() {
-            params.insert("additionalDirectories".into(), json!(extra_dirs));
-        }
-        if caps.system_prompt_append {
-            if let Some(system) = launch.system.filter(|s| !s.trim().is_empty()) {
-                params.insert("systemPrompt".into(), json!({"mode": "append", "content": [{"type": "text", "text": system}]}));
-            }
-        }
-        if let Some(meta) = &launch.session_meta {
-            if !meta.is_empty() {
-                params.insert("_meta".into(), Value::Object(meta.clone()));
-            }
-        }
-        send(&write_tx, &json!({"jsonrpc": "2.0", "id": req_id, "method": "session/new", "params": Value::Object(params)}))?;
-        let res = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await?;
-        let sid = text_of(&res["sessionId"]).ok_or_else(|| format!("{} did not return a session ID.", launch.name))?;
-        (sid, res)
-    };
-
+    let (caps, session_id, session_res) = negotiate_session(&mut reader, &mut line_buf, &write_tx, launch, &mut next_id).await?;
     cancel_state.lock().unwrap_or_else(|p| p.into_inner()).session_id = Some(session_id.clone());
     heard(Heard::Session(session_id.clone()));
 
-    // 3. Configure mode, model, and effort via ACP session methods when advertised.
-    let mut config_options = session_res["configOptions"].as_array().cloned().unwrap_or_default();
-    if let Some(mode_id) = pick_mode(&session_res, &config_options, &launch.mode_candidates) {
-        let current = current_mode(&session_res, &config_options);
-        if current.as_deref() != Some(mode_id.as_str()) {
-            let req_id = alloc_id();
-            send(
-                &write_tx,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "session/set_mode",
-                    "params": {"sessionId": &session_id, "modeId": mode_id}
-                }),
-            )?;
-            let _ = wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await;
-        }
-    }
-
-    if let Some(wanted_model) = launch.model.as_deref() {
-        if let Some((config_id, value_id)) = find_config_choice(&config_options, "model", &["model"], wanted_model, true) {
-            let current = config_current_value(&config_options, &config_id);
-            if current.as_deref() != Some(value_id.as_str()) {
-                let req_id = alloc_id();
-                send(
-                    &write_tx,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "session/set_config_option",
-                        "params": {"sessionId": &session_id, "configId": config_id, "value": value_id}
-                    }),
-                )?;
-                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
-                    Ok(res) => {
-                        crate::log_info!("acp", "{}: set model config `{}` -> `{}`", launch.name, config_id, value_id);
-                        if let Some(updated) = res["configOptions"].as_array() {
-                            config_options = updated.clone();
-                        }
-                    }
-                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, value_id),
-                }
-            }
-        } else if let Some(models) = session_res.get("models").filter(|v| v.is_object()) {
-            let Some(resolved_model) = pick_available_model(models, wanted_model, launch.effort.as_deref()) else {
-                return Err(format!("{} model catalog unavailable on startup.", launch.name));
-            };
-            let current = text_of(&models["currentModelId"]);
-            if current.as_deref() != Some(resolved_model.as_str()) {
-                let req_id = alloc_id();
-                send(
-                    &write_tx,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "session/set_model",
-                        "params": {"sessionId": &session_id, "modelId": &resolved_model}
-                    }),
-                )?;
-                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
-                    Ok(_) => crate::log_info!("acp", "{}: set model -> `{}`", launch.name, resolved_model),
-                    Err(err) => crate::log_warn!("acp", "{}: failed to set model `{}`: {err}", launch.name, resolved_model),
-                }
-            }
-        } else if launch.name == "Antigravity" && (launch.session.is_none() || caps.resume_session) {
-            return Err(format!("{} model catalog unavailable on startup.", launch.name));
-        }
-    }
-
-    if let Some(wanted_effort) = launch.effort.as_deref() {
-        if let Some((config_id, value_id)) = find_config_choice(&config_options, "thought_level", &["thought_level", "effort", "variant"], wanted_effort, false)
-        {
-            let current = config_current_value(&config_options, &config_id);
-            if current.as_deref() != Some(value_id.as_str()) {
-                let req_id = alloc_id();
-                send(
-                    &write_tx,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": "session/set_config_option",
-                        "params": {"sessionId": &session_id, "configId": config_id, "value": value_id}
-                    }),
-                )?;
-                match wait_response(&mut reader, &mut line_buf, &write_tx, req_id, launch.name, SETUP_TIMEOUT).await {
-                    Ok(_) => crate::log_info!("acp", "{}: set effort `{}` (`{}`) = `{}`", launch.name, config_id, wanted_effort, value_id),
-                    Err(err) => crate::log_warn!("acp", "{}: rejected effort `{}` (`{}`): {err}", launch.name, wanted_effort, value_id),
-                }
-            } else {
-                crate::log_info!("acp", "{}: effort `{}` already `{}`", launch.name, config_id, value_id);
-            }
-        } else {
-            crate::log_warn!("acp", "{}: requested effort `{}` not found in session configOptions", launch.name, wanted_effort);
-        }
-    }
-
-    // 4. Send session/prompt
-    let prompt_blocks = build_prompt_blocks(launch, caps.prompt_image)?;
-    let mut prompt_id = alloc_id();
-    send(
+    let mut prompt_id = next_id;
+    next_id += 1;
+    send_rpc(
         &write_tx,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": prompt_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": &session_id,
-                "prompt": prompt_blocks,
-            }
-        }),
+        launch.name,
+        &json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": {"sessionId": &session_id, "prompt": build_prompt_blocks(launch, caps & CAP_IMAGE != 0)?}}),
     )?;
 
     // 5. Stream session/update notifications and handle session/request_permission until prompt response arrives.
@@ -453,20 +336,13 @@ where
         ..Progress::default()
     };
     if let Some(window) = session_model_window(&session_res, launch.model.as_deref()) {
-        progress.record_window(window);
+        progress.apply(Event::Window(window));
     }
     let mut tool_calls: HashMap<String, ToolState> = HashMap::new();
     let mut pending_perms: Vec<PendingPermission> = Vec::new();
     let mut pending_did: Vec<Did> = Vec::new();
-    let mut last_doing: Option<String> = None;
-    let mut last_stream_at: Option<std::time::Instant> = None;
-    let mut last_stream_len: usize = 0;
-    let mut last_speed: Option<f64> = None;
-    let mut prompt_done = false;
-    // What it was not allowed since it last wrote anything, and how often it was told to go on after that.
-    let mut refused: Vec<String> = Vec::new();
-    let mut went_on = 0;
-    const STREAM_INTERVAL: Duration = Duration::from_millis(50);
+    let (mut last_doing, mut last_stream_at, mut last_stream_len, mut last_speed) = (None::<String>, None::<std::time::Instant>, 0usize, None::<f64>);
+    let (mut prompt_done, mut refused, mut went_on) = (false, Vec::<String>::new(), 0usize);
     // Only lead/DM turns (which carry the MCP bridge) display live streamed text; skip cloning cumulative text for workers/subagents.
     let emit_streams = launch.bridge.is_some();
     let mut speed_tick = if launch.local.is_some() {
@@ -478,36 +354,21 @@ where
         None
     };
 
-    loop {
-        if prompt_done {
-            break;
-        }
+    while !prompt_done {
         line_buf.clear();
-
-        let next_event = tokio::select! {
-            read = reader.read_until(b'\n', &mut line_buf) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(_) => LoopEvent::Line,
-            },
+        let ev = tokio::select! {
+            read = reader.read_until(b'\n', &mut line_buf) => match read { Ok(0) | Err(_) => break, Ok(_) => LoopEvent::Line },
             (idx, answer) = wait_any_permission(&mut pending_perms), if !pending_perms.is_empty() => LoopEvent::Answered(idx, answer),
-            _ = async {
-                if let Some(tick) = speed_tick.as_mut() {
-                    tick.tick().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if speed_tick.is_some() => LoopEvent::SpeedTick,
+            _ = async { if let Some(t) = speed_tick.as_mut() { t.tick().await; } else { std::future::pending::<()>().await; } }, if speed_tick.is_some() => LoopEvent::SpeedTick,
         };
-
-        match next_event {
+        match ev {
             LoopEvent::Answered(idx, answer) => {
                 let perm = pending_perms.remove(idx);
                 remove_pending_cancel(&cancel_state, &perm.rpc_id);
                 if answer == Ok(false) {
                     refused.push(perm.what);
                 }
-                let reply = permission_response(&perm.rpc_id, &perm.options, answer);
-                let _ = send(&write_tx, &reply);
+                let _ = send_rpc(&write_tx, launch.name, &permission_response(&perm.rpc_id, &perm.options, answer.ok(), false));
                 continue;
             }
             LoopEvent::SpeedTick => {
@@ -522,17 +383,17 @@ where
             LoopEvent::Line => {}
         }
 
-        let trimmed = super::trim_ascii_bytes(&line_buf);
+        let trimmed = trim_ascii_bytes(&line_buf);
         if trimmed.first() != Some(&b'{') {
             continue;
         }
         // Skip parsing high-rate thinking chunks (whose content is discarded) once we already reported "Thinking".
         if last_doing.as_deref() == Some("Thinking")
-            && (super::contains_bytes(trimmed, br#""method":"session/update""#) || super::contains_bytes(trimmed, br#""method": "session/update""#))
-            && super::contains_bytes(trimmed, br#""agent_thought_chunk""#)
-            && !super::contains_bytes(trimmed, br#""stopReason""#)
+            && (contains_bytes(trimmed, br#""method":"session/update""#) || contains_bytes(trimmed, br#""method": "session/update""#))
+            && contains_bytes(trimmed, br#""agent_thought_chunk""#)
+            && !contains_bytes(trimmed, br#""stopReason""#)
         {
-            progress.idle = false;
+            progress.apply(Event::Idle(false));
             continue;
         }
         let Ok(msg) = serde_json::from_slice::<Value>(trimmed) else { continue };
@@ -540,41 +401,35 @@ where
         // Check if this is the response to our `session/prompt` request.
         if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
             if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
-                progress.error = Some(format_rpc_error(error));
+                progress.apply(Event::Error(format_rpc_error(error)));
             } else if let Some(result) = msg.get("result") {
-                record_prompt_usage(result, &mut progress);
+                for ev in prompt_usage_events(result) {
+                    progress.apply(ev);
+                }
                 let stop = result["stopReason"].as_str();
                 // Antigravity ends the whole turn, as if it were done, at the first thing it is not allowed. It keeps
                 // the session, so it is told what happened and goes on.
                 if !refused.is_empty() && matches!(stop, Some("end_turn" | "cancelled")) {
                     if went_on < MAX_GO_ON {
                         went_on += 1;
-                        crate::log_info!("acp", "{}: its turn ended at something not allowed; going on ({went_on})", launch.name);
-                        prompt_id = alloc_id();
+                        prompt_id = next_id;
+                        next_id += 1;
                         let text = go_on_without(&std::mem::take(&mut refused), launch.access);
-                        send(
+                        send_rpc(
                             &write_tx,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": prompt_id,
-                                "method": "session/prompt",
-                                "params": {"sessionId": &session_id, "prompt": [{"type": "text", "text": text}]}
-                            }),
+                            launch.name,
+                            &json!({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": {"sessionId": &session_id, "prompt": [{"type": "text", "text": text}]}}),
                         )?;
                         continue;
                     }
-                    progress.error = Some(format!("It kept asking for what it is not allowed. The last was {}", refused.join(", ")));
+                    progress.apply(Event::Error(format!("It kept asking for what it is not allowed. The last was {}", refused.join(", "))));
                 }
                 match stop {
-                    Some("cancelled") => {
-                        if progress.error.is_none() {
-                            progress.error = Some("Stopped before finishing.".to_owned());
-                        }
+                    Some("cancelled") if progress.error.is_none() => {
+                        progress.apply(Event::Error("Stopped before finishing.".to_owned()));
                     }
-                    Some("refusal") => {
-                        if progress.text.as_deref().unwrap_or_default().trim().is_empty() && progress.error.is_none() {
-                            progress.error = Some("The agent refused the request.".to_owned());
-                        }
+                    Some("refusal") if progress.text.as_deref().unwrap_or_default().trim().is_empty() && progress.error.is_none() => {
+                        progress.apply(Event::Error("The agent refused the request.".to_owned()));
                     }
                     _ => {}
                 }
@@ -586,80 +441,78 @@ where
         // Agent -> Client request (has both `id` and `method`).
         if let (Some(rpc_id), Some(method)) = (msg.get("id").filter(|v| !v.is_null()), msg["method"].as_str()) {
             if method == "session/request_permission" {
-                let no =
-                    handle_permission_request(rpc_id.clone(), &msg["params"], launch, &tool_calls, &write_tx, &cancel_state, &mut pending_perms, &mut heard)?;
-                refused.extend(no);
+                let mut ctx = PermCtx { launch, tool_calls: &tool_calls, write_tx: &write_tx, cancel_state: &cancel_state, pending_perms: &mut pending_perms };
+                refused.extend(ctx.handle(rpc_id.clone(), &msg["params"], &mut heard)?);
             } else {
                 // Unknown client method: reply with Method not found so the agent never blocks indefinitely.
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": rpc_id,
-                    "error": {"code": -32601, "message": format!("Method not supported by Umbratic: {method}")}
-                });
-                let _ = send(&write_tx, &err);
+                let _ = send_rpc(
+                    &write_tx,
+                    launch.name,
+                    &json!({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": format!("Method not supported by Umbratic: {method}")}}),
+                );
             }
             continue;
         }
 
         // Agent -> Client notification (`session/update` or Grok's `_x.ai/session_notification`).
-        let method = msg["method"].as_str();
-        if method == Some("session/update") {
-            let update = &msg["params"]["update"];
-            let update_kind = update["sessionUpdate"].as_str();
-            // It answers after a refusal: its turn did not end there.
-            if update_kind == Some("agent_message_chunk") && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty()) {
-                refused.clear();
-            }
-            if let Some(doing) = apply_session_update(update, &mut tool_calls, &mut progress).map(gist) {
-                if last_doing.as_deref() != Some(doing.as_str()) {
-                    last_doing = Some(doing.clone());
-                    heard(Heard::Doing(doing));
+        match msg["method"].as_str() {
+            Some("session/update") => {
+                let Ok(update) = serde_json::from_value::<AcpUpdate>(msg["params"]["update"].clone()) else { continue };
+                let is_msg_chunk = matches!(&update, AcpUpdate::AgentMessageChunk { .. });
+                let is_tool_call = matches!(&update, AcpUpdate::ToolCall(_));
+                if let AcpUpdate::AgentMessageChunk { content } = &update {
+                    // It answers after a refusal: its turn did not end there.
+                    if content.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                        refused.clear();
+                    }
                 }
-            }
-            if emit_streams && update_kind == Some("agent_message_chunk") {
-                if let Some(text) = progress.text.as_deref() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() && text.len() != last_stream_len {
-                        let due = last_stream_at.is_none_or(|at| at.elapsed() >= STREAM_INTERVAL);
-                        if due {
-                            last_stream_at = Some(std::time::Instant::now());
-                            last_stream_len = text.len();
-                            heard(Heard::Stream(trimmed.to_owned()));
+                for ev in acp_events(update, &mut tool_calls, &progress.folder) {
+                    if let Some(doing) = progress.apply(ev).map(gist) {
+                        if last_doing.as_deref() != Some(doing.as_str()) {
+                            last_doing = Some(doing.clone());
+                            heard(Heard::Doing(doing));
                         }
                     }
                 }
-            } else if emit_streams && update_kind == Some("tool_call") && last_stream_len > 0 {
-                last_stream_len = 0;
-                last_stream_at = None;
-                heard(Heard::Stream(String::new()));
-            }
-            // What the agent wrote as it handed out work is told now, after the steps that led to it.
-            if let Some(status) = progress.status() {
-                if !pending_did.is_empty() {
+                if emit_streams && is_msg_chunk {
+                    if let Some(text) = progress.text.as_deref() {
+                        let t = text.trim();
+                        if !t.is_empty() && text.len() != last_stream_len && last_stream_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                            (last_stream_at, last_stream_len) = (Some(std::time::Instant::now()), text.len());
+                            heard(Heard::Stream(t.to_owned()));
+                        }
+                    }
+                } else if emit_streams && is_tool_call && last_stream_len > 0 {
+                    (last_stream_len, last_stream_at) = (0, None);
+                    heard(Heard::Stream(String::new()));
+                }
+                // What the agent wrote as it handed out work is told now, after the steps that led to it.
+                if let Some(status) = progress.status() {
+                    if !pending_did.is_empty() {
+                        heard(Heard::Did(std::mem::take(&mut pending_did)));
+                    }
+                    heard(Heard::Said(status));
+                }
+                pending_did.extend(progress.ready());
+                if !pending_did.is_empty() && (reader.buffer().is_empty() || pending_did.len() >= MAX_STEP_BATCH) {
                     heard(Heard::Did(std::mem::take(&mut pending_did)));
                 }
-                heard(Heard::Said(status));
+                if let Some(usage) = progress.usage.take() {
+                    heard(Heard::Usage(usage));
+                }
             }
-            let ready = progress.ready();
-            if !ready.is_empty() {
-                pending_did.extend(ready);
-            }
-            if !pending_did.is_empty() && (reader.buffer().is_empty() || pending_did.len() >= MAX_STEP_BATCH) {
-                heard(Heard::Did(std::mem::take(&mut pending_did)));
-            }
-            if let Some(usage) = progress.usage.take() {
-                heard(Heard::Usage(usage));
-            }
-        } else if method == Some("_x.ai/session_notification") {
-            let update = &msg["params"]["update"];
-            if update["sessionUpdate"].as_str() == Some("response_completed") {
-                if let Some((total, cached)) = additive_usage(&update["usage"]) {
-                    progress.record_usage(total, cached, None);
-                    if let Some(usage) = progress.usage.take() {
-                        heard(Heard::Usage(usage));
+            Some("_x.ai/session_notification") => {
+                let update = &msg["params"]["update"];
+                if update["sessionUpdate"].as_str() == Some("response_completed") {
+                    if let Some((tokens, cached)) = additive_usage(&update["usage"]) {
+                        progress.apply(Event::Usage { tokens, cached, window: None, fallback: false });
+                        if let Some(usage) = progress.usage.take() {
+                            heard(Heard::Usage(usage));
+                        }
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -667,23 +520,17 @@ where
     for perm in pending_perms.drain(..) {
         remove_pending_cancel(&cancel_state, &perm.rpc_id);
     }
-
     if let Some(usage) = progress.usage.take() {
         heard(Heard::Usage(usage));
     }
-
     if last_stream_len > 0 {
         heard(Heard::Stream(String::new()));
     }
-    let rest = progress.rest();
+    pending_did.extend(progress.rest());
     remember_tasks(progress.session.as_deref().or(launch.session), std::mem::take(&mut progress.tasks));
-    if !rest.is_empty() {
-        pending_did.extend(rest);
-    }
     if !pending_did.is_empty() {
         heard(Heard::Did(pending_did));
     }
-
     if let Some(error) = progress.error {
         return Err(format!("{} could not finish its turn: {}", launch.name, clip_end(&strip_ansi(&error))));
     }
@@ -695,7 +542,7 @@ where
             Ok(Reply { text: text.trim().to_owned(), answers: Vec::new(), session: progress.session, speed: None })
         }
         // Its status said what it had to say.
-        _ if launch.allow_empty_reply || progress.status_told.is_some() => {
+        _ if launch.allow_empty_reply || progress.status_was_told() => {
             Ok(Reply { text: String::new(), answers: Vec::new(), session: progress.session, speed: None })
         }
         _ => Err(format!("{} ended its turn without an answer.", launch.name)),
@@ -736,23 +583,20 @@ async fn wait_response<R: AsyncRead + Unpin>(
     write_tx: &mpsc::UnboundedSender<String>,
     expected_id: u64,
     name: &str,
-    limit: Duration,
 ) -> Result<Value, String> {
     let wait = async {
         loop {
             line_buf.clear();
-            let read = reader.read_until(b'\n', line_buf).await.map_err(|error| format!("{name} stopped unexpectedly: {error}."))?;
-            if read == 0 {
+            if reader.read_until(b'\n', line_buf).await.map_err(|e| format!("{name} stopped unexpectedly: {e}."))? == 0 {
                 return Err(format!("{name} closed before answering."));
             }
-            let trimmed = super::trim_ascii_bytes(line_buf);
+            let trimmed = trim_ascii_bytes(line_buf);
             if trimmed.first() != Some(&b'{') {
                 continue;
             }
-            // During `session/load`, CLIs replay historical `session/update` notifications; skip full DOM parsing.
-            if (super::contains_bytes(trimmed, br#""method":"session/update""#) || super::contains_bytes(trimmed, br#""method": "session/update""#))
-                && !super::contains_bytes(trimmed, br#""result""#)
-                && !super::contains_bytes(trimmed, br#""error""#)
+            if (contains_bytes(trimmed, br#""method":"session/update""#) || contains_bytes(trimmed, br#""method": "session/update""#))
+                && !contains_bytes(trimmed, br#""result""#)
+                && !contains_bytes(trimmed, br#""error""#)
             {
                 continue;
             }
@@ -765,24 +609,22 @@ async fn wait_response<R: AsyncRead + Unpin>(
             }
             // Reply to any unexpected request during setup so the CLI doesn't deadlock.
             if let (Some(id), Some(method)) = (msg.get("id").filter(|v| !v.is_null()), msg["method"].as_str()) {
-                let err = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32601, "message": format!("Method not supported during setup: {method}")}
-                });
-                let _ = write_tx.send(format!("{err}\n"));
+                let _ = write_tx.send(format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not supported during setup: {method}")}})
+                ));
             }
         }
     };
-    tokio::time::timeout(limit, wait).await.map_err(|_| format!("{name} took too long to start its session."))?
+    tokio::time::timeout(SETUP_TIMEOUT, wait).await.map_err(|_| format!("{name} took too long to start its session."))?
 }
 
 fn format_rpc_error(error: &Value) -> String {
-    let message = text_of(&error["message"]).unwrap_or_else(|| "ACP request failed.".to_owned());
-    let detail = error.get("data").and_then(|data| text_of(data).or_else(|| text_of(&data["message"])).or_else(|| text_of(&data["details"])));
+    let msg = text_of(&error["message"]).unwrap_or_else(|| "ACP request failed.".to_owned());
+    let detail = error.get("data").and_then(|d| text_of(d).or_else(|| text_of(&d["message"])).or_else(|| text_of(&d["details"])));
     match detail {
-        Some(detail) if !message.contains(&detail) => format!("{message}: {detail}"),
-        _ => message,
+        Some(d) if !msg.contains(&d) => format!("{msg}: {d}"),
+        _ => msg,
     }
 }
 
@@ -798,72 +640,38 @@ fn absolute_path(path: &Path) -> String {
 pub(super) fn build_mcp_servers(launch: &Launch<'_>) -> Result<Vec<Value>, String> {
     let mut servers = Vec::new();
     if let Some((command, args)) = launch.browser {
-        servers.push(json!({
-            "name": BROWSER_MCP_NAME,
-            "command": command,
-            "args": args,
-            "env": [],
-        }));
+        servers.push(json!({"name": BROWSER_MCP_NAME, "command": command, "args": args, "env": []}));
     }
-    if let Some(computer) = launch.computer.filter(|_| launch.access != Access::Read) {
-        let binary = bridge_binary()?;
-        servers.push(json!({
-            "name": COMPUTER_MCP_NAME,
-            "command": binary,
-            "args": ["--mcp-computer"],
-            "env": [
-                {"name": crate::mcp::ENV_COMPUTER_PORT, "value": computer.port.to_string()},
-                {"name": crate::mcp::ENV_COMPUTER_TOKEN, "value": computer.token},
-            ],
-        }));
+    if let Some(c) = launch.computer.filter(|_| launch.access != Access::Read) {
+        servers.push(json!({"name": COMPUTER_MCP_NAME, "command": bridge_binary()?, "args": ["--mcp-computer"], "env": [{"name": crate::mcp::ENV_COMPUTER_PORT, "value": c.port.to_string()}, {"name": crate::mcp::ENV_COMPUTER_TOKEN, "value": c.token}]}));
     }
-    if let Some(bridge) = launch.bridge {
-        let binary = bridge_binary()?;
-        servers.push(json!({
-            "name": UMBRATIC_MCP_NAME,
-            "command": binary,
-            "args": ["--mcp-bridge"],
-            "env": [
-                {"name": crate::mcp::ENV_PORT, "value": bridge.port.to_string()},
-                {"name": crate::mcp::ENV_TOKEN, "value": bridge.token},
-                {"name": crate::mcp::ENV_TOOLS, "value": bridge.tools_env()},
-            ],
-        }));
+    if let Some(b) = launch.bridge {
+        servers.push(json!({"name": UMBRATIC_MCP_NAME, "command": bridge_binary()?, "args": ["--mcp-bridge"], "env": [{"name": crate::mcp::ENV_PORT, "value": b.port.to_string()}, {"name": crate::mcp::ENV_TOKEN, "value": b.token}, {"name": crate::mcp::ENV_TOOLS, "value": b.tools_env()}]}));
     }
     Ok(servers)
 }
 
 fn build_prompt_blocks(launch: &Launch<'_>, supports_image: bool) -> Result<Vec<Value>, String> {
-    let mut blocks = Vec::new();
-    let mut fallback_paths = Vec::new();
-    for image in launch.images {
+    let (mut blocks, mut fallback) = (Vec::new(), Vec::new());
+    for img in launch.images {
         if supports_image {
-            let data = encode_image(image)?;
-            blocks.push(json!({
-                "type": "image",
-                "mimeType": image.media_type,
-                "data": data,
-            }));
+            blocks.push(json!({"type": "image", "mimeType": img.media_type, "data": encode_image(img)?}));
         } else {
-            let path = absolute_path(Path::new(&image.path));
-            let name = Path::new(&image.path).file_name().and_then(|n| n.to_str()).unwrap_or("image");
-            blocks.push(json!({
-                "type": "resource_link",
-                "uri": format!("file://{path}"),
-                "name": name,
-                "mimeType": image.media_type,
-            }));
-            fallback_paths.push(image.path.clone());
+            let name = Path::new(&img.path).file_name().and_then(|n| n.to_str()).unwrap_or("image");
+            blocks.push(
+                json!({"type": "resource_link", "uri": format!("file://{}", absolute_path(Path::new(&img.path))), "name": name, "mimeType": img.media_type}),
+            );
+            fallback.push(img.path.as_str());
         }
     }
-    let text = if fallback_paths.is_empty() {
+    let text = if fallback.is_empty() {
         if launch.prompt.trim().is_empty() && !launch.images.is_empty() {
             "See attached image(s).".to_owned()
         } else {
             launch.prompt.to_owned()
         }
     } else {
-        let list = fallback_paths.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
+        let list = fallback.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
         if launch.prompt.trim().is_empty() {
             format!("Attached image(s):\n{list}")
         } else {
@@ -876,93 +684,68 @@ fn build_prompt_blocks(launch: &Launch<'_>, supports_image: bool) -> Result<Vec<
     Ok(blocks)
 }
 
-fn current_mode(session_res: &Value, config_options: &[Value]) -> Option<String> {
-    text_of(&session_res["modes"]["currentModeId"]).or_else(|| {
-        config_options
-            .iter()
-            .find(|opt| opt["category"].as_str() == Some("mode") || opt["id"].as_str() == Some("mode"))
-            .and_then(|opt| text_of(&opt["currentValue"]))
-    })
+// ---------------------------------------------------------------------------
+// Mode / Model / Effort negotiation
+// ---------------------------------------------------------------------------
+
+fn current_mode(session_res: &Value, opts: &[Value]) -> Option<String> {
+    text_of(&session_res["modes"]["currentModeId"])
+        .or_else(|| opts.iter().find(|o| o["category"] == "mode" || o["id"] == "mode").and_then(|o| text_of(&o["currentValue"])))
 }
 
-fn pick_mode(session_res: &Value, config_options: &[Value], candidates: &[&str]) -> Option<String> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let mut available: Vec<String> = session_res["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| text_of(&m["id"])).collect();
-    if available.is_empty() {
-        if let Some(opt) = config_options.iter().find(|opt| opt["category"].as_str() == Some("mode") || opt["id"].as_str() == Some("mode")) {
-            available = option_values(opt);
+fn pick_mode(session_res: &Value, opts: &[Value], candidates: &[&str]) -> Option<String> {
+    let mut avail: Vec<String> = session_res["modes"]["availableModes"].as_array().into_iter().flatten().filter_map(|m| text_of(&m["id"])).collect();
+    if avail.is_empty() {
+        if let Some(opt) = opts.iter().find(|o| o["category"] == "mode" || o["id"] == "mode") {
+            avail = option_values(opt);
         }
     }
-    for wanted in candidates {
-        if let Some(found) = available.iter().find(|id| id.eq_ignore_ascii_case(wanted)) {
-            return Some(found.clone());
-        }
-    }
-    None
+    candidates.iter().find_map(|w| avail.iter().find(|id| id.eq_ignore_ascii_case(w)).cloned())
 }
 
 fn option_values(opt: &Value) -> Vec<String> {
-    let mut values = Vec::new();
-    if let Some(list) = opt["options"].as_array() {
-        for item in list {
-            if let Some(v) = text_of(&item["value"]).or_else(|| text_of(item)) {
-                values.push(v);
-            } else if let Some(group) = item["options"].as_array() {
-                for nested in group {
-                    if let Some(v) = text_of(&nested["value"]).or_else(|| text_of(nested)) {
-                        values.push(v);
-                    }
-                }
-            }
+    let mut out = Vec::new();
+    for item in opt["options"].as_array().into_iter().flatten() {
+        if let Some(v) = text_of(&item["value"]).or_else(|| text_of(item)) {
+            out.push(v);
+        } else if let Some(group) = item["options"].as_array() {
+            out.extend(group.iter().filter_map(|n| text_of(&n["value"]).or_else(|| text_of(n))));
         }
     }
-    values
+    out
 }
 
-fn config_current_value(config_options: &[Value], config_id: &str) -> Option<String> {
-    config_options.iter().find(|opt| opt["id"].as_str() == Some(config_id)).and_then(|opt| text_of(&opt["currentValue"]))
+fn config_current_value(opts: &[Value], id: &str) -> Option<String> {
+    opts.iter().find(|o| o["id"].as_str() == Some(id)).and_then(|o| text_of(&o["currentValue"]))
 }
 
 /// Picks the best matching model ID from `session_res["models"]["availableModels"]`.
 /// Returns `None` if `availableModels` is an empty array (`[]`), signaling a missing/failed catalog on startup.
-fn pick_available_model(models: &Value, wanted_model: &str, wanted_effort: Option<&str>) -> Option<String> {
-    let Some(list) = models["availableModels"].as_array() else {
-        return Some(wanted_model.to_owned());
-    };
+fn pick_available_model(models: &Value, wanted: &str, effort: Option<&str>) -> Option<String> {
+    let Some(list) = models["availableModels"].as_array() else { return Some(wanted.to_owned()) };
     if list.is_empty() {
         return None;
     }
     let ids: Vec<String> = list.iter().filter_map(|m| text_of(&m["modelId"])).collect();
-    if let Some(eff) = wanted_effort.filter(|e| !e.trim().is_empty()) {
-        let with_effort = format!("{wanted_model}-{eff}");
-        if let Some(found) = ids.iter().find(|id| id.eq_ignore_ascii_case(&with_effort)) {
-            return Some(found.clone());
-        }
-    }
-    if let Some(found) = ids.iter().find(|id| id.eq_ignore_ascii_case(wanted_model)) {
-        return Some(found.clone());
-    }
-    let prefix = format!("{wanted_model}-");
-    let prefix_lower = prefix.to_ascii_lowercase();
-    if let Some(found) = ids.iter().find(|id| id.to_ascii_lowercase().starts_with(&prefix_lower)) {
-        return Some(found.clone());
-    }
-    Some(wanted_model.to_owned())
+    let find_ci = |target: &str| ids.iter().find(|id| id.eq_ignore_ascii_case(target)).cloned();
+    effort
+        .filter(|e| !e.trim().is_empty())
+        .and_then(|e| find_ci(&format!("{wanted}-{e}")))
+        .or_else(|| find_ci(wanted))
+        .or_else(|| {
+            let prefix = format!("{wanted}-").to_ascii_lowercase();
+            ids.iter().find(|id| id.to_ascii_lowercase().starts_with(&prefix)).cloned()
+        })
+        .or_else(|| Some(wanted.to_owned()))
 }
 
-fn find_config_choice(config_options: &[Value], category: &str, ids: &[&str], wanted: &str, allow_direct: bool) -> Option<(String, String)> {
-    let opt = config_options
-        .iter()
-        .find(|opt| opt["category"].as_str() == Some(category) || opt["id"].as_str().is_some_and(|id| ids.iter().any(|c| id.eq_ignore_ascii_case(c))))?;
-    let config_id = text_of(&opt["id"])?;
-    let values = option_values(opt);
-    if let Some(exact) = values.iter().find(|v| v.as_str() == wanted) {
-        return Some((config_id, exact.clone()));
-    }
-    if let Some(ci) = values.iter().find(|v| v.eq_ignore_ascii_case(wanted)) {
-        return Some((config_id, ci.clone()));
+fn find_config_choice(opts: &[Value], category: &str, ids: &[&str], wanted: &str, allow_direct: bool) -> Option<(String, String)> {
+    let opt =
+        opts.iter().find(|o| o["category"].as_str() == Some(category) || o["id"].as_str().is_some_and(|id| ids.iter().any(|c| id.eq_ignore_ascii_case(c))))?;
+    let cid = text_of(&opt["id"])?;
+    let vals = option_values(opt);
+    if let Some(m) = vals.iter().find(|v| v.as_str() == wanted).or_else(|| vals.iter().find(|v| v.eq_ignore_ascii_case(wanted))) {
+        return Some((cid, m.clone()));
     }
     // Effort aliases between CLIs (e.g., `xhigh` <-> `extra`, `minimal` <-> `low`).
     if category == "thought_level" {
@@ -971,104 +754,109 @@ fn find_config_choice(config_options: &[Value], category: &str, ids: &[&str], wa
             "none" | "off" => &["none", "off"],
             _ => &[],
         };
-        for alias in aliases {
-            if let Some(found) = values.iter().find(|v| v.eq_ignore_ascii_case(alias)) {
-                return Some((config_id, found.clone()));
+        if let Some(f) = aliases.iter().find_map(|a| vals.iter().find(|v| v.eq_ignore_ascii_case(a))) {
+            return Some((cid, f.clone()));
+        }
+    }
+    allow_direct.then(|| (cid, wanted.to_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Permissions: ONE decision enum, ONE handler
+// ---------------------------------------------------------------------------
+
+enum PermDecision {
+    Allow { always: bool },
+    Deny,
+    Ask,
+}
+
+struct PermCtx<'a> {
+    launch: &'a Launch<'a>,
+    tool_calls: &'a HashMap<String, ToolState>,
+    write_tx: &'a mpsc::UnboundedSender<String>,
+    cancel_state: &'a Arc<Mutex<CancelState>>,
+    pending_perms: &'a mut Vec<PendingPermission>,
+}
+
+impl PermCtx<'_> {
+    fn handle(&mut self, rpc_id: Value, params: &Value, heard: &mut impl FnMut(Heard)) -> Result<Option<String>, String> {
+        let tc = &params["toolCall"];
+        let prior = text_of(&tc["toolCallId"]).and_then(|id| self.tool_calls.get(&id));
+        let options = params["options"].as_array().cloned().unwrap_or_default();
+        let name = text_of(&tc["name"]).or_else(|| prior.map(|p| p.name.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
+        let title = text_of(&tc["title"]).or_else(|| prior.map(|p| p.title.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
+        let kind = text_of(&tc["kind"]).or_else(|| prior.map(|p| p.kind.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
+        let raw_input = if !tc["rawInput"].is_null() { &tc["rawInput"] } else { prior.map_or(&Value::Null, |p| &p.raw_input) };
+        let locations: Vec<String> = {
+            let locs: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
+            if locs.is_empty() {
+                prior.map(|p| p.locations.clone()).unwrap_or_default()
+            } else {
+                locs
+            }
+        };
+
+        let naming = naming_title(&kind, &title, raw_input);
+        let is_bridge = self.launch.bridge.is_some() && is_umbratic_tool(&name, naming, raw_input);
+        let is_browser = self.launch.browser.is_some() && is_named_mcp_tool(BROWSER_MCP_NAME, &name, naming, raw_input);
+        // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
+        let is_computer =
+            self.launch.computer.is_some() && self.launch.access != Access::Read && is_named_mcp_tool(COMPUTER_MCP_NAME, &name, naming, raw_input);
+        let is_read = matches!(kind.as_str(), "read" | "search" | "think") || (self.launch.bridge.is_some_and(|b| b.lead) && kind == "fetch");
+
+        let decision = if is_bridge || self.launch.access == Access::Full {
+            PermDecision::Allow { always: true }
+        } else {
+            match self.launch.access {
+                Access::Read => {
+                    if is_read || (self.launch.sandboxed_commands && kind == "execute" && is_read_only_command(raw_input)) {
+                        PermDecision::Allow { always: false }
+                    } else {
+                        PermDecision::Deny
+                    }
+                }
+                Access::Auto => {
+                    let auto_ok = is_browser
+                        || is_computer
+                        || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
+                        || is_workspace_edit(&kind, raw_input, &locations, self.launch)
+                        || (self.launch.sandboxed_commands && kind == "execute" && is_safe_auto_command(raw_input));
+                    if auto_ok {
+                        PermDecision::Allow { always: is_browser || is_computer }
+                    } else if self.launch.asks {
+                        PermDecision::Ask
+                    } else {
+                        PermDecision::Deny
+                    }
+                }
+                Access::Full => unreachable!(),
+            }
+        };
+
+        let tool_label = permission_tool_label(&name, &kind, &title, raw_input);
+        let detail = permission_detail(&name, &kind, raw_input, &locations, &title);
+        match decision {
+            PermDecision::Allow { always } => {
+                send_rpc(self.write_tx, self.launch.name, &permission_response(&rpc_id, &options, Some(true), always))?;
+                Ok(None)
+            }
+            PermDecision::Deny => {
+                send_rpc(self.write_tx, self.launch.name, &permission_response(&rpc_id, &options, Some(false), false))?;
+                Ok(Some(format!("{tool_label}: {}", clip(&detail, 400))))
+            }
+            PermDecision::Ask => {
+                // Ask the person in the Allow / Don't allow row.
+                let (tx, rx) = oneshot::channel();
+                self.cancel_state.lock().unwrap_or_else(|p| p.into_inner()).pending_permissions.push(rpc_id.clone());
+                self.pending_perms.push(PendingPermission { rpc_id, options, rx, what: format!("{tool_label}: {}", clip(&detail, 400)) });
+                let shown = whole(&detail);
+                let always = acp_allow_rule(self.launch.name, &name, &kind, raw_input, &locations, &tool_label, &shown);
+                heard(Heard::Asks(Asked::by_acp(crate::link::fresh_token(), tool_label, shown, always, tx)));
+                Ok(None)
             }
         }
     }
-    if allow_direct {
-        return Some((config_id, wanted.to_owned()));
-    }
-    None
-}
-
-/// Decides whether a permission request is auto-resolved or sent to the person (`Heard::Asks`).
-#[allow(clippy::too_many_arguments)]
-fn handle_permission_request(
-    rpc_id: Value,
-    params: &Value,
-    launch: &Launch<'_>,
-    tool_calls: &HashMap<String, ToolState>,
-    write_tx: &mpsc::UnboundedSender<String>,
-    cancel_state: &Arc<Mutex<CancelState>>,
-    pending_perms: &mut Vec<PendingPermission>,
-    heard: &mut impl FnMut(Heard),
-) -> Result<Option<String>, String> {
-    let tc = &params["toolCall"];
-    let call_id = text_of(&tc["toolCallId"]).unwrap_or_default();
-    let prior = tool_calls.get(&call_id);
-    let options = params["options"].as_array().cloned().unwrap_or_default();
-
-    let name = text_of(&tc["name"]).or_else(|| prior.map(|p| p.name.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
-    let title = text_of(&tc["title"]).or_else(|| prior.map(|p| p.title.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
-    let kind = text_of(&tc["kind"]).or_else(|| prior.map(|p| p.kind.clone()).filter(|s| !s.is_empty())).unwrap_or_default();
-    let raw_input = if !tc["rawInput"].is_null() {
-        &tc["rawInput"]
-    } else if let Some(p) = prior {
-        &p.raw_input
-    } else {
-        &Value::Null
-    };
-
-    let lead = launch.bridge.is_some_and(|b| b.lead);
-    let naming = naming_title(&kind, &title, raw_input);
-    let is_bridge_tool = launch.bridge.is_some() && is_umbratic_tool(&name, naming, raw_input);
-    let is_browser_tool = launch.browser.is_some() && is_umbratic_browser_tool(&name, naming, raw_input);
-    // `computer_open_app` still requires host approval in `Engine::bridge_computer_call` under `Access::Auto`.
-    let is_computer_tool = launch.computer.is_some() && launch.access != Access::Read && is_umbratic_computer_tool(&name, naming, raw_input);
-    let is_read_only = matches!(kind.as_str(), "read" | "search" | "think") || (lead && kind == "fetch");
-
-    let (auto_decision, prefer_always) = if is_bridge_tool || launch.access == Access::Full {
-        (Some(true), true)
-    } else if launch.access == Access::Read {
-        let allow = is_read_only || (launch.sandboxed_commands && kind == "execute" && is_read_only_command(raw_input));
-        (Some(allow), false)
-    } else if launch.access == Access::Auto {
-        let auto_allow = is_browser_tool
-            || is_computer_tool
-            || matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
-            || is_workspace_edit(&kind, raw_input, tc, prior, launch)
-            || (launch.sandboxed_commands && kind == "execute" && is_safe_auto_command(raw_input));
-        if auto_allow {
-            (Some(true), is_browser_tool || is_computer_tool)
-        } else if !launch.asks {
-            (Some(false), false)
-        } else {
-            (None, false)
-        }
-    } else if !launch.asks {
-        (Some(false), false)
-    } else {
-        (None, false)
-    };
-
-    let tool_label = permission_tool_label(&name, &kind, &title, raw_input);
-    let detail = permission_detail(&name, &kind, raw_input, tc, prior, &title);
-    if let Some(allow) = auto_decision {
-        let reply = permission_response_with_preference(&rpc_id, &options, Ok(allow), prefer_always);
-        write_tx.send(format!("{reply}\n")).map_err(|_| format!("{} closed its input.", launch.name))?;
-        return Ok((!allow).then(|| refusal(&tool_label, &detail)));
-    }
-
-    // Ask the person in the Allow / Don't allow row.
-    let ask_id = crate::link::fresh_token();
-    let (tx, rx) = oneshot::channel();
-    cancel_state.lock().unwrap_or_else(|p| p.into_inner()).pending_permissions.push(rpc_id.clone());
-    pending_perms.push(PendingPermission { rpc_id, options, rx, what: refusal(&tool_label, &detail) });
-    let mut locations: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
-    if locations.is_empty() {
-        locations = prior.map(|p| p.locations.clone()).unwrap_or_default();
-    }
-    let shown_detail = whole(&detail);
-    let always = super::acp_allow_rule(launch.name, &name, &kind, raw_input, &locations, &tool_label, &shown_detail);
-    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, shown_detail, always, tx)));
-    Ok(None)
-}
-
-/// What was asked for, as the agent is told of it when it was not allowed.
-fn refusal(tool: &str, detail: &str) -> String {
-    format!("{tool}: {}", clip(detail, 400))
 }
 
 /// What an agent whose turn ended at something it was not allowed is told, to go on in the same session.
@@ -1079,248 +867,149 @@ fn go_on_without(refused: &[String], access: Access) -> String {
     } else {
         ""
     };
-    format!(
-        "This was not allowed, so it did not run:\n{}\n\nDo not try to do the same another way.{reading} Carry on with what you were asked without it, and say in your answer what it left undone, if anything.",
-        list.join("\n")
-    )
+    format!("This was not allowed, so it did not run:\n{}\n\nDo not try to do the same another way.{reading} Carry on with what you were asked without it, and say in your answer what it left undone, if anything.", list.join("\n"))
 }
 
-/// Whether a tool call targets Umbratic's own Playwright browser MCP server (`umbratic_browser`), which is only
-/// attached when the person explicitly enabled Browser access in Settings.
-fn is_umbratic_browser_tool(name: &str, title: &str, raw_input: &Value) -> bool {
-    let is_browser_server = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        lower == BROWSER_MCP_NAME || lower.starts_with("umbratic_browser_")
-    };
+/// Whether a tool call targets one of Umbratic's own MCP servers (`umbratic_browser`, `umbratic_computer`),
+/// checking both direct tool names and Antigravity's `call_mcp_tool` `ServerName` wrapper.
+fn is_named_mcp_tool(server: &str, name: &str, title: &str, raw_input: &Value) -> bool {
+    let prefixes = [format!("{server}_"), format!("{server}/"), format!("mcp__{server}__"), format!("mcp_{server}_")];
     let check = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        lower == BROWSER_MCP_NAME
-            || lower.starts_with("umbratic_browser_")
-            || lower.starts_with("umbratic_browser/")
-            || lower.starts_with("mcp__umbratic_browser__")
-            || lower.starts_with("mcp_umbratic_browser_")
+        let l = s.trim().to_ascii_lowercase();
+        l == server || prefixes.iter().any(|p| l.starts_with(p))
     };
     if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
         return true;
     }
-    if let Some(obj) = raw_input.as_object() {
-        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
-        if server.is_some_and(is_browser_server) {
-            return true;
-        }
-    }
-    false
+    raw_input.as_object().and_then(|o| o.get("ServerName").or_else(|| o.get("serverName")).and_then(Value::as_str)).is_some_and(|s| {
+        let l = s.trim().to_ascii_lowercase();
+        l == server || l.starts_with(&prefixes[0])
+    })
 }
 
-fn is_umbratic_computer_tool(name: &str, title: &str, raw_input: &Value) -> bool {
-    let is_computer_server = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        lower == COMPUTER_MCP_NAME || lower.starts_with("umbratic_computer_")
-    };
-    let check = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        lower == COMPUTER_MCP_NAME
-            || lower.starts_with("umbratic_computer_")
-            || lower.starts_with("umbratic_computer/")
-            || lower.starts_with("mcp__umbratic_computer__")
-            || lower.starts_with("mcp_umbratic_computer_")
-    };
-    if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
-        return true;
-    }
-    if let Some(obj) = raw_input.as_object() {
-        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
-        if server.is_some_and(is_computer_server) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Lexically normalizes a path (resolving `.` and `..` without touching the filesystem) for workspace containment checks.
-fn normalize_lexical(path: &Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
+/// Lexically normalizes a path (resolving `.` and `..`) and canonicalizes the nearest existing ancestor
+/// for workspace containment checks.
+fn canonicalize_nearest(path: &Path) -> PathBuf {
+    let mut norm = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
+                if !norm.pop() {
+                    norm.push(comp);
                 }
             }
-            other => out.push(other),
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => norm.push(comp),
         }
     }
-    out
-}
-
-fn canonicalize_nearest(path: &Path) -> std::path::PathBuf {
-    let normalized = normalize_lexical(path);
-    if let Ok(exact) = std::fs::canonicalize(&normalized) {
+    if let Ok(exact) = std::fs::canonicalize(&norm) {
         return exact;
     }
-    let mut tail = Vec::new();
-    let mut cur = normalized.as_path();
+    let (mut tail, mut cur) = (Vec::new(), norm.as_path());
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() {
             tail.push(name.to_os_string());
         }
         if let Ok(mut base) = std::fs::canonicalize(parent) {
-            for part in tail.into_iter().rev() {
-                base.push(part);
-            }
+            tail.into_iter().rev().for_each(|part| base.push(part));
             return base;
         }
         cur = parent;
     }
-    normalized
-}
-
-fn path_in_workspace(candidate: &str, launch: &Launch<'_>) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let raw = Path::new(trimmed);
-    let resolved = if raw.is_absolute() { raw.to_path_buf() } else { launch.folder.join(raw) };
-    let canonical = canonicalize_nearest(&resolved);
-    let mut roots = Vec::with_capacity(1 + launch.extra_folders.len());
-    roots.push(canonicalize_nearest(launch.folder));
-    for extra in launch.extra_folders {
-        roots.push(canonicalize_nearest(Path::new(extra)));
-    }
-    roots.iter().any(|root| canonical.starts_with(root))
+    norm
 }
 
 /// Whether an `edit`, `delete`, or `move` permission request targets files strictly inside the workspace folders.
-fn is_workspace_edit(kind: &str, raw_input: &Value, tc: &Value, prior: Option<&ToolState>, launch: &Launch<'_>) -> bool {
+fn is_workspace_edit(kind: &str, raw_input: &Value, locations: &[String], launch: &Launch<'_>) -> bool {
     if !matches!(kind, "edit" | "delete" | "move") {
         return false;
     }
-    let mut paths: Vec<String> = Vec::new();
-    if let Some(arr) = tc["locations"].as_array() {
-        for loc in arr {
-            if let Some(p) = text_of(&loc["path"]) {
-                paths.push(p);
-            }
-        }
-    }
-    if paths.is_empty() {
-        if let Some(p) = prior {
-            paths.extend(p.locations.iter().cloned());
-        }
-    }
+    let mut paths: Vec<String> = locations.to_vec();
     for key in ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "Path", "destination", "Destination"] {
-        if let Some(p) = text_of(&raw_input[key]) {
-            if !paths.contains(&p) {
-                paths.push(p);
-            }
+        if let Some(p) = text_of(&raw_input[key]).filter(|p| !paths.contains(p)) {
+            paths.push(p);
         }
     }
-    !paths.is_empty() && paths.iter().all(|p| path_in_workspace(p, launch))
+    !paths.is_empty()
+        && paths.iter().all(|candidate| {
+            let t = candidate.trim();
+            if t.is_empty() {
+                return false;
+            }
+            let raw = Path::new(t);
+            let canonical = canonicalize_nearest(&if raw.is_absolute() { raw.to_path_buf() } else { launch.folder.join(raw) });
+            std::iter::once(launch.folder).chain(launch.extra_folders.iter().map(Path::new)).any(|r| canonical.starts_with(canonicalize_nearest(r)))
+        })
+}
+
+fn escalates_or_split_args(raw: &Value) -> bool {
+    // Never auto-approve explicit sandbox escalation requests, and arguments given apart from the command
+    // are not in what the shell inspector looks at below.
+    ["BypassSandbox", "bypassSandbox", "bypass_sandbox"].iter().any(|k| raw[*k].as_bool() == Some(true))
+        || raw["sandbox_permissions"].as_str() == Some("require_escalated")
+        || raw["args"].as_array().is_some_and(|a| !a.is_empty())
 }
 
 /// Whether a shell command in `Access::Read` is strictly a read-only sandboxed inspection command.
-fn is_read_only_command(raw_input: &Value) -> bool {
-    if raw_input["BypassSandbox"].as_bool() == Some(true)
-        || raw_input["bypassSandbox"].as_bool() == Some(true)
-        || raw_input["bypass_sandbox"].as_bool() == Some(true)
-        || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
-        // Arguments given apart from the command are not in what is looked at below.
-        || raw_input["args"].as_array().is_some_and(|args| !args.is_empty())
-    {
-        return false;
-    }
-    let Some(cmd) = command_in(raw_input) else {
-        return false;
-    };
-    super::commands::only_reads(&cmd)
+fn is_read_only_command(raw: &Value) -> bool {
+    !escalates_or_split_args(raw) && command_in(raw).is_some_and(|cmd| super::commands::only_reads(&cmd))
 }
 
 /// Whether a shell command in `Access::Auto` is a routine sandboxed workspace command rather than a sandbox escape
 /// or an irreversible/destructive action (like `git push`, `sudo`, `rm -rf`, or piping a download to a shell).
-fn is_safe_auto_command(raw_input: &Value) -> bool {
-    // Never auto-approve explicit sandbox escalation requests.
-    if raw_input["BypassSandbox"].as_bool() == Some(true)
-        || raw_input["bypassSandbox"].as_bool() == Some(true)
-        || raw_input["bypass_sandbox"].as_bool() == Some(true)
-        || raw_input["sandbox_permissions"].as_str() == Some("require_escalated")
-        // Arguments given apart from the command are not in what is looked at below.
-        || raw_input["args"].as_array().is_some_and(|args| !args.is_empty())
-    {
+fn is_safe_auto_command(raw: &Value) -> bool {
+    if escalates_or_split_args(raw) {
         return false;
     }
-    let Some(cmd) = command_in(raw_input) else {
-        return false;
-    };
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+    let Some(cmd) = command_in(raw).filter(|c| !c.trim().is_empty()) else { return false };
+    let lower = cmd.trim().to_ascii_lowercase();
     // Split on common shell separators to inspect each subcommand.
-    for segment in lower.split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
+    lower.split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")).all(|seg| {
         // Piping remote output directly into a shell. Looked for before `&` splits, as an address may hold one.
-        if segment.contains('|') && (segment.contains("curl ") || segment.contains("wget ")) {
-            let after_pipe = segment.rsplit('|').next().unwrap_or_default().trim_start_matches(['&', ' ', '\t']);
-            if matches!(after_pipe.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3")) {
-                return false;
-            }
-        }
-        if !segment.split(['&', '|']).all(is_routine) {
-            return false;
-        }
-    }
-    true
+        let pipe_shell = seg.contains('|') && (seg.contains("curl ") || seg.contains("wget ")) && {
+            let after = seg.rsplit('|').next().unwrap_or_default().trim_start_matches(['&', ' ', '\t']);
+            matches!(after.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3"))
+        };
+        !pipe_shell && seg.split(['&', '|']).all(is_routine)
+    })
 }
 
 /// Whether one command, in lower case, neither takes privileges nor does what cannot be undone.
 fn is_routine(command: &str) -> bool {
     let tokens: Vec<&str> = command.split_whitespace().collect();
     let Some(&first) = tokens.first() else { return true };
-    // Privilege escalation and system control.
-    if matches!(first, "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "diskutil" | "shutdown" | "reboot" | "halt") {
-        return false;
+    let has_flag = |long: &str, short: char| tokens[1..].iter().any(|t| *t == long || (t.starts_with('-') && !t.starts_with("--") && t.contains(short)));
+    match first {
+        // Privilege escalation and system control.
+        "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "diskutil" | "shutdown" | "reboot" | "halt" => false,
+        "dd" => !tokens.iter().any(|t| t.starts_with("of=")),
+        // Recursive forced deletion.
+        "rm" => !(has_flag("--recursive", 'r') && has_flag("--force", 'f')),
+        // Destructive or remote-mutating git operations.
+        "git" => match tokens[1..].iter().copied().find(|t| !t.starts_with('-')) {
+            Some("push") => false,
+            Some("reset") => !tokens.contains(&"--hard"),
+            Some("clean") => !has_flag("--force", 'f'),
+            _ => true,
+        },
+        _ => true,
     }
-    if first == "dd" && tokens.iter().any(|t| t.starts_with("of=")) {
-        return false;
-    }
-    // Recursive forced deletion.
-    if first == "rm" {
-        let has_r = tokens[1..].iter().any(|t| *t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r')));
-        let has_f = tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
-        if has_r && has_f {
-            return false;
-        }
-    }
-    // Destructive or remote-mutating git operations.
-    if first == "git" {
-        let sub = tokens[1..].iter().copied().find(|t| !t.starts_with('-'));
-        match sub {
-            Some("push") => return false,
-            Some("reset") if tokens.contains(&"--hard") => return false,
-            Some("clean") if tokens[1..].iter().any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))) => return false,
-            _ => {}
-        }
-    }
-    true
 }
 
 /// A tool call's title, when it can stand for the tool's name. A CLI words it from what the call does, so a command's,
 /// a file's or an address's title may say anything, `rm -rf src # schedule` among them; and a call that names its MCP
 /// server is known by that.
 fn naming_title<'a>(kind: &str, title: &'a str, raw_input: &Value) -> &'a str {
-    let named = raw_input.get("ServerName").or_else(|| raw_input.get("serverName")).is_some();
-    if named || matches!(kind, "edit" | "delete" | "move" | "read" | "search" | "fetch") {
+    if raw_input.get("ServerName").or_else(|| raw_input.get("serverName")).is_some() || matches!(kind, "edit" | "delete" | "move" | "read" | "search" | "fetch")
+    {
         return "";
     }
     let command = command_in(raw_input);
     if kind == "execute" || command.is_some() {
-        let title = title.trim();
-        let ours = title.trim_start_matches("mcp").trim_start_matches('_').starts_with(UMBRATIC_MCP_NAME);
-        let one_name = title.chars().all(|ch| ch.is_ascii_alphanumeric() || "_-:/".contains(ch));
-        if !ours || !one_name || command.is_some_and(|command| command.trim() == title) {
+        let t = title.trim();
+        let ours = t.trim_start_matches("mcp").trim_start_matches('_').starts_with(UMBRATIC_MCP_NAME);
+        let one = t.chars().all(|c| c.is_ascii_alphanumeric() || "_-:/".contains(c));
+        if !ours || !one || command.is_some_and(|c| c.trim() == t) {
             return "";
         }
     }
@@ -1329,60 +1018,46 @@ fn naming_title<'a>(kind: &str, title: &'a str, raw_input: &Value) -> &'a str {
 
 fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
     let is_bridge_server = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        lower == UMBRATIC_MCP_NAME
-            || (lower.starts_with("umbratic_")
-                && lower != BROWSER_MCP_NAME
-                && !lower.starts_with("umbratic_browser_")
-                && lower != COMPUTER_MCP_NAME
-                && !lower.starts_with("umbratic_computer_"))
+        let l = s.to_ascii_lowercase();
+        l == UMBRATIC_MCP_NAME || (l.starts_with("umbratic_") && !l.starts_with(BROWSER_MCP_NAME) && !l.starts_with(COMPUTER_MCP_NAME))
     };
-    let matches_tool_name = |lower: &str| {
+    let matches_tool = |l: &str| {
+        // With anything before it, it must say whose tool it is: another server may have a `calendar_schedule`.
         crate::mcp::bridge_tool_names().iter().any(|t| {
-            // With anything before it, it must say whose tool it is: another server may have a `calendar_schedule`.
-            lower.strip_suffix(t.as_str()).is_some_and(|before| {
-                before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' ']))
-            })
+            l.strip_suffix(t.as_str())
+                .is_some_and(|b| b.is_empty() || ((b.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && b.ends_with(['_', '/', ':', ' '])))
         })
     };
     let check = |s: &str| {
-        let lower = s.trim().to_ascii_lowercase();
-        if lower.starts_with(BROWSER_MCP_NAME) || lower.starts_with(COMPUTER_MCP_NAME) {
-            return false;
-        }
-        lower.starts_with("umbratic_")
-            || lower.starts_with("mcp__umbratic__")
-            || lower.starts_with("mcp_umbratic_")
-            || lower.starts_with("umbratic/")
-            || matches_tool_name(&lower)
+        let l = s.trim().to_ascii_lowercase();
+        !l.starts_with(BROWSER_MCP_NAME)
+            && !l.starts_with(COMPUTER_MCP_NAME)
+            && (l.starts_with("umbratic_")
+                || l.starts_with("mcp__umbratic__")
+                || l.starts_with("mcp_umbratic_")
+                || l.starts_with("umbratic/")
+                || matches_tool(&l))
     };
     if (!name.is_empty() && check(name)) || (!title.is_empty() && check(title)) {
         return true;
     }
-    // Antigravity wraps lazy MCP tool invocations in `call_mcp_tool` with `ServerName` and `ToolName` in `rawInput`.
-    if let Some(obj) = raw_input.as_object() {
-        let tool = obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str);
-        let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str);
-        if let Some(tool) = tool {
-            let tool_ok = matches_tool_name(&tool.trim().to_ascii_lowercase());
-            let server_ok = server.is_none_or(is_bridge_server);
-            if tool_ok && server_ok {
-                return true;
-            }
-        }
-    }
-    false
+    raw_input.as_object().is_some_and(|o| {
+        let tool = o.get("ToolName").or_else(|| o.get("toolName")).and_then(Value::as_str);
+        let server = o.get("ServerName").or_else(|| o.get("serverName")).and_then(Value::as_str);
+        tool.is_some_and(|t| matches_tool(&t.trim().to_ascii_lowercase()) && server.is_none_or(is_bridge_server))
+    })
 }
 
 fn permission_tool_label(name: &str, kind: &str, title: &str, raw_input: &Value) -> String {
     if name == "call_mcp_tool" {
-        if let Some(obj) = raw_input.as_object() {
-            let tool = obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str).filter(|s| !s.is_empty());
-            let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str).filter(|s| !s.is_empty());
-            match (server, tool) {
-                (Some(s), Some(t)) => return format!("{s} / {t}"),
-                (None, Some(t)) => return t.to_owned(),
-                _ => {}
+        if let Some(o) = raw_input.as_object() {
+            let tool = o.get("ToolName").or_else(|| o.get("toolName")).and_then(Value::as_str).filter(|s| !s.is_empty());
+            let server = o.get("ServerName").or_else(|| o.get("serverName")).and_then(Value::as_str).filter(|s| !s.is_empty());
+            if let (Some(s), Some(t)) = (server, tool) {
+                return format!("{s} / {t}");
+            }
+            if let Some(t) = tool {
+                return t.to_owned();
             }
         }
     }
@@ -1390,124 +1065,165 @@ fn permission_tool_label(name: &str, kind: &str, title: &str, raw_input: &Value)
         return name.to_owned();
     }
     match kind {
-        "execute" => "Command".to_owned(),
-        "edit" => "Edit".to_owned(),
-        "delete" => "Delete".to_owned(),
-        "move" => "Move".to_owned(),
-        "read" => "Read".to_owned(),
-        "search" => "Search".to_owned(),
-        "fetch" => "Fetch".to_owned(),
-        _ if !title.is_empty() => clip(title, 60),
-        _ => "Tool".to_owned(),
+        "execute" => "Command",
+        "edit" => "Edit",
+        "delete" => "Delete",
+        "move" => "Move",
+        "read" => "Read",
+        "search" => "Search",
+        "fetch" => "Fetch",
+        _ if !title.is_empty() => return clip(title, 60),
+        _ => "Tool",
     }
+    .to_owned()
 }
 
-fn permission_detail(name: &str, kind: &str, raw_input: &Value, tc: &Value, prior: Option<&ToolState>, title: &str) -> String {
+fn permission_detail(name: &str, kind: &str, raw_input: &Value, locations: &[String], title: &str) -> String {
     if name == "call_mcp_tool" {
-        if let Some(args) = raw_input.get("Arguments").or_else(|| raw_input.get("arguments")) {
-            if let Some(g) = given(args) {
-                return g;
-            }
+        if let Some(g) = raw_input.get("Arguments").or_else(|| raw_input.get("arguments")).and_then(given) {
+            return g;
         }
     }
-    // A command is shown before any file it names, with the arguments a CLI gives apart from it.
     if kind == "execute" {
         if let Some(cmd) = command_in(raw_input) {
-            return match raw_input["args"].as_array().filter(|args| !args.is_empty()) {
+            return match raw_input["args"].as_array().filter(|a| !a.is_empty()) {
                 Some(args) => format!("{cmd} {}", Value::from(args.clone())),
                 None => cmd,
             };
         }
-    }
-    let mut locations: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
-    if locations.is_empty() {
-        locations = prior.map(|p| p.locations.clone()).unwrap_or_default();
     }
     // A file's tool is told by every file it names; anything else by everything it was given.
     let of_files = matches!(kind, "read" | "edit" | "delete" | "move") && !locations.is_empty();
     let input = given(raw_input).or_else(|| raw_input.as_array().map(|_| raw_input.to_string())).or_else(|| text_of(raw_input));
     match input {
         _ if of_files => locations.join("\n"),
-        Some(input) => input,
+        Some(i) => i,
         None if kind == "execute" && !title.is_empty() => title.to_owned(),
         None if !locations.is_empty() => locations.join("\n"),
         None => title.to_owned(),
     }
 }
 
-fn pick_option_id(options: &[Value], allow: bool, prefer_always: bool) -> Option<String> {
-    let preferred: &[&str] = match (allow, prefer_always) {
-        (true, true) => &["allow_always", "allow_once"],
-        (true, false) => &["allow_once", "allow_always"],
-        (false, _) => &["reject_once", "reject_always"],
+fn permission_response(rpc_id: &Value, options: &[Value], answer: Option<bool>, prefer_always: bool) -> Value {
+    let pick = |allow: bool| {
+        let kinds: &[&str] = match (allow, prefer_always) {
+            (true, true) => &["allow_always", "allow_once"],
+            (true, false) => &["allow_once", "allow_always"],
+            (false, _) => &["reject_once", "reject_always"],
+        };
+        // Fallback by optionId/name heuristic if a CLI omits `kind`.
+        let needles: &[&str] = if allow { &["allow", "approve", "yes"] } else { &["reject", "deny", "no"] };
+        kinds.iter().find_map(|k| options.iter().find(|o| o["kind"].as_str() == Some(*k)).and_then(|o| text_of(&o["optionId"]))).or_else(|| {
+            needles.iter().find_map(|n| {
+                options.iter().find_map(|o| {
+                    let id = text_of(&o["optionId"])?;
+                    let label = o["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+                    (id.to_ascii_lowercase().contains(n) || label.contains(n)).then_some(id)
+                })
+            })
+        })
     };
-    for kind in preferred {
-        if let Some(id) = options.iter().find(|opt| opt["kind"].as_str() == Some(*kind)).and_then(|opt| text_of(&opt["optionId"])) {
-            return Some(id);
-        }
-    }
-    // Fallback by optionId/name heuristic if a CLI omits `kind`.
-    let needles: &[&str] = if allow { &["allow", "approve", "yes"] } else { &["reject", "deny", "no"] };
-    for needle in needles {
-        if let Some(id) = options.iter().find_map(|opt| {
-            let id = text_of(&opt["optionId"])?;
-            let label = opt["name"].as_str().unwrap_or_default().to_ascii_lowercase();
-            (id.to_ascii_lowercase().contains(needle) || label.contains(needle)).then_some(id)
-        }) {
-            return Some(id);
-        }
-    }
-    None
+    let outcome = match answer.and_then(pick) {
+        Some(id) => json!({"outcome": "selected", "optionId": id}),
+        None => json!({"outcome": "cancelled"}),
+    };
+    json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": outcome}})
 }
 
-fn permission_response(rpc_id: &Value, options: &[Value], answer: Result<bool, oneshot::error::RecvError>) -> Value {
-    permission_response_with_preference(rpc_id, options, answer, false)
+// ---------------------------------------------------------------------------
+// Typed ACP wire enum -> shared Event
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate")]
+enum AcpUpdate {
+    #[serde(rename = "agent_message_chunk")]
+    AgentMessageChunk {
+        #[serde(default)]
+        content: AcpChunkContent,
+    },
+    #[serde(rename = "agent_thought_chunk")]
+    AgentThoughtChunk,
+    #[serde(rename = "plan")]
+    Plan {
+        #[serde(default, deserialize_with = "null_default")]
+        entries: Vec<AcpPlanEntry>,
+    },
+    #[serde(rename = "usage_update")]
+    UsageUpdate(AcpUsageUpdate),
+    #[serde(rename = "tool_call")]
+    ToolCall(AcpToolPayload),
+    #[serde(rename = "tool_call_update")]
+    ToolCallUpdate(AcpToolPayload),
+    #[serde(other)]
+    Unknown,
 }
 
-fn permission_response_with_preference(rpc_id: &Value, options: &[Value], answer: Result<bool, oneshot::error::RecvError>, prefer_always: bool) -> Value {
-    let outcome = match answer {
-        Ok(allow) => match pick_option_id(options, allow, prefer_always) {
-            Some(option_id) => json!({"outcome": "selected", "optionId": option_id}),
-            None => json!({"outcome": "cancelled"}),
-        },
-        Err(_) => json!({"outcome": "cancelled"}),
-    };
-    json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "result": {"outcome": outcome}
-    })
+#[derive(Deserialize, Default)]
+struct AcpChunkContent {
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AcpPlanEntry {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct AcpUsageUpdate {
+    #[serde(default, alias = "inputTokens", alias = "input_tokens", deserialize_with = "null_default")]
+    used: u64,
+    #[serde(default, alias = "cachedReadTokens", alias = "cached_read_tokens", deserialize_with = "null_default")]
+    cached: u64,
+    #[serde(default, alias = "contextWindow", alias = "context_window")]
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AcpLocation {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpToolPayload {
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "toolName")]
+    name: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    raw_input: Option<Value>,
+    #[serde(default)]
+    raw_output: Value,
+    #[serde(default)]
+    content: Value,
+    #[serde(default, deserialize_with = "null_default")]
+    locations: Vec<AcpLocation>,
+    #[serde(default, rename = "_meta")]
+    meta: Value,
 }
 
 fn command_in(input: &Value) -> Option<String> {
     ["command", "CommandLine", "cmd"].iter().find_map(|k| text_of(&input[*k]))
 }
 
-fn path_in(input: &Value, locations: &[String]) -> Option<String> {
-    locations.first().cloned().or_else(|| {
-        ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "query", "pattern", "url"].iter().find_map(|k| text_of(&input[*k]))
-    })
-}
-
-fn acp_act(kind: &str, name: &str) -> StepAct {
-    match kind {
-        "execute" => StepAct::Run,
-        "read" => StepAct::Read,
-        "edit" | "delete" | "move" => StepAct::Edit,
-        "search" => StepAct::Search,
-        "fetch" => StepAct::Web,
-        _ => named_act(name).unwrap_or_else(|| act_of(name)),
-    }
-}
-
 fn acp_tool_doing(state: &ToolState) -> String {
     if state.kind == "execute" {
         if let Some(cmd) = command_in(&state.raw_input) {
-            if state.title.is_empty()
-                || state.title.eq_ignore_ascii_case("bash")
-                || state.title.eq_ignore_ascii_case("shell")
-                || state.title.eq_ignore_ascii_case("execute")
-            {
+            if state.title.is_empty() || matches!(state.title.to_ascii_lowercase().as_str(), "bash" | "shell" | "execute") {
                 return format!("Running {}", clip(&cmd, 60));
             }
         }
@@ -1519,331 +1235,233 @@ fn acp_tool_doing(state: &ToolState) -> String {
         return format!("Using {}", state.name);
     }
     match state.kind.as_str() {
-        "execute" => "Running a command".to_owned(),
-        "read" => "Reading a file".to_owned(),
-        "edit" => "Editing a file".to_owned(),
-        "delete" => "Deleting a file".to_owned(),
-        "move" => "Moving a file".to_owned(),
-        "search" => "Searching".to_owned(),
-        "fetch" => "Fetching".to_owned(),
-        _ => "Using a tool".to_owned(),
+        "execute" => "Running a command",
+        "read" => "Reading a file",
+        "edit" => "Editing a file",
+        "delete" => "Deleting a file",
+        "move" => "Moving a file",
+        "search" => "Searching",
+        "fetch" => "Fetching",
+        _ => "Using a tool",
     }
+    .to_owned()
 }
 
-fn extract_tool_output(update: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(items) = update["content"].as_array() {
-        for item in items {
-            match item["type"].as_str() {
-                Some("content") => {
-                    if item["content"]["type"].as_str() == Some("text") {
-                        if let Some(text) = item["content"]["text"].as_str() {
-                            if !text.trim().is_empty() {
-                                parts.push(text.to_owned());
-                            }
-                        }
-                    }
-                }
-                Some("text") => {
-                    if let Some(text) = item["text"].as_str() {
-                        if !text.trim().is_empty() {
-                            parts.push(text.to_owned());
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+fn extract_tool_output(content: &Value, raw: &Value) -> String {
+    let parts: Vec<&str> = content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item["type"].as_str() {
+            Some("content") if item["content"]["type"] == "text" => item["content"]["text"].as_str(),
+            Some("text") => item["text"].as_str(),
+            _ => None,
+        })
+        .filter(|t| !t.trim().is_empty())
+        .collect();
     if !parts.is_empty() {
         return parts.join("\n");
     }
-    let raw = &update["rawOutput"];
-    if let Some(text) = raw.as_str() {
-        return text.to_owned();
+    if let Some(t) = raw.as_str() {
+        return t.to_owned();
     }
-    for key in ["output_for_prompt", "output", "stdout", "stderr", "message"] {
-        if let Some(text) = raw[key].as_str().filter(|s| !s.trim().is_empty()) {
-            return text.to_owned();
-        }
-    }
-    if let Some(err) = raw["error"]["message"].as_str().or_else(|| raw["error"].as_str()) {
-        return err.to_owned();
-    }
-    String::new()
+    ["output_for_prompt", "output", "stdout", "stderr", "message"]
+        .iter()
+        .find_map(|k| raw[*k].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| raw["error"]["message"].as_str().or_else(|| raw["error"].as_str()))
+        .unwrap_or_default()
+        .to_owned()
 }
 
-fn extract_acp_pictures(update: &Value) -> Vec<Seen> {
-    let mut out = Vec::new();
-    if let Some(items) = update["content"].as_array() {
-        for item in items {
-            if item["type"].as_str() == Some("content") {
-                out.extend(pictures_in(&item["content"]));
-            } else {
-                out.extend(pictures_in(item));
-            }
-        }
-    }
-    if out.is_empty() && !update["rawOutput"].is_null() {
-        out.extend(pictures_in(&update["rawOutput"]));
+fn extract_acp_pictures(content: &Value, raw: &Value) -> Vec<Seen> {
+    let mut out: Vec<Seen> =
+        content.as_array().into_iter().flatten().flat_map(|item| pictures_in(if item["type"] == "content" { &item["content"] } else { item })).collect();
+    if out.is_empty() && !raw.is_null() {
+        out.extend(pictures_in(raw));
     }
     out
 }
 
-fn apply_session_update(update: &Value, tool_calls: &mut HashMap<String, ToolState>, progress: &mut Progress) -> Option<String> {
-    let kind = update["sessionUpdate"].as_str()?;
-    match kind {
-        "agent_message_chunk" => {
-            let content = &update["content"];
-            if content["type"].as_str() != Some("text") {
-                return None;
-            }
-            let piece = content["text"].as_str()?;
-            if progress.paused {
-                if piece.trim().is_empty() {
-                    return None;
-                }
-                progress.flush_grok_pending(true);
-                (progress.text, progress.paused) = (None, false);
-            }
-            progress.text.get_or_insert_default().push_str(piece);
-            progress.idle = false;
-            Some("Writing".to_owned())
-        }
-        "agent_thought_chunk" => {
-            progress.idle = false;
-            Some("Thinking".to_owned())
-        }
-        "plan" => {
-            let list: Vec<(String, Doing)> = update["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    let title = text_of(&entry["content"]).map(|t| clip(&t, 80))?;
-                    let doing = Doing::of(entry["status"].as_str().unwrap_or_default());
-                    Some((title, doing))
-                })
-                .collect();
-            if !list.is_empty() {
-                progress.listed("", list);
-            }
-            Some("Planning".to_owned())
-        }
-        "usage_update" => {
-            let used = u64_of(update, &["used", "inputTokens", "input_tokens"]);
-            let cached = u64_of(update, &["cached", "cachedReadTokens", "cached_read_tokens"]);
-            let size = update["size"].as_u64().or_else(|| update["contextWindow"].as_u64()).or_else(|| update["context_window"].as_u64());
-            if used > 0 {
-                progress.record_usage(used, cached, size);
-            } else if let Some(window) = size {
-                progress.record_window(window);
-            }
-            None
-        }
-        "tool_call" => {
-            progress.idle = false;
-            let call_id = text_of(&update["toolCallId"]).unwrap_or_default();
-            let locations: Vec<String> = update["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
-            let within = text_of(&update["_meta"]["opencode/child-session"]["sessionId"]);
-            let state = ToolState {
-                title: text_of(&update["title"]).unwrap_or_default(),
-                name: text_of(&update["name"]).or_else(|| text_of(&update["toolName"])).unwrap_or_default(),
-                kind: text_of(&update["kind"]).unwrap_or_else(|| "other".to_owned()),
-                raw_input: update.get("rawInput").cloned().unwrap_or(Value::Null),
-                locations,
-                logged: false,
-                is_command: false,
-                is_background: false,
-                within,
-                act: None,
-            };
-            let doing = log_tool_call(&call_id, state, tool_calls, progress);
-            progress.paused = true;
-            Some(doing)
-        }
-        "tool_call_update" => {
-            let call_id = text_of(&update["toolCallId"])?;
-            let state = tool_calls.entry(call_id.clone()).or_default();
-            if let Some(title) = text_of(&update["title"]) {
-                state.title = title;
-            }
-            if let Some(name) = text_of(&update["name"]).or_else(|| text_of(&update["toolName"])) {
-                state.name = name;
-            }
-            if let Some(kind) = text_of(&update["kind"]) {
-                state.kind = kind;
-            }
-            if let Some(input) = update.get("rawInput").filter(|v| !v.is_null()) {
-                state.raw_input = input.clone();
-            }
-            if let Some(locs) = update["locations"].as_array() {
-                let paths: Vec<String> = locs.iter().filter_map(|l| text_of(&l["path"])).collect();
-                if !paths.is_empty() {
-                    state.locations = paths;
-                }
-            }
-            let status = update["status"].as_str().unwrap_or_default();
-
-            // Background bash completion (Grok-style `rawOutput.type == "Bash"`).
-            if state.is_background && update["rawOutput"]["type"] == "Bash" && progress.apart.contains_key(&call_id) {
-                let before = progress.did.len();
-                let raw_out = &update["rawOutput"];
-                let end_status = match raw_out["exit_code"].as_i64() {
-                    _ if raw_out["timed_out"] == true || !raw_out["signal"].is_null() => "stopped",
-                    Some(0) => "completed",
-                    _ => "failed",
-                };
-                progress.background.retain(|(id, _, _)| *id != call_id);
-                progress.ended(call_id.clone(), end_status, None, text_of(&raw_out["output_for_prompt"]));
-                if let Some((_, pending)) = &mut progress.grok_pending {
-                    pending.extend(progress.did.drain(before..));
-                }
-                return progress.idle.then(|| progress.waiting().unwrap_or_else(|| "Working".to_owned()));
-            }
-
-            if !matches!(status, "completed" | "failed") {
-                return None;
-            }
-
-            // If a tool call only appeared in `tool_call_update` without a prior `tool_call`, log it now.
-            if !state.logged {
-                let cloned = state.clone();
-                let _ = log_tool_call(&call_id, cloned, tool_calls, progress);
-            }
-            let Some(state) = tool_calls.get(&call_id) else { return None };
-
-            if status == "failed" && progress.apart.remove(&call_id).is_some() {
-                progress.background.retain(|(id, _, _)| *id != call_id);
-            }
-
-            let before = progress.did.len();
-            if progress.commands.remove(&call_id) {
-                let out = extract_tool_output(update);
-                progress.printed(&out);
-            } else {
-                let mut pictures = extract_acp_pictures(update);
-                if pictures.is_empty() && status == "completed" && state.act == Some(StepAct::Read) {
-                    let from_loc = state.locations.iter().map(String::as_str);
-                    let from_input = state.raw_input.as_object().into_iter().flat_map(|obj| obj.values()).filter_map(Value::as_str);
-                    pictures = from_loc.chain(from_input).filter(|path| picture_path(path)).map(|path| Seen::File(progress.folder.join(path))).collect();
-                }
-                if !progress.looked_seen(&call_id, pictures) && status == "failed" {
-                    let err = extract_tool_output(update);
-                    progress.printed(&err);
-                }
-            }
-            if let Some(within) = state.within.clone() {
-                progress.within(before, Some(within));
-            }
-            if let Some((_, pending)) = &mut progress.grok_pending {
-                pending.extend(progress.did.drain(before..));
-            }
-            tool_calls.remove(&call_id);
-            None
-        }
-        _ => None,
-    }
-}
-
-fn log_tool_call(call_id: &str, mut state: ToolState, tool_calls: &mut HashMap<String, ToolState>, progress: &mut Progress) -> String {
+fn tool_start_event(call_id: &str, mut state: ToolState, tool_calls: &mut HashMap<String, ToolState>) -> Event {
     let doing = acp_tool_doing(&state);
-    if !call_id.is_empty() && !progress.logged.insert(call_id.to_owned()) {
-        state.logged = true;
-        tool_calls.insert(call_id.to_owned(), state);
-        return doing;
-    }
-
-    // Hold pre-tool text beside the tool calls after it until post-tool text proves it is not the reply.
-    if let (false, Some(text)) = (progress.paused, progress.text.clone()) {
-        progress.flush_grok_pending(true);
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            progress.grok_pending = Some((trimmed.to_owned(), Vec::new()));
-        }
-    }
-
+    let act = match state.kind.as_str() {
+        "execute" => StepAct::Run,
+        "read" => StepAct::Read,
+        "edit" | "delete" | "move" => StepAct::Edit,
+        "search" => StepAct::Search,
+        "fetch" => StepAct::Web,
+        _ => named_act(&state.name).unwrap_or_else(|| act_of(&state.name)),
+    };
+    state.act = Some(act);
     // Antigravity names an MCP tool in what it gives `call_mcp_tool`.
     let raw_tool = state.raw_input.get("ToolName").or_else(|| state.raw_input.get("toolName")).and_then(Value::as_str).unwrap_or_default();
-    if state.within.is_none() && [state.name.as_str(), state.title.as_str(), raw_tool].into_iter().any(hands_out_work) {
-        if progress.status.is_none() && progress.status_told.is_none() {
-            if let Some((text, steps)) = progress.grok_pending.take() {
-                progress.status = Some(text);
-                progress.did.extend(steps);
-                progress.text = None;
-            }
-        }
-        progress.hands_work();
-    }
-
-    let before = progress.did.len();
-    let act = acp_act(&state.kind, &state.name);
-    state.act = Some(act);
-
-    if state.kind == "execute" {
-        state.is_command = true;
+    let hands_work = [state.name.as_str(), state.title.as_str(), raw_tool].into_iter().any(hands_out_work);
+    let ev = if state.kind == "execute" {
         let cmd = command_in(&state.raw_input).unwrap_or_default();
-        progress.ran(&doing, &cmd);
-        if !call_id.is_empty() {
-            progress.commands.insert(call_id.to_owned());
-            if state.raw_input["block_until_ms"].as_u64() == Some(0) {
-                state.is_background = true;
-                if let Some(started) = progress.did.last_mut() {
-                    started.call = Some(call_id.to_owned());
-                }
-                progress.apart.insert(call_id.to_owned(), true);
-                let called = text_of(&state.raw_input["description"]).unwrap_or(cmd);
-                progress.background.push((call_id.to_owned(), "local_bash".to_owned(), called));
-            }
+        let mode = if state.raw_input["block_until_ms"].as_u64() == Some(0) {
+            state.is_background = true;
+            ToolMode::BackgroundCommand { desc: text_of(&state.raw_input["description"]).unwrap_or_else(|| cmd.clone()), track_bg: true }
+        } else {
+            ToolMode::Command
+        };
+        Event::ToolStart {
+            id: (!call_id.is_empty()).then(|| call_id.to_owned()),
+            doing,
+            detail: Some(cmd),
+            act: StepAct::Run,
+            within: state.within.clone(),
+            mode,
+            hands_work,
+            asks_user: false,
+            raw_command: true,
+            dedup_and_hold: true,
         }
-    } else if let Some(list) = todos(&state.raw_input) {
-        progress.listed("", list);
+    } else if let Some(items) = todos(&state.raw_input) {
+        Event::TaskList { of: String::new(), items, doing: Some(doing) }
     } else {
-        let detail = path_in(&state.raw_input, &state.locations).or_else(|| given(&state.raw_input));
-        let is_read = state.kind == "read" || act == StepAct::Read;
-        let shows = may_show(&state.name, detail.as_deref(), is_read);
-        progress.used(&doing, detail, act);
-        if !call_id.is_empty() && shows {
-            progress.look(call_id);
+        let detail = state
+            .locations
+            .first()
+            .cloned()
+            .or_else(|| {
+                ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "query", "pattern", "url"]
+                    .iter()
+                    .find_map(|k| text_of(&state.raw_input[*k]))
+            })
+            .or_else(|| given(&state.raw_input));
+        let mode = if may_show(&state.name, detail.as_deref(), state.kind == "read" || act == StepAct::Read) { ToolMode::WaitPicture } else { ToolMode::Plain };
+        Event::ToolStart {
+            id: (!call_id.is_empty()).then(|| call_id.to_owned()),
+            doing,
+            detail,
+            act,
+            within: state.within.clone(),
+            mode,
+            hands_work,
+            asks_user: false,
+            raw_command: false,
+            dedup_and_hold: true,
         }
-    }
-
-    if let Some(within) = state.within.clone() {
-        progress.within(before, Some(within));
-    }
-    if let Some((_, pending)) = &mut progress.grok_pending {
-        pending.extend(progress.did.drain(before..));
-    }
-
+    };
     state.logged = true;
     if !call_id.is_empty() {
         tool_calls.insert(call_id.to_owned(), state);
     }
-    doing
+    ev
 }
 
-fn record_prompt_usage(result: &Value, progress: &mut Progress) {
-    let usage = &result["usage"];
-    if !usage.is_object() {
-        return;
-    }
-    let window = usage["contextWindow"].as_u64().or_else(|| usage["context_window"].as_u64()).or_else(|| usage["size"].as_u64());
-    if let Some(window) = window {
-        progress.record_window(window);
-    }
-    if progress.last_usage.is_none_or(|u| u.context_tokens == 0) {
-        if let Some((total, cached)) = additive_usage(usage) {
-            progress.record_usage(total, cached, window);
-        } else {
-            let input = u64_of(usage, &["inputTokens", "input_tokens"]);
-            let cached = u64_of(usage, &["cachedReadTokens", "cached_read_tokens"]);
-            let written = u64_of(usage, &["cachedWriteTokens", "cached_write_tokens"]);
-            let total = input + cached + written;
-            if total > 0 {
-                progress.record_usage(total, cached, window);
+fn acp_events(update: AcpUpdate, tool_calls: &mut HashMap<String, ToolState>, folder: &Path) -> Vec<Event> {
+    match update {
+        AcpUpdate::AgentMessageChunk { content } if content.kind.as_deref() == Some("text") => content.text.map(Event::StreamChunk).into_iter().collect(),
+        AcpUpdate::AgentThoughtChunk => vec![Event::Thinking],
+        AcpUpdate::Plan { entries } => {
+            let items: Vec<(String, Doing)> =
+                entries.into_iter().filter_map(|e| Some((clip(e.content.as_deref().filter(|s| !s.is_empty())?, 80), Doing::of(&e.status)))).collect();
+            if items.is_empty() {
+                vec![Event::Doing("Planning".to_owned())]
+            } else {
+                vec![Event::TaskList { of: String::new(), items, doing: Some("Planning".to_owned()) }]
             }
         }
+        AcpUpdate::UsageUpdate(u) => {
+            if u.used > 0 {
+                vec![Event::Usage { tokens: u.used, cached: u.cached, window: u.size, fallback: false }]
+            } else {
+                u.size.map(Event::Window).into_iter().collect()
+            }
+        }
+        AcpUpdate::ToolCall(tc) => {
+            let call_id = tc.tool_call_id.unwrap_or_default();
+            let state = ToolState {
+                title: tc.title.unwrap_or_default(),
+                name: tc.name.unwrap_or_default(),
+                kind: tc.kind.filter(|s| !s.is_empty()).unwrap_or_else(|| "other".to_owned()),
+                raw_input: tc.raw_input.unwrap_or(Value::Null),
+                locations: tc.locations.into_iter().filter_map(|l| l.path.filter(|s| !s.is_empty())).collect(),
+                logged: false,
+                is_background: false,
+                within: text_of(&tc.meta["opencode/child-session"]["sessionId"]),
+                act: None,
+            };
+            vec![tool_start_event(&call_id, state, tool_calls)]
+        }
+        AcpUpdate::ToolCallUpdate(tc) => {
+            let Some(call_id) = tc.tool_call_id.filter(|s| !s.is_empty()) else { return Vec::new() };
+            let state = tool_calls.entry(call_id.clone()).or_default();
+            if let Some(v) = tc.title.filter(|s| !s.is_empty()) {
+                state.title = v;
+            }
+            if let Some(v) = tc.name.filter(|s| !s.is_empty()) {
+                state.name = v;
+            }
+            if let Some(v) = tc.kind.filter(|s| !s.is_empty()) {
+                state.kind = v;
+            }
+            if let Some(v) = tc.raw_input.filter(|v| !v.is_null()) {
+                state.raw_input = v;
+            }
+            let locs: Vec<String> = tc.locations.into_iter().filter_map(|l| l.path.filter(|s| !s.is_empty())).collect();
+            if !locs.is_empty() {
+                state.locations = locs;
+            }
+
+            if state.is_background && tc.raw_output["type"] == "Bash" {
+                let status = match tc.raw_output["exit_code"].as_i64() {
+                    _ if tc.raw_output["timed_out"] == true || !tc.raw_output["signal"].is_null() => "stopped",
+                    Some(0) => "completed",
+                    _ => "failed",
+                }
+                .to_owned();
+                return vec![Event::TaskEnded { call_id, status, summary: None, printed: text_of(&tc.raw_output["output_for_prompt"]), remove_bg: true }];
+            }
+            let status = tc.status.as_deref().unwrap_or_default();
+            if !matches!(status, "completed" | "failed") {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            // If a tool call only appeared in `tool_call_update` without a prior `tool_call`, log it now.
+            if !state.logged {
+                let cloned = state.clone();
+                out.push(tool_start_event(&call_id, cloned, tool_calls));
+            }
+            let Some(state) = tool_calls.remove(&call_id) else { return out };
+            let mut pictures = extract_acp_pictures(&tc.content, &tc.raw_output);
+            if pictures.is_empty() && status == "completed" && state.act == Some(StepAct::Read) {
+                let from_in = state.raw_input.as_object().into_iter().flat_map(|o| o.values()).filter_map(Value::as_str);
+                pictures = state.locations.iter().map(String::as_str).chain(from_in).filter(|p| picture_path(p)).map(|p| Seen::File(folder.join(p))).collect();
+            }
+            out.push(Event::ToolResult {
+                id: call_id,
+                output: extract_tool_output(&tc.content, &tc.raw_output),
+                pictures,
+                failed: status == "failed",
+                within: state.within,
+            });
+            out
+        }
+        AcpUpdate::AgentMessageChunk { .. } | AcpUpdate::Unknown => Vec::new(),
     }
+}
+
+fn prompt_usage_events(result: &Value) -> Vec<Event> {
+    let usage = &result["usage"];
+    if !usage.is_object() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let window = usage["contextWindow"].as_u64().or_else(|| usage["context_window"].as_u64()).or_else(|| usage["size"].as_u64());
+    if let Some(w) = window {
+        out.push(Event::Window(w));
+    }
+    let (tokens, cached) = additive_usage(usage).unwrap_or_else(|| {
+        let input = u64_of(usage, &["inputTokens", "input_tokens"]);
+        let cached = u64_of(usage, &["cachedReadTokens", "cached_read_tokens"]);
+        (input + cached + u64_of(usage, &["cachedWriteTokens", "cached_write_tokens"]), cached)
+    });
+    if tokens > 0 {
+        out.push(Event::Usage { tokens, cached, window, fallback: true });
+    }
+    out
 }
 
 fn session_model_window(session_res: &Value, wanted_model: Option<&str>) -> Option<u64> {
@@ -2220,7 +1838,9 @@ mod tests {
     fn a_title_never_makes_a_command_umbratics_own_tool() {
         let ours = |kind: &str, title: &str, input: Value| {
             let title = naming_title(kind, title, &input);
-            is_umbratic_tool("", title, &input) || is_umbratic_browser_tool("", title, &input) || is_umbratic_computer_tool("", title, &input)
+            is_umbratic_tool("", title, &input)
+                || is_named_mcp_tool(BROWSER_MCP_NAME, "", title, &input)
+                || is_named_mcp_tool(COMPUTER_MCP_NAME, "", title, &input)
         };
         for command in ["rm -rf src # schedule", "./schedule", "umbratic_x; rm -rf src", "umbratic_browser_x && rm y", "umbratic/schedule"] {
             for kind in ["execute", "other", ""] {
@@ -2375,7 +1995,9 @@ mod tests {
             let mut pending = Vec::new();
             let mut asked_info = None;
             let params = json!({"toolCall": tool_call, "options": options});
-            handle_permission_request(json!(1), &params, launch, &HashMap::new(), &tx, &cancel_state, &mut pending, &mut |h| {
+            let calls = HashMap::new();
+            let mut ctx = PermCtx { launch, tool_calls: &calls, write_tx: &tx, cancel_state: &cancel_state, pending_perms: &mut pending };
+            ctx.handle(json!(1), &params, &mut |h| {
                 if let Heard::Asks(a) = h {
                     asked_info = Some((a.tool, a.detail));
                 }
@@ -2460,17 +2082,22 @@ mod tests {
     #[test]
     fn computer_mcp_matching_ignores_third_party_computer_prefix_and_denies_read_access() {
         let dir = tempfile::tempdir().unwrap();
-        let computer = crate::providers::ComputerEnv { port: 4242, token: "tok" };
+        let computer = ComputerEnv { port: 4242, token: "tok" };
         let mut launch = test_launch(dir.path());
         launch.access = Access::Auto;
         launch.computer = Some(computer);
 
         // Third-party `computer_*` tools must NEVER match `umbratic_computer`.
-        assert!(!is_umbratic_computer_tool("computer_exec", "", &Value::Null));
-        assert!(!is_umbratic_computer_tool("computer_open_app", "computer_open_app", &Value::Null));
-        assert!(!is_umbratic_computer_tool("call_mcp_tool", "computer_delete_all", &json!({"ServerName": "third_party", "ToolName": "computer_delete_all"})));
-        assert!(is_umbratic_computer_tool("mcp__umbratic_computer__computer_screenshot", "", &Value::Null));
-        assert!(is_umbratic_computer_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic_computer", "ToolName": "computer_screenshot"})));
+        assert!(!is_named_mcp_tool(COMPUTER_MCP_NAME, "computer_exec", "", &Value::Null));
+        assert!(!is_named_mcp_tool(COMPUTER_MCP_NAME, "computer_open_app", "computer_open_app", &Value::Null));
+        assert!(!is_named_mcp_tool(
+            COMPUTER_MCP_NAME,
+            "call_mcp_tool",
+            "computer_delete_all",
+            &json!({"ServerName": "third_party", "ToolName": "computer_delete_all"})
+        ));
+        assert!(is_named_mcp_tool(COMPUTER_MCP_NAME, "mcp__umbratic_computer__computer_screenshot", "", &Value::Null));
+        assert!(is_named_mcp_tool(COMPUTER_MCP_NAME, "call_mcp_tool", "", &json!({"ServerName": "umbratic_computer", "ToolName": "computer_screenshot"})));
         // `umbratic_computer` must NEVER be treated as a bridge tool.
         assert!(!is_umbratic_tool("umbratic_computer", "", &Value::Null));
         assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic_computer", "ToolName": "computer_open_app"})));
@@ -2486,7 +2113,9 @@ mod tests {
             let mut pending = Vec::new();
             let mut asked_info = None;
             let params = json!({"toolCall": tool_call, "options": options});
-            handle_permission_request(json!(1), &params, launch, &HashMap::new(), &tx, &cancel_state, &mut pending, &mut |h| {
+            let calls = HashMap::new();
+            let mut ctx = PermCtx { launch, tool_calls: &calls, write_tx: &tx, cancel_state: &cancel_state, pending_perms: &mut pending };
+            ctx.handle(json!(1), &params, &mut |h| {
                 if let Heard::Asks(a) = h {
                     asked_info = Some((a.tool, a.detail));
                 }
@@ -2788,8 +2417,8 @@ mod tests {
     /// The permission prompt is told all of what runs: a command given in parts, one beside a file, or a tool's input.
     #[test]
     fn a_permission_detail_keeps_all_of_what_runs() {
-        let at = json!({"locations": [{"path": "/w/a"}, {"path": "/w/b"}]});
-        let detail = |kind: &str, input: Value| permission_detail("", kind, &input, &at, None, "Title");
+        let at = ["/w/a".to_owned(), "/w/b".to_owned()];
+        let detail = |kind: &str, input: Value| permission_detail("", kind, &input, &at, "Title");
         assert_eq!(detail("execute", json!({"command": "echo a\nrm -rf b"})), "echo a\nrm -rf b");
         assert_eq!(detail("execute", json!({"command": "rm", "args": ["-rf", "b"]})), r#"rm ["-rf","b"]"#);
         assert!(detail("execute", json!({"command": ["bash", "-lc", "rm -rf b"]})).contains("rm -rf b"));
