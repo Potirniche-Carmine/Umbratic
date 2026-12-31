@@ -14,10 +14,14 @@ test('a schedule is said in words', () => {
   assert.equal(scheduleWords({kind: 'weekly', days: ['mon', 'tue', 'wed', 'thu', 'fri'], time: '00:15'}), 'Weekdays at 12:15 AM');
   assert.equal(scheduleWords({kind: 'weekly', days: ['sat', 'sun'], time: '12:00'}), 'Weekends at 12:00 PM');
   assert.equal(scheduleWords({kind: 'daily', time: '08:30'}), 'Every day at 8:30 AM');
+  assert.equal(scheduleWords({kind: 'daily', time: '07:00', until: '08:00'}), 'Every day between 7:00 and 8:00 AM');
+  assert.equal(scheduleWords({kind: 'weekly', days: ['fri'], time: '11:30', until: '13:00'}), 'Fridays between 11:30 AM and 1:00 PM');
+  assert.equal(scheduleWords({kind: 'daily', time: '23:00', until: '01:00'}), 'Every day between 11:00 PM and 1:00 AM');
   assert.equal(scheduleWords({kind: 'every', minutes: 120}), 'Every 2 hours');
   assert.equal(scheduleWords({kind: 'every', minutes: 60}), 'Every hour');
   assert.equal(scheduleWords({kind: 'every', minutes: 90}), 'Every 90 minutes');
   assert.equal(scheduleWords({kind: 'once', at: at(12, 19, 15)}), 'Once, Dec 19 at 3:00 PM');
+  assert.equal(scheduleWords({kind: 'once', at: at(12, 19, 15), until: at(12, 19, 16)}), 'Once, Dec 19 between 3:00 and 4:00 PM');
   assert.equal(timeWords('23:59'), '11:59 PM');
 });
 
@@ -53,6 +57,32 @@ test('the editor reads what is typed back into a schedule', () => {
   assert.deepEqual(formSchedule({...once, date: '2026-12-20', time: '7:00'}, NOW), {kind: 'once', at: at(12, 20, 7)});
   assert.equal(formSchedule({...once, date: 'Dec 15', time: '9:00 AM'}, NOW), 'That time has passed.');
   assert.equal(formSchedule({...once, date: 'someday'}, NOW), 'Write the day as Dec 19.');
+
+  // Windowed schedules open as between, round-trip, drop equal ends, and reject bad end times with the same message.
+  const dailyWindow = {kind: 'daily', time: '07:00', until: '08:00'};
+  const dailyWindowForm = scheduleForm(dailyWindow, NOW);
+  assert.deepEqual([dailyWindowForm.window, dailyWindowForm.time, dailyWindowForm.until], [true, '7:00 AM', '8:00 AM']);
+  assert.deepEqual(formSchedule(dailyWindowForm, NOW), dailyWindow);
+  assert.deepEqual(formSchedule({...dailyWindowForm, until: '7:00 AM'}, NOW), {kind: 'daily', time: '07:00'});
+  assert.equal(formSchedule({...dailyWindowForm, until: 'later'}, NOW), 'Write the time as 9:00 AM.');
+
+  const weeklyWindow = {kind: 'weekly', days: ['fri'], time: '11:30', until: '13:00'};
+  assert.deepEqual(formSchedule(scheduleForm(weeklyWindow, NOW), NOW), weeklyWindow);
+
+  const onceWindow = {kind: 'once', at: at(12, 19, 15), until: at(12, 19, 16)};
+  const onceWindowForm = scheduleForm(onceWindow, NOW);
+  assert.deepEqual([onceWindowForm.window, onceWindowForm.time, onceWindowForm.until], [true, '3:00 PM', '4:00 PM']);
+  assert.deepEqual(formSchedule(onceWindowForm, NOW), onceWindow);
+  // Once window already started at 9:30 AM is still valid while `until` (10:30 AM) is ahead of NOW (10:00 AM).
+  assert.deepEqual(
+    formSchedule({...onceWindowForm, date: 'Dec 15', time: '9:30 AM', until: '10:30 AM'}, NOW),
+    {kind: 'once', at: at(12, 15, 9, 30), until: at(12, 15, 10, 30)},
+  );
+  // Once window crossing midnight lands on the next day.
+  assert.deepEqual(
+    formSchedule({...onceWindowForm, date: 'Dec 19', time: '11:00 PM', until: '1:00 AM'}, NOW),
+    {kind: 'once', at: at(12, 19, 23), until: at(12, 20, 1)},
+  );
 });
 
 test('an automation’s run is read from its message, and the Board puts the soonest first', () => {

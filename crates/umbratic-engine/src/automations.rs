@@ -13,12 +13,25 @@ use crate::model::{Automation, Seat};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Schedule {
-    /// Once, at a time in milliseconds since 1970.
-    Once { at: i64 },
-    /// Every day at a local time, "09:00".
-    Daily { time: String },
-    /// On some days of the week ("mon" … "sun") at a local time.
-    Weekly { days: Vec<String>, time: String },
+    /// Once, at a time in milliseconds since 1970, or at a random moment between `at` and `until`.
+    Once {
+        at: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+    },
+    /// Every day at a local time, "09:00", or at a random moment between `time` and `until`.
+    Daily {
+        time: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+    },
+    /// On some days of the week ("mon" … "sun") at a local time, or at a random moment between `time` and `until`.
+    Weekly {
+        days: Vec<String>,
+        time: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+    },
     /// Every so many minutes, at least an hour.
     Every { minutes: u32 },
 }
@@ -36,7 +49,9 @@ pub const LONGEST_PROMPT: usize = 20_000;
 
 /// What a schedule may look like, for what says one is wrong.
 const FORMS: &str = "A schedule is {\"kind\":\"once\",\"at\":<ms>}, {\"kind\":\"daily\",\"time\":\"09:00\"}, \
-                     {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}.";
+                     {\"kind\":\"weekly\",\"days\":[\"fri\"],\"time\":\"09:00\"} or {\"kind\":\"every\",\"minutes\":120}. \
+                     `daily`, `weekly` and `once` also take an optional `until` (\"08:00\", or ms for `once`) so each run starts at a different random time in that window; \
+                     use it when asked for \"between\", \"around\", \"sometime\" or a random time.";
 
 /// Reads a schedule written by a person or a model, or says what is wrong with it.
 pub fn read(value: serde_json::Value) -> Result<Schedule, String> {
@@ -73,11 +88,29 @@ impl Schedule {
     /// with it.
     pub fn checked(self) -> Result<Schedule, String> {
         let time = |text: &str| time_of(text).map(|time| time.format("%H:%M").to_string());
+        let window_end = |start: &str, until: Option<String>| -> Result<Option<String>, String> {
+            match until {
+                None => Ok(None),
+                Some(end) => {
+                    let end = time(&end)?;
+                    Ok((end != start).then_some(end))
+                }
+            }
+        };
         match self {
-            Schedule::Once { at } if at > 0 => Ok(Schedule::Once { at }),
+            Schedule::Once { at, until } if at > 0 => {
+                if until.is_some_and(|end| end <= at) {
+                    return Err("A one-time window's `until` must be after `at`.".to_owned());
+                }
+                Ok(Schedule::Once { at, until })
+            }
             Schedule::Once { .. } => Err("A one-time schedule needs `at`, in milliseconds since 1970.".to_owned()),
-            Schedule::Daily { time: at } => Ok(Schedule::Daily { time: time(&at)? }),
-            Schedule::Weekly { days, time: at } => {
+            Schedule::Daily { time: at, until } => {
+                let start = time(&at)?;
+                let until = window_end(&start, until)?;
+                Ok(Schedule::Daily { time: start, until })
+            }
+            Schedule::Weekly { days, time: at, until } => {
                 let mut picked = [false; 7];
                 for day in &days {
                     picked[day_of(day)?] = true;
@@ -86,7 +119,9 @@ impl Schedule {
                 if days.is_empty() {
                     return Err("A weekly schedule needs at least one day.".to_owned());
                 }
-                Ok(Schedule::Weekly { days, time: time(&at)? })
+                let start = time(&at)?;
+                let until = window_end(&start, until)?;
+                Ok(Schedule::Weekly { days, time: start, until })
             }
             Schedule::Every { minutes } if (FEWEST_MINUTES..=MOST_MINUTES).contains(&minutes) => Ok(Schedule::Every { minutes }),
             Schedule::Every { .. } => Err(format!("A repeating schedule runs every {FEWEST_MINUTES} minutes at the most often, and every four weeks at the least.")),
@@ -123,32 +158,95 @@ fn instant<Tz: TimeZone>(zone: &Tz, local: NaiveDateTime) -> Option<i64> {
     (1..=4).find_map(|hours| zone.from_local_datetime(&(local - Duration::hours(hours))).earliest().map(|at| (at + Duration::hours(hours)).timestamp_millis()))
 }
 
-/// When a schedule next runs after `after`, in milliseconds since 1970, with its times local to `zone`. None for a
-/// one-time schedule whose time has passed.
-pub fn next_run_in<Tz: TimeZone>(schedule: &Schedule, after: i64, zone: &Tz) -> Option<i64> {
-    let on = |days: &[usize], time: &str| {
-        let time = time_of(time).ok()?;
+/// Uniform random fraction in `[0.0, 1.0)`.
+fn random_fraction() -> f64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("the system has no source of random numbers");
+    (u64::from_le_bytes(bytes) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+/// Picks a moment in `[lo, hi]` from a fraction `draw` in `0.0..=1.0`.
+fn draw_in(lo: i64, hi: i64, draw: f64) -> i64 {
+    let hi = hi.max(lo);
+    let span = hi - lo;
+    let offset = ((span as f64) * draw.clamp(0.0, 1.0)).round() as i64;
+    (lo + offset).clamp(lo, hi)
+}
+
+/// When a schedule next runs after `after`, in milliseconds since 1970, with its times local to `zone`, using `draw`
+/// (a fraction in `0.0..=1.0`) for any time window. A window that already ran (`last_run` inside `[start, end]`) is
+/// skipped so a schedule never runs twice in the same window. None for a one-time schedule whose time has passed.
+pub fn next_run_in_with<Tz: TimeZone>(schedule: &Schedule, after: i64, last_run: Option<i64>, zone: &Tz, draw: f64) -> Option<i64> {
+    let on = |days: &[usize], time: &str, until: Option<&str>| {
+        let start_time = time_of(time).ok()?;
+        let end_time = match until {
+            Some(text) => {
+                let end = time_of(text).ok()?;
+                (end != start_time).then_some(end)
+            }
+            None => None,
+        };
         let today: NaiveDate = DateTime::from_timestamp_millis(after)?.with_timezone(zone).date_naive();
-        (0..=8)
+        (-1..=8)
             .filter_map(|ahead| today.checked_add_signed(Duration::days(ahead)))
             .filter(|date| days.contains(&(date.weekday().num_days_from_monday() as usize)))
-            .filter_map(|date| instant(zone, date.and_time(time)))
-            .find(|at| *at > after)
+            .filter_map(|date| {
+                let start = instant(zone, date.and_time(start_time))?;
+                let end = match end_time {
+                    None => start,
+                    Some(end_time) => {
+                        let end_date = if end_time < start_time { date.checked_add_signed(Duration::days(1))? } else { date };
+                        instant(zone, end_date.and_time(end_time))?.max(start)
+                    }
+                };
+                Some((start, end))
+            })
+            .find_map(|(start, end)| {
+                if end <= after {
+                    return None;
+                }
+                if end > start && last_run.is_some_and(|ran| ran >= start && ran <= end) {
+                    return None;
+                }
+                let lo = if end > start { start.max(after + 1) } else { start };
+                Some(draw_in(lo, end, draw))
+            })
     };
     match schedule {
-        Schedule::Once { at } => (*at > after).then_some(*at),
+        Schedule::Once { at, until: None } => (*at > after).then_some(*at),
+        Schedule::Once { at, until: Some(end) } => {
+            if *end <= *at || *end <= after {
+                return None;
+            }
+            if last_run.is_some_and(|ran| ran >= *at && ran <= *end) {
+                return None;
+            }
+            Some(draw_in((*at).max(after + 1), *end, draw))
+        }
         Schedule::Every { minutes } => Some(after + i64::from(*minutes) * 60_000),
-        Schedule::Daily { time } => on(&[0, 1, 2, 3, 4, 5, 6], time),
-        Schedule::Weekly { days, time } => {
+        Schedule::Daily { time, until } => on(&[0, 1, 2, 3, 4, 5, 6], time, until.as_deref()),
+        Schedule::Weekly { days, time, until } => {
             let days: Vec<usize> = days.iter().filter_map(|day| day_of(day).ok()).collect();
-            on(&days, time)
+            on(&days, time, until.as_deref())
         }
     }
 }
 
+/// When a schedule next runs after `after`, in milliseconds since 1970, with its times local to `zone`. None for a
+/// one-time schedule whose time has passed.
+pub fn next_run_in<Tz: TimeZone>(schedule: &Schedule, after: i64, zone: &Tz) -> Option<i64> {
+    next_run_in_with(schedule, after, None, zone, random_fraction())
+}
+
+/// When a schedule next runs after `after`, on this computer's clock, skipping any window that already ran at
+/// `last_run`.
+pub fn next_run_after(schedule: &Schedule, after: i64, last_run: Option<i64>) -> Option<i64> {
+    next_run_in_with(schedule, after, last_run, &Local, random_fraction())
+}
+
 /// When a schedule next runs after `after`, on this computer's clock.
 pub fn next_run(schedule: &Schedule, after: i64) -> Option<i64> {
-    next_run_in(schedule, after, &Local)
+    next_run_after(schedule, after, None)
 }
 
 /// "9:00 AM".
@@ -157,25 +255,48 @@ fn clock_words(time: NaiveTime) -> String {
     format!("{hour}:{:02} {}", time.minute(), if pm { "PM" } else { "AM" })
 }
 
+/// "7:00 and 8:00 AM" when both are in the same half of the day, "11:30 AM and 1:00 PM" otherwise.
+fn range_words(start: NaiveTime, end: NaiveTime) -> String {
+    let (pm1, h1) = start.hour12();
+    let (pm2, _) = end.hour12();
+    if pm1 == pm2 {
+        format!("{h1}:{:02} and {}", start.minute(), clock_words(end))
+    } else {
+        format!("{} and {}", clock_words(start), clock_words(end))
+    }
+}
+
 const DAY_NAMES: [&str; 7] = ["Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays"];
 
-/// A schedule in words, as the interface says it: "Fridays at 9:00 AM", "Every day at 8:30 AM", "Every 2 hours",
-/// "Once, Dec 19 at 3:00 PM".
+/// A schedule in words, as the interface says it: "Fridays at 9:00 AM", "Every day between 7:00 and 8:00 AM",
+/// "Every 2 hours", "Once, Dec 19 between 3:00 and 4:00 PM".
 pub fn words_in<Tz: TimeZone>(schedule: &Schedule, zone: &Tz) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
-    let time = |text: &str| time_of(text).map(clock_words).unwrap_or_else(|_| text.to_owned());
+    let when = |text: &str, until: Option<&str>| match until.filter(|end| *end != text) {
+        Some(end) => match (time_of(text), time_of(end)) {
+            (Ok(start), Ok(end)) => format!("between {}", range_words(start, end)),
+            _ => format!("between {text} and {end}"),
+        },
+        None => format!("at {}", time_of(text).map(clock_words).unwrap_or_else(|_| text.to_owned())),
+    };
     match schedule {
-        Schedule::Once { at } => match DateTime::from_timestamp_millis(*at) {
-            Some(at) => {
-                let at = at.with_timezone(zone);
-                format!("Once, {} at {}", at.format("%b %-d"), clock_words(at.time()))
+        Schedule::Once { at, until } => match DateTime::from_timestamp_millis(*at) {
+            Some(start) => {
+                let start = start.with_timezone(zone);
+                match until.filter(|end| *end > *at).and_then(DateTime::from_timestamp_millis) {
+                    Some(end) => {
+                        let end = end.with_timezone(zone);
+                        format!("Once, {} between {}", start.format("%b %-d"), range_words(start.time(), end.time()))
+                    }
+                    None => format!("Once, {} at {}", start.format("%b %-d"), clock_words(start.time())),
+                }
             }
             None => "Once".to_owned(),
         },
-        Schedule::Daily { time: at } => format!("Every day at {}", time(at)),
-        Schedule::Weekly { days, time: at } => {
+        Schedule::Daily { time: at, until } => format!("Every day {}", when(at, until.as_deref())),
+        Schedule::Weekly { days, time: at, until } => {
             let picked: Vec<usize> = days.iter().filter_map(|day| day_of(day).ok()).collect();
             let named = match picked.as_slice() {
                 [0, 1, 2, 3, 4] => "Weekdays".to_owned(),
@@ -190,7 +311,7 @@ where
                     }
                 }
             };
-            format!("{named} at {}", time(at))
+            format!("{named} {}", when(at, until.as_deref()))
         }
         Schedule::Every { minutes } if minutes % 60 == 0 => match minutes / 60 {
             1 => "Every hour".to_owned(),
@@ -267,15 +388,43 @@ mod tests {
 
     #[test]
     fn schedules_are_read_in_one_form_and_checked() {
-        assert_eq!(read(json!({"kind": "daily", "time": "9:00"})).unwrap(), Schedule::Daily { time: "09:00".into() });
+        let daily = read(json!({"kind": "daily", "time": "9:00"})).unwrap();
+        assert_eq!(daily, Schedule::Daily { time: "09:00".into(), until: None });
+        // Old kept schedules serialize without `until`.
+        assert_eq!(serde_json::to_value(&daily).unwrap(), json!({"kind": "daily", "time": "09:00"}));
+        assert_eq!(
+            read(json!({"kind": "daily", "time": "7:00", "until": "8:00"})).unwrap(),
+            Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) }
+        );
+        // `until` equal to `time` drops the window.
+        assert_eq!(
+            read(json!({"kind": "daily", "time": "7:00", "until": "07:00"})).unwrap(),
+            Schedule::Daily { time: "07:00".into(), until: None }
+        );
+        // Past-midnight window is kept as written.
+        assert_eq!(
+            read(json!({"kind": "daily", "time": "23:00", "until": "1:00"})).unwrap(),
+            Schedule::Daily { time: "23:00".into(), until: Some("01:00".into()) }
+        );
         assert_eq!(
             read(json!({"kind": "weekly", "days": ["Friday", "mon", "fri"], "time": "17:30"})).unwrap(),
-            Schedule::Weekly { days: vec!["mon".into(), "fri".into()], time: "17:30".into() }
+            Schedule::Weekly { days: vec!["mon".into(), "fri".into()], time: "17:30".into(), until: None }
+        );
+        assert_eq!(
+            read(json!({"kind": "weekly", "days": ["fri"], "time": "11:30", "until": "13:00"})).unwrap(),
+            Schedule::Weekly { days: vec!["fri".into()], time: "11:30".into(), until: Some("13:00".into()) }
         );
         assert_eq!(read(json!("{\"kind\":\"every\",\"minutes\":120}")).unwrap(), Schedule::Every { minutes: 120 });
-        assert_eq!(read(json!({"kind": "once", "at": 1_800_000_000_000_i64})).unwrap(), Schedule::Once { at: 1_800_000_000_000 });
+        let once = read(json!({"kind": "once", "at": 1_800_000_000_000_i64})).unwrap();
+        assert_eq!(once, Schedule::Once { at: 1_800_000_000_000, until: None });
+        assert_eq!(serde_json::to_value(&once).unwrap(), json!({"kind": "once", "at": 1_800_000_000_000_i64}));
+        assert_eq!(
+            read(json!({"kind": "once", "at": 1_800_000_000_000_i64, "until": 1_800_003_600_000_i64})).unwrap(),
+            Schedule::Once { at: 1_800_000_000_000, until: Some(1_800_003_600_000) }
+        );
         for bad in [
             json!({"kind": "daily", "time": "25:00"}),
+            json!({"kind": "daily", "time": "07:00", "until": "25:00"}),
             json!({"kind": "daily", "time": "9"}),
             json!({"kind": "daily", "time": "09:5"}),
             json!({"kind": "daily"}),
@@ -285,6 +434,8 @@ mod tests {
             json!({"kind": "every", "minutes": 59}),
             json!({"kind": "every", "minutes": MOST_MINUTES + 1}),
             json!({"kind": "once", "at": 0}),
+            json!({"kind": "once", "at": 1_800_000_000_000_i64, "until": 1_800_000_000_000_i64}),
+            json!({"kind": "once", "at": 1_800_000_000_000_i64, "until": 1_799_999_999_999_i64}),
             json!({"kind": "hourly"}),
             json!("every friday"),
         ] {
@@ -302,14 +453,14 @@ mod tests {
         let zone = New_York;
         // Tuesday 15 December 2026, 10:00 in New York.
         let now = local(&zone, "2026-12-15 10:00");
-        let daily = |time: &str| next_run_in(&Schedule::Daily { time: time.into() }, now, &zone).map(|at| shown(&zone, at));
+        let daily = |time: &str| next_run_in(&Schedule::Daily { time: time.into(), until: None }, now, &zone).map(|at| shown(&zone, at));
         assert_eq!(daily("09:00").as_deref(), Some("Wed 2026-12-16 09:00 EST"));
         assert_eq!(daily("10:30").as_deref(), Some("Tue 2026-12-15 10:30 EST"));
         // Exactly now has run: the next is tomorrow's.
         assert_eq!(daily("10:00").as_deref(), Some("Wed 2026-12-16 10:00 EST"));
 
         let weekly = |days: &[&str], time: &str, after: i64| {
-            let schedule = Schedule::Weekly { days: days.iter().map(|day| (*day).to_owned()).collect(), time: time.into() };
+            let schedule = Schedule::Weekly { days: days.iter().map(|day| (*day).to_owned()).collect(), time: time.into(), until: None };
             shown(&zone, next_run_in(&schedule, after, &zone).unwrap())
         };
         assert_eq!(weekly(&["fri"], "09:00", now), "Fri 2026-12-18 09:00 EST");
@@ -320,8 +471,58 @@ mod tests {
         assert_eq!(weekly(&["sun", "wed"], "08:00", local(&zone, "2026-12-31 23:00")), "Sun 2027-01-03 08:00 EST");
 
         assert_eq!(next_run_in(&Schedule::Every { minutes: 120 }, now, &zone), Some(now + 7_200_000));
-        assert_eq!(next_run_in(&Schedule::Once { at: now + 1 }, now, &zone), Some(now + 1));
-        assert_eq!(next_run_in(&Schedule::Once { at: now }, now, &zone), None);
+        assert_eq!(next_run_in(&Schedule::Once { at: now + 1, until: None }, now, &zone), Some(now + 1));
+        assert_eq!(next_run_in(&Schedule::Once { at: now, until: None }, now, &zone), None);
+    }
+
+    #[test]
+    fn windowed_schedules_draw_within_bounds_and_skip_used_windows() {
+        let zone = New_York;
+        let morning = Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) };
+        let before = local(&zone, "2026-12-15 06:00");
+        assert_eq!(shown(&zone, next_run_in_with(&morning, before, None, &zone, 0.0).unwrap()), "Tue 2026-12-15 07:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&morning, before, None, &zone, 0.5).unwrap()), "Tue 2026-12-15 07:30 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&morning, before, None, &zone, 1.0).unwrap()), "Tue 2026-12-15 08:00 EST");
+
+        // In the middle of today's window: if it has not run yet, draw from what is left; if it has, move to tomorrow.
+        let mid = local(&zone, "2026-12-15 07:20");
+        assert_eq!(next_run_in_with(&morning, mid, None, &zone, 0.0), Some(mid + 1));
+        assert_eq!(shown(&zone, next_run_in_with(&morning, mid, None, &zone, 1.0).unwrap()), "Tue 2026-12-15 08:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&morning, mid, Some(mid), &zone, 0.0).unwrap()), "Wed 2026-12-16 07:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&morning, mid, Some(local(&zone, "2026-12-15 07:05")), &zone, 1.0).unwrap()), "Wed 2026-12-16 08:00 EST");
+
+        // Window past midnight belongs to the day it starts on.
+        let friday_night = Schedule::Weekly { days: vec!["fri".into()], time: "23:00".into(), until: Some("01:00".into()) };
+        let fri_noon = local(&zone, "2026-12-18 12:00");
+        assert_eq!(shown(&zone, next_run_in_with(&friday_night, fri_noon, None, &zone, 0.0).unwrap()), "Fri 2026-12-18 23:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&friday_night, fri_noon, None, &zone, 0.5).unwrap()), "Sat 2026-12-19 00:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&friday_night, fri_noon, None, &zone, 1.0).unwrap()), "Sat 2026-12-19 01:00 EST");
+        // Saturday 00:30 is still inside Friday's 23:00–01:00 window if it has not run yet, and skips to next Friday if it has.
+        let sat_early = local(&zone, "2026-12-19 00:30");
+        assert_eq!(next_run_in_with(&friday_night, sat_early, None, &zone, 0.0), Some(sat_early + 1));
+        assert_eq!(shown(&zone, next_run_in_with(&friday_night, sat_early, None, &zone, 1.0).unwrap()), "Sat 2026-12-19 01:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&friday_night, sat_early, Some(local(&zone, "2026-12-18 23:45")), &zone, 0.0).unwrap()), "Fri 2026-12-25 23:00 EST");
+
+        // Once with a window: `at` may already have begun if `until` is still ahead.
+        let once = Schedule::Once { at: local(&zone, "2026-12-19 15:00"), until: Some(local(&zone, "2026-12-19 16:00")) };
+        assert_eq!(shown(&zone, next_run_in_with(&once, local(&zone, "2026-12-19 14:00"), None, &zone, 0.0).unwrap()), "Sat 2026-12-19 15:00 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&once, local(&zone, "2026-12-19 14:00"), None, &zone, 1.0).unwrap()), "Sat 2026-12-19 16:00 EST");
+        let during = local(&zone, "2026-12-19 15:30");
+        assert_eq!(next_run_in_with(&once, during, None, &zone, 0.0), Some(during + 1));
+        assert_eq!(shown(&zone, next_run_in_with(&once, during, None, &zone, 1.0).unwrap()), "Sat 2026-12-19 16:00 EST");
+        assert_eq!(next_run_in_with(&once, local(&zone, "2026-12-19 16:00"), None, &zone, 0.0), None);
+
+        // Random draws vary across tries and stay inside the window.
+        let lo = local(&zone, "2026-12-15 07:00");
+        let hi = local(&zone, "2026-12-15 08:00");
+        let draws: std::collections::HashSet<i64> = (0..24)
+            .map(|_| {
+                let at = next_run_in(&morning, before, &zone).unwrap();
+                assert!((lo..=hi).contains(&at), "{at} outside [{lo}, {hi}]");
+                at
+            })
+            .collect();
+        assert!(draws.len() > 1, "expected random draws to differ");
     }
 
     /// The clocks go forward at 2:00 on 8 March 2026 and back at 2:00 on 1 November 2026 in New York. A daily run stays
@@ -339,27 +540,49 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let daily = |time: &str| Schedule::Daily { time: time.into() };
+        let daily = |time: &str| Schedule::Daily { time: time.into(), until: None };
         assert_eq!(runs(&daily("09:00"), "2026-03-06 12:00", 3), ["Sat 2026-03-07 09:00 EST", "Sun 2026-03-08 09:00 EDT", "Mon 2026-03-09 09:00 EDT"]);
         assert_eq!(runs(&daily("02:30"), "2026-03-07 12:00", 2), ["Sun 2026-03-08 03:30 EDT", "Mon 2026-03-09 02:30 EDT"]);
         assert_eq!(runs(&daily("01:30"), "2026-10-31 12:00", 2), ["Sun 2026-11-01 01:30 EDT", "Mon 2026-11-02 01:30 EST"]);
         assert_eq!(runs(&daily("09:00"), "2026-10-31 12:00", 2), ["Sun 2026-11-01 09:00 EST", "Mon 2026-11-02 09:00 EST"]);
-        let sundays = Schedule::Weekly { days: vec!["sun".into()], time: "02:30".into() };
+        let sundays = Schedule::Weekly { days: vec!["sun".into()], time: "02:30".into(), until: None };
         assert_eq!(runs(&sundays, "2026-03-01 12:00", 2), ["Sun 2026-03-08 03:30 EDT", "Sun 2026-03-15 02:30 EDT"]);
+
+        // Windowed schedules handle DST gaps through `instant` for both ends.
+        let gap_window = Schedule::Daily { time: "02:15".into(), until: Some("02:45".into()) };
+        let eve = local(&zone, "2026-03-07 12:00");
+        assert_eq!(shown(&zone, next_run_in_with(&gap_window, eve, None, &zone, 0.0).unwrap()), "Sun 2026-03-08 03:15 EDT");
+        assert_eq!(shown(&zone, next_run_in_with(&gap_window, eve, None, &zone, 1.0).unwrap()), "Sun 2026-03-08 03:45 EDT");
+        let across_gap = Schedule::Daily { time: "01:30".into(), until: Some("03:30".into()) };
+        assert_eq!(shown(&zone, next_run_in_with(&across_gap, eve, None, &zone, 0.0).unwrap()), "Sun 2026-03-08 01:30 EST");
+        assert_eq!(shown(&zone, next_run_in_with(&across_gap, eve, None, &zone, 0.5).unwrap()), "Sun 2026-03-08 03:00 EDT");
+        assert_eq!(shown(&zone, next_run_in_with(&across_gap, eve, None, &zone, 1.0).unwrap()), "Sun 2026-03-08 03:30 EDT");
     }
 
     #[test]
     fn schedules_are_said_in_words() {
         let zone = New_York;
-        let weekly = |days: &[&str], time: &str| words_in(&Schedule::Weekly { days: days.iter().map(|day| (*day).to_owned()).collect(), time: time.into() }, &zone);
+        let weekly = |days: &[&str], time: &str| {
+            words_in(&Schedule::Weekly { days: days.iter().map(|day| (*day).to_owned()).collect(), time: time.into(), until: None }, &zone)
+        };
         assert_eq!(weekly(&["fri"], "09:00"), "Fridays at 9:00 AM");
         assert_eq!(weekly(&["mon", "wed"], "13:05"), "Mondays and Wednesdays at 1:05 PM");
         assert_eq!(weekly(&["mon", "tue", "wed", "thu", "fri"], "00:15"), "Weekdays at 12:15 AM");
-        assert_eq!(words_in(&Schedule::Daily { time: "08:30".into() }, &zone), "Every day at 8:30 AM");
+        assert_eq!(words_in(&Schedule::Daily { time: "08:30".into(), until: None }, &zone), "Every day at 8:30 AM");
+        assert_eq!(words_in(&Schedule::Daily { time: "07:00".into(), until: Some("08:00".into()) }, &zone), "Every day between 7:00 and 8:00 AM");
+        assert_eq!(
+            words_in(&Schedule::Weekly { days: vec!["fri".into()], time: "11:30".into(), until: Some("13:00".into()) }, &zone),
+            "Fridays between 11:30 AM and 1:00 PM"
+        );
+        assert_eq!(words_in(&Schedule::Daily { time: "23:00".into(), until: Some("01:00".into()) }, &zone), "Every day between 11:00 PM and 1:00 AM");
         assert_eq!(words_in(&Schedule::Every { minutes: 120 }, &zone), "Every 2 hours");
         assert_eq!(words_in(&Schedule::Every { minutes: 60 }, &zone), "Every hour");
         assert_eq!(words_in(&Schedule::Every { minutes: 90 }, &zone), "Every 90 minutes");
-        assert_eq!(words_in(&Schedule::Once { at: local(&zone, "2026-12-19 15:00") }, &zone), "Once, Dec 19 at 3:00 PM");
+        assert_eq!(words_in(&Schedule::Once { at: local(&zone, "2026-12-19 15:00"), until: None }, &zone), "Once, Dec 19 at 3:00 PM");
+        assert_eq!(
+            words_in(&Schedule::Once { at: local(&zone, "2026-12-19 15:00"), until: Some(local(&zone, "2026-12-19 16:00")) }, &zone),
+            "Once, Dec 19 between 3:00 and 4:00 PM"
+        );
         assert_eq!(when_in(local(&zone, "2026-12-18 09:00"), &zone), "Fri, Dec 18 at 9:00 AM");
     }
 
@@ -381,7 +604,7 @@ mod tests {
             channel_id: "c1".into(),
             title: "Check".into(),
             prompt: "Run.".into(),
-            schedule: Schedule::Daily { time: "07:00".into() },
+            schedule: Schedule::Daily { time: "07:00".into(), until: None },
             skills: Vec::new(),
             model: Some(seat),
             last_channel_id: None,
