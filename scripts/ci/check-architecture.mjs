@@ -220,46 +220,17 @@ export function parseTsProtocol(source) {
   return {structs, fieldTypes, enums, methods, events};
 }
 
-/** Parses RPC method match arms and broadcast event names from `engine.rs` and `server.rs`. */
-export function parseRustRpcAndEvents(engineSource, serverSource, sshSource) {
-  const callStart = engineSource.indexOf('pub async fn call(');
-  if (callStart < 0) throw new Error('Could not locate `pub async fn call(` in engine.rs');
-  const slice = engineSource.slice(callStart);
-  const bodyOpen = slice.indexOf('{');
-  if (bodyOpen < 0) throw new Error('Could not locate body of `pub async fn call(` in engine.rs');
-
-  let depth = 0;
-  let bodyEnd = slice.length;
-  for (let i = bodyOpen; i < slice.length; i++) {
-    if (slice[i] === '{') depth++;
-    else if (slice[i] === '}') {
-      depth--;
-      if (depth === 0) { bodyEnd = i; break; }
-    }
+/** The methods the engine answers, from the request enums of `engine/rpc/`, and the events it sends. */
+export function parseRustRpcAndEvents(rpcSource, engineSource, socketSource) {
+  const camel = name => name[0].toLowerCase() + name.slice(1);
+  const methods = new Set([...socketSource.matchAll(/rename = "(\w+\.watch)"/g)].map(found => found[1]));
+  for (const [, name, body] of rpcSource.matchAll(/serde\(tag = "verb"[^\n]*\n(?:\/\/\/[^\n]*\n)*pub\(super\) enum (\w+) \{\n(.*?)\n\}/gs)) {
+    const area = name === 'Alone' ? '' : `${name.toLowerCase()}.`;
+    for (const [, renamed, variant] of body.matchAll(/(?:serde\(rename = "([\w.]+)"\)\]\n\s*)?^\s{4}([A-Z]\w*)(?= \{|\()/gm)) methods.add(renamed ?? area + camel(variant));
   }
-  const callBody = slice.slice(bodyOpen, bodyEnd);
-  const methods = new Set();
-  for (const m of callBody.matchAll(/match method \{/g)) {
-    let md = 0;
-    let end = callBody.length;
-    const start = m.index + m[0].length - 1;
-    for (let i = start; i < callBody.length; i++) {
-      if (callBody[i] === '{') md++;
-      else if (callBody[i] === '}') {
-        md--;
-        if (md === 0) { end = i; break; }
-      }
-    }
-    const block = callBody.slice(start, end);
-    for (const arm of block.matchAll(/^\s*"([a-z]+(?:\.[a-zA-Z]+)?)"\s*=>/gm)) methods.add(arm[1]);
-  }
-  if (serverSource.includes('method == "steps.watch"')) methods.add('steps.watch');
-  if (serverSource.includes('method == "streams.watch"')) methods.add('streams.watch');
-
-  const events = new Set();
-  for (const m of engineSource.matchAll(/\bself\.emit(?:_tagged)?\(\s*"([a-z]+)"/g)) events.add(m[1]);
-  // remote/ssh.rs sends its questions on the engine's own events, as `serverprompt`.
-  for (const m of (sshSource ?? '').matchAll(/BroadcastEvent \{ name: "([a-z]+)"/g)) events.add(m[1]);
+  // `remote.rs` and `remote/environments.rs` read their own.
+  for (const [, name] of rpcSource.matchAll(/^\s*"((?:remote|environments)\.\w+)" => /gm)) methods.add(name);
+  const events = new Set([...engineSource.matchAll(/\b(?:self|engine)\.(?:emit|tell)\(\s*"([a-z]+)"|BroadcastEvent(?:::new\(| \{ name: )"([a-z]+)"/g)].map(found => found[1] ?? found[2]));
   return {methods: [...methods].sort(), events: [...events].sort()};
 }
 
@@ -277,9 +248,9 @@ export function checkContractParity(root = repositoryRoot) {
   const rust = parseRustModel(read(root, 'crates/umbratic-engine/src/model.rs'));
   const proto = parseTsProtocol(read(root, 'packages/app/src/protocol.ts'));
   const rpc = parseRustRpcAndEvents(
-    read(root, 'crates/umbratic-engine/src/engine.rs'),
-    read(root, 'crates/umbratic-engine/src/server.rs'),
-    read(root, 'crates/umbratic-engine/src/remote/ssh.rs'),
+    [...['chats', 'computer', 'files', 'workspace'].map(area => `engine/rpc/${area}`), 'remote', 'remote/environments'].map(file => read(root, `crates/umbratic-engine/src/${file}.rs`)).join('\n'),
+    ['engine', 'engine/events', 'engine/rpc/chats', 'engine/rpc/computer', 'engine/rpc/files', 'engine/rpc/workspace', 'remote/ssh'].map(file => read(root, `crates/umbratic-engine/src/${file}.rs`)).join('\n'),
+    read(root, 'crates/umbratic-engine/src/server/session.rs'),
   );
 
   for (const [name, rustFields] of rust.structs) {
@@ -499,46 +470,6 @@ export function checkEngineAndHostInvariants(root = repositoryRoot) {
   return errors;
 }
 
-export function checkSettingsSync(root = repositoryRoot) {
-  const errors = [];
-  const proto = parseTsProtocol(read(root, 'packages/app/src/protocol.ts'));
-  const settingsFields = proto.structs.get('Settings') ?? [];
-  const browserFields = proto.structs.get('BrowserSettings') ?? [];
-  const useEngineSource = read(root, 'packages/app/src/useEngine.ts');
-  const sf = ts.createSourceFile('useEngine.ts', useEngineSource, ts.ScriptTarget.Latest, true);
-
-  let sameSettingsBody = null;
-  for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === 'sameSettings' && stmt.body) {
-      sameSettingsBody = stmt.body;
-      break;
-    }
-  }
-  if (!sameSettingsBody) {
-    errors.push('Could not find `function sameSettings` in packages/app/src/useEngine.ts.');
-    return errors;
-  }
-
-  const referencedProps = new Set();
-  function visit(node) {
-    if (ts.isPropertyAccessExpression(node)) referencedProps.add(node.name.text);
-    ts.forEachChild(node, visit);
-  }
-  visit(sameSettingsBody);
-
-  for (const field of settingsFields) {
-    if (!referencedProps.has(field)) {
-      errors.push(`packages/app/src/useEngine.ts: sameSettings does not compare Settings.${field}.`);
-    }
-  }
-  for (const field of browserFields) {
-    if (!referencedProps.has(field)) {
-      errors.push(`packages/app/src/useEngine.ts: sameSettings does not compare BrowserSettings.${field}.`);
-    }
-  }
-  return errors;
-}
-
 export function checkReleaseDocs(root = repositoryRoot) {
   const errors = [];
   const pkg = JSON.parse(read(root, 'package.json'));
@@ -598,7 +529,6 @@ export function checkMarkdownHygiene(root = repositoryRoot) {
 export function checkArchitecture(root = repositoryRoot) {
   return [
     ...checkContractParity(root),
-    ...checkSettingsSync(root),
     ...checkAppBoundaries(root),
     ...checkEngineAndHostInvariants(root),
     ...checkReleaseDocs(root),
@@ -613,5 +543,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     for (const err of errors) console.error(`- ${err}`);
     process.exit(1);
   }
-  console.log('Architecture invariants OK (contract parity, settings sync, colors, app boundaries, link/storage/CLI isolation, release repo/docs, markdown hygiene).');
+  console.log('Architecture invariants OK (contract parity, colors, app boundaries, link/storage/CLI isolation, release repo/docs, markdown hygiene).');
 }

@@ -784,8 +784,9 @@ export type Snapshot = {
   dictation?: boolean;
   /** Saved unsent composer drafts keyed by channel id (only non-empty drafts). */
   drafts: Record<string, string>;
-  /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images. */
-  draftImages: string[];
+  /** Ids of channels with at least one saved unsent composer image; `channels.draftImages` gives the images.
+   * An older engine sends none. */
+  draftImages?: string[];
   /** The data could not be read when the engine started: it was moved to `backups` and Umbratic started afresh. */
   recovered: boolean;
   /** True once on first launch of 0.5.1 over an earlier database with existing data, until `app.reset` finishes. */

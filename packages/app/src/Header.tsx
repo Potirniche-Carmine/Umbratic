@@ -10,7 +10,8 @@ import type {LoadedLocal} from './localModels';
 import type {Channel, ContextUsage, Provider, Seat} from './protocol';
 import {agentModelName, DEFAULT, effortLabel, resolvedModel} from './team';
 import {themed, useTheme} from './theme';
-import {useLiveContext} from './useEngine';
+import {contexts} from './engineState';
+import {useKeyed} from './keyed';
 
 export const HEADER_HEIGHT = 52;
 
@@ -121,7 +122,7 @@ function EffortMenu({seat, efforts, onPick}: {seat: Seat; efforts: string[]; onP
 const DmContextRing = memo(function DmContextRing({channelId, initial, working, onCompact, onNewChat}: {
   channelId: string; initial: ContextUsage | null; working: boolean; onCompact?: () => void; onNewChat: () => void;
 }) {
-  const context = useLiveContext(channelId, initial);
+  const context = useKeyed(contexts, channelId) ?? initial;
   return context ? <ContextRing context={context} working={working} onCompact={onCompact} onNewChat={onNewChat} /> : null;
 });
 

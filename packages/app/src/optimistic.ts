@@ -1,66 +1,82 @@
-/** Pure helpers for showing a change before the engine has answered, and for taking it back when it refuses. */
+/** What the engine said, with the person's changes it has not answered yet on top. */
 
-/** A change on screen that the engine has not answered yet, and what it stands over: put back should it be refused. */
-export type Waiting = {id: string; change: Record<string, unknown>; under: Record<string, unknown>};
+type Change<T> = (said: T) => T;
 
-/** What the engine says an item is now, with the changes it has not answered yet still over it. */
-export function withWaiting<T extends {id: string}>(waiting: readonly Waiting[], item: T): T {
-  let shown = item;
-  for (const one of waiting) {
-    if (one.id !== item.id) continue;
-    for (const key of Object.keys(one.change)) one.under[key] = shown[key as keyof T];
-    shown = {...shown, ...one.change};
+export class Overlay<T> {
+  private readonly waiting: Change<T>[] = [];
+  shown: T;
+
+  constructor(private said: T, private readonly show: (shown: T) => void) { this.shown = said; }
+
+  /** The engine says something new: what waits stays over it. */
+  hear(change: Change<T>) {
+    this.said = change(this.said);
+    this.draw();
   }
-  return shown;
+
+  /** Shows `change` until `asked` is answered. Taken, it holds, with what `answered` adds; refused, it is gone. */
+  async atOnce<R>(change: Change<T>, asked: Promise<R>, answered: (said: T, answer: R) => T = said => said): Promise<R> {
+    this.waiting.push(change);
+    this.draw();
+    try {
+      const answer = await asked;
+      this.said = answered(change(this.said), answer);
+      return answer;
+    } finally {
+      this.waiting.splice(this.waiting.indexOf(change), 1);
+      this.draw();
+    }
+  }
+
+  private draw() {
+    this.shown = kept(this.shown, this.waiting.reduce((said, change) => change(said), this.said));
+    this.show(this.shown);
+  }
 }
 
-/** An item without a change that was refused: only what it changed goes back, and not where a later change stands. */
-export function withoutRefused<T extends {id: string}>(waiting: readonly Waiting[], refused: Waiting, item: T): T {
-  const later = waiting.slice(waiting.indexOf(refused) + 1).filter(one => one.id === refused.id);
-  const back: Record<string, unknown> = {};
-  for (const key of Object.keys(refused.change)) {
-    const over = later.find(one => key in one.change);
-    if (over) over.under[key] = refused.under[key];
-    else back[key] = refused.under[key];
-  }
-  return {...item, ...back};
+type Fields = Readonly<Record<string, unknown>>;
+
+/** A plain object, as JSON makes them. Anything else, such as a Map, is only ever the same as itself. */
+function isFields(value: unknown): value is Fields {
+  return typeof value === 'object' && value !== null && Object.getPrototypeOf(value) === Object.prototype;
 }
 
-export type RemovedItem<T> = {item: T; index: number};
+const isList = (value: unknown): value is readonly unknown[] => Array.isArray(value);
 
-export function removeByIds<T extends {id: string}>(
-  list: readonly T[],
-  ids: readonly string[],
-): {next: T[]; removed: RemovedItem<T>[]} {
-  if (!ids.length) return {next: list as T[], removed: []};
-  const drop = new Set(ids);
-  const next: T[] = [];
-  const removed: RemovedItem<T>[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const item = list[i];
-    if (drop.has(item.id)) removed.push({item, index: i});
-    else next.push(item);
-  }
-  return {next: removed.length ? next : (list as T[]), removed};
+function keptList(last: readonly unknown[], next: readonly unknown[]): unknown[] {
+  const byId = new Map<unknown, unknown>();
+  for (const item of last) if (isFields(item) && 'id' in item) byId.set(item.id, item);
+  return next.map((item, index) => kept(isFields(item) && 'id' in item ? byId.get(item.id) : last[index], item));
 }
 
-export function restoreRemoved<T extends {id: string}>(
-  list: readonly T[],
-  removed: readonly RemovedItem<T>[],
-): T[] {
-  if (!removed.length) return list as T[];
-  const present = new Set(list.map(item => item.id));
-  const missing = removed.filter(entry => !present.has(entry.item.id)).sort((a, b) => a.index - b.index);
-  if (!missing.length) return list as T[];
-  const next = list.slice();
-  for (const entry of missing) {
-    const at = Math.max(0, Math.min(entry.index, next.length));
-    next.splice(at, 0, entry.item);
+/** `next`, with every part that says what `last` said as the very same object, so what draws it need not draw again. */
+export function kept<T>(last: unknown, next: T): T;
+export function kept(last: unknown, next: unknown): unknown {
+  if (Object.is(last, next)) return last;
+  if (isList(last) && isList(next)) {
+    const list = keptList(last, next);
+    return list.length === last.length && list.every((item, index) => item === last[index]) ? last : list;
   }
-  return next;
+  if (!isFields(last) || !isFields(next)) return next;
+  const keys = Object.keys(next);
+  const fields = Object.fromEntries(keys.map(key => [key, kept(last[key], next[key])]));
+  return keys.length === Object.keys(last).length && keys.every(key => key in last && fields[key] === last[key]) ? last : fields;
 }
 
-export function reorderByIds<T extends {id: string}>(list: readonly T[], ids: readonly string[]): T[] {
+type Item = {id: string};
+
+/** `list` with `item` in the place of the one with its id, or at the end. */
+export function put<T extends Item>(list: readonly T[], item: T): T[] {
+  return list.some(one => one.id === item.id) ? list.map(one => (one.id === item.id ? item : one)) : [...list, item];
+}
+
+/** `list` with `change` on the items `ids` names. */
+export function patch<T extends Item>(list: readonly T[], ids: readonly string[], change: Partial<T>): T[] {
+  return list.map(item => (ids.includes(item.id) ? {...item, ...change} : item));
+}
+
+/** The items `ids` names first, in that order, then the rest as they were. */
+export function reorderByIds<T extends Item>(list: readonly T[], ids: readonly string[]): T[] {
   const at = new Map(ids.map((id, index) => [id, index]));
-  return list.slice().sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
+  return [...list].sort((a, b) => (at.get(a.id) ?? ids.length) - (at.get(b.id) ?? ids.length));
 }

@@ -10,7 +10,6 @@ import {
   checkEngineAndHostInvariants,
   checkMarkdownHygiene,
   checkReleaseDocs,
-  checkSettingsSync,
   repositoryRoot,
 } from '../../scripts/ci/check-architecture.mjs';
 
@@ -28,12 +27,14 @@ test('the repository passes every executable architecture invariant', () => {
   assert.deepEqual(checkArchitecture(repositoryRoot), []);
 });
 
-test('contract parity catches drift between model.rs, protocol.ts, and engine.rs', () => {
+test('contract parity catches drift between model.rs, protocol.ts, and engine/rpc', () => {
   const dir = copySubset([
     'crates/umbratic-engine/src/model.rs',
     'crates/umbratic-engine/src/engine.rs',
-    'crates/umbratic-engine/src/server.rs',
-    'crates/umbratic-engine/src/remote/ssh.rs',
+    'crates/umbratic-engine/src/engine',
+    'crates/umbratic-engine/src/server/session.rs',
+    'crates/umbratic-engine/src/remote.rs',
+    'crates/umbratic-engine/src/remote',
     'packages/app/src/protocol.ts',
   ]);
   try {
@@ -51,19 +52,6 @@ test('contract parity catches drift between model.rs, protocol.ts, and engine.rs
     writeFileSync(protoPath, readFileSync(protoPath, 'utf8').replace("'stop':", "'phantom.op': {params: {}; result: null};\n  'stop':"));
     const methodErrors = checkContractParity(dir);
     assert.ok(methodErrors.some(msg => msg.includes('phantom.op')), methodErrors.join('\n'));
-  } finally {
-    rmSync(dir, {recursive: true, force: true});
-  }
-});
-
-test('settings sync catches omitted Settings fields in useEngine.ts sameSettings', () => {
-  const dir = copySubset(['packages/app/src/protocol.ts', 'packages/app/src/useEngine.ts']);
-  try {
-    assert.deepEqual(checkSettingsSync(dir), []);
-    const useEnginePath = join(dir, 'packages/app/src/useEngine.ts');
-    writeFileSync(useEnginePath, readFileSync(useEnginePath, 'utf8').replace(' || a.keepAwake !== b.keepAwake', ''));
-    const errors = checkSettingsSync(dir);
-    assert.ok(errors.some(msg => msg.includes('Settings.keepAwake')), errors.join('\n'));
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

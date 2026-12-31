@@ -406,8 +406,8 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
   const channels = snapshot?.channels;
   const providers = snapshot?.providers ?? [];
   const channel = api.channel;
-  const latestRef = useRef({channel: api.channel, messagesById: api.messagesById, efforts: settings.efforts});
-  latestRef.current = {channel: api.channel, messagesById: api.messagesById, efforts: settings.efforts};
+  const latestRef = useRef({channel: api.channel, chats: api.chats, efforts: settings.efforts});
+  latestRef.current = {channel: api.channel, chats: api.chats, efforts: settings.efforts};
 
   // Once a new project's first chat is open, move from NewProjectScreen to it; if creation failed, stay put.
   useEffect(() => {
@@ -459,7 +459,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     const dm = latestRef.current.channel;
     if (dm?.kind !== 'dm') return;
     const next = withEffort(seat);
-    const started = (latestRef.current.messagesById[dm.id]?.length ?? 0) > 0 || dm.repliedAt !== null;
+    const started = (latestRef.current.chats.get(dm.id)?.messages.length ?? 0) > 0 || dm.repliedAt !== null;
     if (started) void actions.newDirectChat(dm.projectId, next);
     else actions.setModel(dm.id, next);
   }, [actions, withEffort]);
@@ -530,7 +530,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channel?.id),
     listen: actions.onStep,
     cached: (runId, handle) => actions.cachedSteps(runId, handle, channel?.id),
-    cache: (runId, handle, list, hasMore) => actions.cacheSteps(runId, handle, list, hasMore, channel?.id),
+    cache: (runId, handle, list, hasMore) => actions.cacheSteps({runId, handle}, {steps: list, hasMore}, channel?.id),
     watch: target => actions.watchSteps(target, channel?.id),
   }), [actions, channel?.id, api.reloads]);
 
@@ -614,8 +614,8 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
       const target = channels?.find(item => item.id === screen.channelId);
       if (!target) return <MissingFallback />;
       const globalTeam = snapshot?.team;
-      return <TeamScreen channel={target} providers={providers} messages={api.messagesById[target.id]} tasks={api.tasksById[target.id]}
-        activity={api.activityById[target.id]} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
+      return <TeamScreen channel={target} providers={providers} messages={api.chats.get(target.id)?.messages} tasks={api.tasksById[target.id]}
+        activity={api.chats.get(target.id)?.activity} lastReviewer={lastReviewerRef.current} onRememberReviewer={rememberReviewer}
         access={globalTeam?.access ?? target.team?.access ?? 'auto'}
         onSetAccess={access => { if (globalTeam) actions.setTeam({...teamSetup(globalTeam), access}); }}
         onSetTeam={setup => actions.setTeam(setup, target.id)} onPickModel={openModelPicker}
@@ -625,18 +625,18 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
       const task = api.tasksById[screen.channelId]?.find(item => item.id === screen.taskId);
       const owner = channels?.find(item => item.id === screen.channelId);
       if (!task) return <MissingFallback />;
-      return <TaskScreen task={task} messages={api.messagesById[screen.channelId]} agents={owner?.team?.agents ?? snapshot?.team.agents ?? []}
+      return <TaskScreen task={task} messages={api.chats.get(screen.channelId)?.messages} agents={owner?.team?.agents ?? snapshot?.team.agents ?? []}
         providers={providers} onDiff={() => actions.taskDiff(screen.channelId, screen.taskId)} />;
     }
     if (!channel) return <MissingFallback />;
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
-      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={api.messagesById[channel.id]} tasks={api.tasksById[channel.id]} activity={api.activityById[channel.id]}
-      loading={!!api.loadingById[channel.id]} hasMoreEarlier={!!api.hasMoreById[channel.id]} loadingEarlier={!!api.loadingEarlierById[channel.id]}
+      userName={settings.userName} suggestReplies={settings.suggestReplies} messages={api.chats.get(channel.id)?.messages} tasks={api.tasksById[channel.id]} activity={api.chats.get(channel.id)?.activity}
+      loading={api.chats.get(channel.id)?.loading === 'chat'} hasMoreEarlier={api.chats.get(channel.id)?.hasMore ?? false} loadingEarlier={api.chats.get(channel.id)?.loading === 'earlier'}
       automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
-      onSend={(body, images) => actions.send(body, images, channel.id)} onStop={() => actions.stop(channel.id)}
-      onAllow={(id, allow, answers) => actions.allow(channel.id, id, allow, answers)}
+      onSend={(body, images) => actions.send({channelId: channel.id, body, images})} onStop={() => actions.stop(channel.id)}
+      onAllow={(id, allow, answers) => actions.allow({channelId: channel.id, id, allow, answers})}
       onOpenTask={taskId => push({kind: 'task', channelId: channel.id, taskId})}
       onFeed={snapshot?.dictation !== false ? actions.feedDictation : undefined} loadGit={actions.gitState}
       onOpenTeam={channel.kind === 'channel' ? () => push({kind: 'team', channelId: channel.id}) : undefined}

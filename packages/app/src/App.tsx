@@ -47,7 +47,7 @@ import {QuestionCard} from './QuestionCard';
 import {RunningCard} from './RunningCard';
 import type {Access, Activity, Agent, Artifact, Automation, Browse, BrowserSession, Channel, ComputerSession, Environment, FileView, ImageAttachment, LandingAction, LocalModels, Message, Methods, Project, Provider, ProviderId, Seat, Settings, Task, TeamSetup} from './protocol';
 import {newPairing, readPairing, RemoteEngine, type RemoteState, type StoredPairing} from './remote/client';
-import {Engine, type EngineStatus} from './engine';
+import {Engine, type EngineLink, type EngineStatus} from './engine';
 import type {Pairing} from './remote/pairing';
 import {groupRuns, subAgents} from './runs';
 import {queuedMessagePreview} from './schedules';
@@ -67,7 +67,9 @@ import {agentModelName, DEFAULT, effortKey, subagentsAtWork, teamSetup} from './
 import {TitleBar} from './TitleBar';
 import {chooseNotices} from './notify';
 import {installUpdate, selfUpdating, updates, useUpdateNotice} from './updateHost';
-import {DEFAULT_SETTINGS, useEngine, useEnvironments, type Actions, type EngineApi, type EngineProps, type EnvironmentsApi} from './useEngine';
+import {DEFAULT_SETTINGS} from './defaultSettings';
+import {EMPTY_CHAT} from './chatLog';
+import {useEngine, useEnvironments, type Actions, type EngineApi, type EngineProps, type EnvironmentsApi} from './useEngine';
 import type {StepsSource} from './Work';
 
 type DialogState =
@@ -525,6 +527,12 @@ function WarmEnvironment({environment, pairing, active, userName, update, resolv
   return null;
 }
 
+/** The engine of a server not reached yet. */
+const UNREACHED: EngineLink = {
+  status: 'connecting', call: () => Promise.reject(new Error('The engine is not reachable.')),
+  on: () => () => undefined, onBehind: () => () => undefined, onStatus: () => () => undefined, close: () => undefined,
+};
+
 /** Headless link to a server over SSH: has this computer's engine set it up and open the tunnel, then talks to the
  * server's engine through it as to this computer's own. Closing it closes the tunnel; the server's agents go on. */
 function ServerEnvironment({environment, active, mine, localVersion, connect, updateServer, disconnect, update, onReport}: {
@@ -582,7 +590,7 @@ function ServerEnvironment({environment, active, mine, localVersion, connect, up
     setStatus(link.status);
     return off;
   }, [link]);
-  const api = useEngine(useMemo(() => (link ? {link} : undefined), [link]), active, {computer: id, name: environment.name});
+  const api = useEngine(useMemo(() => ({link: link ?? UNREACHED}), [link]), active, {computer: id, name: environment.name});
   const serverVersion = api.snapshot?.version ?? '';
   const state = useMemo<RemoteState>(() => {
     if (why) return {kind: 'failed', message: why};
@@ -655,7 +663,7 @@ function stepsOf(actions: Actions, channelId: string | undefined): StepsSource {
     load: (runId, handle, options) => actions.loadSteps(runId, handle, options, channelId),
     listen: actions.onStep,
     cached: (runId, handle) => actions.cachedSteps(runId, handle, channelId),
-    cache: (runId, handle, steps, hasMore) => actions.cacheSteps(runId, handle, steps, hasMore, channelId),
+    cache: (runId, handle, steps, hasMore) => actions.cacheSteps({runId, handle}, {steps, hasMore}, channelId),
     watch: target => actions.watchSteps(target, channelId),
   };
 }
@@ -681,7 +689,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const {colors} = useTheme(); const styles = useStyles();
   const {
     status: rawStatus, snapshot: rawSnapshot, home: rawHomeChosen, channel: rawChannel,
-    messagesById, hasMoreById, loadingEarlierById, loadingById, activityById, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, skills, browsers, computers, actions,
+    chats, tasksById, error, teamError, settings: engineSettings, settingsError, reloads, extensionsByProvider, automations, skills, browsers, computers, actions,
   } = api;
   const status = elsewhere?.pending ? 'connecting' : rawStatus;
   const snapshot = elsewhere?.pending ? null : rawSnapshot;
@@ -900,9 +908,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     prevChannelsRef.current = next;
     return next;
   }, [snapshot?.channels]);
-  const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
+  const {messages, activity, hasMore: hasMoreEarlier, loading: reading} = chats.get(channel?.id ?? '') ?? EMPTY_CHAT;
   const runs = useMemo(() => groupRuns(messages), [messages]);
-  const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;
   const tasks = channelId ? (tasksById[channelId] ?? EMPTY_TASKS) : EMPTY_TASKS;
   const prevBrowsersRef = useRef<BrowserSession[]>(EMPTY_BROWSERS);
   const channelBrowsers = useMemo(() => {
@@ -954,7 +961,6 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (found) setOpenComputer(found);
   }, [channelComputers]);
   const closeComputer = useCallback(() => setOpenComputer(null), []);
-  const loading = channelId ? !!loadingById[channelId] : false;
   const dm = channel?.kind === 'dm' && channel.model ? channel as Channel & {model: Seat} : null;
   const dmName = dm && providers
     ? agentModelName({...dm.model, name: providers.find(item => item.id === dm.model.provider)?.agent ?? dm.model.provider}, providers) : null;
@@ -1356,7 +1362,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (accessTeam) actions.setTeam({...teamSetup(accessTeam), access});
   }, [actions, accessTeam]);
   const send = useCallback((body: string, images?: ImageAttachment[], options?: {queue?: boolean}) => {
-    return channelId ? actions.send(body, images, channelId, undefined, options?.queue) : Promise.resolve(false);
+    return channelId ? actions.send({channelId, body, images, queue: options?.queue}) : Promise.resolve(false);
   }, [actions, channelId]);
   // Kept while the chat's git-relevant fields are unchanged, so the composer is not drawn again for unread/queued ticks.
   const gitRow = useMemo(
@@ -1369,8 +1375,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const askRow = useMemo(() => {
     if (!asking || !channelId) return null;
     if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={speech}
-      onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
-    return <AskRow key={asking.id} asking={asking} onAnswer={(id, allow, always) => actions.allow(channelId, id, allow, undefined, always)} />;
+      onAnswer={(id, answers) => actions.allow({channelId, id, allow: true, answers})} onDismiss={id => actions.allow({channelId, id, allow: false})} />;
+    return <AskRow key={asking.id} asking={asking} onAnswer={(id, allow, always) => actions.allow({channelId, id, allow, always})} />;
   }, [asking, channelId, actions, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
@@ -1405,7 +1411,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
       choose: path => insert(folderPath ? relativePath(folderPath, path) : path),
     });
   }, [folderPath, homePath]);
-  const dmFresh = !!dm && !loading && messages.length === 0;
+  const dmFresh = !!dm && reading !== 'chat' && messages.length === 0;
   const onAddContextFolder = useCallback(() => {
     if (!channel) return;
     setDialog({
@@ -1558,7 +1564,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   const onBoardHours = useCallback((boardHours: number) => setView({boardHours}), [setView]);
   const onSelectAgent = useCallback((handle: string) => openAgent(handle), [openAgent]);
   const onStopTask = useCallback((taskId: string) => { if (channelId) actions.stop(channelId, taskId); }, [actions, channelId]);
-  const onReplyTask = useCallback((body: string, taskId: string) => (channelId ? actions.send(body, undefined, channelId, taskId) : Promise.resolve(false)), [actions, channelId]);
+  const onReplyTask = useCallback((body: string, taskId: string) => (channelId ? actions.send({channelId, body, threadId: taskId}) : Promise.resolve(false)), [actions, channelId]);
   const onPanelHome = useCallback(() => setPanelView(ROSTER_VIEW), []);
   const onPickModel = useCallback((seat: Seat) => {
     if (!dm) return;
@@ -1621,8 +1627,6 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
   );
   const onBackToOpenedTask = useCallback(() => { if (openedTaskId) openTask(openedTaskId); }, [openedTaskId, openTask]);
   const onLoadEarlier = useCallback(() => { if (channelId) actions.loadEarlierMessages(channelId); }, [channelId, actions]);
-  const hasMoreEarlier = channelId ? !!hasMoreById[channelId] : false;
-  const loadingEarlier = channelId ? !!loadingEarlierById[channelId] : false;
   const latestRun = runs.length ? runs[runs.length - 1] : null;
   const settingsPaused = !!settingsAt;
 
@@ -1734,10 +1738,9 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     : null;
   const wsChannel = inChat ? channel : keptChannel;
   const wsDm = wsChannel && wsChannel.kind === 'dm' && wsChannel.model ? wsChannel as Channel & {model: Seat} : null;
-  const wsMessages = wsChannel ? (channel && wsChannel.id === channel.id ? messages : (messagesById[wsChannel.id] ?? EMPTY_MESSAGES)) : EMPTY_MESSAGES;
+  const {messages: wsMessages, activity: wsActivity} = chats.get(wsChannel?.id ?? '') ?? EMPTY_CHAT;
   const wsRuns = wsChannel && channel && wsChannel.id === channel.id ? runs : EMPTY_RUNS;
-  const wsActivity = wsChannel ? (channel && wsChannel.id === channel.id ? activity : (activityById[wsChannel.id] ?? EMPTY_ACTIVITY)) : EMPTY_ACTIVITY;
-  const wsTasks = wsChannel ? (channel && wsChannel.id === channel.id ? tasks : (tasksById[wsChannel.id] ?? EMPTY_TASKS)) : EMPTY_TASKS;
+  const wsTasks = tasksById[wsChannel?.id ?? ''] ?? EMPTY_TASKS;
 
   let overlay: React.ReactNode = null;
   let body: React.ReactNode = null;
@@ -1828,8 +1831,8 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
               onTogglePanel={onTogglePanel} />}
           <View style={styles.chatArea}>
             <KeptChats live={liveChats} shell={shellRunner} channelId={wsChannel.id} working={wsChannel.working} limit={limit} agents={agents} messages={wsMessages} runs={wsRuns} tasks={wsTasks}
-              landing={wsChannel.landing} providers={snapshot.providers} activity={wsActivity} userName={settings.userName} direct={!!wsDm} paused={settingsPaused} loading={loading}
-              hasMoreEarlier={hasMoreEarlier} loadingEarlier={loadingEarlier} onLoadEarlier={onLoadEarlier}
+              landing={wsChannel.landing} providers={snapshot.providers} activity={wsActivity} userName={settings.userName} direct={!!wsDm} paused={settingsPaused} loading={reading === 'chat'}
+              hasMoreEarlier={hasMoreEarlier} loadingEarlier={reading === 'earlier'} onLoadEarlier={onLoadEarlier}
               steps={stepsSource} onSend={send} onLand={can('channels.land') ? land : undefined} onOpenThreads={openThreads} onOpenAgent={openAgent} onOpenTask={openTask} onOpenFile={fileOpener} onOpenChat={onOpenChannel}
               automations={automations} onOpenAutomation={can('automations.set') ? setEditingAutomation : undefined}
               onOpenSkill={canOpenSkill ? onOpenSkill : undefined}

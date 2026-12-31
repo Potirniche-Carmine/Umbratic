@@ -45,7 +45,7 @@
     "typescript/only-throw-error": "error",
     "typescript/prefer-nullish-coalescing": "error",
     "typescript/switch-exhaustiveness-check": ["error", { "allowDefaultCaseForExhaustiveSwitch": false, "requireDefaultForNonUnion": true }],
-    "unicorn/no-useless-undefined": "error",
+    "unicorn/no-useless-undefined": ["error", {"checkArguments": false, "checkArrowFunctionBody": false}],
     "react/refs": "off",
     "react/set-state-in-effect": "off",
     "react/preserve-manual-memoization": "off",

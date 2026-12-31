@@ -9,14 +9,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -26,10 +24,9 @@ use tokio::task::JoinHandle;
 use crate::automations::{self, Schedule};
 use crate::seating;
 use crate::documents;
-use crate::finder;
 use crate::handoff;
 use crate::model::{
-    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView, Found,
+    agents, Access, Activity, Agent, AskApp, Asking, Author, Automation, Browse, BrowseEntry, BrowserSettings, BrowserState, Busy, Channel, ChannelKind, ComputerSettings, ContextUsage, Extensions, FileView,
     GitState,
     ImageAttachment, Landing, LandingAction, LandingStatus, Limit, Message, MessageImage, MessageKind, Project, Provider, ProviderId, Role, Seat, Seating,
     Settings, SkillText, Snapshot, Task, TaskLanding, TaskLandingStatus, TaskStatus, Team, TeamSetup, Theme, Verdict, Waiting, ANSWERS, AUTOMATION, DEFAULT, LEAD,
@@ -40,6 +37,11 @@ use crate::skills;
 use crate::store::{random_id, Draft, SeatState, Store, StoredChannel, StoredTask};
 use crate::team;
 use crate::worktrees::{self, ActiveWorktree, FolderBaseline, MergeOutcome};
+
+mod events;
+mod rpc;
+
+pub use events::{event_line, stream_line, stream_subject, About, BroadcastEvent, LogTarget, StepWatch, StreamUpdate, Words};
 
 const CURRENT: &str = "current";
 const SETTINGS: &str = "settings";
@@ -122,33 +124,6 @@ struct KeptContext {
     usage: ContextUsage,
 }
 
-/// Payload metadata for `"stream"` broadcast events so connections can pace and delta-encode without re-parsing JSON.
-#[derive(Clone, Debug)]
-pub struct StreamUpdate {
-    pub channel_id: String,
-    pub handle: String,
-    pub text: Arc<String>,
-}
-
-/// One serialized event broadcast to connected windows, with cheap metadata for per-socket filtering.
-#[derive(Clone, Debug)]
-pub struct BroadcastEvent {
-    pub name: &'static str,
-    pub line: Arc<String>,
-    /// Present for events scoped to a single channel (such as `"stream"`), enabling zero-parse per-socket filtering.
-    pub channel_id: Option<String>,
-    /// Pacing subject for remote links (`snapshot`, `stream`, `activity`, `channel`, `context`), avoiding per-connection JSON parsing.
-    pub subject: Option<String>,
-    /// Present only for `"stream"` events.
-    pub stream: Option<StreamUpdate>,
-    /// Present only for `"step"` events: `(channel_id, run_id, handle)`.
-    pub step: Option<(String, String, String)>,
-    /// Present only for `"browserframe"` events: the watched browser session id.
-    pub browser: Option<String>,
-    /// Present only for `"computerframe"` events: the watched computer-use session id.
-    pub computer: Option<String>,
-}
-
 /// Queue entry processed sequentially on `Engine`'s dedicated step-writer thread.
 enum StepJob {
     Batch(Vec<crate::store::QueuedStep>),
@@ -160,94 +135,6 @@ enum StepJob {
 struct StepQueue {
     items: VecDeque<StepJob>,
     closed: bool,
-}
-
-impl Deref for BroadcastEvent {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.line.as_str()
-    }
-}
-
-impl AsRef<str> for BroadcastEvent {
-    fn as_ref(&self) -> &str {
-        self.line.as_str()
-    }
-}
-
-/// Tracks which `(channel_id, run_id, handle)` agent logs connected windows currently have open.
-/// Lets `emit_step` skip JSON serialization and broadcast channel traffic when nobody is watching that log.
-#[derive(Default)]
-struct StepWatchers {
-    /// Total active server connections registered via `register_step_watcher`.
-    registered: usize,
-    /// Connections that have not sent `steps.watch` yet (legacy wildcard listeners).
-    wildcard: usize,
-    /// Active refcounts per watched `(channel_id, run_id, handle)`.
-    targets: HashMap<(String, String, String), usize>,
-}
-
-/// RAII guard for one WebSocket connection's `steps.watch` subscription.
-pub struct StepWatchGuard {
-    watchers: Arc<Mutex<StepWatchers>>,
-    current: Option<Vec<(String, String, String)>>,
-}
-
-impl StepWatchGuard {
-    /// Updates this connection's watched step targets (`None` = wildcard, `Some(list)` = explicit filter).
-    pub fn set(&mut self, next: Option<&[(String, String, String)]>) {
-        let mut watchers = held(&self.watchers);
-        match self.current.take() {
-            None => watchers.wildcard = watchers.wildcard.saturating_sub(1),
-            Some(old) => {
-                for target in old {
-                    if let Some(count) = watchers.targets.get_mut(&target) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            watchers.targets.remove(&target);
-                        }
-                    }
-                }
-            }
-        }
-        match next {
-            None => {
-                watchers.wildcard += 1;
-                self.current = None;
-            }
-            Some(targets) => {
-                let mut deduped = Vec::with_capacity(targets.len());
-                for target in targets {
-                    if !deduped.contains(target) {
-                        *watchers.targets.entry(target.clone()).or_insert(0) += 1;
-                        deduped.push(target.clone());
-                    }
-                }
-                self.current = Some(deduped);
-            }
-        }
-    }
-}
-
-impl Drop for StepWatchGuard {
-    fn drop(&mut self) {
-        let mut watchers = held(&self.watchers);
-        watchers.registered = watchers.registered.saturating_sub(1);
-        match self.current.take() {
-            None => watchers.wildcard = watchers.wildcard.saturating_sub(1),
-            Some(old) => {
-                for target in old {
-                    if let Some(count) = watchers.targets.get_mut(&target) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            watchers.targets.remove(&target);
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// What time it is, in milliseconds since 1970: the system's clock, or a test's.
@@ -269,7 +156,7 @@ pub struct Engine {
     newest: Mutex<HashMap<ProviderId, String>>,
     events: broadcast::Sender<BroadcastEvent>,
     /// Active `steps.watch` subscriptions across connected WebSocket windows.
-    step_watchers: Arc<Mutex<StepWatchers>>,
+    step_watchers: events::StepWatchers,
     /// The run of each channel whose lead, or DM's agent, is at work.
     runs: Mutex<HashMap<String, Run>>,
     /// The worker of each task at work.
@@ -770,12 +657,8 @@ fn on_seat(agent: &Agent, seat: &Seat) -> Agent {
     }
 }
 
-fn given<T: DeserializeOwned>(params: &Value, key: &str) -> Answer<T> {
-    serde_json::from_value(params[key].clone()).map_err(|_| format!("The request is missing `{key}`."))
-}
-
-fn named(params: &Value, what: &str) -> Answer<String> {
-    let name: String = given(params, "name")?;
+/// A name the person gave, at most 80 characters.
+fn named(name: &str, what: &str) -> Answer<String> {
     let name = name.trim();
     if name.is_empty() {
         Err(format!("Give the {what} a name."))
@@ -784,13 +667,15 @@ fn named(params: &Value, what: &str) -> Answer<String> {
     }
 }
 
-/// The `folder` a request names: an absolute folder on this computer, or `None` for a scratch folder.
-fn folder_param(params: &Value) -> Answer<Option<String>> {
-    match &params["folder"] {
-        Value::Null => Ok(None),
-        Value::String(path) => folder_at(path).map(Some),
-        _ => Err("That `folder` value is not the right shape.".to_owned()),
+/// A chat's extra folders as it keeps them: each an absolute one on this computer, once, and none the folder it works in.
+fn distinct_extra_folders(folder: Option<&str>, extra: &[String]) -> Answer<Vec<String>> {
+    let mut kept: Vec<String> = Vec::with_capacity(extra.len());
+    for path in extra {
+        if Some(path.as_str()) != folder && !kept.contains(path) {
+            kept.push(folder_at(path)?);
+        }
     }
+    Ok(kept)
 }
 
 /// `path`, when it is an absolute folder on this computer.
@@ -801,30 +686,6 @@ fn folder_at(path: &str) -> Answer<String> {
     } else {
         Err(format!("{path} is not a folder on this computer."))
     }
-}
-
-/// The `extraFolders` in `params`, None when there are none given: each an absolute folder on this computer.
-fn extra_folders_param(params: &Value) -> Answer<Option<Vec<String>>> {
-    match &params["extraFolders"] {
-        Value::Null => Ok(None),
-        Value::Array(items) => items
-            .iter()
-            .map(|item| item.as_str().ok_or_else(|| "That `extraFolders` value is not the right shape.".to_owned()).and_then(folder_at))
-            .collect::<Answer<Vec<String>>>()
-            .map(Some),
-        _ => Err("That `extraFolders` value is not the right shape.".to_owned()),
-    }
-}
-
-/// A channel's extra folders as it keeps them: each once, in the order given, and none the folder it works in.
-fn distinct_extra_folders(folder: Option<&str>, extra: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::with_capacity(extra.len());
-    for path in extra {
-        if Some(path.as_str()) != folder && !kept.contains(&path) {
-            kept.push(path);
-        }
-    }
-    kept
 }
 
 /// What a DM is called once its first message is sent: that message's first line, at most 60 characters.
@@ -911,10 +772,6 @@ fn is_model_choice_question(question: &crate::model::AskQuestion, answer: &str, 
         })
     };
     question.options.iter().any(|opt| names_provider_or_model(&opt.label)) || names_provider_or_model(answer)
-}
-
-fn answer<T: Serialize>(value: T) -> Answer {
-    serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
 impl Engine {
@@ -1378,190 +1235,17 @@ impl Engine {
         self.repo_lock(root.as_deref().unwrap_or(folder))
     }
 
-    pub fn events(&self) -> broadcast::Receiver<BroadcastEvent> {
-        self.events.subscribe()
-    }
-
-    /// Registers a WebSocket connection so `emit_step` can skip JSON serialization & broadcast when no window watches a log.
-    pub fn register_step_watcher(&self) -> StepWatchGuard {
-        {
-            let mut watchers = held(&self.step_watchers);
-            watchers.registered += 1;
-            watchers.wildcard += 1;
-        }
-        StepWatchGuard {
-            watchers: Arc::clone(&self.step_watchers),
-            current: None,
-        }
-    }
-
-    /// Registers a WebSocket connection's `browser.watch` subscription.
-    pub fn register_browser_watcher(&self) -> crate::browser::BrowserWatchGuard {
-        self.browsers.register_watcher()
-    }
-
-    /// Registers a WebSocket connection's `computer.watch` subscription.
-    pub fn register_computer_watcher(&self) -> crate::computer::ComputerWatchGuard {
-        self.computers.register_watcher()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_tagged<T: Serialize>(
-        &self,
-        event: &'static str,
-        data: &T,
-        step: Option<(String, String, String)>,
-        browser: Option<String>,
-        computer: Option<String>,
-        channel_id: Option<String>,
-        subject: Option<String>,
-        stream: Option<StreamUpdate>,
-    ) {
-        // Nobody listening is not an error: the windows may all be closed while a team works.
-        if self.events.receiver_count() == 0 {
-            return;
-        }
-        #[derive(Serialize)]
-        struct Envelope<'a, T: Serialize> {
-            event: &'a str,
-            data: &'a T,
-        }
-        if let Ok(line) = serde_json::to_string(&Envelope { event, data }) {
-            let _ = self.events.send(BroadcastEvent { name: event, line: Arc::new(line), channel_id, subject, stream, step, browser, computer });
-        }
-    }
-
-    fn emit<T: Serialize>(&self, event: &'static str, data: &T) {
-        self.emit_tagged(event, data, None, None, None, None, None, None);
-    }
-
-    fn emit_snapshot(&self, snapshot: &Snapshot) {
-        self.emit_tagged("snapshot", snapshot, None, None, None, None, Some("snapshot".to_owned()), None);
-    }
-
-    fn emit_channel(&self, channel: &Channel) {
-        self.emit_tagged("channel", channel, None, None, None, None, Some(format!("channel\n{}", channel.id)), None);
-    }
-
-    fn emit_activity(&self, activity: &Activity) {
-        self.emit_tagged("activity", activity, None, None, None, None, Some(format!("activity\n{}\n{}", activity.channel_id, activity.handle)), None);
-    }
-
-    pub(crate) fn emit_stream(&self, channel_id: &str, handle: &str, text: &str) {
-        {
-            let mut streams = held(&self.streams);
-            if text.is_empty() {
-                if streams.remove(&(channel_id.to_owned(), handle.to_owned())).is_none() {
-                    return;
-                }
-            } else {
-                streams.insert((channel_id.to_owned(), handle.to_owned()), text.to_owned());
-            }
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StreamEvent<'a> {
-            channel_id: &'a str,
-            handle: &'a str,
-            text: &'a str,
-        }
-        let stream = StreamUpdate { channel_id: channel_id.to_owned(), handle: handle.to_owned(), text: Arc::new(text.to_owned()) };
-        self.emit_tagged(
-            "stream",
-            &StreamEvent { channel_id, handle, text },
-            None,
-            None,
-            None,
-            Some(channel_id.to_owned()),
-            Some(format!("stream\n{channel_id}\n{handle}")),
-            Some(stream),
-        );
-    }
-
-    /// Active `(channel_id, handle, text)` stream entries for `channel_id`, replayed when a connection switches to or watches it.
-    pub fn active_stream_entries(&self, channel_id: &str) -> Vec<(String, String, String)> {
-        held(&self.streams)
-            .iter()
-            .filter(|((ch, _), text)| ch == channel_id && !text.is_empty())
-            .map(|((ch, handle), text)| (ch.clone(), handle.clone(), text.clone()))
-            .collect()
-    }
-
-    /// Serialized `"stream"` events for agents currently streaming in `channel_id`, replayed when a window switches to it.
-    pub fn active_streams(&self, channel_id: &str) -> Vec<String> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct StreamEvent<'a> {
-            channel_id: &'a str,
-            handle: &'a str,
-            text: &'a str,
-        }
-        #[derive(Serialize)]
-        struct Envelope<'a> {
-            event: &'static str,
-            data: StreamEvent<'a>,
-        }
-        held(&self.streams)
-            .iter()
-            .filter(|((ch, _), text)| ch == channel_id && !text.is_empty())
-            .filter_map(|((ch, handle), text)| serde_json::to_string(&Envelope { event: "stream", data: StreamEvent { channel_id: ch, handle, text } }).ok())
-            .collect()
-    }
-
     /// Remote control's state, to the windows on this computer.
     pub(crate) fn tell_remote(&self, state: &crate::model::Remote) {
         self.emit("remote", state);
-    }
-
-    /// Changes the other computers this one reaches, and tells the windows on this computer the list as it is after.
-    fn environments_changed(&self, method: &str, params: &Value) -> Answer {
-        answer(self.environments_changed_list(method, params)?)
-    }
-
-    fn environments_changed_list(&self, method: &str, params: &Value) -> Answer<Vec<crate::model::Environment>> {
-        let list = self.environments.call(method, params)?;
-        self.emit("environments", &list);
-        Ok(list)
-    }
-
-    fn shell_event(&self, payload: &Value) {
-        self.emit("shell", payload);
     }
 
     fn browsers_changed(&self, list: &[crate::model::BrowserSession]) {
         self.emit("browsers", &list);
     }
 
-    fn emit_browser_frame(&self, frame: &crate::model::BrowserFrame) {
-        self.emit_tagged("browserframe", frame, None, Some(frame.id.clone()), None, None, None, None);
-    }
-
     fn computers_changed(&self, list: &[crate::model::ComputerSession]) {
         self.emit("computers", &list);
-    }
-
-    fn emit_computer_frame(&self, frame: &crate::model::ComputerFrame) {
-        self.emit_tagged("computerframe", frame, None, None, Some(frame.id.clone()), None, None, None);
-    }
-
-    fn emit_step(&self, step: &crate::model::Step) {
-        if crate::browser::is_browser_step(&step.body, step.detail.as_deref()) {
-            self.browsers.nudge(&step.channel_id, &step.handle);
-        }
-        let receivers = self.events.receiver_count();
-        if receivers == 0 {
-            return;
-        }
-        let target = (step.channel_id.clone(), step.run_id.clone(), step.handle.clone());
-        {
-            let watchers = held(&self.step_watchers);
-            // If every active receiver is a registered WebSocket client (none are unregistered test subscribers),
-            // skip JSON serialization and broadcast completely unless at least one window is watching this log.
-            if receivers <= watchers.registered && watchers.wildcard == 0 && !watchers.targets.contains_key(&target) {
-                return;
-            }
-        }
-        self.emit_tagged("step", step, Some(target), None, None, None, None, None);
     }
 
     fn context_window(&self, provider: ProviderId, model: &str) -> u64 {
@@ -1577,16 +1261,6 @@ impl Engine {
         if window > 0 {
             held(&self.observed_windows).insert((provider, model.to_owned()), window);
         }
-    }
-
-    fn emit_context(&self, channel_id: &str, context: &ContextUsage) {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ContextEvent<'a> {
-            channel_id: &'a str,
-            context: &'a ContextUsage,
-        }
-        self.emit_tagged("context", &ContextEvent { channel_id, context }, None, None, None, None, Some(format!("context\n{channel_id}")), None);
     }
 
     fn record_lead_usage(&self, channel_id: &str, lead: &Agent, reported: TurnUsage) {
@@ -2199,41 +1873,6 @@ impl Engine {
         });
     }
 
-    /// Changes the settings the interface names and leaves the others as they are.
-    fn set_settings(self: &Arc<Self>, changes: &Value) -> Answer<Settings> {
-        let prev = self.settings()?;
-        let mut merged = serde_json::to_value(&prev).map_err(|error| error.to_string())?;
-        let (Some(kept), Some(changes)) = (merged.as_object_mut(), changes.as_object()) else {
-            return Err("The request is missing the settings to change.".to_owned());
-        };
-        for (name, value) in changes {
-            if let Some(kept) = kept.get_mut(name) {
-                if name == "browser" || name == "computer" {
-                    if let (Some(dst), Some(src)) = (kept.as_object_mut(), value.as_object()) {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
-                        }
-                        continue;
-                    }
-                }
-                *kept = value.clone();
-            }
-        }
-        let settings: Settings = serde_json::from_value(merged).map_err(|_| "Those settings cannot be kept.".to_owned())?;
-        settings.check()?;
-        self.store.set_settings(SETTINGS, &settings)?;
-        self.emit("settings", &settings);
-        if settings.browser.chosen != prev.browser.chosen {
-            // The browser in effect is in the snapshot.
-            self.changed();
-        }
-        if self.local.configure(&settings.local_models) {
-            // What each model needs follows its settings at once; its server takes them as it next starts.
-            self.local_changed(true);
-        }
-        Ok(settings)
-    }
-
     /// Keeps the team for one channel (when `channel_id` is given) or the global default team (when omitted).
     /// A run already under way takes the new seats for its next turn or task; a review under way follows at once.
     fn set_team(&self, channel_id: Option<&str>, setup: &TeamSetup) -> Answer<Team> {
@@ -2303,1148 +1942,6 @@ impl Engine {
         }
         if let Ok(channel) = self.single_channel(id) {
             self.emit_channel(&channel);
-        }
-    }
-
-    fn open_channel_deferred(&self, params: &Value) -> Answer<(OpenChannelResult, Option<crate::store::OpenChannelWrite>)> {
-        let id: String = given(params, "id")?;
-        let include_last = params["includeLast"].as_bool() != Some(false);
-        let set_current = params["setCurrent"].as_bool() != Some(false);
-        let after_seq = params["afterSeq"].as_i64();
-        let limit = params["limit"].as_u64().map(|n| (n as usize).clamp(1, 2000));
-        let (opened, pending) = self.store.read_channel_since(&id, CURRENT, include_last, set_current, after_seq, limit)?;
-        let activity: Vec<Activity> = held(&self.activity).iter().filter(|doing| doing.channel_id == id).cloned().collect();
-        Ok((
-            OpenChannelResult {
-                messages: opened.messages,
-                has_more: opened.has_more,
-                activity,
-                last: opened.last,
-                tasks: opened.tasks,
-            },
-            pending,
-        ))
-    }
-
-    fn open_channel_result(&self, params: &Value) -> Answer<OpenChannelResult> {
-        let (result, pending) = self.open_channel_deferred(params)?;
-        if let Some(write) = pending {
-            let channel_id = write.id.clone();
-            if self.store.finish_open_channel(CURRENT, write)? && self.paths.initialized() {
-                self.changed_channel(&channel_id);
-            }
-        }
-        Ok(result)
-    }
-
-    fn earlier_messages_result(&self, params: &Value) -> Answer<EarlierMessagesResult> {
-        let id: String = given(params, "id")?;
-        let before_seq: i64 = given(params, "beforeSeq")?;
-        let limit = params["limit"].as_u64().unwrap_or(100).clamp(1, 2000) as usize;
-        let (messages, has_more) = self.store.messages_before(&id, before_seq, limit)?;
-        Ok(EarlierMessagesResult { messages, has_more })
-    }
-
-    fn board_result(&self) -> Answer<BoardResult> {
-        let tasks = self.store.board_tasks_view(crate::store::now() - BOARD_KEEPS, BOARD_MOST)?;
-        Ok(BoardResult { tasks })
-    }
-
-    /// Direct single-pass JSON wire encoder for WebSocket RPC responses (`server.rs`), bypassing intermediate
-    /// `serde_json::Value` DOM construction on hot read endpoints (`snapshot`, `channels.open`, `channels.earlier`, `board`, `steps`).
-    pub async fn call_wire(self: &Arc<Self>, id: &Value, method: &str, params: &Value) -> String {
-        #[derive(Serialize)]
-        struct WireOk<'a, T: Serialize> {
-            id: &'a Value,
-            ok: bool,
-            result: T,
-        }
-        #[derive(Serialize)]
-        struct WireErr<'a> {
-            id: &'a Value,
-            ok: bool,
-            error: String,
-        }
-        fn encode<T: Serialize>(id: &Value, res: Answer<T>) -> String {
-            match res {
-                Ok(result) => serde_json::to_string(&WireOk { id, ok: true, result }).unwrap_or_else(|e| {
-                    serde_json::to_string(&WireErr { id, ok: false, error: e.to_string() }).unwrap_or_default()
-                }),
-                Err(error) => serde_json::to_string(&WireErr { id, ok: false, error }).unwrap_or_default(),
-            }
-        }
-        if let Err(err) = self.ensure_unpacked_for_rpc(method, params).await {
-            return encode::<Value>(id, Err(err));
-        }
-        match method {
-            "channels.open" => {
-                if params["includeLast"].as_bool() != Some(false) {
-                    self.flush_steps().await;
-                }
-                let engine = self.clone();
-                let id_wire = id.clone();
-                let params = params.clone();
-                let encoded = tokio::task::spawn_blocking(move || match engine.open_channel_deferred(&params) {
-                    Ok((result, pending)) => Ok((encode(&id_wire, Ok(result)), pending)),
-                    Err(err) => Err(encode::<OpenChannelResult>(&id_wire, Err(err))),
-                })
-                .await
-                .unwrap_or_else(|e| Err(encode::<OpenChannelResult>(id, Err(format!("Umbratic could not read its data: {e}.")))));
-                return match encoded {
-                    Ok((wire, pending)) => {
-                        if let Some(write) = pending {
-                            let seq = write.need_current.then(|| self.open_write_seq.fetch_add(1, Ordering::AcqRel) + 1);
-                            let engine = self.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let mut write = write;
-                                if let Some(mine) = seq {
-                                    if engine.open_write_seq.load(Ordering::Acquire) != mine {
-                                        write.need_current = false;
-                                    }
-                                }
-                                let channel_id = write.id.clone();
-                                if let Ok(true) = engine.store.finish_open_channel(CURRENT, write) {
-                                    if engine.paths.initialized() {
-                                        engine.changed_channel(&channel_id);
-                                    }
-                                }
-                            });
-                        }
-                        wire
-                    }
-                    Err(wire) => wire,
-                };
-            }
-            "channels.earlier" => {
-                let engine = self.clone();
-                let id_wire = id.clone();
-                let params = params.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.earlier_messages_result(&params)))
-                    .await
-                    .unwrap_or_else(|e| encode::<EarlierMessagesResult>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "board" => {
-                let engine = self.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.board_result()))
-                    .await
-                    .unwrap_or_else(|e| encode::<BoardResult>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "steps" => {
-                self.flush_steps().await;
-                let engine = self.clone();
-                let id_wire = id.clone();
-                let params = params.clone();
-                return tokio::task::spawn_blocking(move || {
-                    let res: Answer<Vec<crate::model::Step>> = (|| {
-                        let limit = params["limit"].as_u64().map(|n| n as usize);
-                        let before_id = params["beforeId"].as_i64();
-                        engine.store.steps_page(
-                            &given::<String>(&params, "channelId")?,
-                            &given::<String>(&params, "runId")?,
-                            &given::<String>(&params, "handle")?,
-                            limit,
-                            before_id,
-                        )
-                    })();
-                    encode(&id_wire, res)
-                })
-                .await
-                .unwrap_or_else(|e| encode::<Vec<crate::model::Step>>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "snapshot" => {
-                if params["fast"].as_bool() != Some(true) {
-                    let _ = self.ready().await;
-                }
-                let engine = self.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.snapshot()))
-                    .await
-                    .unwrap_or_else(|e| encode::<Snapshot>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "automations.list" => {
-                let engine = self.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.store.automations()))
-                    .await
-                    .unwrap_or_else(|e| encode::<Vec<Automation>>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "browse" => {
-                let path = params["path"].as_str().map(str::to_owned);
-                let files = params["files"].as_bool() == Some(true);
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, browse(path.as_deref(), files)))
-                    .await
-                    .unwrap_or_else(|e| encode::<Browse>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "artifacts.list" => {
-                let project = match given::<String>(params, "projectId") {
-                    Ok(project) => project,
-                    Err(error) => return encode::<Vec<crate::model::Artifact>>(id, Err(error)),
-                };
-                let data = self.data_dir.clone();
-                let items = match tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await {
-                    Ok(items) => items,
-                    Err(error) => return encode::<Vec<crate::model::Artifact>>(id, Err(error.to_string())),
-                };
-                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
-                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
-                return encode(id, Ok(items));
-            }
-            "artifacts.read" => {
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => path,
-                    Err(error) => return encode::<FileView>(id, Err(error)),
-                };
-                return encode(id, self.artifact_file(Path::new(&path)).await);
-            }
-            "artifacts.preview" => {
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => PathBuf::from(path),
-                    Err(error) => return encode::<Option<String>>(id, Err(error)),
-                };
-                let dark = params["dark"].as_bool().unwrap_or(false);
-                if !crate::artifacts::holds(&self.data_dir, &path) {
-                    return encode::<Option<String>>(id, Ok(None));
-                }
-                return encode(id, Ok(self.previews.render(&self.data_dir, &path, dark).await));
-            }
-            "files.read" => {
-                let channel = match given::<String>(params, "channelId") {
-                    Ok(channel) => channel,
-                    Err(error) => return encode::<FileView>(id, Err(error)),
-                };
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => path,
-                    Err(error) => return encode::<FileView>(id, Err(error)),
-                };
-                if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
-                    return encode(id, self.artifact_file(Path::new(&path)).await);
-                }
-                let file = match self.channel_file(&channel, &path).await {
-                    Ok(file) => file,
-                    Err(error) => return encode::<FileView>(id, Err(error)),
-                };
-                let Some(kind) = documents::kind(&file.path) else {
-                    let res = tokio::task::spawn_blocking(move || file.text())
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Umbratic could not read that file: {e}.")));
-                    return encode(id, res);
-                };
-                let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
-                return encode(id, Ok(FileView { document: Some(shown), ..file.empty(true) }));
-            }
-            "files.page" => {
-                let channel = match given::<String>(params, "channelId") {
-                    Ok(channel) => channel,
-                    Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
-                };
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => path,
-                    Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
-                };
-                let file = if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
-                    match find_file(&self.data_dir.join("artifacts"), &path) {
-                        Ok(file) => file,
-                        Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
-                    }
-                } else {
-                    match self.channel_file(&channel, &path).await {
-                        Ok(file) => file,
-                        Err(error) => return encode::<crate::model::PageImage>(id, Err(error)),
-                    }
-                };
-                let Some(kind) = documents::kind(&file.path) else {
-                    return encode::<crate::model::PageImage>(id, Err("This file has no pages to show.".to_owned()));
-                };
-                let page = params["page"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as usize;
-                let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
-                return encode(id, documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await);
-            }
-            "files.part" => return encode(id, self.file_part(params).await),
-            "files.find" => {
-                let channel_id = match given::<String>(params, "channelId") {
-                    Ok(channel_id) => channel_id,
-                    Err(error) => return encode::<Vec<Found>>(id, Err(error)),
-                };
-                let stored = match self.store.channel(&channel_id) {
-                    Ok(stored) => stored,
-                    Err(error) => return encode::<Vec<Found>>(id, Err(error)),
-                };
-                let extra: Vec<PathBuf> = stored.extra_folders.iter().map(PathBuf::from).collect();
-                if stored.folder.is_none() && extra.is_empty() {
-                    return encode(id, Ok(Vec::<Found>::new()));
-                }
-                let query = params["query"].as_str().unwrap_or_default();
-                let kind = match params["kind"].as_str() {
-                    Some("file") => Some(finder::FindKind::File),
-                    Some("folder") => Some(finder::FindKind::Folder),
-                    _ => None,
-                };
-                let most = params["most"].as_u64().unwrap_or(20).min(100) as usize;
-                let paths = self.ready().await;
-                return encode(id, Ok(finder::find(paths, stored.folder.as_deref().map(Path::new), &extra, query, kind, most).await));
-            }
-            "images.read" => {
-                let engine = self.clone();
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => path,
-                    Err(error) => return encode::<String>(id, Err(error)),
-                };
-                let max_px = params["maxPx"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
-                let res = tokio::task::spawn_blocking(move || engine.store.read_image_resized(&path, max_px))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
-            }
-            "projects.readPicture" => {
-                let engine = self.clone();
-                let path = match given::<String>(params, "path") {
-                    Ok(path) => path,
-                    Err(error) => return encode::<String>(id, Err(error)),
-                };
-                let res = tokio::task::spawn_blocking(move || engine.store.preview_project_picture(&path))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
-            }
-            "channels.setDraft" => {
-                let engine = self.clone();
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let body = match given::<String>(params, "body") {
-                    Ok(body) => body,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let body = if body.len() > 262_144 { body.chars().take(65_536).collect::<String>() } else { body };
-                let res = tokio::task::spawn_blocking(move || engine.store.set_draft(&ch_id, &body).map(|()| Value::Null))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")));
-                return encode(id, res);
-            }
-            "channels.setDraftImages" => {
-                let engine = self.clone();
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let images = match given::<Vec<ImageAttachment>>(params, "images") {
-                    Ok(images) => images,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let res = tokio::task::spawn_blocking(move || engine.store.set_draft_images(&ch_id, &images).map(|()| Value::Null))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")));
-                return encode(id, res);
-            }
-            "channels.draftImages" => {
-                let engine = self.clone();
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Vec<ImageAttachment>>(id, Err(error)),
-                };
-                let res = tokio::task::spawn_blocking(move || engine.store.draft_images(&ch_id))
-                    .await
-                    .unwrap_or_else(|e| Err(format!("Umbratic could not read its data: {e}.")));
-                return encode(id, res);
-            }
-            "logs.read" => {
-                let folder = crate::logging::folder(&self.data_dir);
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || {
-                    let text = crate::logging::tail(&folder, 512 * 1024);
-                    encode(&id_wire, Ok(json!({"path": folder.to_string_lossy(), "text": text})))
-                })
-                .await
-                .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not read its data: {e}."))));
-            }
-            "dictation.devices" => {
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, Ok(crate::dictation::devices())))
-                    .await
-                    .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list microphones: {e}."))));
-            }
-            "local.list" => {
-                let engine = self.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || {
-                    engine.local.rescan();
-                    encode(&id_wire, Ok(engine.local.list()))
-                })
-                .await
-                .unwrap_or_else(|e| encode::<Value>(id, Err(format!("Umbratic could not list local models: {e}."))));
-            }
-            "channels.read" => {
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    if engine.store.mark_read(&ch_id)? {
-                        engine.changed_channel(&ch_id);
-                    }
-                    Ok(Value::Null)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
-                return encode(id, res);
-            }
-            "channels.rename" => {
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let name = match named(params, "chat") {
-                    Ok(name) => name,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    engine.store.rename_channel(&ch_id, &name)?;
-                    engine.changed_channel(&ch_id);
-                    Ok(Value::Null)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
-                return encode(id, res);
-            }
-            "channels.autoContinue" => {
-                let ch_id = match given::<String>(params, "id") {
-                    Ok(id) => id,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let on = match given::<bool>(params, "on") {
-                    Ok(on) => on,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                // What goes on runs a CLI.
-                self.ready().await;
-                let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    engine.store.set_auto_continue(&ch_id, on)?;
-                    if on {
-                        engine.go_on(engine.store.channel(&ch_id)?, crate::store::now());
-                    }
-                    engine.changed_channel(&ch_id);
-                    Ok(Value::Null)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
-                return encode(id, res);
-            }
-            "projects.reorder" => {
-                let ids = match given::<Vec<String>>(params, "ids") {
-                    Ok(ids) => ids,
-                    Err(error) => return encode::<Value>(id, Err(error)),
-                };
-                let engine = self.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    engine.store.reorder_projects(&ids)?;
-                    engine.changed();
-                    Ok(Value::Null)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("Umbratic could not write its data: {e}.")));
-                return encode(id, res);
-            }
-            "settings.set" => {
-                let engine = self.clone();
-                let params = params.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || encode(&id_wire, engine.set_settings(&params)))
-                    .await
-                    .unwrap_or_else(|e| encode::<Settings>(id, Err(format!("Umbratic could not write its data: {e}."))));
-            }
-            "team.set" => {
-                // The seats left open are filled from the CLIs that are there.
-                self.ready().await;
-                let engine = self.clone();
-                let params = params.clone();
-                let id_wire = id.clone();
-                return tokio::task::spawn_blocking(move || {
-                    let channel_id = params["channelId"].as_str();
-                    let setup: TeamSetup = match serde_json::from_value(params.clone()) {
-                        Ok(setup) => setup,
-                        Err(_) => return encode::<Team>(&id_wire, Err("That team cannot be kept.".to_owned())),
-                    };
-                    encode(&id_wire, engine.set_team(channel_id, &setup))
-                })
-                .await
-                .unwrap_or_else(|e| encode::<Team>(id, Err(format!("Umbratic could not write its data: {e}."))));
-            }
-            _ => {}
-        }
-        encode(id, Box::pin(self.call(method, params)).await)
-    }
-
-    /// Answers one request from the interface. `packages/app/src/protocol.ts` lists them.
-    pub async fn call(self: &Arc<Self>, method: &str, params: &Value) -> Answer {
-        self.ensure_unpacked_for_rpc(method, params).await?;
-        // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
-        match method {
-            "snapshot" if params["fast"].as_bool() == Some(true) => return answer(self.snapshot()?),
-            "approvals.list" => return answer(self.approvals_list()?),
-            "approvals.remove" => return answer(self.remove_approval(&given::<String>(params, "id")?)?),
-            "automations.list" => return answer(self.store.automations()?),
-            "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
-            "artifacts.list" => {
-                let (data, project) = (self.data_dir.clone(), given::<String>(params, "projectId")?);
-                let items = tokio::task::spawn_blocking(move || crate::artifacts::list(&data, &project)).await.map_err(|error| error.to_string())?;
-                let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
-                crate::previews::warm_project(self.previews.clone(), self.data_dir.clone(), items.clone(), themes);
-                return answer(items);
-            }
-            "artifacts.read" => return answer(self.artifact_file(Path::new(&given::<String>(params, "path")?)).await?),
-            "artifacts.preview" => {
-                let path = PathBuf::from(given::<String>(params, "path")?);
-                let dark = params["dark"].as_bool().unwrap_or(false);
-                if !crate::artifacts::holds(&self.data_dir, &path) {
-                    return Ok(Value::Null);
-                }
-                return answer(self.previews.render(&self.data_dir, &path, dark).await);
-            }
-            "artifacts.remove" => {
-                let project: String = given(params, "projectId")?;
-                crate::artifacts::remove(&self.data_dir, &project, &given::<String>(params, "id")?)?;
-                self.emit("artifacts", &json!({"projectId": project}));
-                return Ok(Value::Null);
-            }
-            "files.read" => {
-                let channel: String = given(params, "channelId")?;
-                let path: String = given(params, "path")?;
-                if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
-                    return answer(self.artifact_file(Path::new(&path)).await?);
-                }
-                let file = self.channel_file(&channel, &path).await?;
-                let Some(kind) = documents::kind(&file.path) else {
-                    let view = tokio::task::spawn_blocking(move || file.text())
-                        .await
-                        .map_err(|error| format!("Umbratic could not read that file: {error}."))??;
-                    return answer(view);
-                };
-                let shown = documents::view(kind, &file.path, file.size, &self.documents_dir()).await;
-                return answer(FileView { document: Some(shown), ..file.empty(true) });
-            }
-            "files.page" => {
-                let channel: String = given(params, "channelId")?;
-                let path: String = given(params, "path")?;
-                let file = if crate::artifacts::holds(&self.data_dir, Path::new(&path)) {
-                    find_file(&self.data_dir.join("artifacts"), &path)?
-                } else {
-                    self.channel_file(&channel, &path).await?
-                };
-                let kind = documents::kind(&file.path).ok_or("This file has no pages to show.")?;
-                let page = params["page"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as usize;
-                let width = params["width"].as_u64().unwrap_or(1000).min(u64::from(u32::MAX)) as u32;
-                return answer(documents::page(kind, &file.path, file.size, &self.documents_dir(), page, width).await?);
-            }
-            "files.part" => return answer(self.file_part(params).await?),
-            "files.find" => {
-                let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
-                let extra: Vec<PathBuf> = stored.extra_folders.iter().map(PathBuf::from).collect();
-                // A chat without a folder of the person's or extra folders works in a scratch folder, with nothing to find.
-                if stored.folder.is_none() && extra.is_empty() {
-                    return answer(Vec::<Found>::new());
-                }
-                let query = params["query"].as_str().unwrap_or_default();
-                let kind = match params["kind"].as_str() {
-                    Some("file") => Some(finder::FindKind::File),
-                    Some("folder") => Some(finder::FindKind::Folder),
-                    _ => None,
-                };
-                let most = params["most"].as_u64().unwrap_or(20).min(100) as usize;
-                let paths = self.ready().await;
-                return answer(finder::find(paths, stored.folder.as_deref().map(Path::new), &extra, query, kind, most).await);
-            }
-            "skills.list" => {
-                let folder = self.skills_folder();
-                let listed = tokio::task::spawn_blocking(move || skills::list(&folder))
-                    .await
-                    .map_err(|_| "Skills list stopped unexpectedly.".to_owned())?;
-                return Ok(Self::skills_json(&listed));
-            }
-            "skills.get" => {
-                let name: String = given(params, "name")?;
-                let folder = self.skills_folder();
-                let skill = tokio::task::spawn_blocking(move || skills::get(&folder, &name))
-                    .await
-                    .map_err(|_| "Skill reader stopped unexpectedly.".to_owned())??;
-                return Ok(Self::skill_text_json(&skill));
-            }
-            "skills.save" => {
-                let name: String = given(params, "name")?;
-                let description: String = given(params, "description")?;
-                let body: String = given(params, "body")?;
-                let folder = self.skills_folder();
-                let saved = tokio::task::spawn_blocking(move || skills::save(&folder, &name, &description, &body))
-                    .await
-                    .map_err(|_| "Skill writer stopped unexpectedly.".to_owned())??;
-                self.skills_changed();
-                return Ok(Self::skill_text_json(&saved));
-            }
-            "skills.remove" => {
-                let name: String = given(params, "name")?;
-                let folder = self.skills_folder();
-                let removed = tokio::task::spawn_blocking(move || skills::remove(&folder, &name))
-                    .await
-                    .map_err(|_| "Skill removal stopped unexpectedly.".to_owned())??;
-                if removed {
-                    self.skills_changed();
-                }
-                return answer(removed);
-            }
-            "skills.read" => {
-                let path: String = given(params, "path")?;
-                let allowed: Vec<String> = held(&self.extensions)
-                    .values()
-                    .filter_map(|kept| kept.listed.as_ref())
-                    .flat_map(|listed| listed.shown.skills.iter().filter_map(|skill| skill.path.clone()))
-                    .collect();
-                let body = tokio::task::spawn_blocking(move || extensions::read_skill(&path, &allowed))
-                    .await
-                    .map_err(|_| "Skill reader stopped unexpectedly.".to_owned())??;
-                return answer(body);
-            }
-            "steps" => {
-                self.flush_steps().await;
-                let limit = params["limit"].as_u64().map(|n| n as usize);
-                let before_id = params["beforeId"].as_i64();
-                return answer(self.store.steps_page(
-                    &given::<String>(params, "channelId")?,
-                    &given::<String>(params, "runId")?,
-                    &given::<String>(params, "handle")?,
-                    limit,
-                    before_id,
-                )?);
-            }
-            "steps.watch" => return Ok(Value::Null),
-            "browser.list" => return answer(self.browsers.list()),
-            "browser.watch" => return Ok(Value::Null),
-            "computer.list" => return answer(self.computers.list()),
-            "computer.watch" => return Ok(Value::Null),
-            "board" => return answer(self.board_result()?),
-            "channels.open" => return answer(self.open_channel_result(params)?),
-            "channels.earlier" => return answer(self.earlier_messages_result(params)?),
-            "channels.setDraft" => {
-                let id: String = given(params, "id")?;
-                let body: String = given(params, "body")?;
-                let body = if body.len() > 262_144 { body.chars().take(65_536).collect::<String>() } else { body };
-                self.store.set_draft(&id, &body)?;
-                return Ok(Value::Null);
-            }
-            "channels.setDraftImages" => {
-                let id: String = given(params, "id")?;
-                let images: Vec<ImageAttachment> = given(params, "images")?;
-                self.store.set_draft_images(&id, &images)?;
-                return Ok(Value::Null);
-            }
-            "channels.draftImages" => return answer(self.store.draft_images(&given::<String>(params, "id")?)?),
-            "images.read" => {
-                let path = given::<String>(params, "path")?;
-                let max_px = params["maxPx"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n > 0);
-                return answer(self.store.read_image_resized(&path, max_px)?);
-            }
-            "projects.readPicture" => return answer(self.store.preview_project_picture(&given::<String>(params, "path")?)?),
-            // For the window on this computer alone, as remote control below: a phone's session never reaches these.
-            "logs.read" => {
-                let folder = crate::logging::folder(&self.data_dir);
-                let text = crate::logging::tail(&folder, 512 * 1024);
-                return answer(json!({"path": folder.to_string_lossy(), "text": text}));
-            }
-            // The window on this computer says where its updater stands; a paired computer reads it and asks it to act.
-            "updates.report" => {
-                let state = params.get("state").cloned().filter(|state| !state.is_null());
-                *held(&self.app_update) = state.clone();
-                self.emit("updatestate", &state);
-                return answer(json!({}));
-            }
-            "updates.get" => return answer(held(&self.app_update).clone()),
-            "updates.ask" => {
-                let what: String = given(params, "do")?;
-                if !matches!(what.as_str(), "check" | "prepare" | "restart" | "open") {
-                    return Err(format!("Unknown update step: {what}"));
-                }
-                if held(&self.app_update).is_none() {
-                    return Err("Open Umbratic on that computer to update it from here.".to_owned());
-                }
-                self.emit("updateasked", &json!({"do": what}));
-                return answer(json!({}));
-            }
-            "feedback.send" => {
-                let kind: String = given(params, "kind")?;
-                let message: String = given(params, "message")?;
-                let logs = params.get("logs").and_then(Value::as_bool).unwrap_or(false);
-                crate::feedback::send(&self.data_dir, &kind, &message, logs).await?;
-                return Ok(Value::Null);
-            }
-            // Remote control, for the window on this computer alone: a phone's session never reaches these.
-            "remote.get" => return self.remote.call(method, params).await,
-            "remote.set" => return self.remote.call(method, params).await,
-            "remote.tailscale" => return self.remote.call(method, params).await,
-            "remote.relay" => return self.remote.call(method, params).await,
-            "remote.forget" => return self.remote.call(method, params).await,
-            "remote.pair" => return self.remote.call(method, params).await,
-            "remote.revoke" => return self.remote.call(method, params).await,
-            // The other computers this one reaches, for the window on this computer alone, as remote control above.
-            "environments.list" => return answer(self.environments.list()),
-            "environments.add" => return self.environments_changed(method, params),
-            "environments.update" => return self.environments_changed(method, params),
-            "environments.remove" => {
-                if let Some(id) = params["id"].as_str() {
-                    self.servers.forget(id);
-                }
-                return self.environments_changed(method, params);
-            }
-            // A server over SSH: set up and reached through a tunnel for the window here, or its tunnel closed.
-            "environments.connect" => {
-                let id: String = given(params, "id")?;
-                let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
-                return answer(self.servers.open(&environment).await?);
-            }
-            "environments.serverUpdate" => {
-                let id: String = given(params, "id")?;
-                let environment = self.environments.list().into_iter().find(|kept| kept.id == id).ok_or("That computer is not here anymore.")?;
-                return answer(self.servers.update(&environment).await?);
-            }
-            // What the person answered a question `ssh` asked (`serverprompt`); null for Cancel. `remember` keeps a
-            // password or passphrase in the system's store of passwords.
-            "environments.answer" => {
-                let id: String = given(params, "id")?;
-                let said = params.get("answer").and_then(Value::as_str).map(str::to_owned);
-                let remember = params["remember"].as_bool() == Some(true);
-                return answer(json!({"waiting": self.servers.answer(&id, said, remember)}));
-            }
-            "environments.disconnect" => {
-                self.servers.close(&given::<String>(params, "id")?);
-                return answer(json!({}));
-            }
-            "environments.resolve" => {
-                let host: String = given(params, "host")?;
-                return answer(json!({"ip": self.environments.resolve_host(&host).await}));
-            }
-            _ => {}
-        }
-        let paths = self.ready().await;
-        match method {
-            "snapshot" => answer(self.snapshot()?),
-            "providers.refresh" => {
-                // A CLI that is not found may be in a place a terminal has just added to the PATH.
-                if held(&self.providers).iter().any(|provider| !provider.installed) {
-                    paths.look_again().await;
-                }
-                *held(&self.browser_cache) = None;
-                self.look_for_providers(paths).await;
-                if params["updates"].as_bool() == Some(true) {
-                    self.look_for_updates(paths).await;
-                }
-                let snap = self.snapshot()?;
-                self.emit_snapshot(&snap);
-                answer(snap)
-            }
-            "browser.download" => {
-                self.download_chromium();
-                Ok(Value::Null)
-            }
-            "providers.install" => self.tend(given(params, "provider")?, Busy::Installing).map(|()| Value::Null),
-            "providers.update" => self.tend(given(params, "provider")?, Busy::Updating).map(|()| Value::Null),
-            "providers.signIn" => self.sign_in(given(params, "provider")?).map(|()| Value::Null),
-            "providers.signOut" => self.tend(given(params, "provider")?, Busy::SigningOut).map(|()| Value::Null),
-            "providers.submitCode" => self.submit_code(given(params, "provider")?, &given::<String>(params, "code")?).map(|()| Value::Null),
-            "providers.limits" => {
-                self.ask_limits(given(params, "provider")?);
-                Ok(Value::Null)
-            }
-            "providers.extensions" => {
-                let provider: ProviderId = given(params, "provider")?;
-                let refresh = params["refresh"].as_bool() == Some(true);
-                let shown = if refresh { self.extensions_refresh(provider, paths).await? } else { self.extensions_cached(provider, paths).await? };
-                answer(shown)
-            }
-            "providers.extend" => {
-                let provider = given(params, "provider")?;
-                let name: String = given(params, "name")?;
-                let changed = extensions::change(provider, paths, given(params, "kind")?, given(params, "action")?, &name, params["target"].as_str()).await;
-                held(&self.extensions).entry(provider).or_default().changes += 1;
-                changed?;
-                answer(self.list(provider, paths, true).await?)
-            }
-            "providers.plugins" => {
-                let provider: ProviderId = given(params, "provider")?;
-                let query: String = given(params, "query")?;
-                let most: usize = given(params, "most")?;
-                if held(&self.extensions).get(&provider).is_none_or(|kept| kept.listed.is_none()) {
-                    self.extensions_cached(provider, paths).await?;
-                }
-                let kept = held(&self.extensions);
-                answer(extensions::search(
-                    kept.get(&provider).and_then(|kept| kept.listed.as_ref()).map(|listed| listed.plugins.as_slice()).unwrap_or_default(),
-                    &query,
-                    most,
-                ))
-            }
-            "providers.cancel" => {
-                let provider = given(params, "provider")?;
-                let job = held(&self.jobs).end(provider);
-                if let Some(job) = job {
-                    // What the job started ends with it: its command is stopped as it is dropped.
-                    job.abort();
-                    let _ = job.await;
-                }
-                self.found(providers::detect(provider, paths).await);
-                Ok(Value::Null)
-            }
-            "local.list" => {
-                // The folder is looked at again: a model put there by hand is listed.
-                self.local.rescan();
-                answer(self.local.list())
-            }
-            "local.import" => {
-                self.local.import(Path::new(&given::<String>(params, "path")?))?;
-                answer(self.local.list())
-            }
-            "local.download" => {
-                self.local.download(&given::<String>(params, "id")?)?;
-                answer(self.local.list())
-            }
-            "local.cancel" => {
-                self.local.cancel(&given::<String>(params, "id")?);
-                answer(self.local.list())
-            }
-            "local.remove" => {
-                self.local.remove(&given::<String>(params, "id")?).await?;
-                answer(self.local.list())
-            }
-            "local.unload" => {
-                match params["id"].as_str().filter(|id| !id.is_empty()) {
-                    Some(id) => self.local.unload(id).await?,
-                    None => self.local.unload_engine().await?,
-                }
-                answer(self.local.list())
-            }
-            "local.checkEngine" => {
-                self.local.check_engine();
-                answer(self.local.list())
-            }
-            "local.updateEngine" => {
-                self.local.update_engine()?;
-                answer(self.local.list())
-            }
-            "local.resetEngine" => {
-                self.local.reset_engine().await?;
-                answer(self.local.list())
-            }
-            "dictation.download" => {
-                self.local.dictation_download()?;
-                answer(self.local.list())
-            }
-            "dictation.remove" => {
-                self.dictation.stop(None).await;
-                self.local.dictation_remove().await;
-                answer(self.local.list())
-            }
-            "dictation.start" => {
-                let device = self.settings().ok().and_then(|s| s.dictation_device);
-                let (told, listening) = (Arc::downgrade(self), Arc::downgrade(self));
-                let id = self
-                    .dictation
-                    .start(
-                        self.local.clone(),
-                        device,
-                        move |dictated| {
-                            if let Some(engine) = told.upgrade() {
-                                engine.dictated(&dictated);
-                            }
-                        },
-                        move || listening.upgrade().is_some_and(|engine| engine.events.receiver_count() > 0),
-                    )
-                    .await?;
-                Ok(json!({"id": id}))
-            }
-            "dictation.stop" => Ok(json!({"text": self.dictation.stop(Some(given(params, "id")?)).await})),
-            "dictation.devices" => answer(crate::dictation::devices()),
-            "shell.run" => {
-                let stored = self.store.channel(&given::<String>(params, "channelId")?)?;
-                let command: String = given(params, "command")?;
-                let lang = params["lang"].as_str();
-                let folder = self.folder_of(&stored);
-                let cwd = if Self::isolated(&stored) && worktrees::team_dir(&self.data_dir, &stored.id).is_dir() {
-                    worktrees::existing_team_cwd(paths, &self.data_dir, &folder, &stored.id).await.unwrap_or(folder)
-                } else {
-                    folder
-                };
-                let told = Arc::downgrade(self);
-                let id = self.shells.run(&cwd, &command, lang, move |payload| {
-                    if let Some(engine) = told.upgrade() {
-                        engine.shell_event(&payload);
-                    }
-                })?;
-                Ok(json!({"id": id}))
-            }
-            "shell.write" => {
-                let id: String = given(params, "id")?;
-                let text: String = given(params, "text")?;
-                self.shells.write(&id, &text)?;
-                Ok(Value::Null)
-            }
-            "shell.stop" => {
-                let id: String = given(params, "id")?;
-                self.shells.stop(&id);
-                Ok(Value::Null)
-            }
-            "dictation.transcribe" => {
-                let audio: String = given(params, "audio")?;
-                if audio.len() > 22 * 1024 * 1024 {
-                    return Err("Recording is too long to transcribe.".to_owned());
-                }
-                let wav = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
-                if wav.len() > 16 * 1024 * 1024 {
-                    return Err("Recording is too long to transcribe.".to_owned());
-                }
-                let local = self.local.clone();
-                let text = crate::dictation::transcribe_whole(&wav, move |piece| {
-                    let local = local.clone();
-                    async move { local.transcribe(&piece).await }
-                })
-                .await?;
-                Ok(json!({"text": text}))
-            }
-            "dictation.feed" => {
-                let id: Option<u64> = given(params, "id")?;
-                let audio: String = given(params, "audio")?;
-                if audio.len() > 4 * 1024 * 1024 {
-                    return Err("Recording is too long to send at once.".to_owned());
-                }
-                let pcm = crate::store::decode_base64(&audio).map_err(|_| "Recording could not be decoded.".to_owned())?;
-                let end = params["end"].as_bool().unwrap_or(false);
-                answer(self.fed.feed(self.local.clone(), id, &pcm, end).await?)
-            }
-            "artifacts.claude" => {
-                let refresh = params["refresh"] == true;
-                let listed = crate::artifacts::claude(paths, &self.data_dir, refresh).await?;
-                if refresh {
-                    let themes = crate::previews::themes_for(self.settings().map(|s| s.theme).unwrap_or_default()).to_vec();
-                    let engine = self.clone();
-                    crate::previews::warm_claude(self.previews.clone(), self.data_dir.clone(), listed.items.clone(), themes, move |url, version| {
-                        let engine = engine.clone();
-                        async move { crate::artifacts::claude_read(engine.paths(), &engine.data_dir, &url, &version).await }
-                    });
-                }
-                answer(listed)
-            }
-            "artifacts.claudeRead" => {
-                let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
-                let file = crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await?;
-                answer(self.artifact_file(&file).await?)
-            }
-            "artifacts.claudePreview" => {
-                let (url, version): (String, String) = (given(params, "url")?, given(params, "version")?);
-                let dark = params["dark"].as_bool().unwrap_or(false);
-                // Reading a page takes a little of the person's Claude plan: only the newest are read for their picture.
-                if !crate::artifacts::claude_has_version(&self.data_dir, &url, &version) {
-                    let listed = crate::artifacts::claude(paths, &self.data_dir, false).await?;
-                    if !crate::previews::newest_pages(listed.items).iter().any(|item| item.url == url) {
-                        return Ok(Value::Null);
-                    }
-                }
-                match crate::artifacts::claude_read(paths, &self.data_dir, &url, &version).await {
-                    Ok(file) => answer(self.previews.render(&self.data_dir, &file, dark).await),
-                    Err(error) => {
-                        crate::log_debug!("previews", "claude artifact preview failed for {url}: {error}");
-                        Ok(Value::Null)
-                    }
-                }
-            }
-            "automations.list" => answer(self.store.automations()?),
-            "automations.set" => answer(self.set_automation(params)?),
-            "automations.remove" => {
-                let id: String = given(params, "id")?;
-                self.delete_automation(&id)?.ok_or_else(|| format!("There is no automation {id}."))?;
-                Ok(Value::Null)
-            }
-            "automations.run" => {
-                let automation = self.store.automation(&given::<String>(params, "id")?)?;
-                let _one = held(&self.firing);
-                self.run_automation(automation, false)?;
-                Ok(Value::Null)
-            }
-            "settings.set" => answer(self.set_settings(params)?),
-            "app.reset" => answer(self.reset_all(paths).await?),
-            "team.set" => {
-                let channel_id = params["channelId"].as_str();
-                let setup: TeamSetup = serde_json::from_value(params.clone()).map_err(|_| "That team cannot be kept.".to_owned())?;
-                answer(self.set_team(channel_id, &setup)?)
-            }
-            "projects.create" => answer(self.create_project(params)?),
-            "projects.update" => answer(self.update_project(params)?),
-            "projects.remove" => {
-                let id: String = given(params, "id")?;
-                self.remove_project(&id, paths).await?;
-                Ok(Value::Null)
-            }
-            "projects.reorder" => {
-                let ids: Vec<String> = given(params, "ids")?;
-                self.store.reorder_projects(&ids)?;
-                self.changed();
-                Ok(Value::Null)
-            }
-            "channels.create" => answer(self.create_team_chat(&given::<String>(params, "projectId")?)?),
-            // What a usage limit pauses in a chat goes on by itself once the limit resets, or waits for `channels.continue`.
-            "channels.autoContinue" => {
-                let id: String = given(params, "id")?;
-                let on: bool = given(params, "on")?;
-                self.store.set_auto_continue(&id, on)?;
-                if on {
-                    self.go_on(self.store.channel(&id)?, crate::store::now());
-                }
-                self.changed_channel(&id);
-                Ok(Value::Null)
-            }
-            "channels.continue" => {
-                let stored = self.store.channel(&given::<String>(params, "id")?)?;
-                let id = stored.id.clone();
-                self.go_on(stored, i64::MAX);
-                self.changed_channel(&id);
-                Ok(Value::Null)
-            }
-            "channels.rename" => {
-                let id: String = given(params, "id")?;
-                self.store.rename_channel(&id, &named(params, "chat")?)?;
-                self.changed_channel(&id);
-                Ok(Value::Null)
-            }
-            "channels.remove" => {
-                let id: String = given(params, "id")?;
-                self.remove_channel(&id, paths).await?;
-                Ok(Value::Null)
-            }
-            "channels.setFolder" => {
-                let id: String = given(params, "id")?;
-                let folder = folder_param(params)?;
-                let extra = extra_folders_param(params)?;
-                let stored = self.store.channel(&id)?;
-                if self.busy(&id) {
-                    return Err(STILL_BUSY.to_owned());
-                }
-                if stored.kind == ChannelKind::Dm && stored.folder != folder && self.store.newest(&id)? > 0 {
-                    return Err("A direct chat keeps the folder it started in. Start a new direct chat for another one.".to_owned());
-                }
-                let extra = distinct_extra_folders(folder.as_deref(), extra.unwrap_or_else(|| stored.extra_folders.clone()));
-                let folder_changed = stored.folder != folder;
-                if folder_changed {
-                    self.let_go(&stored, paths).await;
-                    self.store.clear_sessions(&id)?;
-                    self.store.set_channel_folder(&id, folder.as_deref())?;
-                }
-                if stored.extra_folders != extra {
-                    self.store.set_extra_folders(&id, &extra)?;
-                    if !folder_changed {
-                        self.tell_lead_later(&id, team::folders_updated(&extra));
-                    }
-                }
-                let channel = self.single_channel(&id)?;
-                self.emit_channel(&channel);
-                answer(channel)
-            }
-            "dms.create" => answer(self.create_direct_chat(params)?),
-            "dms.setModel" => answer(self.set_direct_model(params)?),
-            "dms.archive" => self.archive(params, true),
-            "dms.unarchive" => self.archive(params, false),
-            "dms.setWorkspace" => {
-                let id: String = given(params, "id")?;
-                let worktree: bool = given(params, "worktree")?;
-                let stored = self.store.channel(&id)?;
-                if stored.kind != ChannelKind::Dm {
-                    return Err("Only a DM has a workspace to choose.".to_owned());
-                }
-                if self.store.newest(&id)? > 0 {
-                    return Err("A chat keeps the workspace it started in. Start a new chat for another one.".to_owned());
-                }
-                self.store.set_channel_worktree(&id, worktree)?;
-                let channel = self.single_channel(&id)?;
-                self.emit_channel(&channel);
-                answer(channel)
-            }
-            "dms.setEffort" => {
-                let id: String = given(params, "id")?;
-                let stored = self.store.channel(&id)?;
-                let mut model = stored.model.filter(|_| stored.kind == ChannelKind::Dm).ok_or_else(|| "Only a DM has a model of its own.".to_owned())?;
-                if let Some(effort) = params["effort"].as_str() {
-                    model.effort = effort.to_owned();
-                }
-                if let Some(fast) = params["fast"].as_bool() {
-                    model.fast = fast;
-                }
-                self.store.set_channel_model(&id, &model)?;
-                let channel = self.single_channel(&id)?;
-                self.emit_channel(&channel);
-                answer(channel)
-            }
-            "channels.land" => {
-                let id: String = given(params, "id")?;
-                let action: LandingAction = given(params, "action")?;
-                answer(self.land_channel(&id, action, paths).await?)
-            }
-            "channels.read" => {
-                let id: String = given(params, "id")?;
-                if self.store.mark_read(&id)? {
-                    self.changed_channel(&id);
-                }
-                Ok(Value::Null)
-            }
-            "channels.git" => answer(self.git_state(&given::<String>(params, "id")?, paths).await?),
-            "channels.compact" => answer(self.compact_channel(&given::<String>(params, "id")?, paths).await?),
-            "send" => {
-                let images: Vec<ImageAttachment> = match params.get("images") {
-                    Some(value) if !value.is_null() => serde_json::from_value(value.clone()).map_err(|_| "That `images` value is not the right shape.".to_owned())?,
-                    _ => Vec::new(),
-                };
-                let thread = params["threadId"].as_str();
-                let queue = match &params["queue"] {
-                    Value::Null => None,
-                    Value::Bool(queue) => Some(*queue),
-                    _ => return Err("That `queue` value is not the right shape.".to_owned()),
-                };
-                answer(self.send(&given::<String>(params, "channelId")?, &given::<String>(params, "body")?, &images, thread, queue)?)
-            }
-            "send.now" => {
-                self.send_now(&given::<String>(params, "channelId")?)?;
-                Ok(Value::Null)
-            }
-            "send.cancel" => {
-                let channel_id = given::<String>(params, "channelId")?;
-                let message_id = params["messageId"].as_str();
-                answer(self.cancel_queued(&channel_id, message_id)?)
-            }
-            "channels.allow" => {
-                let answers: Option<HashMap<String, String>> = params["answers"].as_object().map(|answers| {
-                    answers.iter().filter_map(|(question, answer)| Some((question.clone(), answer.as_str()?.to_owned()))).collect()
-                });
-                let always = params["always"].as_bool() == Some(true);
-                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?, always, answers.as_ref())?;
-                Ok(Value::Null)
-            }
-            "tasks.apply" => answer(self.apply_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
-            "tasks.undo" => answer(self.undo_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
-            "tasks.push" => answer(self.push_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
-            "tasks.openPr" => answer(self.open_task_pr(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
-            "tasks.diff" => answer(self.task_diff(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
-            "stop" => {
-                let channel_id: String = given(params, "channelId")?;
-                match params["taskId"].as_str() {
-                    Some(task_id) => {
-                        let kept = self.stop_task(&channel_id, task_id).await?;
-                        let person = team::user_handle(&self.settings()?.user_name);
-                        let named = team::named_task(&kept.task.id, &kept.task.title);
-                        self.tell_lead(&channel_id, Item::plain(team::person_stopped(&person, &named), Vec::new(), false, None));
-                    }
-                    None => self.stop(&channel_id, true).await,
-                }
-                Ok(Value::Null)
-            }
-            _ => Err(format!("The engine does not know `{method}`.")),
         }
     }
 
@@ -3744,18 +2241,6 @@ impl Engine {
         find_file(path.parent()?, path.to_str()?).ok()
     }
 
-    /// The piece of a video that starts at `offset`, for the file viewer to play.
-    async fn file_part(self: &Arc<Self>, params: &Value) -> Answer<crate::model::FilePart> {
-        let file = self.channel_file(&given::<String>(params, "channelId")?, &given::<String>(params, "path")?).await?;
-        if documents::kind(&file.path) != Some(documents::Kind::Video) {
-            return Err("This file is not a video.".to_owned());
-        }
-        let offset = params["offset"].as_u64().unwrap_or(0);
-        tokio::task::spawn_blocking(move || crate::videos::part(&file.path, offset).map(|bytes| crate::model::FilePart { data: crate::store::encode_base64(&bytes) }))
-            .await
-            .map_err(|error| format!("Umbratic could not read that file: {error}."))?
-    }
-
     fn folder_of(&self, stored: &StoredChannel) -> PathBuf {
         stored.folder.as_ref().map_or_else(|| self.store.scratch(&stored.id), PathBuf::from)
     }
@@ -3801,77 +2286,6 @@ impl Engine {
         worktrees::cleanup_channel(paths, &self.data_dir, &folder, &stored.id, stored.branch.as_deref(), stored.base_branch.as_deref()).await;
     }
 
-    /// Unpacks any packed archived chat referenced by `method`/`params` before the handler touches its rows,
-    /// and notes recent reads on archived chats so the sweep waits before re-packing them.
-    async fn ensure_unpacked_for_rpc(self: &Arc<Self>, method: &str, params: &Value) -> Answer<()> {
-        if matches!(
-            method,
-            "dms.archive"
-                | "channels.remove"
-                | "channels.setDraft"
-                | "channels.setDraftImages"
-                | "channels.draftImages"
-                | "channels.git"
-                | "channels.rename"
-                | "channels.autoContinue"
-                | "dms.setModel"
-                | "dms.setEffort"
-                | "dms.setWorkspace"
-                | "projects.update"
-                | "projects.remove"
-                | "projects.reorder"
-                | "automations.remove"
-                | "automations.set"
-                | "dictation.stop"
-        ) {
-            return Ok(());
-        }
-        let mut to_unpack: Vec<String> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for key in ["channelId", "id"] {
-            if let Some(id) = params[key].as_str() {
-                if !seen.iter().any(|s| s == id) {
-                    seen.push(id.to_owned());
-                    if self.store.is_packed(id) {
-                        to_unpack.push(id.to_owned());
-                    }
-                }
-            }
-        }
-        if let Some(arr) = params["ids"].as_array() {
-            for item in arr {
-                if let Some(id) = item.as_str() {
-                    if !seen.iter().any(|s| s == id) {
-                        seen.push(id.to_owned());
-                        if self.store.is_packed(id) {
-                            to_unpack.push(id.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        if !to_unpack.is_empty() {
-            let engine = self.clone();
-            tokio::task::spawn_blocking(move || -> Answer<()> {
-                for id in to_unpack {
-                    engine.store.unpack_channel(&id)?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| format!("Umbratic could not unpack this archived chat: {e}."))??;
-        }
-        if matches!(method, "channels.open" | "channels.earlier" | "steps") {
-            let now_ms = crate::store::now();
-            for id in seen {
-                if self.store.channel(&id).is_ok_and(|ch| ch.archived) {
-                    held(&self.archived_opened).insert(id, now_ms);
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Removes a channel completely (worktrees, in-memory state, DB rows, folders, and background page reclamation).
     async fn remove_channel(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<bool> {
         if let Ok(stored) = self.store.channel(id) {
@@ -3898,9 +2312,8 @@ impl Engine {
 
     /// Archives the chats `ids` names, or brings them back, and tells each window of each one that changed.
     /// Newly archived chats are packed off the async runtime.
-    fn archive(self: &Arc<Self>, params: &Value, archived: bool) -> Answer<Value> {
-        let ids: Vec<String> = given(params, "ids")?;
-        let changed = self.store.set_archived(&ids, archived)?;
+    fn archive(self: &Arc<Self>, ids: &[String], archived: bool) -> Answer<()> {
+        let changed = self.store.set_archived(ids, archived)?;
         if archived && !changed.is_empty() {
             for id in &changed {
                 held(&self.archived_opened).remove(id);
@@ -3927,7 +2340,7 @@ impl Engine {
         } else if let Some(id) = changed.first() {
             self.changed_channel(id);
         }
-        Ok(Value::Null)
+        Ok(())
     }
 
     /// Runs the archive sweep once at wall-clock time `now_ms`:
@@ -4121,94 +2534,6 @@ impl Engine {
         }
     }
 
-    /// Creates a project, copying its picture file if one is given.
-    fn create_project(&self, params: &Value) -> Answer<Project> {
-        let name = named(params, "project")?;
-        let folder = folder_param(params)?;
-        let extra = distinct_extra_folders(folder.as_deref(), extra_folders_param(params)?.unwrap_or_default());
-        let seed = params["seed"]
-            .as_str()
-            .map(str::trim)
-            .filter(|seed| !seed.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| random_id(8));
-        let picture = match params.get("picture") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(path)) if path.trim().is_empty() => None,
-            Some(Value::String(path)) => Some(path.as_str()),
-            Some(_) => return Err("That `picture` value is not the right shape.".to_owned()),
-        };
-        let stored = self.store.add_project(&name, folder.as_deref(), &extra, &seed, picture)?;
-        self.changed();
-        Ok(Project::from(&stored))
-    }
-
-    /// Updates the named fields of a project and keeps the rest.
-    fn update_project(&self, params: &Value) -> Answer<Project> {
-        let id: String = given(params, "id")?;
-        let existing = self.store.project(&id)?;
-        let name = match params.get("name") {
-            None | Some(Value::Null) => existing.name.clone(),
-            Some(_) => named(params, "project")?,
-        };
-        let folder = if params.get("folder").is_some() {
-            folder_param(params)?
-        } else {
-            existing.folder.clone()
-        };
-        let extra = if params.get("extraFolders").is_some_and(|v| !v.is_null()) {
-            extra_folders_param(params)?.unwrap_or_default()
-        } else {
-            existing.extra_folders.clone()
-        };
-        let extra = distinct_extra_folders(folder.as_deref(), extra);
-        let notes = match params.get("notes") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(notes)) if notes.chars().count() > MOST_NOTES => return Err(format!("Notes can be at most {MOST_NOTES} characters.")),
-            Some(Value::String(notes)) => Some(notes.as_str()),
-            Some(_) => return Err("That `notes` value is not the right shape.".to_owned()),
-        };
-        let seed = match params.get("seed") {
-            None | Some(Value::Null) => existing.seed.clone(),
-            Some(Value::String(seed)) if !seed.trim().is_empty() => seed.trim().to_owned(),
-            Some(_) => return Err("That `seed` value is not the right shape.".to_owned()),
-        };
-        let mut old_picture_to_remove: Option<String> = None;
-        let picture = match params.get("picture") {
-            None => existing.picture.clone(),
-            Some(Value::Null) => {
-                old_picture_to_remove = existing.picture.clone();
-                None
-            }
-            Some(Value::String(path)) if path.trim().is_empty() => {
-                old_picture_to_remove = existing.picture.clone();
-                None
-            }
-            Some(Value::String(path)) if existing.picture.as_deref() == Some(path.as_str()) => existing.picture.clone(),
-            Some(Value::String(path)) => {
-                let copied = self.store.save_project_picture(&id, path)?;
-                old_picture_to_remove = existing.picture.clone();
-                Some(copied)
-            }
-            Some(_) => return Err("That `picture` value is not the right shape.".to_owned()),
-        };
-        let updated = match self.store.update_project(&id, &name, folder.as_deref(), &extra, &seed, picture.as_deref(), notes) {
-            Ok(updated) => updated,
-            Err(error) => {
-                if let Some(copied) = picture.as_deref().filter(|p| existing.picture.as_deref() != Some(*p)) {
-                    self.store.remove_project_picture(copied);
-                }
-                return Err(error);
-            }
-        };
-        if let Some(old) = old_picture_to_remove {
-            self.store.remove_project_picture(&old);
-        }
-        let updated = Project::from(&updated);
-        self.changed();
-        Ok(updated)
-    }
-
     /// Removes a project and all its chats, letting go of each chat as `channels.remove` does.
     async fn remove_project(self: &Arc<Self>, id: &str, paths: &Paths) -> Answer<()> {
         let chats: Vec<StoredChannel> = self
@@ -4274,160 +2599,6 @@ impl Engine {
         self.automations_changed();
         self.skills_changed();
         Ok(Project::from(&project))
-    }
-
-    /// A new team chat in `project_id` on its folders, copying the stored team setup of the project's newest team chat.
-    /// Reuses a still-empty team chat in the project as it is.
-    fn create_team_chat(&self, project_id: &str) -> Answer<Channel> {
-        let project = self.store.project(project_id)?;
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        if let Some(empty) = data.channels.iter().find(|ch| {
-            ch.project_id == project_id
-                && ch.kind == ChannelKind::Channel
-                && !ch.archived
-                && !ch.automation
-                && ch.name == NEW_CHAT
-                && ch.draft.as_deref().is_none_or(|d| d.trim().is_empty())
-                && !ch.draft_images
-                && ch.last_seq == 0
-        }) {
-            return self.single_channel(&empty.id);
-        }
-        let last = data
-            .channels
-            .iter()
-            .filter(|ch| ch.project_id == project_id && ch.kind == ChannelKind::Channel)
-            .max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at));
-        let auto_continue = last.is_none_or(|ch| ch.auto_continue);
-        let inherited_team = last.and_then(|ch| ch.team.clone());
-        let created = self.store.add_channel(project_id, ChannelKind::Channel, NEW_CHAT, project.folder.as_deref(), None, false)?;
-        if !project.extra_folders.is_empty() {
-            self.store.set_extra_folders(&created.id, &project.extra_folders)?;
-        }
-        if let Some(team) = inherited_team {
-            self.store.set_channel_team(&created.id, &team)?;
-        }
-        if !auto_continue {
-            self.store.set_auto_continue(&created.id, false)?;
-        }
-        self.changed();
-        self.single_channel(&created.id)
-    }
-
-    /// A new direct chat in `project_id` on its folders. Without a model, inherits from the project's newest direct
-    /// chat, else the newest direct chat anywhere, else the first signed-in CLI's default. Reuses a still-empty direct
-    /// chat in the project, updating it to the asked model.
-    fn create_direct_chat(&self, params: &Value) -> Answer<Channel> {
-        let project_id: String = given(params, "projectId")?;
-        let project = self.store.project(&project_id)?;
-        let data = self.store.snapshot_data(SETTINGS, CURRENT)?;
-        let has_provider = params.get("provider").is_some_and(|v| !v.is_null());
-        let has_model = params.get("model").is_some_and(|v| !v.is_null());
-        let seat = if has_provider || has_model {
-            let provider: ProviderId = given(params, "provider")?;
-            let model: String = given(params, "model")?;
-            if model.trim().is_empty() {
-                return Err("Choose a model.".to_owned());
-            }
-            let effort = match params["effort"].as_str() {
-                Some(effort) => effort.to_owned(),
-                None => self.settings()?.efforts.get(&format!("{}/{model}", provider.as_str())).cloned().unwrap_or_else(|| DEFAULT.to_owned()),
-            };
-            Seat { provider, model, effort, fast: params["fast"].as_bool() == Some(true) }
-        } else {
-            let newest_in = |only_project: Option<&str>| {
-                data.channels
-                    .iter()
-                    .filter(|ch| {
-                        ch.kind == ChannelKind::Dm
-                            && !ch.automation
-                            && ch.model.is_some()
-                            && only_project.is_none_or(|pid| ch.project_id == pid)
-                    })
-                    .max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at))
-                    .and_then(|ch| ch.model.clone())
-            };
-            let mut seat = newest_in(Some(&project_id)).or_else(|| newest_in(None)).map_or_else(
-                || -> Answer<Seat> {
-                    let providers = held(&self.providers);
-                    let provider = providers
-                        .iter()
-                        .find(|p| p.installed && p.signed_in)
-                        .or_else(|| providers.iter().find(|p| p.signed_in))
-                        .ok_or_else(|| "Sign in to a CLI first.".to_owned())?;
-                    let model = provider
-                        .models
-                        .iter()
-                        .find(|m| m.default)
-                        .or_else(|| provider.models.first())
-                        .map(|m| m.id.clone())
-                        .unwrap_or_else(|| DEFAULT.to_owned());
-                    let effort = self.settings()?.efforts.get(&format!("{}/{model}", provider.id.as_str())).cloned().unwrap_or_else(|| DEFAULT.to_owned());
-                    Ok(Seat { provider: provider.id, model, effort, fast: false })
-                },
-                Ok,
-            )?;
-            if let Some(effort) = params["effort"].as_str() {
-                seat.effort = effort.to_owned();
-            }
-            if let Some(fast) = params["fast"].as_bool() {
-                seat.fast = fast;
-            }
-            seat
-        };
-        if let Some(empty) = data.channels.iter().find(|ch| {
-            ch.project_id == project_id
-                && ch.kind == ChannelKind::Dm
-                && !ch.archived
-                && !ch.automation
-                && ch.name == NEW_CHAT
-                && ch.model.as_ref().is_some_and(|m| m.provider == seat.provider && m.model == seat.model)
-                && ch.draft.as_deref().is_none_or(|d| d.trim().is_empty())
-                && !ch.draft_images
-                && ch.last_seq == 0
-        }) {
-            if empty.model.as_ref() != Some(&seat) {
-                self.store.set_channel_model(&empty.id, &seat)?;
-                self.changed_channel(&empty.id);
-            }
-            return self.single_channel(&empty.id);
-        }
-        let last = data.channels.iter().filter(|ch| ch.project_id == project_id && ch.kind == ChannelKind::Dm && !ch.automation).max_by_key(|ch| (ch.replied_at.unwrap_or(ch.created_at), ch.created_at));
-        let created = self.store.add_channel(&project_id, ChannelKind::Dm, NEW_CHAT, project.folder.as_deref(), Some(&seat), false)?;
-        if last.is_some_and(|ch| !ch.auto_continue) {
-            self.store.set_auto_continue(&created.id, false)?;
-        }
-        if !project.extra_folders.is_empty() {
-            self.store.set_extra_folders(&created.id, &project.extra_folders)?;
-        }
-        self.changed();
-        self.single_channel(&created.id)
-    }
-
-    /// Puts a direct chat on another model, only before its first message.
-    fn set_direct_model(&self, params: &Value) -> Answer<Channel> {
-        let id: String = given(params, "id")?;
-        let stored = self.store.channel(&id)?;
-        if stored.kind != ChannelKind::Dm {
-            return Err("Only a direct chat has a model of its own.".to_owned());
-        }
-        if self.store.newest(&id)? > 0 {
-            return Err("A direct chat keeps the model it started with. Start a new direct chat for another one.".to_owned());
-        }
-        let provider: ProviderId = given(params, "provider")?;
-        let model: String = given(params, "model")?;
-        if model.trim().is_empty() {
-            return Err("Choose a model.".to_owned());
-        }
-        let effort = match params["effort"].as_str() {
-            Some(effort) => effort.to_owned(),
-            None => self.settings()?.efforts.get(&format!("{}/{model}", provider.as_str())).cloned().unwrap_or_else(|| DEFAULT.to_owned()),
-        };
-        let seat = Seat { provider, model, effort, fast: params["fast"].as_bool() == Some(true) };
-        self.store.set_channel_model(&id, &seat)?;
-        let channel = self.single_channel(&id)?;
-        self.emit_channel(&channel);
-        Ok(channel)
     }
 
     /// Records any currently signed-in CLIs in SQLite (at most once per CLI) and stamps `was_connected` on each provider.
@@ -5956,18 +4127,10 @@ impl Engine {
         skills::folder(&self.data_dir)
     }
 
-    fn skills_json(all: &[crate::model::UmbraticSkill]) -> Value {
-        Value::Array(all.iter().map(|skill| json!({ "name": skill.name, "description": skill.description })).collect())
-    }
-
-    fn skill_text_json(skill: &SkillText) -> Value {
-        json!({ "name": skill.name, "description": skill.description, "body": skill.body })
-    }
-
     /// Tells every window what saved skills there are now.
     fn skills_changed(&self) {
         let all = skills::list(&self.skills_folder());
-        self.emit("skills", &Self::skills_json(&all));
+        self.emit("skills", &all);
     }
 
     /// The lead keeps a skill, in place of the one of its name if there is one, and the channel shows a quiet line
@@ -6423,48 +4586,6 @@ impl Engine {
             paused: false,
             created_at: now,
         };
-        self.store.put_automation(&automation)?;
-        self.automations_changed();
-        Ok(automation)
-    }
-
-    /// The person pauses, resumes or edits an automation. A new schedule, or one resumed, runs next from now.
-    fn set_automation(&self, params: &Value) -> Answer<Automation> {
-        let mut automation = self.store.automation(&given::<String>(params, "id")?)?;
-        let now = (self.clock)();
-        let title = params["title"].as_str().unwrap_or(&automation.title).to_owned();
-        let prompt = params["prompt"].as_str().unwrap_or(&automation.prompt).to_owned();
-        (automation.title, automation.prompt) = automations::check_words(&title, &prompt)?;
-        if let Some(model) = params.get("model") {
-            automation.model = automations::read_model(model.clone())?;
-        }
-        let mut schedule_changed = false;
-        if !params["schedule"].is_null() {
-            let next_schedule = automations::read(params["schedule"].clone())?;
-            if next_schedule != automation.schedule {
-                automation.schedule = next_schedule;
-                schedule_changed = true;
-            }
-        }
-        let mut again = schedule_changed;
-        if let Some(paused) = params["paused"].as_bool() {
-            again |= automation.paused && !paused;
-            automation.paused = paused;
-        }
-        if again {
-            automation.next_run = match automation.schedule {
-                // A one-time run resumed after its time runs now.
-                Schedule::Once { at, until: None } if !schedule_changed => at,
-                Schedule::Once { at, until: Some(end) } if !schedule_changed => {
-                    if end <= now {
-                        at
-                    } else {
-                        automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or_else(|| "That time has passed.".to_owned())?
-                    }
-                }
-                _ => automations::next_run_after(&automation.schedule, now, automation.last_run).ok_or_else(|| "That time has passed.".to_owned())?,
-            };
-        }
         self.store.put_automation(&automation)?;
         self.automations_changed();
         Ok(automation)
@@ -8614,7 +6735,7 @@ impl Engine {
         let environment = match kept {
             Some(kept) => kept,
             None => {
-                let list = self.environments_changed_list("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default(), "identity": key}))?;
+                let list = self.change_environments("environments.add", &json!({"ssh": destination, "name": name.unwrap_or_default(), "identity": key}))?;
                 list.into_iter().last().ok_or("The server could not be kept.")?
             }
         };
@@ -10424,9 +8545,10 @@ mod tests {
         let team = json!({"lead": pinned, "workers": [null, pinned], "reviewer": null, "review": false, "access": "full"});
         let mut events = engine.events();
         let set = engine.call("team.set", &team).await.unwrap();
-        let ev: Value = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-        assert_eq!(ev["event"], "snapshot");
-        assert_eq!(ev["data"]["team"], set);
+        // One the engine sent as it started may come first.
+        let heard: Vec<Value> = std::iter::from_fn(|| events.try_recv().ok()).map(|event| serde_json::from_str(&event).unwrap()).collect();
+        let newest = heard.iter().rfind(|event| event["event"] == "snapshot").unwrap();
+        assert_eq!(newest["data"]["team"], set);
 
         let agents = set["agents"].as_array().unwrap();
         assert_eq!(agents.iter().map(|agent| agent["handle"].as_str().unwrap()).collect::<Vec<_>>(), ["lead", "worker-1", "worker-2"]);
@@ -10987,7 +9109,7 @@ mod tests {
         assert_eq!(channel.read, [ids[1].clone(), ids[3].clone(), ids[0].clone()]);
 
         let refused = engine.call("send", &json!({"channelId": id, "body": "x", "queue": "yes"})).await.unwrap_err();
-        assert_eq!(refused, "That `queue` value is not the right shape.");
+        assert!(refused.starts_with("The engine cannot read that request"), "{refused}");
     }
 
     /// The ids of the person's messages in a channel, oldest first.
@@ -11238,7 +9360,7 @@ mod tests {
         assert_eq!(engine.call("snapshot", &json!({})).await.unwrap()["draftImages"], json!([]));
         assert_eq!(engine.call("channels.draftImages", &json!({"id": id})).await.unwrap(), json!([]));
         let refused = engine.call("channels.setDraftImages", &json!({"id": id})).await.unwrap_err();
-        assert_eq!(refused, "The request is missing `images`.");
+        assert!(refused.contains("missing field `images`"), "{refused}");
     }
 
     /// A channel's lead starts a fresh session only when its CLI or model changed, not when its context is nearly full;

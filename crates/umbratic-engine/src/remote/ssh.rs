@@ -264,8 +264,7 @@ impl Asks {
         if self.events.receiver_count() == 0 {
             return;
         }
-        let line = json!({"event": "serverprompt", "data": data}).to_string();
-        let _ = self.events.send(BroadcastEvent { name: "serverprompt", line: Arc::new(line), channel_id: None, subject: None, stream: None, step: None, browser: None, computer: None });
+        let _ = self.events.send(BroadcastEvent::new("serverprompt", &data));
     }
 
     /// The door, opened the first time it is needed, and the task answering at it.

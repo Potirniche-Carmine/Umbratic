@@ -415,7 +415,7 @@ pub struct Skill {
 
 /// One of Umbratic's own skills: instructions for recurring work that any CLI follows, kept in
 /// `<data>/skills/<name>.md`. The CLIs' own skills are `Skill`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct UmbraticSkill {
     /// Kebab-case, unique: "weekly-update".
     pub name: String,
@@ -424,7 +424,7 @@ pub struct UmbraticSkill {
 }
 
 /// One of Umbratic's skills with its instructions.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SkillText {
     pub name: String,
     pub description: String,

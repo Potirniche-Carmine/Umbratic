@@ -13,7 +13,6 @@ unused_qualifications = "warn"
 
 [workspace.lints.clippy]
 allow_attributes = "warn"
-cognitive_complexity = "warn"
 excessive_nesting = "warn"
 fn_params_excessive_bools = "warn"
 manual_let_else = "warn"

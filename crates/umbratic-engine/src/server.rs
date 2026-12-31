@@ -1,7 +1,6 @@
 //! The engine's one door: a WebSocket on this computer only, opened only to who holds the key of this launch
 //! (`link.rs`). With `--web` it also hands out the browser preview of the interface.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,32 +8,29 @@ use std::time::Duration;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tower_http::services::ServeDir;
 
-use crate::engine::{BroadcastEvent, Engine};
+use crate::engine::Engine;
 use crate::link::Key;
+
+mod frames;
+mod session;
+mod streams;
+
+pub use session::converse;
+use session::Session;
 
 /// The longest frame the interface may send: a message with pasted screenshots or large text.
 const LONGEST_FRAME: usize = 64 << 20;
 /// How long a new connection has to say its opening line.
 const OPENING: Duration = Duration::from_secs(10);
-/// How often a viewer that never says it has shown a frame (an Umbratic from before it did) is sent one.
-const UNANSWERED: Duration = Duration::from_secs(1);
-/// The longest a viewer is left alone after a frame, however long it took over it.
-const LONGEST_REST: Duration = Duration::from_secs(2);
-/// How often held stream updates are flushed for paced connections (`Role::Computer`, `Role::Phone`, or opted-in `Role::Window`).
-const STREAM_PACE: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 struct Door {
@@ -92,8 +88,6 @@ struct PreviewQuery {
     p: String,
     t: String,
     d: Option<u8>,
-    #[allow(dead_code)]
-    v: Option<String>,
 }
 
 /// Serves a kept picture inside Umbratic's `images/` folder directly as raw bytes over loopback HTTP, authenticated by
@@ -110,14 +104,20 @@ async fn media(State(door): State<Door>, headers: HeaderMap, Query(query): Query
     let Ok(Ok((bytes, media_type))) = read else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
-    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
-    resp_headers.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
-    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
-    (StatusCode::OK, resp_headers, axum::body::Bytes::copy_from_slice(&bytes)).into_response()
+    raw(axum::body::Bytes::copy_from_slice(&bytes), media_type)
+}
+
+/// A picture as the answer to a request, for this computer's own pages alone to draw.
+fn raw(bytes: axum::body::Bytes, media_type: &'static str) -> Response {
+    let headers = [
+        (CONTENT_TYPE, media_type),
+        (CACHE_CONTROL, "private, max-age=31536000, immutable"),
+        (HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (REFERRER_POLICY, "no-referrer"),
+        (CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+    ];
+    (headers, bytes).into_response()
 }
 
 /// Serves an artifact preview thumbnail directly as raw bytes over loopback HTTP, authenticated by
@@ -130,14 +130,7 @@ async fn preview(State(door): State<Door>, headers: HeaderMap, Query(query): Que
     let Some((bytes, media_type)) = door.engine.read_preview_bytes(&query.p, dark).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static(media_type));
-    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
-    resp_headers.insert(HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
-    resp_headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    resp_headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    resp_headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
-    (StatusCode::OK, resp_headers, axum::body::Bytes::from(bytes)).into_response()
+    raw(axum::body::Bytes::from(bytes), media_type)
 }
 
 /// A page of some website, open in a browser on this computer, is turned away before it can say anything: the
@@ -167,10 +160,13 @@ async fn talk(door: Door, socket: WebSocket) {
     if !expected.is(proof.as_str()) {
         return;
     }
-    let event_filter: Option<Vec<String>> = serde_json::from_str::<Value>(opening.as_str())
-        .ok()
-        .and_then(|value| value.get("events")?.as_array().map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect()));
-    converse_filtered(door.engine, Role::Window, WindowIn(incoming), WindowOut(out), event_filter).await;
+    // The events it wants, when it names them.
+    #[derive(Default, Deserialize)]
+    struct Opening {
+        events: Option<Vec<String>>,
+    }
+    let Opening { events } = serde_json::from_str(opening.as_str()).unwrap_or_default();
+    Session::new(door.engine, Role::Window, WindowOut(out), events).run(WindowIn(incoming)).await;
 }
 
 /// Who is at the other end of a session: a window on this computer, another paired desktop computer
@@ -225,542 +221,17 @@ impl Outbound for WindowOut {
     }
 }
 
-/// The live frames one connection watches. A frame is large, and an app may need longer to open and draw it than the
-/// next takes to come: they would pile up on the way, with everything after them, until that app stands still. So one
-/// is on its way at a time, the newest waits for the viewer to have shown it (it asks for the same session again), and
-/// the viewer then gets as long for everything else as the frame took it.
-#[derive(Default)]
-struct Frames {
-    id: Option<String>,
-    sent: Option<Instant>,
-    answers: bool,
-    rest: Option<Instant>,
-    held: Option<Arc<String>>,
-}
-
-impl Frames {
-    /// The viewer watches `id`, or nothing; the same one again says the last frame is shown.
-    fn watch(&mut self, id: Option<String>) {
-        if id.is_none() || self.id != id {
-            *self = Self { id, ..Self::default() };
-            return;
-        }
-        self.answers = true;
-        if let Some(sent) = self.sent.take() {
-            self.rest = Some(Instant::now() + sent.elapsed().min(LONGEST_REST));
-        }
-    }
-
-    /// When the next frame may go; `None` while the viewer has yet to show the last.
-    fn free_at(&self) -> Option<Instant> {
-        match self.sent {
-            Some(_) if self.answers => None,
-            Some(sent) => Some(sent + UNANSWERED),
-            None => Some(self.rest.unwrap_or_else(Instant::now)),
-        }
-    }
-
-    /// Resolves with the newest frame once it may go.
-    async fn next(&mut self) -> Arc<String> {
-        match (self.held.is_some(), self.free_at()) {
-            (true, Some(at)) => tokio::time::sleep_until(at).await,
-            _ => std::future::pending().await,
-        }
-        self.sent = Some(Instant::now());
-        self.held.take().unwrap_or_default()
-    }
-}
-
-/// Per-connection stream pacing, open-chat filtering, and optional UTF-16 delta encoding.
-struct Streams {
-    delta: bool,
-    watched: Option<Option<String>>,
-    open_channel: Option<String>,
-    paced: bool,
-    last_flush: Option<Instant>,
-    held: Vec<((String, String), Arc<String>)>,
-    sent: HashMap<(String, String), Arc<String>>,
-}
-
-impl Streams {
-    fn new(role: Role) -> Self {
-        Self {
-            delta: false,
-            watched: None,
-            open_channel: None,
-            paced: role != Role::Window,
-            last_flush: None,
-            held: Vec::new(),
-            sent: HashMap::new(),
-        }
-    }
-
-    fn has_explicit_watch(&self) -> bool {
-        self.watched.is_some()
-    }
-
-    fn allows(&self, channel_id: &str) -> bool {
-        match &self.watched {
-            Some(Some(id)) => id == channel_id,
-            Some(None) => false,
-            None => self.open_channel.as_deref().is_none_or(|id| id == channel_id),
-        }
-    }
-
-    fn watch(&mut self, channel_id: Option<String>, delta: bool, role: Role) {
-        self.watched = Some(channel_id);
-        self.delta = delta;
-        self.paced = role != Role::Window || delta;
-        self.held.clear();
-        self.sent.clear();
-        self.last_flush = None;
-    }
-
-    fn set_open_channel(&mut self, id: String) -> bool {
-        if self.open_channel.as_deref() == Some(id.as_str()) {
-            return false;
-        }
-        self.open_channel = Some(id);
-        self.held.clear();
-        self.sent.clear();
-        true
-    }
-
-    fn reset(&mut self) {
-        self.held.clear();
-        self.sent.clear();
-        self.last_flush = None;
-    }
-
-    fn replay(&mut self, channel_id: &str, handle: &str, text: String, role: Role) -> (String, Option<String>) {
-        let line = whole_stream_line(channel_id, handle, &text);
-        let subject = stream_subject(role, channel_id, handle);
-        self.sent.insert((channel_id.to_owned(), handle.to_owned()), Arc::new(text));
-        (line, subject)
-    }
-
-    fn format_update(&mut self, key: (String, String), text: Arc<String>, role: Role) -> Option<(String, Option<String>)> {
-        if self.delta {
-            if let Some(prev) = self.sent.get(&key) {
-                if !prev.is_empty() && text.starts_with(prev.as_str()) {
-                    let add = &text[prev.len()..];
-                    if add.is_empty() {
-                        return None;
-                    }
-                    let at = prev.encode_utf16().count();
-                    let line = delta_stream_line(&key.0, &key.1, at, add);
-                    self.sent.insert(key, text);
-                    // Deltas must never be dropped by remote pacing (`Held`).
-                    return Some((line, None));
-                }
-            }
-        } else if self.sent.get(&key).is_some_and(|prev| prev.as_str() == text.as_str()) {
-            return None;
-        }
-        let line = whole_stream_line(&key.0, &key.1, &text);
-        let subject = stream_subject(role, &key.0, &key.1);
-        self.sent.insert(key, text);
-        Some((line, subject))
-    }
-
-    fn push(&mut self, channel_id: String, handle: String, text: Arc<String>, raw_line: &Arc<String>, role: Role) -> Option<(String, Option<String>)> {
-        let key = (channel_id, handle);
-        if text.is_empty() {
-            self.held.retain(|(k, _)| *k != key);
-            self.sent.remove(&key);
-            return Some((raw_line.as_ref().clone(), stream_subject(role, &key.0, &key.1)));
-        }
-        if !self.paced {
-            return Some((raw_line.as_ref().clone(), None));
-        }
-        if self.held.is_empty() && self.last_flush.is_none_or(|at| at.elapsed() >= STREAM_PACE) {
-            let out = self.format_update(key, text, role);
-            if out.is_some() {
-                self.last_flush = Some(Instant::now());
-            }
-            return out;
-        }
-        if let Some((_, existing)) = self.held.iter_mut().find(|(k, _)| *k == key) {
-            *existing = text;
-        } else {
-            self.held.push((key, text));
-        }
-        None
-    }
-
-    fn flush(&mut self, role: Role) -> Vec<(String, Option<String>)> {
-        if self.held.is_empty() {
-            return Vec::new();
-        }
-        let items = std::mem::take(&mut self.held);
-        let mut out = Vec::with_capacity(items.len());
-        for (key, text) in items {
-            if let Some(formatted) = self.format_update(key, text, role) {
-                out.push(formatted);
-            }
-        }
-        if !out.is_empty() {
-            self.last_flush = Some(Instant::now());
-        }
-        out
-    }
-
-    async fn next(&mut self) {
-        if self.held.is_empty() {
-            std::future::pending::<()>().await;
-        }
-        if let Some(at) = self.last_flush {
-            tokio::time::sleep_until(at + STREAM_PACE).await;
-        }
-    }
-}
-
-fn stream_subject(role: Role, channel_id: &str, handle: &str) -> Option<String> {
-    match role {
-        Role::Window => None,
-        Role::Computer | Role::Phone => Some(format!("stream\n{channel_id}\n{handle}")),
-    }
-}
-
-fn whole_stream_line(channel_id: &str, handle: &str, text: &str) -> String {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Data<'a> {
-        channel_id: &'a str,
-        handle: &'a str,
-        text: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        event: &'static str,
-        data: Data<'a>,
-    }
-    serde_json::to_string(&Envelope { event: "stream", data: Data { channel_id, handle, text } }).unwrap_or_default()
-}
-
-fn delta_stream_line(channel_id: &str, handle: &str, at: usize, add: &str) -> String {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Data<'a> {
-        channel_id: &'a str,
-        handle: &'a str,
-        at: usize,
-        add: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        event: &'static str,
-        data: Data<'a>,
-    }
-    serde_json::to_string(&Envelope { event: "stream", data: Data { channel_id, handle, at, add } }).unwrap_or_default()
-}
-
-struct Reply {
-    flush_streams: bool,
-    wire: String,
-}
-
-enum Next {
-    Event(Result<BroadcastEvent, RecvError>),
-    Frame(Arc<String>),
-    StreamFlush,
-    Answer(Reply),
-    Request(Option<Vec<u8>>),
-}
-
-/// One session, a window's or a phone's: its requests are answered as they finish, and it hears every event it may.
-pub async fn converse<I: Inbound, O: Outbound>(engine: Arc<Engine>, role: Role, inbound: I, outbound: O) {
-    converse_filtered(engine, role, inbound, outbound, None).await;
-}
-
-async fn converse_filtered<I: Inbound, O: Outbound>(
-    engine: Arc<Engine>,
-    role: Role,
-    mut inbound: I,
-    mut outbound: O,
-    event_filter: Option<Vec<String>>,
-) {
-    let wants_event = |name: &str| event_filter.as_ref().is_none_or(|allowed| allowed.iter().any(|item| item == name));
-    // Events are for a window that has shown it holds the key: it starts hearing them with its first request.
-    let mut events: Option<tokio::sync::broadcast::Receiver<BroadcastEvent>> = None;
-    // Per-connection step filter set by `steps.watch`: `None` forwards all steps (default for legacy callers/tests),
-    // and a list forwards only the steps of the agent logs it names, which is none while no log is open.
-    let mut step_filter: Option<Vec<(String, String, String)>> = None;
-    let mut step_watch: Option<crate::engine::StepWatchGuard> = None;
-    // The browser this connection watches, set by `browser.watch`: no frames until a window watches one.
-    let mut browser_frames = Frames::default();
-    let mut browser_watch: Option<crate::browser::BrowserWatchGuard> = None;
-    // The same for computer use, set by `computer.watch`.
-    let mut computer_frames = Frames::default();
-    let mut computer_watch: Option<crate::computer::ComputerWatchGuard> = None;
-    // Per-connection stream pacing, open-chat filtering, and optional UTF-16 delta encoding.
-    let mut streams = Streams::new(role);
-    // Last pushed `snapshot` line sent to a remote connection, so byte-identical snapshots are skipped.
-    let mut last_snapshot: Option<String> = None;
-    let (answered, mut answers) = mpsc::unbounded_channel::<Reply>();
-    loop {
-        let heard = async {
-            match events.as_mut() {
-                Some(events) => tokio::sync::broadcast::Receiver::recv(events).await,
-                None => std::future::pending().await,
-            }
-        };
-        // Prioritize RPC replies and incoming requests (such as `channels.open`) over buffered broadcast events.
-        let next = tokio::select! {
-            biased;
-            Some(answer) = answers.recv() => Next::Answer(answer),
-            request = inbound.receive() => Next::Request(request),
-            frame = browser_frames.next() => Next::Frame(frame),
-            frame = computer_frames.next() => Next::Frame(frame),
-            _ = streams.next() => Next::StreamFlush,
-            event = heard => Next::Event(event),
-        };
-        let sent = match next {
-            Next::StreamFlush => {
-                let mut ok = true;
-                for (line, subject) in streams.flush(role) {
-                    if !outbound.send(Outgoing::Event { line: &line, subject }).await {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            }
-            Next::Event(Ok(event)) => {
-                if !wants_event(event.name) {
-                    continue;
-                }
-                if event.name == "stream" {
-                    if let Some(update) = event.stream {
-                        if !streams.allows(&update.channel_id) {
-                            continue;
-                        }
-                        match streams.push(update.channel_id, update.handle, update.text, &event.line, role) {
-                            Some((line, subject)) => outbound.send(Outgoing::Event { line: &line, subject }).await,
-                            None => continue,
-                        }
-                    } else {
-                        continue;
-                    }
-                } else {
-                    if let (Some(target), Some(wanted)) = (&event.step, &step_filter) {
-                        if !wanted.contains(target) {
-                            continue;
-                        }
-                    }
-                    if let Some((frames, id)) = event.browser.as_ref().map(|id| (&mut browser_frames, id)).or(event.computer.as_ref().map(|id| (&mut computer_frames, id))) {
-                        if frames.id.as_ref() == Some(id) {
-                            frames.held = Some(event.line);
-                        }
-                        continue;
-                    }
-                    let forward: Option<(std::borrow::Cow<'_, str>, Option<String>)> = match role {
-                        Role::Window => Some((std::borrow::Cow::Borrowed(event.line.as_str()), None)),
-                        Role::Computer => {
-                            if !crate::remote::role::computer_allows_event(event.name) {
-                                None
-                            } else if event.name == "snapshot" {
-                                if last_snapshot.as_deref() == Some(event.line.as_str()) {
-                                    None
-                                } else {
-                                    last_snapshot = Some(event.line.as_ref().clone());
-                                    Some((std::borrow::Cow::Borrowed(event.line.as_str()), event.subject.clone()))
-                                }
-                            } else {
-                                Some((std::borrow::Cow::Borrowed(event.line.as_str()), event.subject.clone()))
-                            }
-                        }
-                        Role::Phone => {
-                            if !crate::remote::role::phone_allows_event(event.name) {
-                                None
-                            } else if event.name == "snapshot" {
-                                crate::remote::role::event(&event.line).and_then(|(line, subject)| {
-                                    if last_snapshot.as_deref() == Some(line.as_str()) {
-                                        None
-                                    } else {
-                                        last_snapshot = Some(line.clone());
-                                        Some((std::borrow::Cow::Owned(line), subject))
-                                    }
-                                })
-                            } else {
-                                Some((std::borrow::Cow::Borrowed(event.line.as_str()), event.subject.clone()))
-                            }
-                        }
-                    };
-                    let Some((line, subject)) = forward else { continue };
-                    let mut ok = true;
-                    for (flushed, flushed_subject) in streams.flush(role) {
-                        if !outbound.send(Outgoing::Event { line: &flushed, subject: flushed_subject }).await {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        false
-                    } else {
-                        outbound.send(Outgoing::Event { line: &line, subject }).await
-                    }
-                }
-            }
-            Next::Frame(line) => outbound.send(Outgoing::Event { line: &line, subject: None }).await,
-            // A window that fell behind gets told to ask for everything again.
-            Next::Event(Err(RecvError::Lagged(skipped))) => {
-                crate::log_warn!("server", "websocket client lagged behind by {skipped} event(s); sending resync");
-                streams.reset();
-                last_snapshot = None;
-                let behind = json!({"event": "behind", "data": null}).to_string();
-                outbound.send(Outgoing::Event { line: &behind, subject: None }).await
-            }
-            Next::Event(Err(RecvError::Closed)) => break,
-            Next::Answer(answer) => {
-                let mut ok = true;
-                if answer.flush_streams {
-                    for (flushed, flushed_subject) in streams.flush(role) {
-                        if !outbound.send(Outgoing::Event { line: &flushed, subject: flushed_subject }).await {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
-                    false
-                } else {
-                    outbound.send(Outgoing::Answer(&answer.wire)).await
-                }
-            }
-            Next::Request(None) => break,
-            Next::Request(Some(request)) => {
-                let request: Value = serde_json::from_slice(&request).unwrap_or_default();
-                if events.is_none() {
-                    events = Some(engine.events());
-                    if wants_event("step") {
-                        step_watch = Some(engine.register_step_watcher());
-                    } else {
-                        step_filter = Some(Vec::new());
-                    }
-                    if wants_event("browserframe") {
-                        browser_watch = Some(engine.register_browser_watcher());
-                    }
-                    if wants_event("computerframe") {
-                        computer_watch = Some(engine.register_computer_watcher());
-                    }
-                }
-                let method = request["method"].as_str().unwrap_or_default();
-                let denied = match role {
-                    Role::Window => false,
-                    Role::Computer => !crate::remote::role::computer_allowed(method),
-                    Role::Phone => !crate::remote::role::allowed(method),
-                };
-                if denied {
-                    let refused = crate::remote::role::refusal(&request["id"]);
-                    if !outbound.send(Outgoing::Answer(&refused)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if method == "steps.watch" {
-                    let targets = watched(&request["params"]["targets"]);
-                    if let Some(guard) = step_watch.as_mut() {
-                        guard.set(Some(&targets));
-                    }
-                    step_filter = Some(targets);
-                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                    if !outbound.send(Outgoing::Answer(&reply)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if method == "streams.watch" {
-                    let channel_id = request["params"]["channelId"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                    let delta = request["params"]["delta"].as_bool().unwrap_or(false);
-                    streams.watch(channel_id.clone(), delta, role);
-                    if let Some(id) = channel_id.as_deref() {
-                        if wants_event("stream") {
-                            for (ch, handle, text) in engine.active_stream_entries(id) {
-                                let (line, subject) = streams.replay(&ch, &handle, text, role);
-                                if !outbound.send(Outgoing::Event { line: &line, subject }).await {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                    if !outbound.send(Outgoing::Answer(&reply)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if method == "browser.watch" {
-                    let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                    browser_frames.watch(id.clone());
-                    if let Some(cached) = browser_watch.as_mut().and_then(|guard| guard.set(id)) {
-                        browser_frames.held = Some(Arc::new(json!({"event": "browserframe", "data": cached}).to_string()));
-                    }
-                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                    if !outbound.send(Outgoing::Answer(&reply)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if method == "computer.watch" {
-                    let id = request["params"]["id"].as_str().filter(|value| !value.is_empty()).map(str::to_owned);
-                    computer_frames.watch(id.clone());
-                    if let Some(cached) = computer_watch.as_mut().and_then(|guard| guard.set(id)) {
-                        computer_frames.held = Some(Arc::new(json!({"event": "computerframe", "data": cached}).to_string()));
-                    }
-                    let reply = json!({"id": request["id"], "ok": true, "result": null}).to_string();
-                    if !outbound.send(Outgoing::Answer(&reply)).await {
-                        break;
-                    }
-                    continue;
-                }
-                if method == "channels.open" && !streams.has_explicit_watch() {
-                    if let Some(id) = request["params"]["id"].as_str().filter(|value| !value.is_empty()) {
-                        if streams.set_open_channel(id.to_owned()) && wants_event("stream") {
-                            for (ch, handle, text) in engine.active_stream_entries(id) {
-                                let (line, subject) = streams.replay(&ch, &handle, text, role);
-                                if !outbound.send(Outgoing::Event { line: &line, subject }).await {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                let flush_streams = method == "channels.open";
-                let (engine, answered) = (engine.clone(), answered.clone());
-                tokio::spawn(async move {
-                    let method = request["method"].as_str().unwrap_or_default();
-                    let wire = match role {
-                        Role::Window => engine.call_wire(&request["id"], method, &request["params"]).await,
-                        Role::Computer => {
-                            let params = crate::remote::role::computer_narrow(method, &request["params"]);
-                            crate::remote::role::computer_answer(engine.call_wire(&request["id"], method, &params).await)
-                        }
-                        Role::Phone => match crate::remote::role::narrow(&engine, method, &request["params"]).await {
-                            Ok(params) => crate::remote::role::answer(method, engine.call_wire(&request["id"], method, &params).await),
-                            Err(error) => json!({"id": request["id"], "ok": false, "error": error}).to_string(),
-                        },
-                    };
-                    let _ = answered.send(Reply { flush_streams, wire });
-                });
-                continue;
-            }
-        };
-        if !sent {
-            break;
-        }
-    }
-}
-
-/// The agent logs a window asks to hear the steps of: each a channel, a run in it and an agent's handle.
-fn watched(targets: &Value) -> Vec<(String, String, String)> {
-    let target = |target: &Value| Some((target["channelId"].as_str()?.to_owned(), target["runId"].as_str()?.to_owned(), target["handle"].as_str()?.to_owned()));
-    targets.as_array().map(|targets| targets.iter().filter_map(target).collect()).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+
+    use super::frames::{Frames, LONGEST_REST, UNANSWERED};
+    use super::session::watched;
+    use super::streams::STREAM_PACE;
     use super::*;
+    use crate::engine::{stream_line, LogTarget, Words};
 
     #[test]
     fn a_window_hears_the_steps_of_the_logs_it_has_open() {
@@ -769,7 +240,7 @@ mod tests {
             {"channelId": "w1", "runId": "r1", "handle": "subagent-2"},
             {"channelId": "w2", "runId": "r9"},
         ]);
-        let step = |channel: &str, run: &str, handle: &str| (channel.to_owned(), run.to_owned(), handle.to_owned());
+        let step = |channel: &str, run: &str, handle: &str| LogTarget { channel_id: channel.to_owned(), run_id: run.to_owned(), handle: handle.to_owned() };
         assert_eq!(watched(&targets), [step("w1", "r1", "lead"), step("w1", "r1", "subagent-2")]);
         assert!(watched(&json!([])).is_empty());
         assert!(watched(&Value::Null).is_empty());
@@ -922,7 +393,7 @@ mod tests {
         let bad_token = preview(
             State(door.clone()),
             HeaderMap::new(),
-            Query(PreviewQuery { p: path_str.clone(), t: "00".repeat(32), d: Some(0), v: None }),
+            Query(PreviewQuery { p: path_str.clone(), t: "00".repeat(32), d: Some(0) }),
         )
         .await;
         assert_eq!(bad_token.status(), StatusCode::FORBIDDEN);
@@ -932,7 +403,7 @@ mod tests {
         let bad_origin = preview(
             State(door.clone()),
             cross_origin,
-            Query(PreviewQuery { p: path_str.clone(), t: token.clone(), d: Some(0), v: None }),
+            Query(PreviewQuery { p: path_str.clone(), t: token.clone(), d: Some(0) }),
         )
         .await;
         assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
@@ -943,7 +414,7 @@ mod tests {
         let escaped = preview(
             State(door.clone()),
             HeaderMap::new(),
-            Query(PreviewQuery { p: outside.display().to_string(), t: token.clone(), d: Some(0), v: None }),
+            Query(PreviewQuery { p: outside.display().to_string(), t: token.clone(), d: Some(0) }),
         )
         .await;
         assert_eq!(escaped.status(), StatusCode::NOT_FOUND);
@@ -952,7 +423,7 @@ mod tests {
         let ok = preview(
             State(door),
             HeaderMap::new(),
-            Query(PreviewQuery { p: path_str, t: token, d: Some(0), v: Some("1".to_owned()) }),
+            Query(PreviewQuery { p: path_str, t: token, d: Some(0) }),
         )
         .await;
         assert_eq!(ok.status(), StatusCode::OK);
@@ -1154,9 +625,9 @@ mod tests {
         let mut acc = String::with_capacity(steps * chunk.len());
         for _ in 0..steps {
             acc.push_str(&chunk);
-            before_bytes += whole_stream_line("c1", "lead", &acc).len();
+            before_bytes += stream_line("c1", "lead", Words::Whole { text: &acc }).len();
         }
-        before_bytes += whole_stream_line("c1", "lead", "").len();
+        before_bytes += stream_line("c1", "lead", Words::Whole { text: "" }).len();
 
         // After (Computer with `streams.watch {delta: true}` + 50 ms pacing), 400 steps arriving every 10 ms.
         let (in_tx, mut out_rx, task) = spawn_session(Arc::clone(&engine), Role::Computer);

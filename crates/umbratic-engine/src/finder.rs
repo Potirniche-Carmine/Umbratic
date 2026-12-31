@@ -33,7 +33,8 @@ const HEAVY: &[&str] = &["node_modules", "target", "build", "dist"];
 const NAME: i32 = 40;
 
 /// Optional narrowing requested by the `@` picker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FindKind {
     File,
     Folder,
