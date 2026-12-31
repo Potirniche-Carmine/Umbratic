@@ -34,6 +34,9 @@
     "package:windows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && npm run check:version && npm run check:architecture && npm run test:rust && npm run test:ui && npm run test:native && npm run test:release",
+    "lint": "npm run lint:ts && npm run lint:rust",
+    "lint:ts": "oxlint --type-aware packages/app/src apps/web/src",
+    "lint:rust": "cargo clippy --workspace -- -D warnings",
     "test:rust": "cargo test --workspace",
     "test:ui": "node tests/app/run.mjs",
     "test:native": "node scripts/test-native.mjs",
@@ -64,6 +67,8 @@
     "@react-native/typescript-config": "0.81.6",
     "@types/react": "19.1.4",
     "esbuild": "0.28.2",
+    "oxlint": "^1.100.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "react-dom": "19.1.4",
     "react-native-web": "0.21.4",
     "typescript": "^5.8.3"

@@ -58,3 +58,5 @@ tempfile = "3"
 name = "user_experience"
 harness = false
 
+[lints]
+workspace = true

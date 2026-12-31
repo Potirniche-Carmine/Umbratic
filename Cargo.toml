@@ -7,6 +7,25 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+allow_attributes = "warn"
+cognitive_complexity = "warn"
+excessive_nesting = "warn"
+fn_params_excessive_bools = "warn"
+manual_let_else = "warn"
+match_wildcard_for_single_variants = "warn"
+needless_pass_by_value = "warn"
+redundant_else = "warn"
+struct_excessive_bools = "warn"
+too_many_lines = "warn"
+unnecessary_wraps = "warn"
+unwrap_used = "warn"
+wildcard_enum_match_arm = "warn"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

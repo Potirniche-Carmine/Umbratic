@@ -2,6 +2,16 @@
 
 Umbratic runs a team of coding agent CLIs (Claude Code, Codex, Antigravity, Grok Build) in one chat: Rust engine (`crates/umbratic-engine`), React Native UI (`packages/app`), desktop hosts (`macos`, `native`, `apps/windows`), and dev-only browser preview (`apps/web`).
 
+## Code shape (`npm run lint`)
+
+- **One way through:** One dispatcher, one comparer, one cache, one table per concept. A second copy of a list, a shape or a branch is deleted, not kept in step.
+- **States are unions:** What can only be true together lives in one variant (TypeScript union with a `kind`/`state` tag, Rust `enum` with data), never as nullable fields and booleans side by side. A `switch`/`match` over one names every variant, with no `default`/`_`.
+- **Parse at the edge:** JSON, CLI output and database rows become typed values where they enter; past that no `Value`, `any`, `as` or string-matched kinds, and no check for what the type already rules out.
+- **Data before branches:** What differs per CLI, platform or kind is a row in a table, not an `if` at each use.
+- **No speculative code:** No helper with one caller that only renames it, no option nobody passes, no fast path without a benchmark in the repository that needs it, no wrapper around the standard library.
+- **Frozen shapes:** The wire (`protocol.ts`, `remote/`), the database schema and the files on disk are read by other versions: simplify the code behind them, not the shapes.
+- **Never silence a rule:** No disable comments and no `#[allow]`; `#[expect(..., reason = "...")]` only for what the platform forces.
+
 ## Judgment calls (not enforced by `npm test`)
 
 - **UI simplicity:** Keep the interface quiet — no extra captions, explanations, or sections.
