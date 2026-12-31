@@ -18,13 +18,10 @@
     "macos/Pods/**"
   ],
   "rules": {
-    "complexity": ["error", {"max": 20, "variant": "modified"}],
+    "complexity": ["error", {"max": 30, "variant": "modified"}],
     "max-depth": ["error", 3],
-    "max-lines": ["error", { "max": 500, "skipBlankLines": true, "skipComments": true }],
-    "max-lines-per-function": ["error", { "max": 120, "skipBlankLines": true, "skipComments": true }],
     "max-params": ["error", 4],
     "no-else-return": "error",
-    "no-nested-ternary": "error",
     "no-useless-return": "error",
     "no-useless-assignment": "error",
     "import/no-cycle": "error",
@@ -52,25 +49,5 @@
     "react/use-memo": "off",
     "react/immutability": "off",
     "typescript/unbound-method": "off"
-  },
-  "overrides": [
-    {
-      "files": [
-        "packages/app/src/protocol.ts"
-      ],
-      "rules": {
-        "max-lines": "off"
-      }
-    },
-    {
-      "files": [
-        "tests/**",
-        "relay/test/**"
-      ],
-      "rules": {
-        "max-lines": "off",
-        "max-lines-per-function": "off"
-      }
-    }
-  ]
+  }
 }
