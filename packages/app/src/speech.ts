@@ -7,9 +7,8 @@ export function joinSpeech(base: string, spoken: string): string {
   return `${base}${base && !/\s$/.test(base) ? ' ' : ''}${trimmed}`;
 }
 
-/** A dictation's words as they are compared: without case, and without the punctuation the model adds and takes back. */
 function words(text: string): string[] {
-  return text.toLowerCase().split(/\s+/).map(word => word.replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean);
+  return text.toLowerCase().split(/\s+/).map(w => w.replace(/[^\p{L}\p{N}]+/gu, '')).filter(Boolean);
 }
 
 /**
@@ -22,7 +21,7 @@ function words(text: string): string[] {
 export function steadySpeech(shown: string, heard: string): string {
   const now = words(heard);
   const before = words(shown);
-  return now.length <= before.length && now.every((word, index) => word === before[index]) ? shown : heard;
+  return now.length <= before.length && now.every((word, i) => word === before.at(i)) ? shown : heard;
 }
 
 /** What a field shows while a browser dictates into it: what it held, then the words heard for good, then those it

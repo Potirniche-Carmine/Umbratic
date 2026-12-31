@@ -1,20 +1,11 @@
 import type {Landing, LandingAction} from './protocol';
 
 export type LandingOption = {
-  action?: LandingAction;
-  label: string;
-  detail: string;
-  recommended?: boolean;
-  taken?: boolean;
+  action?: LandingAction; label: string; detail: string; recommended?: boolean; taken?: boolean;
 };
 
 export type LandingView = {
-  heading: string | null;
-  summary: string;
-  error: string | null;
-  options: LandingOption[];
-  /** Whether the card asks, so the person may answer in their own words instead: what they write goes to the lead. */
-  other: boolean;
+  heading: string | null; summary: string; error: string | null; options: LandingOption[]; other: boolean;
 };
 
 export function formatDiffSummary(filesChanged: number, insertions: number, deletions: number): string {
@@ -25,166 +16,68 @@ export function formatDiffSummary(filesChanged: number, insertions: number, dele
   return counts.length > 0 ? `${filePart} \u00b7 ${counts.join(' ')}` : filePart;
 }
 
+function applyOption(baseBranch: string, label = 'Apply to your folder', recommended = false): LandingOption {
+  return {action: 'apply', label, detail: `Update ${baseBranch} in your project folder`, ...(recommended ? {recommended: true} : {})};
+}
+
+function conflictOptions(landing: Landing, keepOpt: LandingOption): LandingOption[] {
+  const {baseBranch, error} = landing;
+  if (/unsaved changes|not on a branch|local files/i.test(error ?? '')) return [applyOption(baseBranch, 'Try apply again', true), keepOpt];
+  return [
+    {action: 'resolveConflicts', label: 'Have team resolve conflicts', detail: `Update changes to match ${baseBranch}`, recommended: true},
+    applyOption(baseBranch, 'Try apply again'),
+    keepOpt,
+  ];
+}
+
 export function landingView(landing: Landing): LandingView {
   const summary = formatDiffSummary(landing.filesChanged, landing.insertions, landing.deletions);
-  const host = landing.remoteLabel ?? 'online';
+  const {baseBranch, branch, remoteLabel, error} = landing;
+  const host = remoteLabel ?? 'online';
+  const keepOpt: LandingOption = {action: 'keep', label: 'Keep separate', detail: `Leave your project folder unchanged on branch ${branch}`};
 
   switch (landing.status) {
-    case 'ready': {
-      const options: LandingOption[] = [
-        {
-          action: 'apply',
-          label: 'Apply to your folder',
-          detail: `Update ${landing.baseBranch} in your project folder`,
-          recommended: true,
-        },
-      ];
-      if (landing.remoteLabel) {
-        options.push({
-          action: 'applyAndPush',
-          label: 'Apply and upload',
-          detail: `Update ${landing.baseBranch} and upload to ${landing.remoteLabel}`,
-        });
-      }
-      options.push({
-        action: 'keep',
-        label: 'Keep separate',
-        detail: `Leave your project folder unchanged on branch ${landing.branch}`,
-      });
-      return {heading: 'Where should these changes go?', summary, error: landing.error, options, other: true};
-    }
-
-    case 'appliedLocal': {
-      const options: LandingOption[] = [
-        {
-          label: 'Apply to your folder',
-          detail: `Updated ${landing.baseBranch} in your project folder`,
-          taken: true,
-        },
-      ];
-      if (landing.remoteLabel) {
-        options.push({
-          action: 'push',
-          label: `Upload to ${landing.remoteLabel}`,
-          detail: `Upload ${landing.baseBranch} to ${landing.remoteLabel}`,
-        });
-      }
-      return {heading: null, summary, error: null, options, other: false};
-    }
-
+    case 'ready':
+      return {
+        heading: 'Where should these changes go?', summary, error, other: true,
+        options: [
+          applyOption(baseBranch, 'Apply to your folder', true),
+          ...(remoteLabel ? [{action: 'applyAndPush' as const, label: 'Apply and upload', detail: `Update ${baseBranch} and upload to ${remoteLabel}`}] : []),
+          keepOpt,
+        ],
+      };
+    case 'appliedLocal':
+      return {
+        heading: null, summary, error: null, other: false,
+        options: [
+          {label: 'Apply to your folder', detail: `Updated ${baseBranch} in your project folder`, taken: true},
+          ...(remoteLabel ? [{action: 'push' as const, label: `Upload to ${remoteLabel}`, detail: `Upload ${baseBranch} to ${remoteLabel}`}] : []),
+        ],
+      };
     case 'appliedPushed':
-      return {
-        heading: null,
-        summary,
-        error: null,
-        other: false,
-        options: [
-          {
-            label: 'Applied and uploaded',
-            detail: `Updated ${landing.baseBranch} and uploaded to ${host}`,
-            taken: true,
-          },
-        ],
-      };
-
+      return {heading: null, summary, error: null, other: false, options: [{label: 'Applied and uploaded',
+        detail: `Updated ${baseBranch} and uploaded to ${host}`, taken: true}]};
     case 'branchPushed':
+      return {heading: null, summary, error: null, other: false, options: [{label: 'Uploaded separate branch', detail: `Uploaded ${branch} to ${host}`,
+        taken: true}]};
+    case 'keptSeparate':
       return {
-        heading: null,
-        summary,
-        error: null,
-        other: false,
+        heading: null, summary, error: null, other: false,
         options: [
-          {
-            label: 'Uploaded separate branch',
-            detail: `Uploaded ${landing.branch} to ${host}`,
-            taken: true,
-          },
+          {label: 'Keep separate', detail: `Saved on branch ${branch}`, taken: true},
+          applyOption(baseBranch),
+          ...(remoteLabel ? [{action: 'pushBranch' as const, label: 'Upload separate branch', detail: `Upload ${branch} to ${remoteLabel}`}] : []),
         ],
       };
-
-    case 'keptSeparate': {
-      const options: LandingOption[] = [
-        {
-          label: 'Keep separate',
-          detail: `Saved on branch ${landing.branch}`,
-          taken: true,
-        },
-        {
-          action: 'apply',
-          label: 'Apply to your folder',
-          detail: `Update ${landing.baseBranch} in your project folder`,
-        },
-      ];
-      if (landing.remoteLabel) {
-        options.push({
-          action: 'pushBranch',
-          label: 'Upload separate branch',
-          detail: `Upload ${landing.branch} to ${landing.remoteLabel}`,
-        });
-      }
-      return {heading: null, summary, error: null, options, other: false};
-    }
-
-    case 'conflict': {
-      const localFolderIssue = /unsaved changes|not on a branch|local files/i.test(landing.error ?? '');
-      const options: LandingOption[] = localFolderIssue
-        ? [
-            {
-              action: 'apply',
-              label: 'Try apply again',
-              detail: `Update ${landing.baseBranch} in your project folder`,
-              recommended: true,
-            },
-            {
-              action: 'keep',
-              label: 'Keep separate',
-              detail: `Leave your project folder unchanged on branch ${landing.branch}`,
-            },
-          ]
-        : [
-            {
-              action: 'resolveConflicts',
-              label: 'Have team resolve conflicts',
-              detail: `Update changes to match ${landing.baseBranch}`,
-              recommended: true,
-            },
-            {
-              action: 'apply',
-              label: 'Try apply again',
-              detail: `Update ${landing.baseBranch} in your project folder`,
-            },
-            {
-              action: 'keep',
-              label: 'Keep separate',
-              detail: `Leave your project folder unchanged on branch ${landing.branch}`,
-            },
-          ];
-      return {heading: null, summary, error: landing.error, options, other: true};
-    }
-
+    case 'conflict':
+      return {heading: null, summary, error, other: true, options: conflictOptions(landing, keepOpt)};
     case 'pushBlocked':
       return {
-        heading: null,
-        summary,
-        error: landing.error,
-        other: true,
+        heading: null, summary, error, other: true,
         options: [
-          {
-            action: 'pushBranch',
-            label: 'Upload on separate branch',
-            detail: `Upload ${landing.branch} to ${host}`,
-            recommended: true,
-          },
-          {
-            action: 'push',
-            label: 'Try upload again',
-            detail: `Upload ${landing.baseBranch} to ${host}`,
-          },
-          {
-            action: 'keep',
-            label: 'Keep local',
-            detail: `Keep changes applied to ${landing.baseBranch} on this computer`,
-          },
+          {action: 'pushBranch', label: 'Upload on separate branch', detail: `Upload ${branch} to ${host}`, recommended: true},
+          {action: 'push', label: 'Try upload again', detail: `Upload ${baseBranch} to ${host}`},
+          {action: 'keep', label: 'Keep local', detail: `Keep changes applied to ${baseBranch} on this computer`},
         ],
       };
   }

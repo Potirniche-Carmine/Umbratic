@@ -1,5 +1,4 @@
-// What is running in the open chat right now, for the small card over its messages: the subagents at work, the
-// commands left running in the background and the tasks being worked on, each with when it started.
+// What is running in the open chat right now, for the small card over its messages.
 import type {Activity, Agent, BrowserSession, ComputerSession, Provider, Step, Task} from './protocol';
 import {actOf} from './stretches';
 import {agentModelName, authorModelName, authorModelSummary, roleLabel} from './team';
@@ -33,7 +32,8 @@ const SUB_AGENT = 'Working with a sub-agent';
 
 /** A text's first line, cut short. */
 function firstLine(text: string, most = 80): string {
-  const line = text.trim().split('\n')[0].trim();
+  const [first = ''] = text.trim().split('\n');
+  const line = first.trim();
   return line.length > most ? `${line.slice(0, most - 1).trimEnd()}…` : line;
 }
 
@@ -42,12 +42,19 @@ function firstLine(text: string, most = 80): string {
 export function subAgentName(call: Step): string {
   const body = call.body.trim();
   if (call.act === 'run') {
-    // With no words of the agent's, the step reads "Running " and the start of the command.
     const start = body.replace(/^Running /, '').replace(/…$/, '');
     const unnamed = body.startsWith('Running ') && (!call.detail || call.detail.startsWith(start));
-    return firstLine(unnamed ? call.detail ?? start : body) || 'Command';
+    return firstLine(unnamed ? (call.detail ?? start) : body) || 'Command';
   }
-  return firstLine(body && body !== SUB_AGENT ? body : call.detail ?? '') || 'Sub-agent';
+  return firstLine(body && body !== SUB_AGENT ? body : (call.detail ?? '')) || 'Sub-agent';
+}
+
+function applyTodo(todos: Map<string, {step: Step; title: string; scope: string}>, step: Step, act: 'taskStarted' | 'taskCompleted', scope: string) {
+  const title = step.body.replace(/^(Started|Completed) task\s*/, '').trim();
+  if (!title) return;
+  const id = `${scope}\0${title}`;
+  if (act === 'taskCompleted') todos.delete(id);
+  else if (!todos.has(id)) todos.set(id, {step, title, scope});
 }
 
 /**
@@ -58,37 +65,31 @@ export function subAgentName(call: Step): string {
  * agent's log apart from others'.
  */
 export function cliRunning(steps: Step[], key = ''): Running[] {
-  /** The sub-agent calls still going, by call. */
   const open = new Map<string, Step>();
   const done = new Set<string>();
   const end = (call: string) => {
     open.delete(call);
     done.add(call);
-    for (const [inner, step] of [...open]) if (step.within === call) end(inner);
+    for (const [inner, step] of open) if (step.within === call) end(inner);
   };
   const todos = new Map<string, {step: Step; title: string; scope: string}>();
   for (const step of steps) {
+    if (step.kind !== 'tool' || done.has(step.within ?? '')) continue;
     const scope = step.within ?? '';
-    if (step.kind !== 'tool' || done.has(scope)) continue;
     const act = actOf({step});
     if ((act === 'agent' || act === 'run') && step.call) open.set(step.call, step);
-    else if (act === 'agentDone') { if (scope) end(scope); }
-    else if (act === 'taskStarted' || act === 'taskCompleted') {
-      const title = step.body.replace(/^(Started|Completed) task\s*/, '').trim();
-      if (!title) continue;
-      const id = `${scope}\0${title}`;
-      if (act === 'taskCompleted') todos.delete(id);
-      else if (!todos.has(id)) todos.set(id, {step, title, scope});
-    }
+    else if (act === 'agentDone' && scope) end(scope);
+    else if (act === 'taskStarted' || act === 'taskCompleted') applyTodo(todos, step, act, scope);
   }
   const out: Running[] = [];
   for (const [call, step] of open) {
-    out.push({key: `${key}agent:${step.id}`, kind: step.act === 'run' ? 'command' : 'subagent', name: subAgentName(step), at: step.at,
-      open: {handle: step.handle, runId: step.runId, call}});
+    out.push({
+      key: `${key}agent:${step.id}`, kind: step.act === 'run' ? 'command' : 'subagent',
+      name: subAgentName(step), at: step.at, open: {handle: step.handle, runId: step.runId, call},
+    });
   }
   for (const todo of todos.values()) {
-    if (todo.scope && done.has(todo.scope)) continue;
-    out.push({key: `${key}todo:${todo.step.id}`, kind: 'task', name: todo.title, at: todo.step.at});
+    if (!todo.scope || !done.has(todo.scope)) out.push({key: `${key}todo:${todo.step.id}`, kind: 'task', name: todo.title, at: todo.step.at});
   }
   return out;
 }
@@ -119,14 +120,13 @@ export function subAgentSteps(steps: Step[], call: string): {steps: Step[]; star
   return {steps: out, started, going};
 }
 
-
 /**
  * Keeps when each agent was first seen at work in a chat: the engine says who is at work, not since when. One no longer
  * at work is forgotten, so it starts again from now the next time. `seen` is changed in place.
  */
-export function noteSeen(seen: Map<string, number>, activity: Record<string, Activity>, now: number): Map<string, number> {
-  for (const handle of [...seen.keys()]) if (!activity[handle]?.working) seen.delete(handle);
-  for (const item of Object.values(activity)) if (item.working && !seen.has(item.handle)) seen.set(item.handle, now);
+export function noteSeen(seen: Map<string, number>, activity: Partial<Record<string, Activity>>, now: number): Map<string, number> {
+  for (const handle of seen.keys()) if (!activity[handle]?.working) seen.delete(handle);
+  for (const item of Object.values(activity)) if (item?.working && !seen.has(item.handle)) seen.set(item.handle, now);
   return seen;
 }
 
@@ -138,48 +138,46 @@ function browserWhere(session: BrowserSession): string {
   return url.replace(/^https?:\/\//i, '').replace(/\/$/, '');
 }
 
-/**
- * Everything running in a chat, browsers first, then computer-use windows, subagents, commands, and tasks, each oldest
- * first. A live browser or computer window opens its preview popup; agents at work other than the lead (a DM's
- * subagents; a channel's workers and reviewer) open their log; a channel's tasks being worked on open their thread; and
- * the sub-agents, commands and to-dos in `logs`, the steps of the turns under way: a sub-agent or a command opens what
- * it did, a to-do nothing.
- */
-export function running({activity, tasks, logs, seen, agents, providers, now, browsers = [], computers = []}: {
-  activity: Record<string, Activity>; tasks: Task[]; logs: Step[][]; seen: Map<string, number>;
-  agents: Agent[]; providers: Provider[]; now: number; browsers?: BrowserSession[]; computers?: ComputerSession[];
-}): Running[] {
-  const browserRows: Running[] = [];
-  const multipleBrowsers = browsers.length > 1;
-  for (const session of browsers) {
+function browserRunning(browsers: BrowserSession[], now: number): Running[] {
+  const multi = browsers.length > 1;
+  return browsers.map(session => {
     const owner = session.handle === 'lead' ? '' : roleLabel(session.handle);
-    const name = multipleBrowsers && owner ? owner : 'Browser';
     const where = browserWhere(session);
     const who = owner ? `${owner} \u00b7 Browser` : 'Browser';
-    browserRows.push({
-      key: `browser:${session.id}`,
-      kind: 'browser',
-      name,
-      tip: where ? `${who} \u2014 ${firstLine(where, 100)}` : who,
-      at: session.startedAt || now,
+    return {
+      key: `browser:${session.id}`, kind: 'browser', name: multi && owner ? owner : 'Browser',
+      tip: where ? `${who} \u2014 ${firstLine(where, 100)}` : who, at: session.startedAt || now,
       open: {browser: session.id},
-    });
-  }
-  const computerRows: Running[] = [];
-  for (const session of computers) {
+    };
+  });
+}
+
+function computerRunning(computers: ComputerSession[], now: number): Running[] {
+  return computers.map(session => {
     const app = session.app.trim() || 'App';
     const title = session.title.trim();
     const owner = session.handle === 'lead' ? '' : roleLabel(session.handle);
     const who = owner ? `${owner} \u00b7 ${app}` : app;
-    computerRows.push({
-      key: `computer:${session.id}`,
-      kind: 'computer',
-      name: app,
-      tip: title && title !== app ? `${who} \u2014 ${firstLine(title, 100)}` : who,
-      at: session.startedAt || now,
+    return {
+      key: `computer:${session.id}`, kind: 'computer', name: app,
+      tip: title && title !== app ? `${who} \u2014 ${firstLine(title, 100)}` : who, at: session.startedAt || now,
       open: {computer: session.id},
-    });
-  }
+    };
+  });
+}
+
+function activityModel(item: Activity, seat: Agent | undefined, agents: Agent[], providers: Provider[]): string | undefined {
+  if (item.author) return (seat ? authorModelName : authorModelSummary)(item.author, item.handle, agents, providers);
+  return seat ? agentModelName(seat, providers) : undefined;
+}
+
+const byOldest = (a: Running, b: Running) => a.at - b.at || a.name.localeCompare(b.name, undefined, {numeric: true});
+
+/** Everything running in a chat, browsers first, then computer-use windows, subagents, commands, and tasks. */
+export function running({activity, tasks, logs, seen, agents, providers, now, browsers = [], computers = []}: {
+  activity: Partial<Record<string, Activity>>; tasks: Task[]; logs: Step[][]; seen: Map<string, number>;
+  agents: Agent[]; providers: Provider[]; now: number; browsers?: BrowserSession[]; computers?: ComputerSession[];
+}): Running[] {
   const subagents: Running[] = [];
   const commands: Running[] = [];
   const todo: Running[] = [];
@@ -187,31 +185,35 @@ export function running({activity, tasks, logs, seen, agents, providers, now, br
   // Workers running an active channel task are already shown as that task row; avoid duplicating them as separate subagents.
   const taskedHandles = new Set(workingTasks.map(task => task.handle));
   for (const item of Object.values(activity)) {
-    if (!item.working || item.handle === 'lead' || taskedHandles.has(item.handle)) continue;
+    if (!item?.working || item.handle === 'lead' || taskedHandles.has(item.handle)) continue;
     const seat = agents.find(agent => agent.handle === item.handle);
-    const model = item.author ? (seat ? authorModelName : authorModelSummary)(item.author, item.handle, agents, providers)
-      : seat ? agentModelName(seat, providers) : undefined;
-    subagents.push({key: `agent:${item.handle}`, kind: 'subagent', name: roleLabel(item.handle), model,
-      at: seen.get(item.handle) ?? now, open: {handle: item.handle}});
+    subagents.push({
+      key: `agent:${item.handle}`, kind: 'subagent', name: roleLabel(item.handle),
+      model: activityModel(item, seat, agents, providers), at: seen.get(item.handle) ?? now, open: {handle: item.handle},
+    });
   }
   for (const task of workingTasks) {
-    const model = authorModelName(task.author, task.handle, agents, providers);
     const who = `${roleLabel(task.handle)} \u00b7 ${authorModelSummary(task.author, task.handle, agents, providers)}`;
     subagents.push({
-      key: `task:${task.id}`,
-      kind: 'subagent',
-      name: roleLabel(task.handle),
-      model,
-      tip: `${who} \u2014 ${task.title}`,
-      at: task.createdAt,
-      open: {task: task.id},
+      key: `task:${task.id}`, kind: 'subagent', name: roleLabel(task.handle),
+      model: authorModelName(task.author, task.handle, agents, providers),
+      tip: `${who} \u2014 ${task.title}`, at: task.createdAt, open: {task: task.id},
     });
   }
   logs.forEach((steps, index) => {
-    for (const item of cliRunning(steps, `${index}:`)) (item.kind === 'subagent' ? subagents : item.kind === 'command' ? commands : todo).push(item);
+    for (const item of cliRunning(steps, `${index}:`)) {
+      if (item.kind === 'subagent') subagents.push(item);
+      else if (item.kind === 'command') commands.push(item);
+      else todo.push(item);
+    }
   });
-  const oldest = (a: Running, b: Running) => a.at - b.at || a.name.localeCompare(b.name, undefined, {numeric: true});
-  return [...browserRows.sort(oldest), ...computerRows.sort(oldest), ...subagents.sort(oldest), ...commands.sort(oldest), ...todo.sort(oldest)];
+  return [
+    ...browserRunning(browsers, now).sort(byOldest),
+    ...computerRunning(computers, now).sort(byOldest),
+    ...subagents.sort(byOldest),
+    ...commands.sort(byOldest),
+    ...todo.sort(byOldest),
+  ];
 }
 
 /** The rows the card shows, `most` lines in all, and how many more there are past them. No room for a line, none. */

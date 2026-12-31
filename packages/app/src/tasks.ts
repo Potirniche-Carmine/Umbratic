@@ -1,9 +1,24 @@
-import type {Channel, Message, Provider, ProviderId, Step, Task, TaskStatus} from './protocol';
+import type {Channel, Message, Provider, Step, Task, TaskStatus} from './protocol';
 import {roleLabel} from './team';
 
 /** Tasks in the order they were started: by their number in the channel. */
 function byNumber(a: Task, b: Task): number {
   return (Number(a.id) || 0) - (Number(b.id) || 0) || a.createdAt - b.createdAt;
+}
+
+function newestLeadAtOrBefore(leads: Message[], rootSeq: number): Message | undefined {
+  let lo = 0;
+  let hi = leads.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const item = leads.at(mid);
+    if (item && item.seq <= rootSeq) {
+      best = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return best >= 0 ? leads.at(best) : undefined;
 }
 
 /**
@@ -14,39 +29,16 @@ function byNumber(a: Task, b: Task): number {
  */
 export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
-  if (!all.length || !main.length) return out;
+  const first = main.at(0);
+  if (!all.length || !first) return out;
   const tasks = all.filter(taskOpen);
   if (!tasks.length) return out;
-  const leads: Message[] = [];
-  for (let i = 0; i < main.length; i++) {
-    if (main[i].from === 'lead') leads.push(main[i]);
-  }
-  let sorted = true;
-  for (let i = 1; i < tasks.length; i++) {
-    if (byNumber(tasks[i - 1], tasks[i]) > 0) { sorted = false; break; }
-  }
-  const ordered = sorted ? tasks : [...tasks].sort(byNumber);
-  const leadCount = leads.length;
-  for (let i = 0; i < ordered.length; i++) {
-    const task = ordered[i];
-    let anchor: Message | undefined;
-    if (leadCount > 0) {
-      let lo = 0;
-      let hi = leadCount - 1;
-      let best = -1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        if (leads[mid].seq <= task.rootSeq) {
-          best = mid;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      if (best >= 0) anchor = leads[best];
-    }
-    const id = (anchor ?? main.reduce((under, message) => (message.at <= task.createdAt ? message : under), main[0])).id;
-    (out[id] ??= []).push(task);
+  const leads = main.filter(m => m.from === 'lead');
+  const ordered = [...tasks].sort(byNumber);
+  for (const task of ordered) {
+    const anchor = newestLeadAtOrBefore(leads, task.rootSeq)
+      ?? main.reduce((under, message) => (message.at <= task.createdAt ? message : under), first);
+    (out[anchor.id] ??= []).push(task);
   }
   return out;
 }
@@ -54,24 +46,17 @@ export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]>
 /** A task's thread, oldest first: the lead's prompt, the reports, the reviews, the lead's messages and the person's. */
 export function taskThread(messages: Message[], taskId: string): Message[] {
   const out = messages.filter(message => message.thread === taskId);
-  for (let i = 1; i < out.length; i++) if (out[i].seq < out[i - 1].seq) return out.sort((a, b) => a.seq - b.seq);
-  return out;
+  return out.sort((a, b) => a.seq - b.seq);
 }
 
 const WORDS: Record<TaskStatus, string> = {
-  working: 'Working',
-  waiting: 'Waiting',
-  done: 'Done',
-  failed: 'Failed',
-  stopped: 'Stopped',
-  paused: 'Paused',
-  queued: 'Queued',
-  reviewing: 'Reviewing',
+  working: 'Working', waiting: 'Waiting', done: 'Done', failed: 'Failed',
+  stopped: 'Stopped', paused: 'Paused', queued: 'Queued', reviewing: 'Reviewing',
 };
 
 /** A task's status in one word, as its row and its thread say it. */
 export function statusWord(status: TaskStatus): string {
-  return WORDS[status] ?? status;
+  return WORDS[status];
 }
 
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -81,7 +66,7 @@ export function clockTime(ms: number, now = Date.now()): string {
   const at = new Date(ms);
   const hours = at.getHours();
   const time = `${hours % 12 || 12}:${String(at.getMinutes()).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
-  return new Date(now).toDateString() === at.toDateString() ? time : `${DAYS[at.getDay()]} ${time}`;
+  return new Date(now).toDateString() === at.toDateString() ? time : `${DAYS.at(at.getDay()) ?? ''} ${time}`;
 }
 
 /** "Paused until 3:40 PM", or "Limit reset" once that time has passed. */
@@ -97,10 +82,9 @@ export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt'>, now = 
   return statusWord(task.status);
 }
 
-/** CLI names joined as a sentence says them: "Claude Code", "Claude Code and Codex", "Claude Code, Codex and Grok". */
-function names(ids: ProviderId[], providers: Pick<Provider, 'id' | 'name'>[]): string {
+function names(ids: string[], providers: Pick<Provider, 'id' | 'name'>[]): string {
   const all = ids.map(id => providers.find(provider => provider.id === id)?.name ?? id);
-  return all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all[all.length - 1]}` : all.join('');
+  return all.length > 1 ? `${all.slice(0, -1).join(', ')} and ${all.at(-1) ?? ''}` : all.join('');
 }
 
 /** The line at the foot of a chat a usage limit paused, its lead or only tasks of its team: "Paused until 3:40 PM ·
@@ -124,40 +108,38 @@ export function suggestedReply(channel: Pick<Channel, 'suggestion' | 'working' |
   return channel.waiting === 'limit' || channel.waiting === 'stopped' ? null : channel.suggestion;
 }
 
+function parseMoved(body: string): {from?: string; to?: string; until?: number} {
+  try {
+    const raw: unknown = JSON.parse(body);
+    if (!raw || typeof raw !== 'object') return {};
+    return {
+      from: 'from' in raw && typeof raw.from === 'string' ? raw.from : undefined,
+      to: 'to' in raw && typeof raw.to === 'string' ? raw.to : undefined,
+      until: 'until' in raw && typeof raw.until === 'number' ? raw.until : undefined,
+    };
+  } catch { return {}; }
+}
+
 /** A `moved` message as its thread says it: "Moved to Codex: Claude Code is at its limit until 3:40 PM." */
 export function movedLine(body: string, providers: Pick<Provider, 'id' | 'name'>[], now = Date.now()): string {
-  let moved: {from?: ProviderId; to?: ProviderId; until?: number | null} = {};
-  try { moved = JSON.parse(body) ?? {}; } catch { /* an unreadable body reads as a move with no names */ }
+  const moved = parseMoved(body);
   const to = moved.to ? names([moved.to], providers) : 'another CLI';
   const from = moved.from ? names([moved.from], providers) : 'Its CLI';
   return `Moved to ${to}: ${from} is at its limit${moved.until ? ` until ${clockTime(moved.until, now)}` : ''}.`;
 }
 
 /** "Task 3". */
-export function taskName(task: Pick<Task, 'id'>): string {
-  return `Task ${task.id}`;
-}
-
+export function taskName(task: Pick<Task, 'id'>): string { return `Task ${task.id}`; }
 /** "1 reply", "3 replies". */
-export function repliesLabel(count: number): string {
-  return count === 1 ? '1 reply' : `${count} replies`;
-}
-
+export function repliesLabel(count: number): string { return count === 1 ? '1 reply' : `${count} replies`; }
 /** It still takes replies: one that is done or stopped is over. */
-export function taskOpen(task: Pick<Task, 'status'>): boolean {
-  return task.status !== 'done' && task.status !== 'stopped';
-}
-
+export function taskOpen(task: Pick<Task, 'status'>): boolean { return task.status !== 'done' && task.status !== 'stopped'; }
 /** What the thread's message box says: whom a reply goes to, or that the task is over. */
-export function replyPlaceholder(task: Pick<Task, 'status' | 'handle'>): string {
-  return taskOpen(task) ? `Reply to ${roleLabel(task.handle)}…` : 'This task is over';
-}
-
+export function replyPlaceholder(task: Pick<Task, 'status' | 'handle'>): string { return taskOpen(task) ? `Reply to ${roleLabel(task.handle)}…`
+  : 'This task is over'; }
 /** Whether a channel waits on the person: its lead asked, its run stopped, or an agent asks before it uses a
  * tool. Its tasks wait on the lead. */
-export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>): boolean {
-  return !!channel.waiting || !!channel.asking;
-}
+export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>): boolean { return Boolean(channel.waiting) || Boolean(channel.asking); }
 
 const waitingChannelCache = new WeakMap<Channel, Channel>();
 
@@ -167,16 +149,20 @@ const waitingChannelCache = new WeakMap<Channel, Channel>();
  */
 export function withAsking(channels: Channel[]): Channel[] {
   let changed = false;
-  const out = channels.map(channel => {
-    if (channel.waiting || channel.pausedUntil || !needsYou(channel)) return channel;
+  const out: Channel[] = [];
+  for (const channel of channels) {
+    if (channel.waiting || channel.pausedUntil || !needsYou(channel)) {
+      out.push(channel);
+      continue;
+    }
     changed = true;
     let derived = waitingChannelCache.get(channel);
     if (!derived) {
       derived = {...channel, waiting: 'question' as const};
       waitingChannelCache.set(channel, derived);
     }
-    return derived;
-  });
+    out.push(derived);
+  }
   return changed ? out : channels;
 }
 
@@ -184,19 +170,26 @@ export function withAsking(channels: Channel[]): Channel[] {
 export function openTaskOf(tasks: Task[] | undefined, handle: string): Task | null {
   let found: Task | null = null;
   if (!tasks) return null;
-  for (let i = 0; i < tasks.length; i++) {
-    const task = tasks[i];
+  for (const task of tasks) {
     if (task.handle !== handle) continue;
-    const s = task.status;
-    if (s !== 'working' && s !== 'waiting' && s !== 'paused') continue;
+    if (task.status !== 'working' && task.status !== 'waiting' && task.status !== 'paused') continue;
     if (!found || byNumber(task, found) > 0) found = task;
   }
   return found;
 }
 
 /** The run a task's thread and its agents' logs are kept under. */
-export function taskRun(taskId: string): string {
-  return `task-${taskId}`;
+export function taskRun(taskId: string): string { return `task-${taskId}`; }
+
+function firstMessageAfter(own: Message[], after: number): number {
+  let lo = 0;
+  let hi = own.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const item = own.at(mid);
+    if (item && item.seq > after) hi = mid; else lo = mid + 1;
+  }
+  return lo;
 }
 
 /**
@@ -204,49 +197,28 @@ export function taskRun(taskId: string): string {
  * wrote after the turn it was in began. `rest` is what it has done since its last message: the turn it is in now.
  */
 export function stepsByMessage(thread: Message[], handle: string, steps: Step[]): {byMessage: Record<string, Step[]>; rest: Step[]} {
-  const own: Message[] = [];
-  for (let i = 0; i < thread.length; i++) {
-    if (thread[i].from === handle) own.push(thread[i]);
-  }
+  const own = thread.filter(m => m.from === handle);
   const byMessage: Record<string, Step[]> = {};
   const rest: Step[] = [];
-  const ownLen = own.length;
   let ownIdx = 0;
   let prevAfter = -Infinity;
-  for (let i = 0; i < steps.length; i++) {
-    const step = steps[i];
+  for (const step of steps) {
     if (step.handle !== handle) continue;
-    if (ownLen === 0) {
+    if (!own.length) {
       rest.push(step);
       continue;
     }
-    if (step.after < prevAfter) {
-      // Non-monotonic fallback: binary search first own message with seq > step.after.
-      let lo = 0;
-      let hi = ownLen;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (own[mid].seq > step.after) hi = mid;
-        else lo = mid + 1;
-      }
-      ownIdx = lo;
-    } else {
-      while (ownIdx < ownLen && own[ownIdx].seq <= step.after) ownIdx++;
-    }
+    if (step.after < prevAfter) ownIdx = firstMessageAfter(own, step.after);
+    else while (ownIdx < own.length && (own.at(ownIdx)?.seq ?? Infinity) <= step.after) ownIdx++;
     prevAfter = step.after;
-    if (ownIdx < ownLen) (byMessage[own[ownIdx].id] ??= []).push(step);
-    else rest.push(step);
+    const target = own.at(ownIdx);
+    if (target) (byMessage[target.id] ??= []).push(step); else rest.push(step);
   }
   return {byMessage, rest};
 }
 
-/**
- * Who the working line at the foot of a channel names: the lead while it is at work, else only its team. `handle` is
- * who it opens, when it names one.
- */
 export function workingWho(busy: string[]): {text: string; handle: string | null} {
-  if (busy.includes('lead') || !busy.length) return {text: 'Lead', handle: 'lead'};
-  return {text: 'Team', handle: null};
+  return busy.includes('lead') || !busy.length ? {text: 'Lead', handle: 'lead'} : {text: 'Team', handle: null};
 }
 
 /** The most a project's Notes hold: the engine takes no more. */
@@ -256,6 +228,5 @@ const NOTES_COUNTED = 18_000;
 
 /** What the foot of the Notes says of their length: nothing until they are near the most they hold. */
 export function notesCount(notes: string): string | null {
-  const length = notes.length;
-  return length > NOTES_COUNTED ? `${length.toLocaleString('en-US')} / ${NOTES_MOST.toLocaleString('en-US')}` : null;
+  return notes.length > NOTES_COUNTED ? `${notes.length.toLocaleString('en-US')} / ${NOTES_MOST.toLocaleString('en-US')}` : null;
 }

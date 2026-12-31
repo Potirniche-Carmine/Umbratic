@@ -8,12 +8,12 @@ export function appVerb(asking: Asking): 'open' | 'use' {
 /** What is always allowed as Settings lists it: the apps, then the rest, by name; a group with nothing in it is left out. */
 export function approvalGroups(kept: Approval[]): Approval[][] {
   const named = [...kept].sort((a, b) => a.name.localeCompare(b.name));
-  return [named.filter(item => item.kind === 'app'), named.filter(item => item.kind !== 'app')].filter(group => group.length);
+  return [named.filter(item => item.kind === 'app'), named.filter(item => item.kind !== 'app')].filter(group => group.length > 0);
 }
 
 /** The header of what an agent's CLI asks, before any command or detail. */
 export function askHead(asking: Asking): string {
-  const first = asking.questions?.[0];
+  const first = asking.questions?.at(0);
   if (first) return `${asking.agent} asks: ${first.question}`;
   if (asking.app) return `${asking.agent} wants to ${appVerb(asking)} ${asking.app.name}`;
   return `${asking.agent} asks to use ${asking.tool}`;
@@ -29,8 +29,9 @@ export function askDetail(asking: Asking): string {
  * break, so that a command of several lines never reads as one in a chip or a notice. */
 export function askLine(asking: Asking): string {
   const head = askHead(asking);
-  if (asking.questions?.[0]) return head;
-  const flat = (asking.app ? asking.app.command ?? '' : askDetail(asking)).replace(/[^\S\n]*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
+  if (asking.questions?.at(0)) return head;
+  const raw = asking.app ? (asking.app.command ?? '') : askDetail(asking);
+  const flat = raw.replace(/[^\S\n]*\n\s*/g, ' ↵ ').replace(/\s+/g, ' ');
   return flat ? `${head}: ${flat}` : head;
 }
 
@@ -63,37 +64,40 @@ export function askIsLong(asking: Asking, maxChars = 96): boolean {
 
 /** Whether one click on an option answers it: a single question, one choice. Otherwise choices wait for Send. */
 export function answersAtOnce(questions: AskQuestion[]): boolean {
-  return questions.length === 1 && !questions[0].multiSelect;
+  return questions.length === 1 && !questions.at(0)?.multiSelect;
 }
 
 /** One question's answer: the chosen labels joined, with what the person wrote under Other in place of a single choice
  * or after the chosen ones. Empty while it has none. */
 function answerOf(question: AskQuestion, chosen: string[] | undefined, other: string | undefined): string {
   const own = other?.trim() ?? '';
-  if (!question.multiSelect) return own || chosen?.[0] || '';
+  if (!question.multiSelect) return own.length > 0 ? own : (chosen?.at(0) ?? '');
   return [...(chosen ?? []), ...(own ? [own] : [])].join(', ');
 }
 
 /** The answers `channels.allow` takes: question text → answer, for each question by its place in the list. */
-export function answersOf(questions: AskQuestion[], chosen: Record<number, string[]>, other: Record<number, string>): Record<string, string> {
+export function answersOf(questions: AskQuestion[], chosen: Partial<Record<number, string[]>>, other: Partial<Record<number, string>>): Record<string,
+  string> {
   const answers: Record<string, string> = {};
-  questions.forEach((question, index) => {
+  for (const [index, question] of questions.entries()) {
     const answer = answerOf(question, chosen[index], other[index]);
     if (answer) answers[question.question] = answer;
-  });
+  }
   return answers;
 }
 
 /** Whether every question has an answer, so Send may send them. */
-export function ready(questions: AskQuestion[], chosen: Record<number, string[]>, other: Record<number, string>): boolean {
-  return questions.length > 0 && questions.every((question, index) => !!answerOf(question, chosen[index], other[index]));
+export function ready(questions: AskQuestion[], chosen: Partial<Record<number, string[]>>, other: Partial<Record<number, string>>): boolean {
+  return questions.length > 0 && questions.every((question, index) => Boolean(answerOf(question, chosen[index], other[index])));
 }
 
 /** The question after `from` that still has no answer, going round to the first; null when every one has one. */
-export function nextUnanswered(questions: AskQuestion[], chosen: Record<number, string[]>, other: Record<number, string>, from: number): number | null {
+export function nextUnanswered(questions: AskQuestion[], chosen: Partial<Record<number, string[]>>, other: Partial<Record<number, string>>,
+  from: number): number | null {
   for (let step = 1; step <= questions.length; step++) {
     const index = (from + step) % questions.length;
-    if (!answerOf(questions[index], chosen[index], other[index])) return index;
+    const question = questions.at(index);
+    if (question && !answerOf(question, chosen[index], other[index])) return index;
   }
   return null;
 }
@@ -101,5 +105,5 @@ export function nextUnanswered(questions: AskQuestion[], chosen: Record<number, 
 /** What the button under several questions does from the one at `at`: goes to the next still without an answer, or sends
  * them all once there is none. `on` once the question shown has its answer. */
 export function stepOf(answered: boolean[], at: number): {label: 'Next' | 'Send'; on: boolean} {
-  return {label: answered.some((done, index) => !done && index !== at) ? 'Next' : 'Send', on: !!answered[at]};
+  return {label: answered.some((done, index) => !done && index !== at) ? 'Next' : 'Send', on: Boolean(answered.at(at))};
 }

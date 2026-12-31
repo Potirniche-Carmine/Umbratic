@@ -9,7 +9,7 @@ export type Dot = 'waiting' | 'unread' | 'working';
 export function dot(channel: Channel): Dot | null {
   if (channel.waiting) return 'waiting';
   if (channel.unread > 0) return 'unread';
-  return (channel.working || channel.tasksPaused) ? 'working' : null;
+  return channel.working || channel.tasksPaused ? 'working' : null;
 }
 
 /** The dot of the Board for every chat and direct chat that is not archived: yellow before blue. Agents at work show none. */
@@ -20,22 +20,24 @@ export function summary(channels: Channel[]): 'waiting' | 'unread' | null {
 
 /** Yellow or blue: what waits to be looked at. */
 export function outstanding(channel: Channel): boolean {
-  return !!channel.waiting || channel.unread > 0;
+  return Boolean(channel.waiting) || channel.unread > 0;
 }
 
-/** Blue, which reading clears. A question stays until it is answered, and a stop until the person writes again. */
+/** Blue, which reading clears. A question stays until answered, and a stop until the person writes again. */
 export function readable(channel: Channel): boolean {
   return !channel.waiting && channel.unread > 0;
 }
 
-/** Chats that are not archived in the projects' order: each project's team chats newest first, then its direct chats
- * newest first. */
+/** Non-archived chats in project order: each project's team chats newest first, then direct chats newest first. */
 export function sidebarOrder(channels: Channel[], projects: Project[]): Channel[] {
   const byProject = new Map<string, {chats: Channel[]; direct: Channel[]}>();
   for (const channel of channels) {
     if (channel.archived) continue;
     let group = byProject.get(channel.projectId);
-    if (!group) { group = {chats: [], direct: []}; byProject.set(channel.projectId, group); }
+    if (!group) {
+      group = {chats: [], direct: []};
+      byProject.set(channel.projectId, group);
+    }
     (channel.kind === 'dm' ? group.direct : group.chats).push(channel);
   }
   const newest = (a: Channel, b: Channel) => (b.repliedAt ?? b.createdAt) - (a.repliedAt ?? a.createdAt);
@@ -55,6 +57,8 @@ export function sidebarOrder(channels: Channel[], projects: Project[]): Channel[
  * folder or (for a direct chat) model holds it. `model` names a direct chat's model.
  */
 export function jumpList(channels: Channel[], projects: Project[], query: string, model: (channel: Channel) => string = () => ''): Channel[] {
+  /** The person edited the field: the model's writing ends with the words as they are; a browser's words go after
+   * the edit. */
   const typed = query.trim().toLowerCase();
   const projectName = new Map(projects.map(project => [project.id, project.name.toLowerCase()]));
   return sidebarOrder(channels, projects).filter(channel => !typed
@@ -69,12 +73,13 @@ export function jumpList(channels: Channel[], projects: Project[], query: string
  * starts at the first, or at the last going back. The open one itself is never the answer.
  */
 export function nextWaiting(ordered: Channel[], currentId: string | null, direction: 1 | -1): Channel | null {
+  /** How many steps are under a step, all the way down. */
   const count = ordered.length;
   let at = ordered.findIndex(channel => channel.id === currentId);
   if (at < 0) at = direction > 0 ? -1 : count;
   for (let step = 1; step <= count; step++) {
-    const candidate = ordered[(((at + direction * step) % count) + count) % count];
-    if (candidate.id !== currentId && candidate.waiting) return candidate;
+    const candidate = ordered.at((((at + direction * step) % count) + count) % count);
+    if (candidate && candidate.id !== currentId && candidate.waiting) return candidate;
   }
   return null;
 }
@@ -90,7 +95,7 @@ export function since(at: number, now: number): string {
   return days < 7 ? `${days}d` : `${Math.floor(days / 7)}w`;
 }
 
-/** Whether this computer stays awake: always, or while the agents of any of its chats work. */
+/** Whether this computer stays awake: always, or while any chat's agents work. */
 export function staysAwake(keepAwake: KeepAwake, channels: Channel[] | undefined): boolean {
-  return keepAwake === 'always' || (keepAwake === 'working' && !!channels?.some(channel => channel.working));
+  return keepAwake === 'always' || (keepAwake === 'working' && Boolean(channels?.some(channel => channel.working)));
 }

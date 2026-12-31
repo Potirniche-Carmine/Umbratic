@@ -1,7 +1,6 @@
 /**
- * The model's dictation into a chat's message box, kept apart from the box: it goes on while the person opens other
- * chats, the Board or Settings, writing into the draft of the chat it began in, whose box shows the words while that
- * chat is open. One goes at a time; the mic of any box ends it.
+ * On-device model dictation into a chat's message box: continues across chat switches, writing into the
+ * draft of the chat it began in. One runs at a time; clicking the mic in any box ends it.
  */
 import {draftOf, keepDraft} from './drafts';
 import type {Dictated, DictationDevice, DictationEngine, Settings} from './protocol';
@@ -9,6 +8,44 @@ import {joinSpeech, steadySpeech} from './speech';
 
 /** The model that takes dictation (`Speech` in `Composer.tsx`). */
 type Speech = {start(): Promise<number>; stop(id: number): Promise<string>; listen(heard: (dictated: Dictated) => void): () => void};
+
+export type SpeechSession = {cancel: (ask?: boolean) => void; finish?: () => void};
+
+/** Runs one on-device `speech` session, calling `onText` with cumulative spoken text and `onDone` when ended. */
+export function runLocalSpeech(speech: Speech, opts: {
+  alive: () => boolean;
+  onStart: (session: SpeechSession) => void;
+  onText: (spoken: string) => void;
+  onLoading: (loading: boolean) => void;
+  onDone: () => void;
+}) {
+  void speech.start().then(id => {
+    // Ended before it began: the microphone closes again.
+    if (!opts.alive()) {
+      void speech.stop(id).catch(() => null);
+      return;
+    }
+    let shown = '';
+    const emit = (spoken: string) => { shown = spoken; opts.onText(spoken); };
+    const over = () => { if (!opts.alive()) return; off(); opts.onDone(); };
+    const off = speech.listen(dictated => {
+      if (dictated.id !== id || !opts.alive()) return;
+      opts.onLoading(Boolean(dictated.loading) && !dictated.done);
+      // While it listens, a shorter say of the words shown leaves them as they are; its last words are all of it.
+      emit(dictated.done ? dictated.text : steadySpeech(shown, dictated.text));
+      if (dictated.done) over();
+    });
+    let finishing = false;
+    opts.onStart({
+      cancel: () => { off(); void speech.stop(id).catch(() => null); },
+      finish: () => {
+        if (finishing) return;
+        finishing = true;
+        void speech.stop(id).then(said => { if (opts.alive() && said) emit(said); over(); }, over);
+      },
+    });
+  }, () => { if (opts.alive()) opts.onDone(); });
+}
 
 /** This computer's dictation actions and settings, used regardless of which computer is open. */
 export type HomeDictation = {
@@ -45,90 +82,63 @@ export type Dictating = {channelId: string; starting: boolean; loading: boolean}
 
 let now: Dictating | null = null;
 let session = 0;
-/** Ends it at once, the words written staying. */
-let end: (() => void) | null = null;
-/** The model writes its last words, then it ends. */
-let finish: (() => void) | null = null;
+let active: SpeechSession | null = null;
 const watchers = new Set<() => void>();
 const writers = new Set<(channelId: string, text: string) => void>();
 
 function become(next: Dictating | null) {
   if (now === next || (now && next && now.channelId === next.channelId && now.starting === next.starting && now.loading === next.loading)) return;
   now = next;
-  watchers.forEach(watcher => watcher());
+  for (const w of watchers) w();
 }
 
 /** The dictation that goes, or null. */
-export function dictating(): Dictating | null {
-  return now;
-}
-
+export const dictating = (): Dictating | null => now;
 /** Calls `changed` each time a dictation starts, ends or loads. Returns what stops it. */
-export function onDictating(changed: () => void): () => void {
+export const onDictating = (changed: () => void) => {
   watchers.add(changed);
   return () => { watchers.delete(changed); };
-}
-
+};
 /** Calls `wrote` with the chat and all of its draft each time the words grow. Returns what stops it. */
-export function onDictated(wrote: (channelId: string, text: string) => void): () => void {
+export const onDictated = (wrote: (channelId: string, text: string) => void) => {
   writers.add(wrote);
   return () => { writers.delete(wrote); };
-}
+};
 
 /** Opens the microphone for `channelId`'s message box: the words go after what its draft holds once it is open. Does
  * nothing while another dictation goes or opens. */
 export function startDictating(speech: Speech, channelId: string) {
   if (now) return;
   const mine = ++session;
-  const isMine = () => session === mine;
+  let base = '';
   become({channelId, starting: true, loading: false});
-  speech.start().then(id => {
-    // Ended before it began: the microphone closes again.
-    if (!isMine()) { speech.stop(id).catch(() => undefined); return; }
-    const base = draftOf(channelId);
-    let shown = '';
-    const write = (spoken: string) => {
-      shown = spoken;
+  runLocalSpeech(speech, {
+    alive: () => session === mine,
+    onStart: s => {
+      base = draftOf(channelId);
+      active = s;
+      become({channelId, starting: false, loading: false});
+    },
+    onText: spoken => {
       const text = joinSpeech(base, spoken);
       keepDraft(channelId, text);
-      writers.forEach(wrote => wrote(channelId, text));
-    };
-    const over = () => {
-      if (!isMine()) return;
-      off();
-      end = null;
-      finish = null;
-      become(null);
-    };
-    const off = speech.listen(dictated => {
-      if (dictated.id !== id || !isMine()) return;
-      become({channelId, starting: false, loading: !!dictated.loading && !dictated.done});
-      // While it listens, a shorter say of the words shown leaves them as they are; its last words are all of it.
-      write(dictated.done ? dictated.text : steadySpeech(shown, dictated.text));
-      if (dictated.done) over();
-    });
-    end = () => { off(); speech.stop(id).catch(() => undefined); };
-    let finishing = false;
-    finish = () => {
-      if (finishing) return;
-      finishing = true;
-      speech.stop(id).then(said => { if (isMine() && said) write(said); over(); }, over);
-    };
-    become({channelId, starting: false, loading: false});
-  }, () => { if (isMine()) become(null); });
+      for (const wrote of writers) wrote(channelId, text);
+    },
+    onLoading: loading => become({channelId, starting: false, loading}),
+    onDone: () => { active = null; become(null); },
+  });
 }
 
 /** Ends it as the person does: the model writes its last words first. */
 export function finishDictating() {
-  if (finish) finish();
+  if (active?.finish) active.finish();
   else stopDictating();
 }
 
 /** Ends it at once, with the words already written. */
 export function stopDictating() {
   session++;
-  end?.();
-  end = null;
-  finish = null;
+  active?.cancel();
+  active = null;
   become(null);
 }

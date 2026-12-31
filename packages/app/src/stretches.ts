@@ -2,10 +2,7 @@ import type {Step, StepAct} from './protocol';
 import type {StepRow} from './runs';
 import {namesFile} from './syntax';
 
-/**
- * A part of an agent's log as it draws: something the agent wrote, or a stretch of the tools it used between two such,
- * which one line sums up. `key` is the id of its first step, the same for as long as the stretch grows.
- */
+/** A part of an agent's log: something it wrote, or a stretch of tools between two such. */
 export type Stretch =
   | {type: 'said'; key: string; row: StepRow}
   | {type: 'tools'; key: string; rows: StepRow[]};
@@ -14,15 +11,13 @@ export type Stretch =
 export function stretches(rows: StepRow[]): Stretch[] {
   const out: Stretch[] = [];
   let tools: StepRow[] | null = null;
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+  for (const row of rows) {
     if (row.step.kind === 'text') {
       tools = null;
       out.push({type: 'said', key: `said-${row.step.id}`, row});
-      continue;
-    }
-    if (tools) tools.push(row);
-    else {
+    } else if (tools) {
+      tools.push(row);
+    } else {
       tools = [row];
       out.push({type: 'tools', key: `tools-${row.step.id}`, rows: tools});
     }
@@ -30,21 +25,25 @@ export function stretches(rows: StepRow[]): Stretch[] {
   return out;
 }
 
+const BODY_ACTS: readonly [string, StepAct][] = [
+  ['Reading ', 'read'],
+  ['Editing ', 'edit'],
+  ['Writing ', 'edit'],
+  ['Running ', 'run'],
+  ['Searching the web', 'web'],
+  ['Searching', 'search'],
+  ['Added task ', 'taskAdded'],
+  ['Started task ', 'taskStarted'],
+  ['Completed task ', 'taskCompleted'],
+];
+
 /** What kind of thing a step did: as the engine says, or for a step kept before it said, as its words read. */
 export function actOf(row: StepRow): StepAct {
-  const step = row.step;
+  const {step} = row;
   if (step.act) return step.act;
   if (step.kind === 'output' || row.output) return 'run';
-  const body = step.body;
-  if (body.startsWith('Reading ')) return 'read';
-  if (body.startsWith('Editing ') || body.startsWith('Writing ')) return 'edit';
-  if (body.startsWith('Running ')) return 'run';
-  if (body.startsWith('Searching the web')) return 'web';
-  if (body.startsWith('Searching')) return 'search';
-  if (body === 'Working with a sub-agent') return 'agent';
-  if (body.startsWith('Added task ')) return 'taskAdded';
-  if (body.startsWith('Started task ')) return 'taskStarted';
-  if (body.startsWith('Completed task ')) return 'taskCompleted';
+  if (step.body === 'Working with a sub-agent') return 'agent';
+  for (const [prefix, act] of BODY_ACTS) if (step.body.startsWith(prefix)) return act;
   return 'other';
 }
 
@@ -57,17 +56,13 @@ function baseName(path: string): string {
 /** The names of the files a step read or changed: those it was given, or the one its words name. Empty for a step
  * that names none. */
 function filesOf(step: Step): string[] {
-  const out: string[] = [];
   if (step.detail) {
-    for (const line of step.detail.split('\n')) {
-      const path = line.trim();
-      if (path && namesFile(path)) out.push(baseName(path));
-    }
+    const out = step.detail.split('\n').map(l => l.trim()).filter(p => Boolean(p) && namesFile(p)).map(baseName);
     if (out.length) return out;
   }
   const space = step.body.indexOf(' ');
   const named = space > 0 ? step.body.slice(space + 1).trim() : '';
-  return named && namesFile(named) ? [baseName(named)] : out;
+  return named && namesFile(named) ? [baseName(named)] : [];
 }
 
 /** How each kind of action reads in the line, past tense: done once, and done `count` times. */
@@ -83,40 +78,35 @@ const SAID: Record<Exclude<StepAct, 'read' | 'edit'>, [string, (count: number) =
   other: ['used a tool', count => `used ${count} tools`],
 };
 
-/**
- * The line that sums up a stretch of tool steps, in the order each kind of action first comes: "Read app.ts, ran 3
- * commands", "Edited a.ts and b.ts", "Edited 6 files", "Added task 3 times". A file read or changed again counts once.
- */
+function describeAct(act: StepAct, count: number, files: Map<StepAct, Set<string>>): string {
+  if (act === 'read' || act === 'edit') {
+    const verb = act === 'read' ? 'read' : 'edited';
+    const named = count <= 2 ? [...(files.get(act) ?? [])] : [];
+    if (named.length && named.every(name => !name.startsWith('\0'))) return `${verb} ${named.join(' and ')}`;
+    return count === 1 ? `${verb} a file` : `${verb} ${count} files`;
+  }
+  const [once, more] = SAID[act];
+  return count === 1 ? once : more(count);
+}
+
+/** The line that sums up a stretch of tool steps, in the order each kind of action first comes. */
 export function summary(rows: StepRow[]): string {
   const order: StepAct[] = [];
   const counts = new Map<StepAct, number>();
   const files = new Map<StepAct, Set<string>>();
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+  for (const row of rows) {
     const act = actOf(row);
     if (!counts.has(act)) order.push(act);
     if (act === 'read' || act === 'edit') {
+      const seen = files.get(act) ?? new Set<string>();
       const named = filesOf(row.step);
-      let seen = files.get(act);
-      if (!seen) files.set(act, seen = new Set());
-      // A step that names no file counts as one file of its own.
-      if (named.length) for (const name of named) seen.add(name);
-      else seen.add(`\0${row.step.id}`);
+      for (const name of named.length ? named : [`\0${row.step.id}`]) seen.add(name);
+      files.set(act, seen);
       counts.set(act, seen.size);
-    } else counts.set(act, (counts.get(act) ?? 0) + 1);
-  }
-  const parts = order.map(act => {
-    const count = counts.get(act) ?? 0;
-    if (act === 'read' || act === 'edit') {
-      const verb = act === 'read' ? 'read' : 'edited';
-      // One file or two are named; more are counted.
-      const named = count <= 2 ? [...(files.get(act) ?? [])] : [];
-      if (named.length && named.every(name => !name.startsWith('\0'))) return `${verb} ${named.join(' and ')}`;
-      return count === 1 ? `${verb} a file` : `${verb} ${count} files`;
+    } else {
+      counts.set(act, (counts.get(act) ?? 0) + 1);
     }
-    const [once, more] = SAID[act];
-    return count === 1 ? once : more(count);
-  });
-  const line = parts.join(', ');
+  }
+  const line = order.map(act => describeAct(act, counts.get(act) ?? 0, files)).join(', ');
   return line.charAt(0).toUpperCase() + line.slice(1);
 }

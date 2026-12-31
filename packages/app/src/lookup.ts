@@ -1,5 +1,4 @@
-// What `@` offers over the message box, and how well what is typed names each: subagents at work, the lead's goal
-// command, files and folders of the channel's folder, the lead CLI's skills and commands, and its connectors.
+// What `@` offers over the message box, and fuzzy scoring matching the engine's `finder.rs`.
 import type {Connector, Found, Skill} from './protocol';
 import type {Mention} from './team';
 
@@ -7,27 +6,28 @@ const SEPARATOR = /[\s/\\_\-.:@#]/;
 const UPPER = /\p{Lu}/u;
 const LOWER = /\p{Ll}/u;
 
-const ASCII_SEP = new Uint8Array(128);
-for (const code of [9, 10, 11, 12, 13, 32, 47, 92, 95, 45, 46, 58, 64, 35]) ASCII_SEP[code] = 1;
-
 /** Whether a word starts at `at`: after a separator, or an upper-case letter after a lower-case one. */
 function startsWord(text: string, at: number): boolean {
-  const beforeCode = text.charCodeAt(at - 1);
-  const curCode = text.charCodeAt(at);
-  if (beforeCode < 128 && curCode < 128) {
-    return ASCII_SEP[beforeCode] === 1 || (beforeCode >= 97 && beforeCode <= 122 && curCode >= 65 && curCode <= 90);
-  }
-  const before = text[at - 1];
-  return SEPARATOR.test(before) || (LOWER.test(before) && UPPER.test(text[at]));
+  const before = text.slice(at - 1, at);
+  const cur = text.slice(at, at + 1);
+  return SEPARATOR.test(before) || (LOWER.test(before) && UPPER.test(cur));
 }
 
-function fastLower(text: string): string {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 128) return text.toLowerCase();
-    if (code >= 65 && code <= 90) return text.toLowerCase();
+function matchFrom(hay: string, text: string, needle: string, start: number): number | null {
+  let total = -Math.min(start, 5);
+  let last = -1;
+  let next = 0;
+  for (let at = start; at < hay.length && next < needle.length; at++) {
+    if (hay.slice(at, at + 1) !== needle.slice(next, next + 1)) continue;
+    total += 2;
+    if (at === 0) total += 20;
+    else if (startsWord(text, at)) total += 12;
+    if (last >= 0) total += last + 1 === at ? 20 : -2 * Math.min(at - last - 1, 3);
+    last = at;
+    next++;
   }
-  return text;
+  if (next < needle.length) return null;
+  return needle.length === hay.length ? total + 30 : total;
 }
 
 /**
@@ -36,36 +36,31 @@ function fastLower(text: string): string {
  * scattered through the text. The same as `score` in the engine's `finder.rs`.
  */
 export function score(query: string, text: string, preLowerNeedle?: string): number | null {
-  const needle = preLowerNeedle ?? fastLower(query);
-  const lower = fastLower(text);
+  const needle = preLowerNeedle ?? query.toLowerCase();
+  const lower = text.toLowerCase();
   // A letter that lowercases to more than one would move the others: such a text is matched as written.
   const hay = lower.length === text.length ? lower : text;
   if (!needle || needle.length > hay.length) return null;
   let best: number | null = null;
   for (let start = 0; start <= hay.length - needle.length; start++) {
-    if (hay[start] !== needle[0]) continue;
-    let total = -Math.min(start, 5);
-    let last = -1;
-    let next = 0;
-    for (let at = start; at < hay.length && next < needle.length; at++) {
-      if (hay[at] !== needle[next]) continue;
-      total += 2;
-      if (at === 0) total += 20;
-      else if (startsWord(text, at)) total += 12;
-      if (last >= 0) total += last + 1 === at ? 20 : -2 * Math.min(at - last - 1, 3);
-      last = at;
-      next++;
-    }
-    // A later start has fewer letters left to match in.
-    if (next < needle.length) break;
-    if (needle.length === hay.length) total += 30;
-    if (best === null || total > best) best = total;
+    if (hay.slice(start, start + 1) !== needle.slice(0, 1)) continue;
+    const val = matchFrom(hay, text, needle, start);
+    if (val === null) break;
+    if (best === null || val > best) best = val;
   }
   return best;
 }
 
 /** What an item is matched by: its name, and words that say more of it (a description, where it comes from). */
 type Named = {name: string; more?: (string | null | undefined)[]};
+
+function scoreMore(more: string, needle: string): number | null {
+  const lower = more.toLowerCase();
+  for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + 1)) {
+    if (at === 0 || startsWord(more, at)) return 10 - Math.min(at, 5) / 5;
+  }
+  return null;
+}
 
 /** How well `query` names an item: by its name above all; the rest counts only where a word of it starts with the query,
  * and never as much as the name. */
@@ -75,14 +70,8 @@ function scoreNamed(query: string, needle: string, named: Named): number | null 
   let best: number | null = null;
   for (const more of named.more ?? []) {
     if (!more) continue;
-    const lower = fastLower(more);
-    for (let at = lower.indexOf(needle); at >= 0; at = lower.indexOf(needle, at + 1)) {
-      if (at === 0 || startsWord(more, at)) {
-        const value = 10 - Math.min(at, 5) / 5;
-        if (best === null || value > best) best = value;
-        break;
-      }
-    }
+    const value = scoreMore(more, needle);
+    if (value !== null && (best === null || value > best)) best = value;
   }
   return best;
 }
@@ -90,12 +79,12 @@ function scoreNamed(query: string, needle: string, named: Named): number | null 
 /** The items `query` names, best first; as good ones keep their order. No query: all of them, in their order. */
 export function rank<T>(query: string, items: readonly T[], named: (item: T) => Named): T[] {
   if (!query) return [...items];
-  const needle = fastLower(query);
+  const needle = query.toLowerCase();
   const scored: {item: T; value: number; index: number}[] = [];
-  items.forEach((item, index) => {
+  for (const [index, item] of items.entries()) {
     const value = scoreNamed(query, needle, named(item));
     if (value !== null) scored.push({item, value, index});
-  });
+  }
   scored.sort((a, b) => b.value - a.value || a.index - b.index);
   return scored.map(entry => entry.item);
 }
@@ -104,11 +93,7 @@ export function rank<T>(query: string, items: readonly T[], named: (item: T) => 
 export type MentionKind = 'file' | 'folder' | 'skill' | 'subagent' | 'connector';
 
 export const KIND_LABELS: Record<MentionKind, string> = {
-  file: 'Files',
-  folder: 'Folders',
-  skill: 'Skills',
-  subagent: 'Subagents',
-  connector: 'Connectors',
+  file: 'Files', folder: 'Folders', skill: 'Skills', subagent: 'Subagents', connector: 'Connectors',
 };
 
 /** One row `@` offers. */
@@ -130,14 +115,11 @@ export const SECTIONS: {section: Section; title: string}[] = [
 ];
 
 /** The section an offer is listed in: the goal command with the other commands. */
-export function sectionOf(offer: Offer): Section {
-  return offer.kind === 'goal' ? 'command' : offer.kind;
-}
+export const sectionOf = (offer: Offer): Section => (offer.kind === 'goal' ? 'command' : offer.kind);
 
 /** How many of each a section shows: fewer while nothing is typed. */
 const MOST: Record<Exclude<Section, 'category'>, number> = {subagent: 5, file: 8, skill: 6, command: 5, connector: 4};
 const MOST_KIND = 12;
-
 const slug = (skill: Skill) => skill.name.replace(/^\/+/, '');
 
 /** The last part of a path, and a folder's with its `/`. */
@@ -149,13 +131,7 @@ export function baseName(found: Found): string {
 export type OfferSources = {
   mentions?: Mention[]; skills?: Skill[]; connectors?: Connector[];
   /** What the engine found for this query, best first. */
-  files?: Found[];
-  /** The lead CLI's goal command, where it has one: offered when what is typed is the start of "goal". */
-  goal?: string | null;
-  /** Narrow to one kind after the person picked it in the first `@` menu. */
-  kind?: MentionKind | null;
-  /** Whether the channel has a searchable folder or extra folder. Defaults to true. */
-  hasFiles?: boolean;
+  files?: Found[]; goal?: string | null; kind?: MentionKind | null; hasFiles?: boolean;
 };
 
 function uniqueSkills(skills?: Skill[]): Skill[] {
@@ -168,74 +144,63 @@ function uniqueSkills(skills?: Skill[]): Skill[] {
   });
 }
 
+const subagentOffer = (mention: Mention): Offer => ({kind: 'subagent', key: `subagent:${mention.handle}`, mention});
+const fileOffer = (found: Found): Offer => ({kind: 'file', key: `file:${found.path}`, found});
+const skillOffer = (skill: Skill): Offer => ({kind: 'skill', key: `skill:${slug(skill)}`, skill});
+const commandOffer = (skill: Skill): Offer => ({kind: 'command', key: `command:${slug(skill)}`, skill});
+const connectorOffer = (connector: Connector): Offer => ({kind: 'connector', key: `connector:${connector.name}`, connector});
+
 /** The first list `@` alone shows: any subagents at work, then the kinds available in this chat. */
 export function kindOffers({mentions, connectors, hasFiles = true}: Pick<OfferSources, 'mentions' | 'connectors' | 'hasFiles'>): Offer[] {
   const active = mentions ?? [];
-  const enabledConnectors = (connectors ?? []).filter(connector => connector.enabled);
   const categories: Offer[] = [];
   if (hasFiles) {
     categories.push({kind: 'category', key: 'category:file', target: 'file', label: KIND_LABELS.file});
     categories.push({kind: 'category', key: 'category:folder', target: 'folder', label: KIND_LABELS.folder});
   }
   categories.push({kind: 'category', key: 'category:skill', target: 'skill', label: KIND_LABELS.skill});
-  if (active.length > 0) {
-    categories.push({kind: 'category', key: 'category:subagent', target: 'subagent', label: KIND_LABELS.subagent});
-  }
-  if (enabledConnectors.length > 0) {
-    categories.push({kind: 'category', key: 'category:connector', target: 'connector', label: KIND_LABELS.connector});
-  }
+  if (active.length) categories.push({kind: 'category', key: 'category:subagent', target: 'subagent', label: KIND_LABELS.subagent});
+  if ((connectors ?? []).some(c => c.enabled)) categories.push({kind: 'category', key: 'category:connector', target: 'connector',
+    label: KIND_LABELS.connector});
+  return [...active.slice(0, MOST.subagent).map(subagentOffer), ...categories];
+}
+
+function skillKindOffers(query: string, skills: Skill[] | undefined, goal: string | null | undefined): Offer[] {
+  const needle = query.toLowerCase();
+  const ranked = rank(query, uniqueSkills(skills), s => ({name: slug(s), more: [s.description, s.from]}));
+  const showGoal = Boolean(goal) && (!needle || 'goal'.startsWith(needle));
   return [
-    ...active.slice(0, MOST.subagent).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
-    ...categories,
+    ...ranked.filter(s => s.kind !== 'command').slice(0, MOST_KIND).map(skillOffer),
+    ...(showGoal && goal ? [{kind: 'goal' as const, key: 'goal', command: goal}] : []),
+    ...ranked.filter(s => s.kind === 'command').slice(0, MOST_KIND).map(commandOffer),
   ];
+}
+
+function offersForKind(query: string, kind: MentionKind, src: OfferSources): Offer[] {
+  switch (kind) {
+    case 'file': return (src.files ?? []).filter(f => !f.folder).slice(0, MOST.file).map(fileOffer);
+    case 'folder': return (src.files ?? []).filter(f => f.folder).slice(0, MOST.file).map(fileOffer);
+    case 'subagent': return rank(query, src.mentions ?? [], m => ({name: m.handle, more: [m.name, m.number]})).slice(0, MOST_KIND).map(subagentOffer);
+    case 'connector': return rank(query, (src.connectors ?? []).filter(c => c.enabled), c => ({name: c.name, more: [c.target]})).slice(0,
+      MOST_KIND).map(connectorOffer);
+    case 'skill': return skillKindOffers(query, src.skills, src.goal);
+  }
 }
 
 /** Everything `@query` could be: with no query and no picked kind, subagents at work and the kinds; with a picked kind,
  * only that kind; with letters typed directly after `@`, everything across sections as before. */
-export function offersFor(query: string, {mentions, skills, connectors, files, goal, kind = null, hasFiles = true}: OfferSources): Offer[] {
+export function offersFor(query: string, src: OfferSources): Offer[] {
+  if (src.kind) return offersForKind(query, src.kind, src);
+  if (!query) return kindOffers(src);
   const needle = query.toLowerCase();
-  if (kind) {
-    switch (kind) {
-      case 'file':
-        return (files ?? []).filter(found => !found.folder).slice(0, MOST.file)
-          .map(found => ({kind: 'file' as const, key: `file:${found.path}`, found}));
-      case 'folder':
-        return (files ?? []).filter(found => found.folder).slice(0, MOST.file)
-          .map(found => ({kind: 'file' as const, key: `file:${found.path}`, found}));
-      case 'subagent':
-        return rank(query, mentions ?? [], mention => ({name: mention.handle, more: [mention.name, mention.number]}))
-          .slice(0, MOST_KIND).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention}));
-      case 'connector':
-        return rank(query, (connectors ?? []).filter(connector => connector.enabled), connector => ({name: connector.name, more: [connector.target]}))
-          .slice(0, MOST_KIND).map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector}));
-      case 'skill': {
-        const ranked = rank(query, uniqueSkills(skills), skill => ({name: slug(skill), more: [skill.description, skill.from]}));
-        const showGoal = !!goal && (!needle || 'goal'.startsWith(needle));
-        return [
-          ...ranked.filter(skill => skill.kind !== 'command').slice(0, MOST_KIND)
-            .map(skill => ({kind: 'skill' as const, key: `skill:${slug(skill)}`, skill})),
-          ...(showGoal ? [{kind: 'goal' as const, key: 'goal', command: goal}] : []),
-          ...ranked.filter(skill => skill.kind === 'command').slice(0, MOST_KIND)
-            .map(skill => ({kind: 'command' as const, key: `command:${slug(skill)}`, skill})),
-        ];
-      }
-    }
-  }
-  if (!query) {
-    return kindOffers({mentions, connectors, hasFiles});
-  }
-  const ranked = rank(query, uniqueSkills(skills), skill => ({name: slug(skill), more: [skill.description, skill.from]}));
+  const ranked = rank(query, uniqueSkills(src.skills), s => ({name: slug(s), more: [s.description, s.from]}));
   return [
-    ...rank(query, mentions ?? [], mention => ({name: mention.handle, more: [mention.name, mention.number]}))
-      .slice(0, MOST.subagent).map(mention => ({kind: 'subagent' as const, key: `subagent:${mention.handle}`, mention})),
-    ...(files ?? []).slice(0, MOST.file).map(found => ({kind: 'file' as const, key: `file:${found.path}`, found})),
-    ...ranked.filter(skill => skill.kind !== 'command').slice(0, MOST.skill)
-      .map(skill => ({kind: 'skill' as const, key: `skill:${slug(skill)}`, skill})),
-    ...(goal && needle && 'goal'.startsWith(needle) ? [{kind: 'goal' as const, key: 'goal', command: goal}] : []),
-    ...ranked.filter(skill => skill.kind === 'command').slice(0, MOST.command)
-      .map(skill => ({kind: 'command' as const, key: `command:${slug(skill)}`, skill})),
-    ...rank(query, (connectors ?? []).filter(connector => connector.enabled), connector => ({name: connector.name, more: [connector.target]}))
-      .slice(0, MOST.connector).map(connector => ({kind: 'connector' as const, key: `connector:${connector.name}`, connector})),
+    ...rank(query, src.mentions ?? [], m => ({name: m.handle, more: [m.name, m.number]})).slice(0, MOST.subagent).map(subagentOffer),
+    ...(src.files ?? []).slice(0, MOST.file).map(fileOffer),
+    ...ranked.filter(s => s.kind !== 'command').slice(0, MOST.skill).map(skillOffer),
+    ...(src.goal && 'goal'.startsWith(needle) ? [{kind: 'goal' as const, key: 'goal', command: src.goal}] : []),
+    ...ranked.filter(s => s.kind === 'command').slice(0, MOST.command).map(commandOffer),
+    ...rank(query, (src.connectors ?? []).filter(c => c.enabled), c => ({name: c.name, more: [c.target]})).slice(0, MOST.connector).map(connectorOffer),
   ];
 }
 

@@ -31,7 +31,6 @@ export function changesParts(landing: TaskLanding): ChangesPart[] {
 
 /** What one line of a unified diff is. */
 export type DiffLineKind = 'file' | 'meta' | 'hunk' | 'add' | 'remove' | 'context';
-
 export type DiffLine = {kind: DiffLineKind; text: string; path?: string};
 
 /** A unified diff, line by line: a file's header carries its path, so its lines can be coloured as its language. Git's
@@ -42,7 +41,8 @@ export function diffLines(diff: string): DiffLine[] {
   for (const text of diff.replace(/\n$/, '').split('\n')) {
     if (text.startsWith('diff --git ')) {
       const match = / b\/(.+)$/.exec(text);
-      out.push({kind: 'file', text: match ? match[1] : text.slice(11), path: match?.[1]});
+      const path = match?.at(1);
+      out.push({kind: 'file', text: path ?? text.slice(11), path});
       inHeader = true;
     } else if (inHeader && !text.startsWith('@@')) {
       // Git's own header lines say nothing a person reads, but that a file is binary.
@@ -50,13 +50,9 @@ export function diffLines(diff: string): DiffLine[] {
     } else if (text.startsWith('@@')) {
       inHeader = false;
       out.push({kind: 'hunk', text});
-    } else if (text.startsWith('+')) {
-      out.push({kind: 'add', text});
-    } else if (text.startsWith('-')) {
-      out.push({kind: 'remove', text});
-    } else {
-      out.push({kind: 'context', text});
-    }
+    } else if (text.startsWith('+')) out.push({kind: 'add', text});
+    else if (text.startsWith('-')) out.push({kind: 'remove', text});
+    else out.push({kind: 'context', text});
   }
   return out;
 }

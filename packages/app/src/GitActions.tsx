@@ -18,7 +18,8 @@ import {themed, useTheme} from './theme';
 export const GitActions = memo(function GitActions({channel, load, onSend}: {
   channel: Channel; load: (channelId: string) => Promise<GitState | null>; onSend: (body: string) => void;
 }) {
-  const {colors} = useTheme(); const styles = useStyles();
+  const {colors} = useTheme();
+  const styles = useStyles();
   const {actions, take} = useGitActions(channel, load, onSend);
   if (!actions.length) return null;
   return <View style={styles.row}>
@@ -45,16 +46,18 @@ export function useGitActions(channel: Channel, load: (channelId: string) => Pro
     setKnown(null);
     if (!ready) return;
     let open = true;
-    load(id).then(git => { if (open) setKnown({id, git}); }, () => undefined);
+    void load(id).then(git => { if (open) setKnown({id, git}); }, () => {});
     return () => { open = false; };
   }, [id, folder, worktree, ready, load]);
   const actions = known?.id === id ? gitActions(known.git, channel) : [];
-  return {actions, take: action => { setKnown(null); onSend(action.message); }};
+  return {actions, take: action => {
+    setKnown(null);
+    onSend(action.message);
+  }};
 }
 
 const useStyles = themed(colors => StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1},
-  // Header chips' size and hairline, on the raised surface the queued line has.
   chip: {borderRadius: 7, backgroundColor: colors.raised, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.inputBorder},
   press: {height: 26, justifyContent: 'center', paddingHorizontal: 8, borderRadius: 7},
   label: {fontSize: 12.5, color: colors.secondary},
