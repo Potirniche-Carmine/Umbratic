@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskNeedsYou, taskOpen, taskThread,
-  withWaitingTasks, workingWho} from '../../packages/app/src/tasks.ts';
+import {clockTime, movedLine, needsYou, notesCount, openTaskOf, pausedLine, suggestedReply, taskStatusLabel, placeTasks, repliesLabel, replyPlaceholder, statusWord, stepsByMessage, taskOpen, taskThread,
+  withAsking, workingWho} from '../../packages/app/src/tasks.ts';
 
 const author = {name: 'Codex', role: 'worker', provider: 'codex', model: 'gpt'};
 const message = (seq, from, extra = {}) => ({id: `m${seq}`, channelId: 'c', runId: 'r', seq, from, to: [], kind: 'message', main: true, body: '', verdict: null,
@@ -22,10 +22,10 @@ test('a task hangs under the lead message it names, else the newest lead message
   assert.deepEqual(placeTasks(main, []), {});
   // Tasks under one message are in the order they were started, by number.
   assert.deepEqual(placeTasks(main, [task('10', {rootSeq: 7}), task('9', {rootSeq: 7})]).m7.map(item => item.id), ['9', '10']);
-  // Once the lead is done with a task it has no row, unless its changes wait on the person.
+  // Once the lead is done with a task it has no row.
   const over = placeTasks(main, [task('1', {rootSeq: 2, status: 'done'}), task('2', {rootSeq: 2, status: 'stopped'}),
     task('3', {rootSeq: 7, status: 'stopped', landing: {status: 'blocked'}}), task('4', {rootSeq: 7, status: 'queued'})]);
-  assert.deepEqual(Object.fromEntries(Object.entries(over).map(([id, list]) => [id, list.map(item => item.id)])), {m7: ['3', '4']});
+  assert.deepEqual(Object.fromEntries(Object.entries(over).map(([id, list]) => [id, list.map(item => item.id)])), {m7: ['4']});
   assert.deepEqual(placeTasks(main, [task('1', {status: 'done'})]), {});
 });
 
@@ -36,13 +36,10 @@ test("a task's thread is its messages, oldest first", () => {
   assert.deepEqual(taskThread(list, '3'), []);
 });
 
-test('a status reads as one word, and only a task with a blocked landing needs the person', () => {
+test('a status reads as one word, and a task waits on the lead, held-up changes too', () => {
   assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(statusWord), ['Working', 'Waiting', 'Done', 'Failed', 'Stopped']);
-  assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(status => taskNeedsYou({status})), [false, false, false, false, false]);
-  assert.equal(taskNeedsYou({status: 'waiting', landing: {status: 'blocked'}}), true);
-  assert.equal(taskNeedsYou({status: 'done', landing: {status: 'blocked'}}), true);
   assert.equal(taskStatusLabel({status: 'waiting', resumesAt: null}), 'Waiting on lead');
-  assert.equal(taskStatusLabel({status: 'waiting', resumesAt: null, landing: {status: 'blocked'}}), 'Waiting');
+  assert.equal(taskStatusLabel({status: 'waiting', resumesAt: null, landing: {status: 'blocked'}}), 'Waiting on lead');
   assert.deepEqual(['working', 'waiting', 'done', 'failed', 'stopped'].map(status => taskOpen({status})), [true, true, false, true, false]);
   assert.equal(replyPlaceholder({status: 'working', handle: 'worker-2'}), 'Reply to Worker 2…');
   assert.equal(replyPlaceholder({status: 'done', handle: 'worker-2'}), 'This task is over');
@@ -50,23 +47,20 @@ test('a status reads as one word, and only a task with a blocked landing needs t
   assert.equal(repliesLabel(3), '3 replies');
 });
 
-test('a channel needs the person when its lead asked or a task landing was blocked, not when a worker waits on the lead', () => {
-  assert.equal(needsYou(channel('a'), undefined), false);
-  assert.equal(needsYou(channel('a'), [task('1'), task('2', {status: 'done'})]), false);
-  assert.equal(needsYou(channel('a'), [task('1', {status: 'waiting'})]), false);
-  assert.equal(needsYou(channel('a'), [task('1', {status: 'waiting', landing: {status: 'blocked'}})]), true);
-  assert.equal(needsYou(channel('a', {waiting: 'stopped'}), []), true);
-  // An agent that asks before it uses a tool waits on the person too.
-  assert.equal(needsYou(channel('a', {asking: {id: 'r-1', agent: 'Worker 1', tool: 'Bash', detail: 'make'}}), []), true);
-  const list = [channel('a'), channel('b'), channel('c', {waiting: 'stopped'})];
-  const shown = withWaitingTasks(list, {b: [task('1', {status: 'waiting', landing: {status: 'blocked'}})], c: [task('1', {status: 'waiting'})]});
+test('a channel needs the person when its lead or an agent asks, or its run stopped', () => {
+  assert.equal(needsYou(channel('a')), false);
+  assert.equal(needsYou(channel('a', {waiting: 'stopped'})), true);
+  const asking = {id: 'r-1', agent: 'Worker 1', tool: 'Bash', detail: 'make'};
+  assert.equal(needsYou(channel('a', {asking})), true);
+  const list = [channel('a'), channel('b', {asking}), channel('c', {waiting: 'stopped'})];
+  const shown = withAsking(list);
   assert.deepEqual(shown.map(item => item.waiting), [null, 'question', 'stopped']);
   assert.equal(shown[0], list[0]);
   // Re-running with an unchanged waiting channel keeps the same derived object reference.
-  const shownAgain = withWaitingTasks(list, {a: [task('2')], b: [task('1', {status: 'waiting', landing: {status: 'blocked'}})], c: [task('1', {status: 'waiting'})]});
-  assert.equal(shownAgain[1], shown[1]);
-  // A worker waiting on the lead leaves the list unchanged, so nothing draws again.
-  assert.equal(withWaitingTasks(list, {a: [task('1', {status: 'waiting'})]}), list);
+  assert.equal(withAsking(list)[1], shown[1]);
+  // With no one asking the list is the same, so nothing draws again.
+  const calm = [channel('a')];
+  assert.equal(withAsking(calm), calm);
 });
 
 test("a worker's open task is its newest one still working or waiting", () => {
@@ -116,7 +110,6 @@ test('a task paused at a usage limit says until when; any other says its word', 
   // A paused task is still open, and its worker is still on it.
   assert.equal(taskOpen({status: 'paused'}), true);
   assert.equal(openTaskOf([task('1', {status: 'paused'})], 'worker-1')?.id, '1');
-  assert.equal(taskNeedsYou({status: 'paused'}), false);
 });
 
 test('a paused channel says until when, and whose limits', () => {
@@ -126,9 +119,8 @@ test('a paused channel says until when, and whose limits', () => {
   assert.equal(pausedLine({pausedUntil: at, pausedBy: ['codex']}, clis, [], now), 'Paused until 3:40 PM · Codex limit');
   assert.equal(pausedLine({pausedUntil: at, pausedBy: ['claude', 'codex', 'grok']}, clis, [], now), 'Paused until 3:40 PM · Claude Code, Codex and Grok Build limits');
   assert.equal(pausedLine({pausedUntil: null, pausedBy: []}, clis, [], now), null);
-  // It waits on no one: no needs-you dot for a task that waits in it either.
-  const paused = channel('a', {pausedUntil: at, pausedBy: ['claude']});
-  assert.equal(withWaitingTasks([paused], {a: [task('1', {status: 'waiting'})]})[0].waiting, null);
+  // It waits on no one.
+  assert.equal(withAsking([channel('a', {pausedUntil: at, pausedBy: ['claude']})])[0].waiting, null);
 });
 
 test('a moved line names where the work went and until when the CLI it left is at its limit', () => {

@@ -33,13 +33,12 @@ test('the Board puts every channel’s tasks in the column they belong in, newes
     gone: [task('1', 'gone', {status: 'waiting'})],
   };
   assert.deepEqual(ids(boardColumns(tasksById, channels, NOW)), [
-    // A task git would not take waits on the person; a lead's question is a card of its own.
-    // A task waiting on the lead (no blocked landing) stays in Working instead of Needs you.
-    ['needs', ['a/2', 'a/6', 'b/question']],
-    ['working', ['b/1', 'a/3', 'a/1']],
+    // A lead's question is a card of its own. A task waits on the lead, also while git would not take its changes.
+    ['needs', ['b/question']],
+    ['working', ['b/1', 'a/3', 'a/1', 'a/6']],
     ['scheduled', []],
     // Over a week ago drops off; tasks of DMs and of channels that are gone are left out, and a DM nobody wrote in has no card.
-    ['done', ['a/5', 'a/4']],
+    ['done', ['a/2', 'a/5', 'a/4']],
   ]);
 });
 
@@ -171,12 +170,12 @@ test('an archived chat of either kind is no card, whatever it is doing', () => {
   assert.deepEqual(ids(columns), [['needs', []], ['working', []], ['scheduled', []], ['done', ['shown/chat']]]);
 });
 
-test('without workers a task has a card only while it needs the person, not while it waits on the lead', () => {
+test('without workers a task has no card', () => {
   const channels = [channel('a', {waiting: 'question', question: 'Which?', repliedAt: NOW - 50}), chat('c', {working: true, repliedAt: NOW - 5})];
   const tasksById = {a: [task('1', 'a', {status: 'waiting', updatedAt: NOW - 100}), task('2', 'a'), task('3', 'a', {status: 'done'}),
     task('4', 'a', {status: 'done', landing: landing({status: 'blocked'}), updatedAt: NOW - 200})]};
   assert.deepEqual(ids(boardColumns(tasksById, channels, NOW, [], false)), [
-    ['needs', ['a/question', 'a/4']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
+    ['needs', ['a/question']], ['working', ['c/chat']], ['scheduled', []], ['done', []],
   ]);
 });
 

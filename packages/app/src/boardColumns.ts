@@ -24,11 +24,6 @@ export type BoardColumn = {id: BoardColumnId; title: string; cards: BoardCard[]}
 
 const TITLES: Record<BoardColumnId, string> = {needs: 'Needs you', working: 'Working', scheduled: 'Scheduled', done: 'Done'};
 
-/** A task waits on the person when git would not take its changes. */
-export function taskNeedsPerson(task: Pick<Task, 'status' | 'landing'>): boolean {
-  return task.landing?.status === 'blocked';
-}
-
 const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
 
 /**
@@ -38,7 +33,7 @@ const newest = (a: BoardCard, b: BoardCard) => b.at - a.at;
  * the last `hours` (newest first, at most `DONE_MOST`). A direct chat is a card of its own: in Needs you while it
  * waits on the person, in Working while it works or is paused at a limit, else in Done once its model has replied in
  * those hours. Archived chats of either kind are left out. Tasks of a chat that is gone, and of direct chats, are left
- * out. Without `workers` a worker's task has a card only while it needs the person.
+ * out. Without `workers` a worker's task has no card.
  */
 export function boardColumns(tasksById: Record<string, Task[] | undefined>, channels: Channel[], now = Date.now(), automations: Automation[] = [], workers = true, hours = 168): BoardColumn[] {
   const live = new Set<string>();
@@ -61,17 +56,13 @@ export function boardColumns(tasksById: Record<string, Task[] | undefined>, chan
       needs.push({kind: 'question', key: `${channel.id}/question`, channel, at: lastAt(channel)});
     }
   }
-  for (const channelId in tasksById) {
+  if (workers) for (const channelId in tasksById) {
     if (!live.has(channelId)) continue;
     const tasks = tasksById[channelId];
     if (!tasks || !tasks.length) continue;
     for (let i = 0; i < tasks.length; i++) {
       const task = tasks[i];
-      if (task.landing?.status === 'blocked') {
-        needs.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});
-      } else if (!workers) {
-        continue;
-      } else if (task.status === 'working' || task.status === 'waiting' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
+      if (task.status === 'working' || task.status === 'waiting' || task.status === 'paused' || task.status === 'queued' || task.status === 'reviewing') {
         working.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.createdAt});
       } else if (task.updatedAt >= since) {
         done.push({kind: 'task', key: `${task.channelId}/${task.id}`, task, at: task.updatedAt});

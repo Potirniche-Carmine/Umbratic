@@ -15,7 +15,8 @@ export type ChangesActions = {
 
 /**
  * One quiet line for where a finished task's changes went: `Changed 4 files · +120 −8 · View · Undo · Push · Open PR`.
- * What could not be done reads under it, in place, unless it is `said` just above it already.
+ * What could not be done reads under it, in place, unless it is `said` just above it already: quietly while the lead
+ * clears the way for changes git would not take.
  */
 export const ChangesLine = memo(function ChangesLine({task, actions, said}: {task: Task; actions: ChangesActions; said?: string}) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -55,7 +56,7 @@ export const ChangesLine = memo(function ChangesLine({task, actions, said}: {tas
         </Hoverable> : <Text selectable={false} numberOfLines={1} style={styles.done}>{part.label}</Text>}
       </View>)}
     </View>
-    {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}
+    {error ? <Text accessibilityRole="alert" style={[styles.error, !failed && landing.status === 'blocked' && {color: colors.muted}]}>{error}</Text> : null}
   </View>;
 });
 

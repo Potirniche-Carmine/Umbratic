@@ -1685,12 +1685,13 @@ pub async fn apply_to_base(
     copy_ignored: &[String],
     how: Apply<'_>,
 ) -> Result<Applied, String> {
-    let again = match how {
-        Apply::Merge { .. } => "then try Apply again.",
-        Apply::Squash { .. } => "then press Try again.",
+    // A DM's person reads what to do about it; a task's lead is told by `team::not_applied`.
+    let then = |what: &str| match how {
+        Apply::Merge { .. } => format!(" {what}, then try Apply again."),
+        Apply::Squash { .. } => String::new(),
     };
     let Some(now) = folder_branch(paths, repo_root).await else {
-        return Ok(Applied::Stopped { branch: None, reason: format!("Your folder is not on a branch right now. Switch it to a branch, {again}") });
+        return Ok(Applied::Stopped { branch: None, reason: format!("Your folder is not on a branch right now.{}", then("Switch it to a branch")) });
     };
     if base_branch.is_some_and(|base| base != now) {
         return Ok(Applied::Moved { now });
@@ -1709,7 +1710,7 @@ pub async fn apply_to_base(
         Apply::Merge { branch, .. } => {
             let status_out = paths.git(repo_root, &["status", "--porcelain", "--untracked-files=no"]).await?;
             if status_out.success && !status_out.stdout.trim().is_empty() {
-                return stop(format!("Your folder has unsaved changes. Save or undo them first, {again}"));
+                return stop(format!("Your folder has unsaved changes.{}", then("Save or undo them first")));
             }
             let branch_ref = format!("refs/heads/{branch}");
             if !ref_exists(paths, repo_root, &branch_ref).await? {
@@ -1722,8 +1723,7 @@ pub async fn apply_to_base(
             Squashed::Empty => return Ok(Applied::Nothing),
             Squashed::Conflict(files) => {
                 return stop(format!(
-                    "{now} has changed in {} since this task started, in the same places. Reply here to have the worker bring {now} into its work, \
-                     or change those files back, {again}",
+                    "{now} has changed in {} since this task started, in the same places.",
                     some_names(&files)
                 ))
             }
@@ -1733,15 +1733,16 @@ pub async fn apply_to_base(
     let standing = local_files_in_the_way(paths, repo_root, &base_ref, &target).await?;
     if !standing.is_empty() {
         return stop(format!(
-            "Your folder has local files that would be overwritten by these changes: {}. Move or save them first, {again}",
-            some_names(&standing)
+            "Your folder has local files that would be overwritten by these changes: {}.{}",
+            some_names(&standing),
+            then("Move or save them first")
         ));
     }
     if let Apply::Squash { .. } = how {
         let local = local_changes_in(paths, repo_root, &base_ref, &target).await?;
         if !local.is_empty() {
             return stop(format!(
-                "Your folder has unsaved changes in {}, which these changes also change. Save or undo them there, {again}",
+                "Your folder has unsaved changes in {}, which these changes also change.",
                 some_names(&local)
             ));
         }
@@ -1768,13 +1769,14 @@ pub async fn apply_to_base(
     let _ = paths.git(repo_root, &["merge", "--abort"]).await;
     if !conflicts.is_empty() {
         return stop(format!(
-            "Could not apply cleanly because {now} also changed: {}. Have the team update its changes to match {now}, {again}",
-            conflicts.join(", ")
+            "Could not apply cleanly because {now} also changed: {}.{}",
+            conflicts.join(", "),
+            then(&format!("Have the team update its changes to match {now}"))
         ));
     }
     let lower = merged.stderr.to_ascii_lowercase();
     if lower.contains("untracked working tree files") || lower.contains("would be overwritten") {
-        return stop(format!("Your folder has local files that would be overwritten by these changes. Move or save them first, {again}"));
+        return stop(format!("Your folder has local files that would be overwritten by these changes.{}", then("Move or save them first")));
     }
     stop(sanitize_git_error(&format!("Could not apply cleanly to {now}."), &merged.stderr))
 }
@@ -2647,7 +2649,7 @@ mod tests {
         let head = rev_parse(&paths, &repo, "HEAD").await.unwrap();
         let Applied::Stopped { branch, reason } = squash(&paths, &repo, &wt.team_dir, &third, "Greet").await else { panic!() };
         assert_eq!(branch.as_deref(), Some("main"));
-        assert_eq!(reason, "Your folder has unsaved changes in README.md, which these changes also change. Save or undo them there, then press Try again.");
+        assert_eq!(reason, "Your folder has unsaved changes in README.md, which these changes also change.");
         assert_eq!(rev_parse(&paths, &repo, "HEAD").await.unwrap(), head);
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nmine\n");
 

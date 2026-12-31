@@ -10,13 +10,12 @@ function byNumber(a: Task, b: Task): number {
  * Which message of the main chat each task's row hangs under, by message id: the lead's message whose `seq` is the
  * task's `rootSeq`; failing that, the newest lead message at or before it; failing that (the lead has said nothing
  * yet, or that message is not loaded), the message the task was started after, so that it stays there. `main` is the
- * main chat, oldest first. Only a task still under way, or one whose changes wait on the person, has a row: once the
- * lead is done with it, it has none.
+ * main chat, oldest first. Only a task still under way has a row: once the lead is done with it, it has none.
  */
 export function placeTasks(main: Message[], all: Task[]): Record<string, Task[]> {
   const out: Record<string, Task[]> = {};
   if (!all.length || !main.length) return out;
-  const tasks = all.filter(task => taskOpen(task) || taskNeedsYou(task));
+  const tasks = all.filter(taskOpen);
   if (!tasks.length) return out;
   const leads: Message[] = [];
   for (let i = 0; i < main.length; i++) {
@@ -91,10 +90,10 @@ export function pausedUntil(until: number, now = Date.now()): string {
 }
 
 /** What a task's row and its thread say of where it stands: "Paused until 3:40 PM" for one paused at a usage limit, or
- * "Waiting on lead" when it waits for the lead rather than the person. */
-export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt' | 'landing'>, now = Date.now()): string {
+ * "Waiting on lead" when it reported back or its changes are held up: a task never waits on the person. */
+export function taskStatusLabel(task: Pick<Task, 'status' | 'resumesAt'>, now = Date.now()): string {
   if (task.status === 'paused' && task.resumesAt) return pausedUntil(task.resumesAt, now);
-  if (task.status === 'waiting' && task.landing?.status !== 'blocked') return 'Waiting on lead';
+  if (task.status === 'waiting') return 'Waiting on lead';
   return statusWord(task.status);
 }
 
@@ -154,27 +153,22 @@ export function replyPlaceholder(task: Pick<Task, 'status' | 'handle'>): string 
   return taskOpen(task) ? `Reply to ${roleLabel(task.handle)}…` : 'This task is over';
 }
 
-/** Whether a task waits on the person: git would not take its changes. */
-export function taskNeedsYou(task: Pick<Task, 'status' | 'landing'>): boolean {
-  return task.landing?.status === 'blocked';
-}
-
-/** Whether a channel waits on the person: its lead asked, its run stopped, one of its tasks waits, or an agent asks
- * before it uses a tool. */
-export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>, tasks: Task[] | undefined): boolean {
-  return !!channel.waiting || !!channel.asking || !!tasks?.some(taskNeedsYou);
+/** Whether a channel waits on the person: its lead asked, its run stopped, or an agent asks before it uses a
+ * tool. Its tasks wait on the lead. */
+export function needsYou(channel: Pick<Channel, 'waiting' | 'asking'>): boolean {
+  return !!channel.waiting || !!channel.asking;
 }
 
 const waitingChannelCache = new WeakMap<Channel, Channel>();
 
 /**
- * The channels as the sidebar and the Board show them: one with a task waiting on the person waits as if its lead had asked.
+ * The channels as the sidebar and the Board show them: one with an agent that asks waits as if its lead had asked.
  * The same objects when nothing changes, so what draws them does not draw again.
  */
-export function withWaitingTasks(channels: Channel[], tasksById: Record<string, Task[]>): Channel[] {
+export function withAsking(channels: Channel[]): Channel[] {
   let changed = false;
   const out = channels.map(channel => {
-    if (channel.waiting || channel.pausedUntil || !needsYou(channel, tasksById[channel.id])) return channel;
+    if (channel.waiting || channel.pausedUntil || !needsYou(channel)) return channel;
     changed = true;
     let derived = waitingChannelCache.get(channel);
     if (!derived) {

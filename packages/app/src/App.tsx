@@ -58,7 +58,7 @@ import {FeedbackDialog, FeedbackLink} from './FeedbackDialog';
 import {TaskThread} from './TaskThread';
 import {type ChangesActions} from './ChangesLine';
 import {DiffView} from './DiffView';
-import {openTaskOf, pausedLine, suggestedReply, taskThread, withWaitingTasks} from './tasks';
+import {openTaskOf, pausedLine, suggestedReply, taskThread, withAsking} from './tasks';
 import {activeChords, bindingError, rebind, shortcutAction, withShortcut, worksWhileTyping, type ShortcutEvent} from './shortcuts';
 import {Sidebar, SIDEBAR_WIDTH, type SidebarEnvironments} from './Sidebar';
 import {ThemeProvider, themed, useTheme} from './theme';
@@ -884,11 +884,11 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
 
   const providers = snapshot?.providers;
   const snapshotTeam = snapshot?.team;
-  // A channel with a task waiting on the person waits on them in the sidebar, on the Board and for the shortcuts.
+  // A channel with an agent that asks waits on the person in the sidebar, on the Board and for the shortcuts.
   const prevChannelsRef = useRef<Channel[] | undefined>(undefined);
   const channels = useMemo(() => {
     if (!snapshot?.channels) { prevChannelsRef.current = undefined; return undefined; }
-    const next = withWaitingTasks(snapshot.channels, tasksById);
+    const next = withAsking(snapshot.channels);
     const prev = prevChannelsRef.current;
     if (prev && prev.length === next.length) {
       let same = true;
@@ -899,7 +899,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     }
     prevChannelsRef.current = next;
     return next;
-  }, [snapshot?.channels, tasksById]);
+  }, [snapshot?.channels]);
   const messages = channel ? (messagesById[channel.id] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES;
   const runs = useMemo(() => groupRuns(messages), [messages]);
   const activity = channelId ? (activityById[channelId] ?? EMPTY_ACTIVITY) : EMPTY_ACTIVITY;

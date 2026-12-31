@@ -6880,7 +6880,6 @@ impl Engine {
             Some(landing) if landing.status == TaskLandingStatus::Blocked => {
                 let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
                 let reason = landing.error.clone().unwrap_or_default();
-                self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &reason, None, context.team.first().map(Author::from));
                 said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
             }
             Some(landing) => {
@@ -7004,8 +7003,7 @@ impl Engine {
                     };
                     let _ = self.store.set_task_landing(&channel_id, &kept.task.id, Some(&blocked));
                     let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
-                    self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &error, None, context.team.first().map(Author::from));
-                    said.push_str(&format!("\n\n{error}"));
+                    said.push_str(&format!("\n\n{}", team::not_applied(&blocked.branch, &error, &context.person)));
                     self.task_changed(&channel_id, &kept.task.id);
                     self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
                     return;
@@ -7018,7 +7016,6 @@ impl Engine {
             Some(landing) if landing.status == TaskLandingStatus::Blocked => {
                 let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
                 let reason = landing.error.clone().unwrap_or_default();
-                self.say_in_task(&kept, LEAD, USER, MessageKind::Error, &reason, None, context.team.first().map(Author::from));
                 said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
             }
             Some(landing) => {
@@ -7053,7 +7050,7 @@ impl Engine {
                 let (branch, commit, error) = match applied {
                     worktrees::Applied::Done { branch, commit } => (branch, Some(commit), None),
                     worktrees::Applied::Nothing => return Ok(None),
-                    worktrees::Applied::Moved { now } => (now, None, Some("Your folder moved to another branch. Press Try again.".to_owned())),
+                    worktrees::Applied::Moved { now } => (now, None, Some("Your folder moved to another branch.".to_owned())),
                     worktrees::Applied::Stopped { branch, reason } => (branch.unwrap_or_default(), None, Some(reason)),
                 };
                 let changed = match &commit {

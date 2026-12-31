@@ -610,10 +610,13 @@ pub fn applied(branch: &str, commit: &str) -> String {
     format!("Applied to {branch} as {}.", short(commit))
 }
 
-/// What finish_task says of a task whose changes git would not land: the task waits for the person.
+/// What finish_task says of a task whose changes git would not land: the task waits for the lead, who
+/// clears the way and finishes it again. The person is asked only about edits of their own.
 pub fn not_applied(branch: &str, reason: &str, person: &str) -> String {
     let branch = if branch.is_empty() { "the folder".to_owned() } else { branch.to_owned() };
-    format!("Its changes are not applied to {branch} yet: {reason} The task waits until {person} sees to it.")
+    format!("Its changes are not applied to {branch} yet: {reason} The task waits for you: clear the way, then call `finish_task` again. \
+         Commit the unsaved changes if they are yours, or have the worker bring the branch into its work with `message_task`. \
+         Never discard or commit edits you did not make: ask {person} about those, and about nothing else here.")
 }
 
 /// What the lead reads when the person lands a task's changes that were held up.

@@ -322,19 +322,19 @@ async fn landing_flow_end_to_end() {
     let id = protected["id"].as_str().unwrap();
     assert!(asked.contains(&format!("pr create --repo github.com/acme/demo --base release/1.2 --head umbratic/general/task-{id} --title Protected --body ")), "{asked}");
 
-    // 6. The person's unsaved edit of a file the task changes: nothing changes, the task waits with why in its
-    // thread and in finish_task's answer, and Try again lands it once the edit is gone.
+    // 6. The person's unsaved edit of a file the task changes: nothing changes, the task waits for the lead, who
+    // reads why in finish_task's answer, with no error written to the person, and Try again lands it once the edit is gone.
     std::fs::write(repo.join("shared.txt"), "my unsaved edit\n").unwrap();
     let head = git(&repo, &["rev-parse", "HEAD"]);
     run_prompt(&engine, &ws, "Edit shared").await;
     let shared = task(&engine, &ws, "Shared").await;
-    let why = "Your folder has unsaved changes in shared.txt, which these changes also change. Save or undo them there, then press Try again.";
+    let why = "Your folder has unsaved changes in shared.txt, which these changes also change.";
     assert_eq!((&shared["status"], &shared["landing"]["status"], &shared["landing"]["error"]), (&json!("waiting"), &json!("blocked"), &json!(why)));
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "my unsaved edit\n");
     assert!(std::fs::read_to_string(state.join("reviews")).unwrap_or_default().contains(why));
     let messages = ask(&engine, "channels.open", json!({"id": ws})).await["messages"].clone();
-    assert!(messages.as_array().unwrap().iter().any(|m| m["thread"] == shared["id"] && m["kind"] == "error" && m["body"] == why));
+    assert!(!messages.as_array().unwrap().iter().any(|m| m["thread"] == shared["id"] && m["kind"] == "error"));
     let still = on_task(&engine, "tasks.apply", &ws, &shared).await;
     assert_eq!((&still["status"], &still["landing"]["status"]), (&json!("waiting"), &json!("blocked")));
     git(&repo, &["checkout", "--", "shared.txt"]);
@@ -370,7 +370,7 @@ async fn landing_flow_end_to_end() {
         .expect("failing task should appear on the board");
     assert_eq!((&board_task["status"], &board_task["landing"]["status"]), (&json!("waiting"), &json!("blocked")));
     let messages = ask(&engine, "channels.open", json!({"id": ws})).await["messages"].clone();
-    assert!(messages.as_array().unwrap().iter().any(|m| m["thread"] == failing["id"] && m["kind"] == "error" && m["body"] == error));
+    assert!(!messages.as_array().unwrap().iter().any(|m| m["thread"] == failing["id"] && m["kind"] == "error"));
 
     std::fs::remove_file(&fail_land).unwrap();
     let id = failing["id"].as_str().unwrap();
