@@ -1,8 +1,14 @@
-import type {AskQuestion, Asking} from './protocol';
+import type {Approval, AskQuestion, Asking} from './protocol';
 
 /** What an agent would do with the app it asks about: open it, or use the one that is open. */
 export function appVerb(asking: Asking): 'open' | 'use' {
   return asking.tool === 'Use app' ? 'use' : 'open';
+}
+
+/** What is always allowed as Settings lists it: the apps, then the rest, by name; a group with nothing in it is left out. */
+export function approvalGroups(kept: Approval[]): Approval[][] {
+  const named = [...kept].sort((a, b) => a.name.localeCompare(b.name));
+  return [named.filter(item => item.kind === 'app'), named.filter(item => item.kind !== 'app')].filter(group => group.length);
 }
 
 /** The header of what an agent's CLI asks, before any command or detail. */

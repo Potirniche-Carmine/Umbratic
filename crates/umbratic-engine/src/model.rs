@@ -692,6 +692,25 @@ pub struct Asking {
     /// The app it would open, when that is what it asks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<AskApp>,
+    /// Plain short name of what "Always allow" would cover, for a tooltip. Absent when Always is not offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always: Option<String>,
+}
+
+/// A kept "Always allow" rule, listed and removable in Settings.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approval {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The project this rule is limited to, by name; absent for rules that hold everywhere (apps).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// An app an agent asks to open, as this computer knows it.

@@ -1220,6 +1220,39 @@ pub enum Heard {
     Stream(String),
 }
 
+/// What an "Always allow" answer covers, computed by the engine from raw input, never from free-form text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowRule {
+    /// "app", "command", "file", or "tool".
+    pub kind: String,
+    /// Exact match key; never empty.
+    pub key: String,
+    /// Short name shown in Settings ("Calculator", "npm run build", "Write hello.txt", "add").
+    pub name: String,
+    /// Optional secondary text shown in Settings (command line for open-app-with-command, path for file, server for tool).
+    pub detail: Option<String>,
+    /// Optional app icon data URL.
+    pub icon: Option<String>,
+    /// Whether this rule is limited to the project it was allowed in (`false` for installed apps).
+    pub project: bool,
+}
+
+impl AllowRule {
+    /// Plain short name of what would be always allowed, for a tooltip (`Asking.always`).
+    pub fn label(&self) -> String {
+        match self.kind.as_str() {
+            "app" => clip(&self.name, 80),
+            "command" => clip(self.detail.as_deref().unwrap_or(&self.name), 80),
+            "file" => clip(&self.name, 80),
+            "tool" => match self.detail.as_deref().filter(|s| !s.is_empty()) {
+                Some(server) => clip(&format!("{} from {server}", self.name), 80),
+                None => clip(&self.name, 80),
+            },
+            _ => clip(&self.name, 80),
+        }
+    }
+}
+
 /// A CLI's question to the person whether it may use a tool, or Claude Code's own questions to choose answers to
 /// (its `AskUserQuestion`). Its turn waits until it is answered; one left unanswered is over when its turn is.
 pub struct Asked {
@@ -1233,6 +1266,8 @@ pub struct Asked {
     pub questions: Option<Vec<AskQuestion>>,
     /// The app it would open, when that is what it asks.
     pub app: Option<AskApp>,
+    /// What an "Always allow" answer would cover, or `None` when Always is not offered.
+    pub always: Option<AllowRule>,
     to: Answers,
 }
 
@@ -1304,6 +1339,142 @@ enum Answers {
     Hook(oneshot::Sender<bool>),
 }
 
+fn parse_mcp_name(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, tool) = rest.split_once("__")?;
+    (!server.trim().is_empty() && !tool.trim().is_empty()).then_some((server, tool))
+}
+
+fn mcp_rule(provider: &str, server: &str, tool: &str) -> Option<AllowRule> {
+    let (server, tool) = (server.trim(), tool.trim());
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some(AllowRule {
+        kind: "tool".to_owned(),
+        key: format!("{provider}\0{server}\0{tool}"),
+        name: tool.to_owned(),
+        detail: Some(server.to_owned()),
+        icon: None,
+        project: true,
+    })
+}
+
+fn command_rule(raw_command: &str, shown_detail: &str, input: &Value, extra_args: Option<&[Value]>) -> Option<AllowRule> {
+    if raw_command.trim().is_empty() {
+        return None;
+    }
+    let expected_shown = match extra_args.filter(|args| !args.is_empty()) {
+        Some(args) => whole(&format!("{} {}", raw_command.trim(), Value::Array(args.to_vec()))),
+        None => whole(raw_command),
+    };
+    if shown_detail != expected_shown {
+        return None;
+    }
+    let mut key = raw_command.to_owned();
+    if let Some(args) = extra_args.filter(|args| !args.is_empty()) {
+        key.push_str("\0args=");
+        key.push_str(&Value::Array(args.to_vec()).to_string());
+    }
+    for cwd_key in ["cwd", "Cwd", "working_directory", "workingDirectory", "workdir"] {
+        if let Some(cwd) = input[cwd_key].as_str().filter(|s| !s.trim().is_empty()) {
+            key.push_str("\0cwd=");
+            key.push_str(cwd);
+            break;
+        }
+    }
+    let unsandboxed = ["dangerouslyDisableSandbox", "BypassSandbox", "bypassSandbox", "bypass_sandbox", "with_escalated_permissions", "withEscalatedPermissions"]
+        .iter()
+        .any(|flag| input[*flag].as_bool() == Some(true));
+    if unsandboxed {
+        key.push_str("\0unsandboxed=1");
+    }
+    for perm_key in ["sandbox_permissions", "sandboxPermissions"] {
+        if let Some(perm) = input[perm_key].as_str().filter(|s| !s.trim().is_empty()) {
+            key.push_str("\0sandbox=");
+            key.push_str(perm);
+            break;
+        }
+    }
+    Some(AllowRule {
+        kind: "command".to_owned(),
+        key,
+        name: expected_shown,
+        detail: None,
+        icon: None,
+        project: true,
+    })
+}
+
+fn file_rule(raw_tool: &str, display_tool: &str, raw_path: &str, shown_detail: &str) -> Option<AllowRule> {
+    if raw_tool.trim().is_empty() || raw_path.trim().is_empty() {
+        return None;
+    }
+    if shown_detail != whole(raw_path) {
+        return None;
+    }
+    let short = raw_path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(raw_path);
+    let label_tool = if display_tool.trim().is_empty() { raw_tool } else { display_tool };
+    Some(AllowRule {
+        kind: "file".to_owned(),
+        key: format!("{raw_tool}\0{raw_path}"),
+        name: format!("{label_tool} {short}"),
+        detail: Some(raw_path.to_owned()),
+        icon: None,
+        project: true,
+    })
+}
+
+/// Computes the "Always allow" rule for an ACP permission prompt from its raw fields, never from free-form titles.
+pub(super) fn acp_allow_rule(
+    provider_name: &str,
+    name: &str,
+    kind: &str,
+    raw_input: &Value,
+    locations: &[String],
+    display_tool: &str,
+    shown_detail: &str,
+) -> Option<AllowRule> {
+    let provider = match provider_name {
+        "Antigravity" => "antigravity",
+        "Grok Build" | "Grok" => "grok",
+        "OpenCode" => "opencode",
+        other => other,
+    };
+    if name == "call_mcp_tool" {
+        if let Some(obj) = raw_input.as_object() {
+            let server = obj.get("ServerName").or_else(|| obj.get("serverName")).and_then(Value::as_str)?;
+            let tool = obj.get("ToolName").or_else(|| obj.get("toolName")).and_then(Value::as_str)?;
+            return mcp_rule(provider, server, tool);
+        }
+        return None;
+    }
+    if let Some((server, tool)) = parse_mcp_name(name) {
+        return mcp_rule(provider, server, tool);
+    }
+    if kind == "execute" {
+        let raw_cmd = ["command", "CommandLine", "cmd"]
+            .iter()
+            .find_map(|k| raw_input[*k].as_str().filter(|s| !s.trim().is_empty()))?;
+        let extra_args = raw_input["args"].as_array().map(Vec::as_slice);
+        return command_rule(raw_cmd, shown_detail, raw_input, extra_args);
+    }
+    if matches!(kind, "read" | "edit" | "delete" | "move") {
+        let raw_tool = if !name.trim().is_empty() { name.trim() } else { kind };
+        let path = if locations.len() == 1 {
+            Some(locations[0].as_str())
+        } else if locations.is_empty() {
+            ["path", "file_path", "filePath", "target_file", "AbsolutePath", "TargetFile", "Path"]
+                .iter()
+                .find_map(|k| raw_input[*k].as_str().filter(|s| !s.trim().is_empty()))
+        } else {
+            None
+        }?;
+        return file_rule(raw_tool, display_tool, path, shown_detail);
+    }
+    None
+}
+
 impl Asked {
     /// Claude Code's question, as it writes it to the host that answers for the person.
     pub(crate) fn read(event: &Value, to: mpsc::WeakUnboundedSender<String>) -> Option<Asked> {
@@ -1321,6 +1492,7 @@ impl Asked {
                 detail: clip(&questions[0].question, 300),
                 questions: Some(questions),
                 app: None,
+                always: None,
                 to: Answers::Claude { input, to },
             });
         }
@@ -1328,12 +1500,21 @@ impl Asked {
             "Bash" | "PowerShell" => text_of(&input["command"]),
             _ => claude_given(name, &input),
         };
+        let shown_detail = whole(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default());
+        let always = match name {
+            "AskUserQuestion" | "ExitPlanMode" | "apply_patch" => None,
+            "Bash" | "PowerShell" => input["command"].as_str().and_then(|cmd| command_rule(cmd, &shown_detail, &input, None)),
+            "Read" | "Edit" | "Write" | "MultiEdit" => input["file_path"].as_str().and_then(|path| file_rule(name, name, path, &shown_detail)),
+            "NotebookEdit" => input["notebook_path"].as_str().and_then(|path| file_rule(name, name, path, &shown_detail)),
+            _ => parse_mcp_name(name).and_then(|(server, tool)| mcp_rule("claude", server, tool)),
+        };
         Some(Asked {
             id: event["request_id"].as_str()?.to_owned(),
             tool: text_of(&request["display_name"]).unwrap_or_else(|| name.to_owned()),
-            detail: whole(&detail.or_else(|| text_of(&request["description"])).unwrap_or_default()),
+            detail: shown_detail,
             questions: None,
             app: None,
+            always,
             to: Answers::Claude { input, to },
         })
     }
@@ -1346,25 +1527,32 @@ impl Asked {
         // Only a shell command or a patch is all of what is run; any other tool is shown everything it was given.
         let command = text_of(&input["command"]).filter(|_| tool == "Bash" || tool == "apply_patch");
         let detail = command.or_else(|| given(input));
+        let shown_detail = whole(&detail.unwrap_or_default());
+        let always = match tool {
+            "Bash" => input["command"].as_str().and_then(|cmd| command_rule(cmd, &shown_detail, input, None)),
+            "apply_patch" => None,
+            _ => parse_mcp_name(tool).and_then(|(server, name)| mcp_rule("codex", server, name)),
+        };
         // Codex gives its questions no name of their own.
         Some(Asked {
             id: crate::link::fresh_token(),
             tool: tool.to_owned(),
-            detail: whole(&detail.unwrap_or_default()),
+            detail: shown_detail,
             questions: None,
             app: None,
+            always,
             to: Answers::Hook(to),
         })
     }
 
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
-    pub(super) fn by_acp(id: String, tool: String, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool, detail, questions: None, app: None, to: Answers::Hook(to) }
+    pub(super) fn by_acp(id: String, tool: String, detail: String, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool, detail, questions: None, app: None, always, to: Answers::Hook(to) }
     }
 
     /// Host-enforced approval for opening an app, or using an open one, via `umbratic_computer` in `Access::Auto`.
-    pub(crate) fn by_computer(id: String, tool: &str, app: AskApp, detail: String, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), to: Answers::Hook(to) }
+    pub(crate) fn by_computer(id: String, tool: &str, app: AskApp, detail: String, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
+        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), always, to: Answers::Hook(to) }
     }
 
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
@@ -5204,6 +5392,68 @@ pub(crate) mod tests {
         assert_eq!(running(&[command, command, agent]), "Waiting for 2 background commands and a sub-agent");
         assert_eq!(running(&[("monitor", "Watch the log")]), "Waiting for a background task");
         assert_eq!(running(&[command, ("monitor", "Watch the log")]), "Waiting for 2 background tasks");
+    }
+
+    #[test]
+    fn allow_rules_are_computed_from_raw_input_only() {
+        let (to, _written) = mpsc::unbounded_channel::<String>();
+        let claude = |tool: &str, display: &str, input: Value| {
+            let ev = json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": display, "input": input}});
+            Asked::read(&ev, to.downgrade()).unwrap()
+        };
+        let codex = |tool: &str, input: Value| {
+            let (tx, _rx) = oneshot::channel();
+            Asked::by_codex(&json!({"tool_name": tool, "tool_input": input}), tx).unwrap()
+        };
+
+        // Shell commands match across CLIs by exact raw command text, never by display name.
+        let c_bash = claude("Bash", "Anything the agent wrote", json!({"command": "git push"})).always.unwrap();
+        let x_bash = codex("Bash", json!({"command": "git push"})).always.unwrap();
+        let a_exec = acp_allow_rule("Antigravity", "run_command", "execute", &json!({"CommandLine": "git push"}), &[], "Command", "git push").unwrap();
+        assert_eq!(c_bash.kind, "command");
+        assert_eq!(c_bash.key, "git push");
+        assert_eq!(c_bash.key, x_bash.key);
+        assert_eq!(c_bash.key, a_exec.key);
+        assert_eq!(c_bash.label(), "git push");
+        assert!(c_bash.project);
+
+        // Sandbox-escape flags and cwd change the command key.
+        let unsandboxed = claude("Bash", "Bash", json!({"command": "git push", "dangerouslyDisableSandbox": true})).always.unwrap();
+        let other_cwd = claude("Bash", "Bash", json!({"command": "git push", "cwd": "/other"})).always.unwrap();
+        assert_ne!(unsandboxed.key, c_bash.key);
+        assert_ne!(other_cwd.key, c_bash.key);
+
+        // File tools key by exact raw tool + exact path.
+        let write = claude("Write", "Write", json!({"file_path": "/work/hello.txt", "content": "hi"})).always.unwrap();
+        assert_eq!(write.kind, "file");
+        assert_eq!(write.key, "Write\0/work/hello.txt");
+        assert_eq!(write.name, "Write hello.txt");
+        assert_eq!(write.detail.as_deref(), Some("/work/hello.txt"));
+        assert!(write.project);
+
+        // MCP tools are tool-wide per provider, with readable tool name and server detail.
+        let c_mcp = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "a"})).always.unwrap();
+        let c_mcp2 = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "different"})).always.unwrap();
+        let x_mcp = codex("mcp__notes__add", json!({"text": "a"})).always.unwrap();
+        let a_mcp = acp_allow_rule("Antigravity", "call_mcp_tool", "other", &json!({"ServerName": "notes", "ToolName": "add", "Arguments": {"text": "a"}}), &[], "notes / add", "a").unwrap();
+        assert_eq!(c_mcp.kind, "tool");
+        assert_eq!(c_mcp.key, c_mcp2.key);
+        assert_ne!(c_mcp.key, x_mcp.key);
+        assert_ne!(c_mcp.key, a_mcp.key);
+        assert_eq!((c_mcp.name.as_str(), c_mcp.detail.as_deref()), ("add", Some("notes")));
+        assert_eq!(c_mcp.label(), "add from notes");
+
+        // None for AskUserQuestion, ExitPlanMode, apply_patch, other tools, empty keys, and cut-short questions.
+        assert!(claude("AskUserQuestion", "AskUserQuestion", json!({"questions": [{"question": "Q?", "header": "H", "options": [{"label": "A", "description": ""}]}]})).always.is_none());
+        assert!(claude("ExitPlanMode", "ExitPlanMode", json!({"plan": "Do it"})).always.is_none());
+        assert!(codex("apply_patch", json!({"command": "*** Begin Patch"})).always.is_none());
+        assert!(claude("WebFetch", "WebFetch", json!({"url": "https://example.com"})).always.is_none());
+        assert!(claude("Bash", "Bash", json!({"command": "   "})).always.is_none());
+        assert!(claude("Write", "Write", json!({"file_path": ""})).always.is_none());
+        // Cut-short detail offers nothing.
+        let long_cmd = "git push origin feature/very-long-branch-name";
+        assert!(acp_allow_rule("Antigravity", "run_command", "execute", &json!({"CommandLine": long_cmd}), &[], "Command", &cut(long_cmd, 15)).is_none());
+        assert!(acp_allow_rule("Antigravity", "edit_file", "edit", &json!({"path": "/work/very/long/path.rs"}), &["/work/very/long/path.rs".into()], "Edit", &cut("/work/very/long/path.rs", 10)).is_none());
     }
 
     /// "Writing" is said while words come, and no longer: thinking after them is thinking, and once the agent has

@@ -357,6 +357,7 @@ const MIGRATIONS: &[Migration] = &[
     },
     migrate_v40,
     migrate_v41,
+    migrate_v42,
 ];
 
 /// v40: auto-archive timestamps (`archived_at`, `unarchived_at`) and compressed archive storage (`channel_archives`).
@@ -385,6 +386,25 @@ fn migrate_v41(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "drop index if exists tasks_by_status;
          create index tasks_by_status on tasks (status, channel_id, resumes_at) where status in (0, 5, 6, 7);",
+    )
+}
+
+/// v42: kept "Always allow" rules, in a table of their own so app icons stay out of Settings snapshots.
+fn migrate_v42(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "create table approvals (
+           id text primary key,
+           kind text not null,
+           key text not null,
+           project_id text references projects(id) on delete cascade,
+           name text not null,
+           detail text,
+           icon text,
+           created_at integer not null
+         ) strict;
+         create unique index approvals_unique on approvals (kind, key, coalesce(project_id, ''));
+         create index approvals_created on approvals (created_at desc);
+         create index approvals_project on approvals (project_id) where project_id is not null;",
     )
 }
 
@@ -1115,6 +1135,19 @@ pub struct StoredTask {
     pub seat: Option<Seat>,
     /// The names of Umbratic's skills the lead gave its worker, whose bodies go under its prompt.
     pub skills: Vec<String>,
+}
+
+/// A kept "Always allow" rule stored in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredApproval {
+    pub id: String,
+    pub kind: String,
+    pub key: String,
+    pub project_id: Option<String>,
+    pub name: String,
+    pub detail: Option<String>,
+    pub icon: Option<String>,
+    pub created_at: i64,
 }
 
 /// Everything `channels.open` needs from SQLite, loaded under one connection lock.
@@ -2555,6 +2588,7 @@ impl Store {
                  delete from messages;
                  delete from channel_draft_images;
                  delete from channel_archives;
+                 delete from approvals;
                  delete from channels;
                  delete from projects;
                  delete from authors;
@@ -4969,6 +5003,89 @@ impl Store {
         })
     }
 
+    /// Maximum kept "Always allow" rules; oldest rows are evicted when exceeded.
+    pub const MAX_APPROVALS: usize = 500;
+
+    fn approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredApproval> {
+        Ok(StoredApproval {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            key: row.get(2)?,
+            project_id: row.get(3)?,
+            name: row.get(4)?,
+            detail: row.get(5)?,
+            icon: row.get(6)?,
+            created_at: row.get(7)?,
+        })
+    }
+
+    fn read_approvals(conn: &Connection) -> rusqlite::Result<Vec<StoredApproval>> {
+        let mut query = conn.prepare_cached(
+            "select id, kind, key, project_id, name, detail, icon, created_at
+             from approvals
+             order by created_at desc, rowid desc",
+        )?;
+        let rows = query.query_map([], Self::approval_row)?;
+        rows.collect()
+    }
+
+    /// Every kept "Always allow" rule, newest first.
+    pub fn approvals(&self) -> Result<Vec<StoredApproval>> {
+        let db = self.read_lock();
+        Self::read_approvals(&db).map_err(failed)
+    }
+
+    /// Keeps an "Always allow" rule (upserting by `(kind, key, project_id)`), evicts the oldest past
+    /// `MAX_APPROVALS`, and returns the full newest-first list.
+    pub fn add_approval(
+        &self,
+        kind: &str,
+        key: &str,
+        project_id: Option<&str>,
+        name: &str,
+        detail: Option<&str>,
+        icon: Option<&str>,
+    ) -> Result<Vec<StoredApproval>> {
+        let id = random_id(8);
+        let created_at = now();
+        let db = self.lock();
+        let tx = db.unchecked_transaction().map_err(failed)?;
+        tx.prepare_cached(
+            "insert into approvals (id, kind, key, project_id, name, detail, icon, created_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             on conflict (kind, key, coalesce(project_id, '')) do update set
+               name = excluded.name,
+               detail = excluded.detail,
+               icon = excluded.icon,
+               created_at = excluded.created_at",
+        )
+        .map_err(failed)?
+        .execute(params![id, kind, key, project_id, name, detail, icon, created_at])
+        .map_err(failed)?;
+        tx.prepare_cached(
+            "delete from approvals where id not in (
+               select id from approvals order by created_at desc, rowid desc limit ?1
+             )",
+        )
+        .map_err(failed)?
+        .execute([Self::MAX_APPROVALS as i64])
+        .map_err(failed)?;
+        let all = Self::read_approvals(&tx).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(all)
+    }
+
+    /// Removes one kept "Always allow" rule by id. Returns whether a row was deleted.
+    pub fn remove_approval(&self, id: &str) -> Result<bool> {
+        let deleted = self
+            .lock()
+            .prepare_cached("delete from approvals where id = ?1")
+            .map_err(failed)?
+            .execute([id])
+            .map_err(failed)?;
+        Ok(deleted > 0)
+    }
+
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
         let db = self.read_lock();
@@ -6309,7 +6426,7 @@ mod tests {
         let mut stmt = reader.prepare("select name from sqlite_master where type = 'table' order by name").unwrap();
         let tables: Vec<String> = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect();
         let allowed = [
-            "agent_last_steps", "authors", "automations", "channel_archives", "channel_draft_images", "channels", "messages", "projects", "sessions", "settings", "sqlite_sequence",
+            "agent_last_steps", "approvals", "authors", "automations", "channel_archives", "channel_draft_images", "channels", "messages", "projects", "sessions", "settings", "sqlite_sequence",
             "sqlite_stat1", "sqlite_stat4", "steps", "tasks", "worktree_seats",
         ];
         for table in &tables {
@@ -7607,5 +7724,49 @@ mod tests {
         let thumb_url = store.read_image_resized(&kept.path, Some(512)).unwrap();
         assert!(thumb_url.starts_with("data:image/png;base64,"));
         assert!(thumb_url.len() < store.read_image(&kept.path).unwrap().len() / 3);
+    }
+
+    #[test]
+    fn approvals_migrate_from_v41_and_cap_and_cascade() {
+        let data = tempfile::tempdir().unwrap();
+        let db_path = data.path().join("umbratic.sqlite");
+        // Build a v41 database (drop the v42 approvals table and roll user_version back to 41).
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.exec_test_sql("drop table approvals; pragma user_version = 41;");
+        }
+        // Reopening migrates old v41 database cleanly to v42.
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.approvals().unwrap().is_empty());
+
+        let p1 = store.add_project("One", None, &[], "s1", None).unwrap().id;
+        let p2 = store.add_project("Two", None, &[], "s2", None).unwrap().id;
+
+        // Global (NULL project_id) upsert is unique, not duplicated.
+        store.add_approval("app", "/System/Applications/Calculator.app", None, "Calculator", None, Some("data:image/png;base64,AA==")).unwrap();
+        let after_dup = store.add_approval("app", "/System/Applications/Calculator.app", None, "Calculator", None, Some("data:image/png;base64,BB==")).unwrap();
+        assert_eq!(after_dup.len(), 1);
+        assert_eq!(after_dup[0].icon.as_deref(), Some("data:image/png;base64,BB=="));
+
+        // Project-scoped rows cascade on project removal, leaving global and other-project rows intact.
+        store.add_approval("command", "git push", Some(&p1), "git push", None, None).unwrap();
+        store.add_approval("command", "git push", Some(&p2), "git push", None, None).unwrap();
+        assert_eq!(store.approvals().unwrap().len(), 3);
+        assert!(store.remove_project_fast(&p1).unwrap());
+        let remaining = store.approvals().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|r| r.project_id.as_deref() != Some(p1.as_str())));
+
+        // Cap at MAX_APPROVALS (500): oldest rows go.
+        for i in 0..(Store::MAX_APPROVALS + 5) {
+            store.add_approval("command", &format!("cmd-{i}"), Some(&p2), &format!("cmd-{i}"), None, None).unwrap();
+        }
+        let capped = store.approvals().unwrap();
+        assert_eq!(capped.len(), Store::MAX_APPROVALS);
+        assert_eq!(capped[0].key, format!("cmd-{}", Store::MAX_APPROVALS + 4));
+
+        // reset_all clears every approval.
+        store.reset_all("Default", "New chat", "current").unwrap();
+        assert!(store.approvals().unwrap().is_empty());
     }
 }

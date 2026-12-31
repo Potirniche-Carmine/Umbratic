@@ -1370,7 +1370,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
     if (!asking || !channelId) return null;
     if (asking.questions?.length) return <QuestionCard key={asking.id} asking={asking} questions={asking.questions} speech={speech}
       onAnswer={(id, answers) => actions.allow(channelId, id, true, answers)} onDismiss={id => actions.allow(channelId, id, false)} />;
-    return <AskRow key={asking.id} asking={asking} onAnswer={(id, allow) => actions.allow(channelId, id, allow)} />;
+    return <AskRow key={asking.id} asking={asking} onAnswer={(id, allow, always) => actions.allow(channelId, id, allow, undefined, always)} />;
   }, [asking, channelId, actions, speech]);
   const stop = useCallback(() => { if (channelId) actions.stop(channelId); }, [actions, channelId]);
   const sendNow = useCallback(() => { if (channelId) actions.sendNow(channelId); }, [actions, channelId]);
@@ -1966,6 +1966,7 @@ function Screens({envKey, api, homeApi, hasSettings, environments, elsewhere, pe
             provider={settingsAt ? providerAt : lastProvider.current}
             onProvider={setProviderAt}
             extensions={extensions}
+            approvals={actions}
             local={local}
             remote={away && !awayServer ? undefined : remoteControl}
             awayName={away ? elsewhere?.name : undefined}

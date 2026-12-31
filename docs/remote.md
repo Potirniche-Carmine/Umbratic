@@ -350,7 +350,8 @@ Allowed: `snapshot`, `board`, `automations.list`, `skills.list`, `skills.get`, `
 `dms.setEffort`, `dms.archive`, `dms.unarchive`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
 `images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
 
-Narrowed: `channels.open` never makes the chat `current` on the computer. `projects.create` takes only `name` and a
+Narrowed: `channels.open` never makes the chat `current` on the computer. `channels.allow` drops `always` so a phone
+answers once and never keeps a rule. `projects.create` takes only `name` and a
 `folder` that a project or chat already has (or none). `projects.update` takes only `id`, `name` and `notes`. `settings.set`
 takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `suggestReplies`, `keepAwake`,
 `boardWorkers`, `boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes

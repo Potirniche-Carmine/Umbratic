@@ -90,6 +90,9 @@ pub struct WindowInfo {
     pub height: u32,
     /// True if this window is an already-open Umbratic background computer-use session.
     pub background: bool,
+    /// Process ID owning this window when the platform reports it (never sent over MCP).
+    #[serde(skip)]
+    pub pid: Option<u32>,
 }
 
 /// Captured window screenshot returned to MCP tools and live viewers.
@@ -363,6 +366,7 @@ impl Computers {
                 width: session.width,
                 height: session.height,
                 background: session.background,
+                pid: None,
             })
             .collect();
         let desktop = tokio::task::spawn_blocking(platform::list_desktop_windows)
@@ -1888,8 +1892,9 @@ mod platform {
                             let y = client["at"][1].as_i64().unwrap_or(0) as i32;
                             let width = client["size"][0].as_u64().unwrap_or(0) as u32;
                             let height = client["size"][1].as_u64().unwrap_or(0) as u32;
+                            let pid = client["pid"].as_u64().filter(|p| *p > 0).map(|p| p as u32);
                             if !id.is_empty() && width > 0 && height > 0 {
-                                out.push(WindowInfo { id, app, title, x, y, width, height, background: false });
+                                out.push(WindowInfo { id, app, title, x, y, width, height, background: false, pid });
                             }
                         }
                         if !out.is_empty() {
@@ -1937,7 +1942,14 @@ mod platform {
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "App".to_owned());
                         let (x, y, width, height) = xdotool_geometry(id).unwrap_or((0, 0, 800, 600));
-                        out.push(WindowInfo { id: format!("x11:{id}"), app, title, x, y, width, height, background: true });
+                        let pid = Command::new("xdotool")
+                            .args(["getwindowpid", id])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+                            .filter(|p| *p > 0);
+                        out.push(WindowInfo { id: format!("x11:{id}"), app, title, x, y, width, height, background: true, pid });
                     }
                     return out;
                 }
@@ -1979,8 +1991,9 @@ mod platform {
             let y = rect["y"].as_i64().unwrap_or(0) as i32;
             let width = rect["width"].as_u64().unwrap_or(0) as u32;
             let height = rect["height"].as_u64().unwrap_or(0) as u32;
+            let pid = node["pid"].as_u64().filter(|p| *p > 0).map(|p| p as u32);
             if !id.is_empty() && width > 0 && height > 0 {
-                out.push(WindowInfo { id, app, title, x, y, width, height, background: false });
+                out.push(WindowInfo { id, app, title, x, y, width, height, background: false, pid });
             }
         }
         if let Some(nodes) = node["nodes"].as_array() {
@@ -2452,6 +2465,7 @@ JSON.stringify(out);
                     width: w["width"].as_u64().unwrap_or(0) as u32,
                     height: w["height"].as_u64().unwrap_or(0) as u32,
                     background: true,
+                    pid: (pid > 0).then_some(pid as u32),
                 };
                 (info, pid)
             })
@@ -3100,6 +3114,7 @@ mod platform {
                 width: width as u32,
                 height: height as u32,
                 background: true,
+                pid: (pid > 0).then_some(pid),
             },
             pid,
         ));
@@ -3240,8 +3255,8 @@ mod tests {
     #[test]
     fn matches_windows_by_id_app_and_title() {
         let windows = vec![
-            WindowInfo { id: "0x1".into(), app: "Umbratic".into(), title: "Umbratic — Dev".into(), x: 0, y: 0, width: 1280, height: 820, background: true },
-            WindowInfo { id: "0x2".into(), app: "Firefox".into(), title: "Docs".into(), x: 10, y: 20, width: 1000, height: 700, background: false },
+            WindowInfo { id: "0x1".into(), app: "Umbratic".into(), title: "Umbratic — Dev".into(), x: 0, y: 0, width: 1280, height: 820, background: true, pid: None },
+            WindowInfo { id: "0x2".into(), app: "Firefox".into(), title: "Docs".into(), x: 10, y: 20, width: 1000, height: 700, background: false, pid: None },
         ];
         assert_eq!(match_window(&windows, Some("0x2"), None, None).unwrap().app, "Firefox");
         assert_eq!(match_window(&windows, None, Some("umbratic"), None).unwrap().id, "0x1");

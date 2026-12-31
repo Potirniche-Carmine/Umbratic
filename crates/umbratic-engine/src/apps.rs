@@ -19,11 +19,21 @@ struct Known {
     own_args: usize,
     /// Installed where changing it takes an administrator, so its name can stand for it.
     installed: bool,
+    /// Canonical path of the installed bundle (macOS) or executable (Linux/Windows).
+    identity: PathBuf,
+}
+
+/// An app as the question shows it, together with its canonical installed identity when trusted.
+#[derive(Debug, PartialEq)]
+pub struct Described {
+    pub app: AskApp,
+    /// Canonical path of the installed bundle or program; `None` when not resolvable or user-writable.
+    pub identity: Option<String>,
 }
 
 /// The app that `command` opens. `line` is the whole command as the person would read it: it goes along unless the
 /// app's name already says everything.
-pub fn describe(command: &str, args: &[String], env: &HashMap<String, String>, line: String) -> AskApp {
+pub fn describe(command: &str, args: &[String], env: &HashMap<String, String>, line: String) -> Described {
     let command = command.trim();
     // With a search path of the agent's own, a bare name can be any program.
     let own_path = env.keys().any(|name| name.eq_ignore_ascii_case("PATH")) && !Path::new(command).is_absolute();
@@ -31,15 +41,41 @@ pub fn describe(command: &str, args: &[String], env: &HashMap<String, String>, l
     match known {
         Some(known) => {
             let whole = known.installed && known.own_args == args.len() && env.is_empty();
-            AskApp { name: known.name, icon: known.icon, command: (!whole).then_some(line) }
+            let identity = known.installed.then(|| known.identity.to_string_lossy().into_owned()).filter(|id| !id.is_empty());
+            Described {
+                app: AskApp { name: known.name, icon: known.icon, command: (!whole).then_some(line) },
+                identity,
+            }
         }
-        None => AskApp { name: file_name(command), icon: None, command: Some(line) },
+        None => Described {
+            app: AskApp { name: file_name(command), icon: None, command: Some(line) },
+            identity: None,
+        },
     }
 }
 
 /// A question about an app that could not be looked up in time.
-pub fn unknown(command: &str, line: String) -> AskApp {
-    AskApp { name: file_name(command.trim()), icon: None, command: Some(line) }
+pub fn unknown(command: &str, line: String) -> Described {
+    Described {
+        app: AskApp { name: file_name(command.trim()), icon: None, command: Some(line) },
+        identity: None,
+    }
+}
+
+/// The app that owns an open desktop window, resolved from its process (`pid -> program -> bundle`), never from its
+/// own title or claimed app name.
+pub fn describe_window(pid: Option<u32>, fallback_app: &str, title: &str) -> Described {
+    let fallback_name = if fallback_app.trim().is_empty() { title.trim() } else { fallback_app.trim() };
+    let command = Some(title.trim().to_owned()).filter(|t| !t.is_empty());
+    let known = pid.filter(|pid| *pid > 0).and_then(system::pid_program).and_then(|program| system::known(&program, &[]));
+    match known {
+        Some(known) => {
+            let identity = known.installed.then(|| known.identity.to_string_lossy().into_owned()).filter(|id| !id.is_empty());
+            let name = if known.installed { known.name } else { fallback_name.to_owned() };
+            Described { app: AskApp { name, icon: known.icon, command }, identity }
+        }
+        None => Described { app: AskApp { name: fallback_name.to_owned(), icon: None, command }, identity: None },
+    }
 }
 
 fn file_name(command: &str) -> String {
@@ -105,7 +141,12 @@ mod system {
         }
         let (entry, own_args) = best?;
         let installed = ["/usr", "/opt", "/snap", "/var/lib"].iter().any(|root| real.starts_with(root));
-        Some(Known { icon: icon(&entry.icon, data), name: entry.name, own_args, installed })
+        Some(Known { icon: icon(&entry.icon, data), name: entry.name, own_args, installed, identity: real })
+    }
+
+    pub(super) fn pid_program(pid: u32) -> Option<String> {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        exe.is_absolute().then(|| exe.to_string_lossy().into_owned())
     }
 
     #[derive(Debug, Default)]
@@ -194,7 +235,21 @@ mod system {
         let bundle = bundle(command)?;
         let installed = ["/Applications", "/System"].iter().any(|root| bundle.starts_with(root));
         let name = bundle.file_stem()?.to_string_lossy().into_owned();
-        Some(Known { name, icon: icon(&bundle), own_args: 0, installed })
+        Some(Known { name, icon: icon(&bundle), own_args: 0, installed, identity: bundle })
+    }
+
+    pub(super) fn pid_program(pid: u32) -> Option<String> {
+        extern "C" {
+            fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+        }
+        // `PROC_PIDPATHINFO_MAXSIZE` on macOS is 4096 bytes.
+        let mut buf = vec![0u8; 4096];
+        let len = unsafe { proc_pidpath(pid as libc::c_int, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len <= 0 {
+            return None;
+        }
+        let path = String::from_utf8(buf[..len as usize].to_vec()).ok()?;
+        Path::new(&path).is_absolute().then_some(path)
     }
 
     /// The app that `open -a` would find by name, or the one a path is of. Any other program inside an app is not that app.
@@ -218,6 +273,7 @@ mod system {
             .iter()
             .map(|folder| Path::new(folder).join(&name))
             .find(|app| app.is_dir())
+            .and_then(|app| app.canonicalize().ok())
     }
 
     fn plist(app: &Path, key: &str) -> Option<String> {
@@ -294,13 +350,33 @@ mod system {
             .any(|root| real.starts_with(root));
         // Elsewhere, any program can describe itself as another: it goes by its file's name.
         let name = if installed && !described.is_empty() { described.to_owned() } else { program.file_stem()?.to_string_lossy().into_owned() };
-        Some(Known { name, icon, own_args: 0, installed })
+        Some(Known { name, icon, own_args: 0, installed, identity: real })
+    }
+
+    pub(super) fn pid_program(pid: u32) -> Option<String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc.is_null() {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut size) != 0;
+            CloseHandle(proc);
+            (ok && size > 0).then(|| String::from_utf16_lossy(&buf[..size as usize]))
+        }
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod system {
     pub(super) fn known(_command: &str, _args: &[String]) -> Option<super::Known> {
+        None
+    }
+
+    pub(super) fn pid_program(_pid: u32) -> Option<String> {
         None
     }
 }
@@ -311,8 +387,21 @@ mod tests {
 
     #[test]
     fn a_program_nobody_installed_is_shown_with_its_command() {
-        let app = describe("/nowhere/Calculator", &[], &HashMap::new(), "/nowhere/Calculator".to_owned());
-        assert_eq!(app, AskApp { name: "Calculator".to_owned(), icon: None, command: Some("/nowhere/Calculator".to_owned()) });
+        let described = describe("/nowhere/Calculator", &[], &HashMap::new(), "/nowhere/Calculator".to_owned());
+        assert_eq!(described.app, AskApp { name: "Calculator".to_owned(), icon: None, command: Some("/nowhere/Calculator".to_owned()) });
+        assert_eq!(described.identity, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_writable_app_bundle_never_gets_an_app_identity() {
+        let scratch = tempfile::tempdir().unwrap();
+        let fake = scratch.path().join("Calculator.app");
+        std::fs::create_dir_all(fake.join("Contents/MacOS")).unwrap();
+        let fake_str = fake.to_string_lossy().into_owned();
+        let described = describe(&fake_str, &[], &HashMap::new(), fake_str.clone());
+        assert_eq!(described.identity, None);
+        assert_eq!(described.app.command.as_deref(), Some(fake_str.as_str()));
     }
 
     #[test]
@@ -355,7 +444,7 @@ mod tests {
         let find = |path: &Path, args: &[&str]| system::find(path, &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(), &data);
 
         let plain = find(&office, &[]).unwrap();
-        assert_eq!(plain, Known { name: "Office".to_owned(), icon: Some("data:image/png;base64,cG5n".to_owned()), own_args: 0, installed: false });
+        assert_eq!(plain, Known { name: "Office".to_owned(), icon: Some("data:image/png;base64,cG5n".to_owned()), own_args: 0, installed: false, identity: office.clone() });
         let writer = find(&office, &["--writer", "a.odt"]).unwrap();
         assert_eq!((writer.name.as_str(), writer.own_args), ("Office Writer", 1));
         // The same file name somewhere else is another program.

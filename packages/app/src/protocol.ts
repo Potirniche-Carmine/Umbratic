@@ -125,6 +125,21 @@ export type Asking = {
   questions?: AskQuestion[];
   /** The app it would open, when that is what it asks. */
   app?: AskApp;
+  /** Plain short name of what "Always allow" would cover, for a tooltip. Absent when Always is not offered. */
+  always?: string;
+};
+
+export type ApprovalKind = 'app' | 'command' | 'file' | 'tool';
+
+/** A kept "Always allow" rule, listed and removable in Settings. */
+export type Approval = {
+  id: string;
+  kind: ApprovalKind;
+  name: string;
+  detail?: string;
+  icon?: string;
+  /** The project this rule is limited to, by name; absent for rules that hold everywhere (apps). */
+  project?: string;
 };
 
 /** An app an agent asks to open, as this computer knows it. */
@@ -1250,11 +1265,17 @@ export type Methods = {
       channelId: string;
       id: string;
       allow: boolean;
+      /** Keep an "Always allow" rule when allowed and offered on the question. Ignored from phones. */
+      always?: boolean;
       /** For an Asking with questions: each question's text → the chosen label, labels joined with ", ", or the person's own words. */
       answers?: Record<string, string>;
     };
     result: null;
   };
+  /** Kept "Always allow" rules, newest first. */
+  'approvals.list': {params: {}; result: Approval[]};
+  /** Removes a kept "Always allow" rule and answers with the remaining list, newest first. */
+  'approvals.remove': {params: {id: string}; result: Approval[]};
   /** Reads a stored message image as a `data:` URL (for hosts that cannot load `file://` paths). When `maxPx` is given,
    * the engine may return a downscaled thumbnail fitting within `maxPx` on its longer side. */
   'images.read': {params: {path: string; maxPx?: number}; result: string};
@@ -1338,6 +1359,8 @@ export type Events = {
   skills: UmbraticSkill[];
   /** A project's artifacts changed. */
   artifacts: {projectId: string};
+  /** Kept "Always allow" rules changed. */
+  approvals: null;
   /** The local models, whenever one's state changes, and as a download goes, at most twice a second. */
   local: LocalModels;
   /** What the dictation that is going has written so far, as it grows; and with `done`, all of it as it ends. */

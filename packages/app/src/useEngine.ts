@@ -9,7 +9,7 @@ import {createNotifier, formatNoticeTitle, noticeShown} from './notify';
 import {keepNotes, keepSpeeds, tellNote, tellSpeed, tellStream} from './notes';
 import {fallbackChat} from './projects';
 import {prefetchKeptPictures, readKeptPicturesWith, retryKeptPictures} from './Thumb';
-import type {Activity, Agent, Artifact, Automation, BrowserFrame, BrowserSession, Channel, ClaudeArtifacts, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, FileView, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
+import type {Activity, Agent, Approval, Artifact, Automation, BrowserFrame, BrowserSession, Channel, ClaudeArtifacts, ComputerFrame, ComputerSession, ContextUsage, Dictated, DictationDevice, Environment, Extend, Extensions, FeedbackKind, FileView, ImageAttachment, Landing, LandingAction, LocalModels, Message, Methods, NotificationSettings, Project, Provider, ProviderId, Remote, Schedule, Seat, ServerQuestion, Settings, ShellEvent, Snapshot, Step, Task, Team, TeamSetup, Theme, UmbraticSkill, UpdateStep} from './protocol';
 import type {UpdateSnapshot} from './updateFlow';
 import {sameSeat, teamPreview} from './team';
 
@@ -1291,7 +1291,10 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       }, cause => { fail(cause); return false; });
     },
     /** Answers what an agent's CLI asks before it uses a tool. */
-    allow(channelId: string, id: string, allow: boolean, answers?: Record<string, string>) { call('channels.allow', {channelId, id, allow, ...(answers ? {answers} : {})}).catch(fail); },
+    allow(channelId: string, id: string, allow: boolean, answers?: Record<string, string>, always?: boolean) { call('channels.allow', {channelId, id, allow, ...(answers ? {answers} : {}), ...(always ? {always} : {})}).catch(fail); },
+    /** What is always allowed, which is no longer asked. */
+    approvals(): Promise<Approval[]> { return call('approvals.list', {}); },
+    removeApproval(id: string): Promise<Approval[]> { return call('approvals.remove', {id}); },
     /** Hands the messages that wait for the lead's next turn to it now. */
     sendNow(channelId?: string) {
       const id = channelId ?? openRef.current;
@@ -1459,6 +1462,8 @@ export function useEngine(props: EngineProps | RemoteProps | undefined, active =
       return engine?.previewUrl?.(path, dark, version) ?? null;
     },
     claudeArtifactPreview(url: string, version: string, dark: boolean): Promise<string | null> { return call('artifacts.claudePreview', {url, version, dark}); },
+    /** Calls `heard` when what is always allowed changed. Returns what stops it. */
+    onApprovals(heard: () => void): () => void { return engine ? engine.on('approvals', heard) : () => undefined; },
     /** Calls `heard` with the project whose artifacts changed. Returns what stops it. */
     onArtifacts(heard: (projectId: string) => void): () => void {
       return engine ? engine.on('artifacts', changed => heard(changed.projectId)) : () => undefined;

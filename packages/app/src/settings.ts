@@ -1,7 +1,7 @@
 import type {IconName} from './Icon';
 import type {Browser, BrowserSettings, BrowserState, ComputerSettings, ProviderId} from './protocol';
 
-export type SettingsSection = 'general' | 'chats' | 'notifications' | 'keyboard' | 'connections' | 'team' | 'dms' | 'tools' | 'skills' | 'local' | 'remote' | 'updates';
+export type SettingsSection = 'general' | 'chats' | 'notifications' | 'keyboard' | 'connections' | 'team' | 'dms' | 'tools' | 'approvals' | 'skills' | 'local' | 'remote' | 'updates';
 
 /** The pages of Settings as its sidebar lists them, a gap and a name before each group but the first. */
 export const SETTINGS_GROUPS: readonly {name: string | null; pages: readonly {id: SettingsSection; label: string; icon: IconName}[]}[] = [
@@ -12,6 +12,7 @@ export const SETTINGS_GROUPS: readonly {name: string | null; pages: readonly {id
   {name: 'Agents', pages: [
     {id: 'connections', label: 'Coding agents', icon: 'plug'}, {id: 'team', label: 'Team', icon: 'users'},
     {id: 'dms', label: 'Direct Messages', icon: 'at'}, {id: 'tools', label: 'Browser & computer', icon: 'globe'},
+    {id: 'approvals', label: 'Approvals', icon: 'shieldCheck'},
     {id: 'skills', label: 'Skills', icon: 'bookOpen'}, {id: 'local', label: 'Local models', icon: 'cpu'},
   ]},
   {name: 'Umbratic', pages: [
@@ -40,6 +41,7 @@ const FINDABLE: readonly {label: string; section: SettingsSection; words?: strin
   {label: 'Files to copy for workers', section: 'team', words: 'env worktree ignored local'},
   {label: 'Browser access', section: 'tools', words: 'web playwright chrome chromium edge internet'},
   {label: 'Computer use', section: 'tools', words: 'apps windows control screen'},
+  {label: 'Always allowed', section: 'approvals', words: 'permission allow auto approve commands apps ask'},
   {label: 'Models folder', section: 'local', words: 'gguf download llama'},
   {label: 'Pair a device', section: 'remote', words: 'iphone qr tailscale cloudflare relay remote control'},
   {label: 'Check for updates automatically', section: 'updates', words: 'version upgrade'},

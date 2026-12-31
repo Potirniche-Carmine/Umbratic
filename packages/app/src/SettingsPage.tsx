@@ -19,6 +19,7 @@ import {LocalModelsPage, type LocalActions} from './LocalModelsPage';
 import {dictationRow} from './localModels';
 import {ProviderPage, type ExtensionActions} from './ProviderPage';
 import {RemoteSettings, type RemoteActions} from './RemoteSettings';
+import {ApprovalsPage, type ApprovalActions} from './ApprovalsPage';
 import {anyBrowser, anyComputer, browserRow, everyBrowser, everyComputer, formatCopyIgnored, findSettings, needsDownload, parseCopyIgnored, sectionLabel, SETTINGS_GROUPS, settingsSections, type SettingsSection} from './settings';
 export type {SettingsSection};
 import {anyChanged, binding, changed, chordKeys, chordsOf, referenceRows, SECTIONS, shortcuts, type Shortcut} from './shortcuts';
@@ -56,7 +57,7 @@ export type Recording = {id: string; refusal: string | null};
  * Every control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Coding agents a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, local, remote, awayName, awayUpdates, serverUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, approvals, local, remote, awayName, awayUpdates, serverUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Coding agents. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -71,6 +72,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   /** What Coding agents does with the CLIs. Its refresh ends when the engine has looked. */
   providers: Omit<ProviderActions, 'onRefresh'> & {onRefresh: (updates?: boolean) => Promise<void>};
   extensions: ExtensionActions;
+  /** What is always allowed, in Approvals. */
+  approvals: ApprovalActions;
   /** The models that run on this computer, in Local models. */
   local?: LocalActions;
   /** Remote control of this computer from a phone. */
@@ -309,6 +312,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
         </Row>
       </Group>
     </>;
+  } else if (section === 'approvals') {
+    body = <ApprovalsPage actions={approvals} onError={setGeneralError} />;
   } else if (section === 'dms') {
     body = <DirectMessages settings={settings} providers={providerList} onSet={onSet} />;
   } else if (section === 'skills') {

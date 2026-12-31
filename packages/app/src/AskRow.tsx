@@ -30,11 +30,11 @@ export function useMoreBelow() {
 
 /**
  * What an agent's CLI asks before it uses a tool, over the message box where the git buttons sit while nothing runs:
- * the question in a line up to the row's full width, then Don't allow and Allow. When the command is clipped or spans
+ * the question in a line up to the row's full width, then Don't allow, Always allow where that can be kept, and Allow. When the command is clipped or spans
  * multiple lines, clicking the chip expands it into a scrollable monospace card so the entire command can be read
  * before allowing it. An app to open has a card of its own from the start, with its icon and name. The agent's turn waits for the answer.
  */
-export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; onAnswer: (id: string, allow: boolean) => void}) {
+export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; onAnswer: (id: string, allow: boolean, always?: boolean) => void}) {
   const {colors} = useTheme(); const styles = useStyles();
   const [expanded, setExpanded] = useState(false);
   const [rowWidth, setRowWidth] = useState(0);
@@ -50,12 +50,17 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
   const maxChipWidth = rowWidth > 0 && buttonsWidth > 0 ? Math.max(0, rowWidth - buttonsWidth - GAP) : 0;
   const expandable = askIsClipped(asking, chipWidth, maxChipWidth);
 
-  const button = (label: string, allow: boolean) => <View style={[styles.chip, allow && {backgroundColor: colors.ink, borderColor: colors.ink}]}>
-    <Hoverable accessibilityRole="button" accessibilityLabel={`${label}: ${line}`} hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => onAnswer(asking.id, allow)}
-      style={({hovered, pressed}) => [styles.press, hovered && (allow ? {opacity: 0.88} : {backgroundColor: colors.fill}), pressed && {opacity: 0.72}]}>
-      <Text selectable={false} numberOfLines={1} style={[styles.label, {color: allow ? colors.onInk : colors.text}]}>{label}</Text>
-    </Hoverable>
-  </View>;
+  const button = (label: string, allow: boolean, always?: boolean) => <Hoverable press={0.96} accessibilityRole="button" accessibilityLabel={always ? `Always allow ${asking.always}` : `${label}: ${line}`}
+    hitSlop={{top: 1, bottom: 1, left: 0, right: 0}} onPress={() => onAnswer(asking.id, allow, always)}
+    style={({hovered}) => [styles.chip, styles.press, allow && !always ? {backgroundColor: colors.ink, borderColor: colors.ink} : null,
+      hovered && (allow && !always ? {opacity: 0.88} : {backgroundColor: colors.fill})]}>
+    <Text selectable={false} numberOfLines={1} style={[styles.label, {color: allow && !always ? colors.onInk : colors.text}]}>{label}</Text>
+  </Hoverable>;
+  const answers = <>
+    {button("Don't allow", false)}
+    {asking.always ? <Tip text={asking.always}>{button('Always allow', true, true)}</Tip> : null}
+    {button('Allow', true)}
+  </>;
 
   const {app} = asking;
   const full = <>
@@ -79,8 +84,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
           <View style={styles.arrow}><Icon name={expanded ? 'chevronDown' : 'chevronRight'} color={colors.secondary} size={13} stroke={1.9} /></View>
         </Hoverable>
         <View style={styles.buttons}>
-          {button("Don't allow", false)}
-          {button('Allow', true)}
+          {answers}
         </View>
       </View>
       {expanded ? full : null}
@@ -98,8 +102,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
           {lines ? <Text selectable={false} numberOfLines={1} style={styles.count}>{lines}</Text> : null}
         </Hoverable>
         <View style={styles.buttons}>
-          {button("Don't allow", false)}
-          {button('Allow', true)}
+          {answers}
         </View>
       </View>
       {full}
@@ -135,8 +138,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
       const next = Math.round(event.nativeEvent.layout.width);
       if (next > 0 && next !== buttonsWidth) setButtonsWidth(next);
     }}>
-      {button("Don't allow", false)}
-      {button('Allow', true)}
+      {answers}
     </View>
   </View>;
 });

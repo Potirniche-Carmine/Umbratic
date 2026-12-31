@@ -1145,7 +1145,13 @@ fn handle_permission_request(
         .pending_permissions
         .push(rpc_id.clone());
     pending_perms.push(PendingPermission { rpc_id, options, rx, what: refusal(&tool_label, &detail) });
-    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, whole(&detail), tx)));
+    let mut locations: Vec<String> = tc["locations"].as_array().into_iter().flatten().filter_map(|l| text_of(&l["path"])).collect();
+    if locations.is_empty() {
+        locations = prior.map(|p| p.locations.clone()).unwrap_or_default();
+    }
+    let shown_detail = whole(&detail);
+    let always = super::acp_allow_rule(launch.name, &name, &kind, raw_input, &locations, &tool_label, &shown_detail);
+    heard(Heard::Asks(Asked::by_acp(ask_id, tool_label, shown_detail, always, tx)));
     Ok(None)
 }
 

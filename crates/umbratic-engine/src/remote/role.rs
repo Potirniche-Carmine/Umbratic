@@ -46,6 +46,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("send.now", &["channelId"]),
     ("send.cancel", &["channelId", "messageId"]),
     ("stop", &["channelId", "taskId"]),
+    // A phone answers once; `always` is dropped so it never keeps a rule.
     ("channels.allow", &["channelId", "id", "allow", "answers"]),
     ("images.read", &["path", "maxPx"]),
     ("tasks.diff", &["channelId", "taskId"]),
@@ -408,13 +409,19 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(), json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."}));
     }
 
-    /// A phone answers what an agent's CLI asks, its questions too, with what the person chose.
+    /// A phone answers what an agent's CLI asks, its questions too, with what the person chose — never Always.
     #[tokio::test]
     async fn a_phone_answers_questions() {
         let data = tempfile::tempdir().unwrap();
         let engine = Engine::start(data.path(), false).unwrap();
-        let params = json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}, "other": 1});
+        let params = json!({"channelId": "c", "id": "q-1", "allow": true, "always": true, "answers": {"Which one?": "B"}, "other": 1});
         assert_eq!(narrow(&engine, "channels.allow", &params).await, Ok(json!({"channelId": "c", "id": "q-1", "allow": true, "answers": {"Which one?": "B"}})));
+        assert!(!allowed("approvals.list") && !allowed("approvals.remove"));
+        assert_eq!(narrow(&engine, "approvals.list", &json!({})).await, Err(REFUSED.to_owned()));
+        assert_eq!(narrow(&engine, "approvals.remove", &json!({"id": "a1"})).await, Err(REFUSED.to_owned()));
+        assert!(event(r#"{"event":"approvals","data":null}"#).is_none());
+        assert!(computer_allowed("approvals.list") && computer_allowed("approvals.remove"));
+        assert!(computer_allows_event("approvals"));
     }
 
     /// The other computers this one reaches are its own interface's: a device never lists, changes or hears of them.

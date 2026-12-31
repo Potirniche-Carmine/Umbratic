@@ -90,7 +90,7 @@ test('Browser access asks to download Chromium only when it turns on or picks Ch
   assert.equal(needsDownload(on, {...on, chosen: 'chromium'}, state('chrome', ['chrome'], true)), false);
 });
 
-const MINE = ['general', 'chats', 'notifications', 'keyboard', 'connections', 'team', 'dms', 'tools', 'skills', 'local', 'remote', 'updates'];
+const MINE = ['general', 'chats', 'notifications', 'keyboard', 'connections', 'team', 'dms', 'tools', 'approvals', 'skills', 'local', 'remote', 'updates'];
 
 test('Settings shows every page for this computer, and for another only what is its own', () => {
   const all = {hasLocal: true, hasRemote: true, hasUpdates: true, hasNotices: true};
@@ -102,7 +102,7 @@ test('Settings shows every page for this computer, and for another only what is 
   // Paired computer over Tailscale or relay: remote is not wired.
   assert.deepEqual(settingsSections({...all, awayName: 'Mini PC', hasRemote: false}), MINE.filter(id => id !== 'keyboard' && id !== 'remote'));
   assert.deepEqual(settingsSections({awayName: 'Mini PC', hasLocal: false, hasRemote: false, hasUpdates: false, hasNotices: false}),
-    ['general', 'chats', 'connections', 'team', 'dms', 'tools', 'skills']);
+    ['general', 'chats', 'connections', 'team', 'dms', 'tools', 'approvals', 'skills']);
 });
 
 test('a search in Settings finds a setting by its name first, by other words for it, and only on pages that show', () => {

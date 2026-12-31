@@ -281,6 +281,8 @@ pub struct Engine {
     /// What the agents' CLIs ask the person before they go on, by channel, oldest first: who asks, by handle and by
     /// name, and the question.
     asks: Mutex<HashMap<String, Vec<(String, String, providers::Asked)>>>,
+    /// Kept "Always allow" rules, loaded once from SQLite and written through, newest first.
+    approvals: Mutex<Vec<crate::store::StoredApproval>>,
     /// What a channel's lead reads in its next turn, of what happened while it was not at work.
     later: Mutex<HashMap<String, Vec<String>>>,
     /// By channel, the lead's last main message before the person asked for the work its tasks do now: what the person
@@ -565,6 +567,61 @@ fn format_open_app_detail(command: &str, args: &[String], cwd: &Path, env: &Hash
     lines.join("\n")
 }
 
+/// Exact key for opening an app with arguments, environment, or an unverified program: everything that is run.
+fn open_app_rule_key(command: &str, args: &[String], cwd: &Path, env: &HashMap<String, String>) -> String {
+    let env: std::collections::BTreeMap<&str, &str> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    format!(
+        "\0open_app\0{}",
+        json!({"command": command.trim(), "args": args, "env": env, "cwd": cwd.to_string_lossy()})
+    )
+}
+
+/// "Always allow" rule for `computer_open_app`: kind `"app"` when opening an installed app with no extra command,
+/// else kind `"command"` keyed by everything that is run.
+fn open_app_allow_rule(
+    described: &crate::apps::Described,
+    command: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Option<providers::AllowRule> {
+    if described.app.command.is_none() {
+        let identity = described.identity.as_ref().filter(|id| !id.is_empty())?;
+        return Some(providers::AllowRule {
+            kind: "app".to_owned(),
+            key: identity.clone(),
+            name: described.app.name.clone(),
+            detail: None,
+            icon: described.app.icon.clone(),
+            project: false,
+        });
+    }
+    if command.trim().is_empty() {
+        return None;
+    }
+    Some(providers::AllowRule {
+        kind: "command".to_owned(),
+        key: open_app_rule_key(command, args, cwd, env),
+        name: described.app.name.clone(),
+        detail: described.app.command.clone(),
+        icon: described.app.icon.clone(),
+        project: true,
+    })
+}
+
+/// "Always allow" rule for `computer_attach_window`: only when the window's process resolved to an installed app.
+fn window_allow_rule(described: &crate::apps::Described) -> Option<providers::AllowRule> {
+    let identity = described.identity.as_ref().filter(|id| !id.is_empty())?;
+    Some(providers::AllowRule {
+        kind: "app".to_owned(),
+        key: identity.clone(),
+        name: described.app.name.clone(),
+        detail: None,
+        icon: described.app.icon.clone(),
+        project: false,
+    })
+}
+
 /// What a run knows from its start: a team changed meanwhile applies to the next one.
 #[derive(Clone)]
 struct Context {
@@ -671,7 +728,8 @@ fn task_run(id: &str) -> String {
 fn asking(agent: &str, asked: &providers::Asked) -> Asking {
     let (tool, detail) = (providers::visible(&asked.tool), providers::visible(&asked.detail));
     let app = asked.app.clone().map(|app| AskApp { name: providers::visible(&app.name), icon: app.icon, command: app.command.map(|line| providers::visible(&line)) });
-    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone(), app }
+    let always = asked.always.as_ref().map(|rule| providers::visible(&rule.label()));
+    Asking { id: asked.id.clone(), agent: agent.to_owned(), tool, detail, questions: asked.questions.clone(), app, always }
 }
 
 /// Whether a task is still to be finished (running, waiting, paused, queued, or being reviewed).
@@ -871,6 +929,7 @@ impl Engine {
         only_mine(data);
         let _ = std::fs::write(data.join("engine.version"), format!("{}\n", env!("CARGO_PKG_VERSION")));
         let store = Store::open(&data.join("umbratic.sqlite"))?;
+        let approvals = store.approvals()?;
         let connected_providers: HashSet<ProviderId> = store
             .setting(CONNECTED_PROVIDERS)?
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -904,6 +963,7 @@ impl Engine {
             reviews: Mutex::default(),
             team_changed: Notify::new(),
             asks: Mutex::default(),
+            approvals: Mutex::new(approvals),
             later: Mutex::default(),
             asked_since: Mutex::default(),
             baselines: Mutex::default(),
@@ -1714,6 +1774,62 @@ impl Engine {
         pending
     }
 
+    fn rule_matches(&self, rule: &providers::AllowRule, project_id: Option<&str>) -> bool {
+        let wanted_project = if rule.project {
+            let Some(pid) = project_id else { return false };
+            Some(pid)
+        } else {
+            None
+        };
+        held(&self.approvals)
+            .iter()
+            .any(|kept| kept.kind == rule.kind && kept.key == rule.key && kept.project_id.as_deref() == wanted_project)
+    }
+
+    fn remember_approval(&self, rule: &providers::AllowRule, project_id: Option<&str>) -> Answer<()> {
+        let stored_project = if rule.project {
+            Some(project_id.ok_or_else(|| "That project no longer exists.".to_owned())?)
+        } else {
+            None
+        };
+        let all = self.store.add_approval(
+            &rule.kind,
+            &rule.key,
+            stored_project,
+            &rule.name,
+            rule.detail.as_deref(),
+            rule.icon.as_deref(),
+        )?;
+        *held(&self.approvals) = all;
+        self.emit("approvals", &Value::Null);
+        Ok(())
+    }
+
+    fn approvals_list(&self) -> Answer<Vec<crate::model::Approval>> {
+        let projects: HashMap<String, String> = self.store.projects()?.into_iter().map(|p| (p.id, p.name)).collect();
+        let rows = held(&self.approvals).clone();
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::model::Approval {
+                id: row.id,
+                kind: row.kind,
+                name: providers::visible(&row.name),
+                detail: row.detail.as_deref().map(providers::visible),
+                icon: row.icon,
+                project: row.project_id.as_deref().and_then(|pid| projects.get(pid).cloned()),
+            })
+            .collect())
+    }
+
+    fn remove_approval(&self, id: &str) -> Answer<Vec<crate::model::Approval>> {
+        let removed = self.store.remove_approval(id)?;
+        if removed {
+            held(&self.approvals).retain(|row| row.id != id);
+            self.emit("approvals", &Value::Null);
+        }
+        self.approvals_list()
+    }
+
     /// A CLI asks the person whether it may use a tool, or questions of its own: shown over the message box until it is
     /// answered.
     fn asks_person(&self, channel_id: &str, agent: &Agent, asked: providers::Asked) {
@@ -1721,6 +1837,17 @@ impl Engine {
     }
 
     fn asks_person_named(&self, channel_id: &str, handle: &str, agent_name: &str, asked: providers::Asked) {
+        if let Some(rule) = asked.always.as_ref() {
+            let project_id = if rule.project {
+                self.store.channel(channel_id).ok().map(|ch| ch.project_id)
+            } else {
+                None
+            };
+            if self.rule_matches(rule, project_id.as_deref()) {
+                asked.answer(true, None);
+                return;
+            }
+        }
         held(&self.asks).entry(channel_id.to_owned()).or_default().push((handle.to_owned(), agent_name.to_owned(), asked));
         self.changed_channel(channel_id);
     }
@@ -1747,17 +1874,65 @@ impl Engine {
     /// The person's answer to what a CLI asked, with what they chose for its questions. One that is asked no longer is
     /// answered already, or its turn is over. Answers to questions stay in the main chat, as a quiet line where the
     /// questions were (`ANSWERS`).
-    fn allow(&self, channel_id: &str, id: &str, allow: bool, answers: Option<&HashMap<String, String>>) {
+    fn allow(&self, channel_id: &str, id: &str, allow: bool, always: bool, answers: Option<&HashMap<String, String>>) -> Answer<()> {
         let asked = {
             let mut asks = held(&self.asks);
-            let Some(of_channel) = asks.get_mut(channel_id) else { return };
+            let Some(of_channel) = asks.get_mut(channel_id) else { return Ok(()) };
             let asked = of_channel.iter().position(|(_, _, asked)| asked.id == id).map(|at| of_channel.remove(at));
             if of_channel.is_empty() {
                 asks.remove(channel_id);
             }
             asked
         };
-        let Some((handle, _, asked)) = asked else { return };
+        let Some((handle, _, asked)) = asked else { return Ok(()) };
+        let mut keep_error: Option<String> = None;
+        let mut twins: Vec<(String, providers::Asked)> = Vec::new();
+        if allow && always {
+            if let Some(rule) = asked.always.clone() {
+                let project_id = if rule.project {
+                    self.store.channel(channel_id).ok().map(|ch| ch.project_id)
+                } else {
+                    None
+                };
+                match self.remember_approval(&rule, project_id.as_deref()) {
+                    Ok(()) => {
+                        let channel_projects: HashMap<String, String> = if rule.project {
+                            self.store.channels().unwrap_or_default().into_iter().map(|ch| (ch.id, ch.project_id)).collect()
+                        } else {
+                            HashMap::new()
+                        };
+                        let mut asks = held(&self.asks);
+                        let mut empty_channels = Vec::new();
+                        for (other_ch, queue) in asks.iter_mut() {
+                            if rule.project && channel_projects.get(other_ch).map(String::as_str) != project_id.as_deref() {
+                                continue;
+                            }
+                            let mut idx = 0;
+                            while idx < queue.len() {
+                                let matches = queue[idx]
+                                    .2
+                                    .always
+                                    .as_ref()
+                                    .is_some_and(|other| other.kind == rule.kind && other.key == rule.key && other.project == rule.project);
+                                if matches {
+                                    let (_, _, twin) = queue.remove(idx);
+                                    twins.push((other_ch.clone(), twin));
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            if queue.is_empty() {
+                                empty_channels.push(other_ch.clone());
+                            }
+                        }
+                        for empty in empty_channels {
+                            asks.remove(&empty);
+                        }
+                    }
+                    Err(error) => keep_error = Some(error),
+                }
+            }
+        }
         let answered = answers.filter(|_| allow).and_then(|answers| answered_line(asked.questions.as_deref()?, answers, &held(&self.providers)));
         if asked.answer(allow, answers) {
             if let Some(body) = answered {
@@ -1781,6 +1956,20 @@ impl Engine {
             }
         }
         self.changed_channel(channel_id);
+        let mut twin_channels = HashSet::new();
+        for (other_ch, twin) in twins {
+            twin.answer(true, None);
+            if other_ch != channel_id {
+                twin_channels.insert(other_ch);
+            }
+        }
+        for other_ch in twin_channels {
+            self.changed_channel(&other_ch);
+        }
+        match keep_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn pending_for(&self, id: &str) -> Pending {
@@ -2596,6 +2785,8 @@ impl Engine {
         // Pure local reads do not touch CLI paths or provider status, so answer them without waiting on CLI detection.
         match method {
             "snapshot" if params["fast"].as_bool() == Some(true) => return answer(self.snapshot()?),
+            "approvals.list" => return answer(self.approvals_list()?),
+            "approvals.remove" => return answer(self.remove_approval(&given::<String>(params, "id")?)?),
             "automations.list" => return answer(self.store.automations()?),
             "browse" => return answer(browse(params["path"].as_str(), params["files"].as_bool() == Some(true))?),
             "artifacts.list" => {
@@ -3229,7 +3420,8 @@ impl Engine {
                 let answers: Option<HashMap<String, String>> = params["answers"].as_object().map(|answers| {
                     answers.iter().filter_map(|(question, answer)| Some((question.clone(), answer.as_str()?.to_owned()))).collect()
                 });
-                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?, answers.as_ref());
+                let always = params["always"].as_bool() == Some(true);
+                self.allow(&given::<String>(params, "channelId")?, &given::<String>(params, "id")?, given::<bool>(params, "allow")?, always, answers.as_ref())?;
                 Ok(Value::Null)
             }
             "tasks.apply" => answer(self.apply_task(&given::<String>(params, "channelId")?, &given::<String>(params, "taskId")?).await?),
@@ -4018,6 +4210,15 @@ impl Engine {
         let deleted = tokio::task::spawn_blocking(move || engine.store.remove_project_fast(&project_id))
             .await
             .unwrap_or_else(|e| Err(format!("Umbratic could not read or write its data: {e}.")))?;
+        let removed_approvals = {
+            let mut approvals = held(&self.approvals);
+            let before = approvals.len();
+            approvals.retain(|row| row.project_id.as_deref() != Some(id));
+            approvals.len() < before
+        };
+        if removed_approvals {
+            self.emit("approvals", &Value::Null);
+        }
         self.changed();
         self.automations_changed();
         if deleted {
@@ -4049,6 +4250,8 @@ impl Engine {
             .unwrap_or_else(|e| Err(format!("Umbratic could not reset its data: {e}.")))?;
         self.environments.clear();
         self.emit("environments", &Vec::<crate::model::Environment>::new());
+        held(&self.approvals).clear();
+        self.emit("approvals", &Value::Null);
         self.changed();
         self.automations_changed();
         self.skills_changed();
@@ -8066,36 +8269,65 @@ impl Engine {
         cwd: &Path,
         env: &HashMap<String, String>,
     ) -> Result<(), String> {
-        if !grant.asks {
-            return Err("Opening an app requires approval in Auto access.".to_owned());
-        }
         let detail = format_open_app_detail(command, args, cwd, env);
         let line = open_app_line(command, args, env);
-        let app = {
+        let described = {
             let (command, args, env, line) = (command.to_owned(), args.to_vec(), env.clone(), line.clone());
             tokio::task::spawn_blocking(move || crate::apps::describe(&command, &args, &env, line))
         };
         // The question does not wait long for a name and an icon.
-        let app = match tokio::time::timeout(Duration::from_secs(4), app).await {
-            Ok(Ok(app)) => app,
+        let described = match tokio::time::timeout(Duration::from_secs(4), described).await {
+            Ok(Ok(described)) => described,
             _ => crate::apps::unknown(command, line),
         };
-        self.approved(grant, "Open app", app, detail).await.then_some(()).ok_or_else(|| "The person did not allow opening that app.".to_owned())
+        let rule = open_app_allow_rule(&described, command, args, cwd, env);
+        if let Some(rule) = rule.as_ref() {
+            let project_id = if rule.project {
+                self.store.channel(&grant.channel_id).ok().map(|ch| ch.project_id)
+            } else {
+                None
+            };
+            if self.rule_matches(rule, project_id.as_deref()) {
+                return Ok(());
+            }
+        }
+        if !grant.asks {
+            return Err("Opening an app requires approval in Auto access.".to_owned());
+        }
+        self.approved(grant, "Open app", described.app, detail, rule).await.then_some(()).ok_or_else(|| "The person did not allow opening that app.".to_owned())
     }
 
     /// Prompts the person before `computer_attach_window` lets an agent see and control a window they have open.
     async fn approve_computer_window(self: &Arc<Self>, grant: &ComputerGrant, window: &crate::computer::WindowInfo) -> Result<(), String> {
+        let described = {
+            let (pid, app, title) = (window.pid, window.app.clone(), window.title.clone());
+            tokio::task::spawn_blocking(move || crate::apps::describe_window(pid, &app, &title))
+        };
+        let described = match tokio::time::timeout(Duration::from_secs(4), described).await {
+            Ok(Ok(described)) => described,
+            _ => {
+                let name = if window.app.trim().is_empty() { &window.title } else { &window.app };
+                crate::apps::Described {
+                    app: crate::model::AskApp { name: name.trim().to_owned(), icon: None, command: Some(window.title.trim().to_owned()).filter(|title| !title.is_empty()) },
+                    identity: None,
+                }
+            }
+        };
+        let rule = window_allow_rule(&described);
+        if let Some(rule) = rule.as_ref() {
+            if self.rule_matches(rule, None) {
+                return Ok(());
+            }
+        }
         if !grant.asks {
             return Err("Using an open app requires approval in Auto access.".to_owned());
         }
-        let name = if window.app.trim().is_empty() { &window.title } else { &window.app };
-        let app = crate::model::AskApp { name: name.trim().to_owned(), icon: None, command: Some(window.title.trim().to_owned()).filter(|title| !title.is_empty()) };
         let detail = format!("Window: {}\nIt can see this window, click in it and type into it.", window.title.trim());
-        self.approved(grant, USE_APP, app, detail).await.then_some(()).ok_or_else(|| "The person did not allow using that app.".to_owned())
+        self.approved(grant, USE_APP, described.app, detail, rule).await.then_some(()).ok_or_else(|| "The person did not allow using that app.".to_owned())
     }
 
     /// Asks the person about an app and waits for the answer. The question goes when the agent stops waiting for it.
-    async fn approved(self: &Arc<Self>, grant: &ComputerGrant, tool: &str, app: crate::model::AskApp, detail: String) -> bool {
+    async fn approved(self: &Arc<Self>, grant: &ComputerGrant, tool: &str, app: crate::model::AskApp, detail: String, always: Option<providers::AllowRule>) -> bool {
         struct UnaskGuard<'a> {
             engine: &'a Engine,
             channel_id: &'a str,
@@ -8112,7 +8344,7 @@ impl Engine {
         }
         let ask_id = crate::link::fresh_token();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let asked = providers::Asked::by_computer(ask_id.clone(), tool, app, detail, tx);
+        let asked = providers::Asked::by_computer(ask_id.clone(), tool, app, detail, always, tx);
         let mut guard = UnaskGuard {
             engine: self,
             channel_id: &grant.channel_id,
@@ -11291,7 +11523,7 @@ mod tests {
 
         engine.asks_person(&id, &lead, ask("q-1"));
         let chosen = std::collections::HashMap::from([("Which database?".to_owned(), "SQLite".to_owned()), ("Which name?".to_owned(), " umbra ".to_owned())]);
-        engine.allow(&id, "q-1", true, Some(&chosen));
+        engine.allow(&id, "q-1", true, false, Some(&chosen)).unwrap();
         assert!(cli.try_recv().unwrap().contains("SQLite"));
         let line = engine.store.messages(&id).unwrap().pop().unwrap();
         assert_eq!((line.from.as_str(), line.main, line.to.as_slice()), (ANSWERS, true, [LEAD.to_owned()].as_slice()));
@@ -11301,7 +11533,7 @@ mod tests {
 
         let kept = engine.store.messages(&id).unwrap().len();
         engine.asks_person(&id, &lead, ask("q-2"));
-        engine.allow(&id, "q-2", false, None);
+        engine.allow(&id, "q-2", false, false, None).unwrap();
         assert!(cli.try_recv().unwrap().contains("deny"));
         assert_eq!(engine.store.messages(&id).unwrap().len(), kept);
     }
@@ -12472,13 +12704,13 @@ mod tests {
         assert!(lines.contains(&"FOO=bar"), "{}", asking.detail);
         let app = asking.app.expect("the app it asks to open");
         assert_eq!((app.name.as_str(), app.command.as_deref()), ("echo", Some(r#"FOO=bar /bin/echo "hello world""#)));
-        engine.allow(&ch, &asking.id, false, None);
+        engine.allow(&ch, &asking.id, false, false, None).unwrap();
         let resp = call.await.unwrap();
         assert!(!resp.ok && resp.text.contains("did not allow"), "{}", resp.text);
         assert!(engine.pending_for(&ch).asking.is_none());
 
         // Nor may it see and control a window that is already open without asking.
-        let window = crate::computer::WindowInfo { id: "7".into(), app: "foot".into(), title: "~/secrets".into(), x: 0, y: 0, width: 80, height: 40, background: false };
+        let window = crate::computer::WindowInfo { id: "7".into(), app: "foot".into(), title: "~/secrets".into(), x: 0, y: 0, width: 80, height: 40, background: false, pid: None };
         for allow in [false, true] {
             let (eng, grant, window) = (Arc::clone(&engine), auto_grant.clone(), window.clone());
             let call = tokio::spawn(async move { eng.approve_computer_window(&grant, &window).await });
@@ -12492,7 +12724,7 @@ mod tests {
             assert!(asking.detail.starts_with("Window: ~/secrets\n"), "{}", asking.detail);
             let app = asking.app.expect("the app it asks to use");
             assert_eq!((app.name.as_str(), app.command.as_deref()), ("foot", Some("~/secrets")));
-            engine.allow(&ch, &asking.id, allow, None);
+            engine.allow(&ch, &asking.id, allow, false, None).unwrap();
             assert_eq!(call.await.unwrap().is_ok(), allow);
         }
         let silent = ComputerGrant { asks: false, ..auto_grant };
@@ -12923,6 +13155,178 @@ mod tests {
         engine.call("channels.remove", &json!({"id": packed_chat})).await.unwrap();
         assert!(engine.store.channel(&packed_chat).is_err());
         assert!(!engine.store.is_packed(&packed_chat));
+    }
+
+    #[tokio::test]
+    async fn always_allow_rules_match_persist_and_remove() {
+        use crate::model::{Agent, AskApp, ChannelKind, Role};
+        use crate::providers;
+        use std::collections::HashMap;
+        use std::path::Path;
+
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let p1 = engine.call("projects.create", &json!({"name": "Alpha"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let p2 = engine.call("projects.create", &json!({"name": "Beta"})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let ch1 = engine.call("channels.create", &json!({"projectId": p1})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let ch1b = engine.store.add_channel(&p1, ChannelKind::Channel, "Second", None, None, false).unwrap().id;
+        let ch2 = engine.call("channels.create", &json!({"projectId": p2})).await.unwrap()["id"].as_str().unwrap().to_owned();
+        let lead = Agent {
+            handle: "lead".into(),
+            role: Role::Lead,
+            name: "Claude".into(),
+            provider: ProviderId::Claude,
+            model: "default".into(),
+            effort: "default".into(),
+            fast: false,
+        };
+
+        let claude_ask = |id: &str, tool: &str, input: Value| {
+            let (to, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let ev = json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": tool, "input": input}});
+            let asked = providers::Asked::read(&ev, to.downgrade()).unwrap();
+            (asked, to, rx)
+        };
+        let codex_ask = |tool: &str, input: Value| {
+            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+            let asked = providers::Asked::by_codex(&json!({"tool_name": tool, "tool_input": input}), tx).unwrap();
+            (asked, rx)
+        };
+
+        // Pending twins in the same project are answered when one is Always-allowed; another project stays pending.
+        let (a1, _k1, mut r1) = claude_ask("cmd-1", "Bash", json!({"command": "git push"}));
+        let (a1_twin, mut r1_twin) = codex_ask("Bash", json!({"command": "git push"}));
+        let (a2_other, mut r2_other) = codex_ask("Bash", json!({"command": "git push"}));
+        engine.asks_person(&ch1, &lead, a1);
+        engine.asks_person(&ch1b, &lead, a1_twin);
+        engine.asks_person(&ch2, &lead, a2_other);
+        assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("git push"));
+
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": "cmd-1", "allow": true, "always": true})).await.unwrap();
+        assert!(r1.try_recv().unwrap().contains("\"allow\""));
+        assert_eq!(r1_twin.try_recv().unwrap(), true);
+        assert!(engine.pending_for(&ch1b).asking.is_none());
+        // Other project still asks.
+        assert!(r2_other.try_recv().is_err());
+        assert!(engine.pending_for(&ch2).asking.is_some());
+
+        // Exact match only: another `git push` in project 1 auto-allows with no UI/flicker; variants still ask.
+        let mut events = engine.events.subscribe();
+        let (exact, mut rx_exact) = codex_ask("Bash", json!({"command": "git push"}));
+        engine.asks_person(&ch1, &lead, exact);
+        assert_eq!(rx_exact.try_recv().unwrap(), true);
+        assert!(engine.pending_for(&ch1).asking.is_none());
+        assert!(events.try_recv().is_err(), "matched rule must not emit a channel event flicker");
+
+        for variant in ["git push --force", "git push && rm x"] {
+            let (q, mut rx) = codex_ask("Bash", json!({"command": variant}));
+            engine.asks_person(&ch1, &lead, q);
+            assert!(rx.try_recv().is_err(), "{variant} must still ask");
+            let asking_id = engine.pending_for(&ch1).asking.unwrap().id;
+            engine.call("channels.allow", &json!({"channelId": ch1, "id": asking_id, "allow": false})).await.unwrap();
+        }
+
+        // Tool-wide MCP rule per provider: Claude rule covers different inputs in Claude, not Codex.
+        let (m1, _km1, mut rm1) = claude_ask("mcp-1", "mcp__notes__add", json!({"text": "first"}));
+        engine.asks_person(&ch1, &lead, m1);
+        assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("add from notes"));
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": "mcp-1", "allow": true, "always": true})).await.unwrap();
+        assert!(rm1.try_recv().unwrap().contains("\"allow\""));
+
+        let (m2, _km2, mut rm2) = claude_ask("mcp-2", "mcp__notes__add", json!({"text": "second"}));
+        engine.asks_person(&ch1, &lead, m2);
+        assert!(rm2.try_recv().unwrap().contains("\"allow\""));
+
+        let (m_codex, mut rm_codex) = codex_ask("mcp__notes__add", json!({"text": "first"}));
+        engine.asks_person(&ch1, &lead, m_codex);
+        assert!(rm_codex.try_recv().is_err(), "Claude MCP rule must not cover Codex");
+        let codex_id = engine.pending_for(&ch1).asking.unwrap().id;
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": codex_id, "allow": false})).await.unwrap();
+
+        // App rule covers Open app + Use app, NOT open with a command; user-writable app never gets an app rule.
+        let installed_open = crate::apps::Described {
+            app: AskApp { name: "Calculator".into(), icon: Some("data:image/png;base64,AA==".into()), command: None },
+            identity: Some("/System/Applications/Calculator.app".into()),
+        };
+        let installed_window = crate::apps::Described {
+            app: AskApp { name: "Calculator".into(), icon: Some("data:image/png;base64,AA==".into()), command: Some("Calc".into()) },
+            identity: Some("/System/Applications/Calculator.app".into()),
+        };
+        let installed_with_args = crate::apps::Described {
+            app: AskApp { name: "Calculator".into(), icon: Some("data:image/png;base64,AA==".into()), command: Some("Calculator --flag".into()) },
+            identity: Some("/System/Applications/Calculator.app".into()),
+        };
+        let user_writable = crate::apps::Described {
+            app: AskApp { name: "Fake".into(), icon: None, command: Some("/Users/me/Fake.app".into()) },
+            identity: None,
+        };
+        let open_rule = super::open_app_allow_rule(&installed_open, "Calculator", &[], Path::new("/tmp"), &HashMap::new()).unwrap();
+        let use_rule = super::window_allow_rule(&installed_window).unwrap();
+        let args_rule = super::open_app_allow_rule(&installed_with_args, "Calculator", &["--flag".into()], Path::new("/tmp"), &HashMap::new()).unwrap();
+        let user_open_rule = super::open_app_allow_rule(&user_writable, "/Users/me/Fake.app", &[], Path::new("/tmp"), &HashMap::new()).unwrap();
+        assert_eq!((open_rule.kind.as_str(), open_rule.key.as_str(), open_rule.project), ("app", "/System/Applications/Calculator.app", false));
+        assert_eq!((use_rule.kind.as_str(), use_rule.key.as_str(), use_rule.project), ("app", "/System/Applications/Calculator.app", false));
+        assert_eq!(args_rule.kind, "command");
+        assert!(args_rule.project);
+        assert_eq!(args_rule.detail.as_deref(), Some("Calculator --flag"));
+        assert_eq!(user_open_rule.kind, "command");
+        assert!(super::window_allow_rule(&user_writable).is_none());
+
+        // Keeping the app rule covers Use app (even in another project!) but NOT open with a command.
+        let (tx_open, mut rx_open) = tokio::sync::oneshot::channel::<bool>();
+        let q_open = providers::Asked::by_computer("app-1".into(), "Open app", installed_open.app.clone(), "Calculator".into(), Some(open_rule.clone()), tx_open);
+        engine.asks_person(&ch1, &lead, q_open);
+        assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("Calculator"));
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-1", "allow": true, "always": true})).await.unwrap();
+        assert_eq!(rx_open.try_recv().unwrap(), true);
+
+        let (tx_use, mut rx_use) = tokio::sync::oneshot::channel::<bool>();
+        let q_use = providers::Asked::by_computer("app-2".into(), "Use app", installed_window.app.clone(), "Window: Calc".into(), Some(use_rule.clone()), tx_use);
+        engine.asks_person(&ch2, &lead, q_use);
+        assert_eq!(rx_use.try_recv().unwrap(), true);
+
+        let (tx_args, mut rx_args) = tokio::sync::oneshot::channel::<bool>();
+        let q_args = providers::Asked::by_computer("app-3".into(), "Open app", installed_with_args.app.clone(), "Calculator --flag".into(), Some(args_rule), tx_args);
+        engine.asks_person(&ch1, &lead, q_args);
+        assert!(rx_args.try_recv().is_err(), "app rule must not cover opening with a command");
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": "app-3", "allow": false})).await.unwrap();
+
+        // approvals.list returns newest first with project names; approvals.remove asks again.
+        let listed = engine.call("approvals.list", &json!({})).await.unwrap();
+        let items = listed.as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["kind"], "app");
+        assert_eq!(items[0]["name"], "Calculator");
+        assert!(items[0].get("project").is_none());
+        assert_eq!(items[1]["kind"], "tool");
+        assert_eq!(items[1]["project"], "Alpha");
+        assert_eq!(items[2]["kind"], "command");
+        assert_eq!(items[2]["project"], "Alpha");
+
+        let cmd_rule_id = items[2]["id"].as_str().unwrap().to_owned();
+        let after_remove = engine.call("approvals.remove", &json!({"id": cmd_rule_id})).await.unwrap();
+        assert_eq!(after_remove.as_array().unwrap().len(), 2);
+        let (q_again, mut rx_again) = codex_ask("Bash", json!({"command": "git push"}));
+        engine.asks_person(&ch1, &lead, q_again);
+        assert!(rx_again.try_recv().is_err(), "removed rule must ask again");
+        let again_id = engine.pending_for(&ch1).asking.unwrap().id;
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": again_id, "allow": false})).await.unwrap();
+
+        // Persisted over an engine restart.
+        drop(engine);
+        let restarted = Engine::start(data.path(), false).unwrap();
+        let persisted = restarted.call("approvals.list", &json!({})).await.unwrap();
+        assert_eq!(persisted.as_array().unwrap().len(), 2);
+        let (m3, _km3, mut rm3) = claude_ask("mcp-3", "mcp__notes__add", json!({"text": "after restart"}));
+        restarted.asks_person(&ch1, &lead, m3);
+        assert!(rm3.try_recv().unwrap().contains("\"allow\""));
+
+        // Project removal removes that project's rules while keeping global app rules.
+        restarted.call("projects.remove", &json!({"id": p1})).await.unwrap();
+        let after_proj = restarted.call("approvals.list", &json!({})).await.unwrap();
+        let after_proj = after_proj.as_array().unwrap();
+        assert_eq!(after_proj.len(), 1);
+        assert_eq!(after_proj[0]["kind"], "app");
     }
 
 }

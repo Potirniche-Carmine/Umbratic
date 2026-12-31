@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, askLines, moreBelow, nextUnanswered, ready, stepOf} from '../../packages/app/src/asking.ts';
+import {approvalGroups, answersAtOnce, answersOf, askDetail, askHead, askIsClipped, askIsLong, askLine, askLines, moreBelow, nextUnanswered, ready, stepOf} from '../../packages/app/src/asking.ts';
 
 const options = [{label: 'Postgres', description: 'A server'}, {label: 'SQLite', description: 'A file'}];
 const one = {question: 'Which database?', header: 'Database', options, multiSelect: false};
@@ -103,4 +103,11 @@ test('the button goes on while another question is open, and sends once none is'
   assert.deepEqual(stepOf([true, true, true], 2), {label: 'Send', on: true});
   assert.deepEqual(stepOf([false, false], 0), {label: 'Next', on: false});
   assert.deepEqual(stepOf([true], 0), {label: 'Send', on: true});
+});
+
+test('what is always allowed lists the apps first, each group by name', () => {
+  const kept = [{id: '1', kind: 'command', name: 'npm test'}, {id: '2', kind: 'app', name: 'Notes'}, {id: '3', kind: 'tool', name: 'add'}, {id: '4', kind: 'app', name: 'Calculator'}];
+  assert.deepEqual(approvalGroups(kept).map(group => group.map(item => item.id)), [['4', '2'], ['3', '1']]);
+  assert.deepEqual(approvalGroups([kept[0]]).map(group => group.length), [1]);
+  assert.deepEqual(approvalGroups([]), []);
 });
