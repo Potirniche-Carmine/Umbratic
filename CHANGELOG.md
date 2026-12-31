@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.6](docs/releases/0.5.6.md)
+
+- **Every question reaches you.** When an agent asked several questions at once and one had a note in brackets after it, only the questions below that one could be answered, and the rest showed as plain text. All of them now show, one after another.
+- **Umbratic's own tools no longer ask for permission.** Some coding agents, such as Antigravity, could ask before using some of Umbratic's own tools, such as reading **Notes**, saving to **Artifacts** or listing models for an automation. They now use them without asking. If you chose **Always allow** for one, you can remove it from **Settings › Approvals**: it is no longer needed.
+
 ## [0.5.5](docs/releases/0.5.5.md)
 
 - **Files and artifacts open in a cleaner window.** An artifact grows out of its card and goes back into it. **Preview** and **Source** sit in one switch that slides, a page keeps its place while you look at its source, and wrapping lines and copying are small buttons that answer under your pointer; a copy turns into a tick. Click the path under a file's name to copy it. File sizes are gone. Cards in **Artifacts** lift when you point at them, and a design or a doc from Claude shows what it is and that it opens on claude.ai.

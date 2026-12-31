@@ -1203,6 +1203,22 @@ fn lead_tools() -> Value {
     tools
 }
 
+/// The name of every tool Umbratic's own bridge offers, to a lead or in a direct chat.
+pub fn bridge_tool_names() -> &'static [String] {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut names: Vec<String> = [lead_tools(), dm_tools(true)]
+            .iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    })
+}
+
 /// A string argument of a tool call; a task's number may come as a number.
 fn text_arg(arguments: &Value, key: &str) -> Option<String> {
     match &arguments[key] {

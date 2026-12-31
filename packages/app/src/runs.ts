@@ -123,8 +123,9 @@ export function names(handles: string[]): string {
 const WORKER_QUESTION = /^(?:[*_`#>\s]*)(?:@lead(?:[*_`#>:,—–\-\s]+))?QUESTION[*_` ]*:/i;
 
 const QUESTION = /^[*_`#>\s]*QUESTION[*_`#>\s]*:[*_`\s]*(.*?)[*_`\s]*$/i;
-/** A line that asks: one that ends in a question mark, in bold or not. A heading is a title, and asks nothing. */
-const ASKS = /^(?!\s*#)[*_`>\s]*(.*[?\uff1f])[*_`\s]*$/;
+/** A line that asks: one that ends in a question mark, in bold or not, with or without a note in brackets after it. A
+ * heading is a title, and asks nothing. */
+const ASKS = /^(?!\s*#)[*_`>\s]*(.*[?\uff1f])[*_`\s]*(\([^()]*\))?[*_`\s]*$/;
 const CHOICE = /^ ?(?:[-*+]|\d+[.)])[ \t]+(.*\S)\s*$/;
 /** A line set in under a list item: more of that item. */
 const SET_IN = /^(?: {2}|\t)/;
@@ -191,7 +192,8 @@ function trailingQuestion(body: string, limit: number): {item: ParsedQuestion; n
     if (nl < 0) break;
   }
   if (askLine === null || choices.length < 2 || more.length) return null;
-  const ask = (QUESTION.exec(askLine) ?? ASKS.exec(askLine))?.[1];
+  const asks = QUESTION.exec(askLine) ?? ASKS.exec(askLine);
+  const ask = asks?.slice(1).filter(Boolean).join(' ');
   if (!ask) return null;
   let nextEnd = askStart;
   if (nextEnd > 0 && body.charCodeAt(nextEnd - 1) === 10) nextEnd--;

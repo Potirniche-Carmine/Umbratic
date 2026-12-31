@@ -895,6 +895,14 @@ pub fn pictures(body: &str) -> Vec<String> {
     found
 }
 
+/// Whether a line ends in a question mark, or in one with a note in brackets after it: `Which one? (Both work.)`
+fn ends_asking(line: &str) -> bool {
+    let dressing = |letter: char| letter.is_whitespace() || matches!(letter, '*' | '_' | '`' | '#' | '>');
+    let line = line.trim_end_matches(dressing);
+    let noted = line.strip_suffix(')').and_then(|rest| rest.rsplit_once('(')).filter(|(_, note)| !note.contains(')'));
+    noted.map_or(line, |(ask, _)| ask.trim_end_matches(dressing)).ends_with(['?', '\u{ff1f}'])
+}
+
 /// Whether a reply asks the person something, read from how it ends, as the agent wrote it: with a line that ends in
 /// a question mark and two choices or more under it as a list, or with a `QUESTION:` line, with choices under it or
 /// none. Either line may be dressed in markdown, as `**Which one?**`; a heading is a title, and asks nothing. The
@@ -925,7 +933,7 @@ fn asks_person(body: &str) -> bool {
                 .filter(|word| word.eq_ignore_ascii_case("QUESTION"))
                 .and_then(|_| rest[8..].trim_start_matches(dressing).strip_prefix(':'))
                 .is_some_and(|ask| !ask.trim_matches(dressing).is_empty());
-            let asks = !line.trim_start().starts_with('#') && line.trim_end_matches(dressing).ends_with(['?', '\u{ff1f}']);
+            let asks = !line.trim_start().starts_with('#') && ends_asking(line);
             return !loose && (labelled || (asks && choices >= 2));
         }
     }
@@ -948,7 +956,7 @@ pub fn question_line(body: &str) -> String {
     if text.get(..8).is_some_and(|word| word.eq_ignore_ascii_case("QUESTION")) {
         text = text[8..].trim_start_matches(dressing).trim_start_matches(':').trim_matches(dressing);
     }
-    text.chars().take(240).collect()
+    text.replace("**", "").chars().take(240).collect()
 }
 
 /// What the reviewer is given to check a finished task against: the task's request and the diff, never the lead's plan.
@@ -1012,6 +1020,11 @@ mod tests {
         assert_eq!(waiting(MessageKind::Message, raw), Some(Waiting::Question));
         let detailed = "Which database should the export use?\n- **SQLite**\n  One file in the folder.\n- **Postgres**\n  For several machines.\n";
         assert_eq!(waiting(MessageKind::Message, detailed), Some(Waiting::Question));
+        // A note in brackets after the question mark.
+        for noted in ["Which profile? (Headless has no logins.)\n- Dedicated\n- Main", "**Which profile?** (Both work)\n- Dedicated\n- Main"] {
+            assert_eq!(waiting(MessageKind::Message, noted), Some(Waiting::Question), "{noted}");
+        }
+        assert_eq!(waiting(MessageKind::Message, "What changed (in short)\n- The parser\n- Its tests"), None);
         // Not a question: one choice, words after the choices, a list under a title or under a line that asks nothing,
         // and a question with nothing to pick from.
         assert_eq!(waiting(MessageKind::Message, "Ship it now?\n- Yes"), None);
@@ -1393,6 +1406,7 @@ mod tests {
             "Should part six target prod or staging?");
         assert_eq!(question_line("Done.\n\n**QUESTION:** Which date?\n1. Monday\n2) Friday\n"), "Which date?");
         assert_eq!(question_line("I read it.\n\n**Should the export be CSV or JSON?**\n\n1. CSV\n2. JSON"), "Should the export be CSV or JSON?");
+        assert_eq!(question_line("**Which profile?** (Both work)\n- Dedicated\n- Main"), "Which profile? (Both work)");
         assert_eq!(question_line("Which database?\n- **SQLite**\n  One file.\n- **Postgres**\n  Several machines."), "Which database?");
     }
 

@@ -1417,24 +1417,6 @@ fn naming_title<'a>(kind: &str, title: &'a str, raw_input: &Value) -> &'a str {
 }
 
 fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
-    const BRIDGE_TOOLS: &[&str] = &[
-        "umbratic_list_providers",
-        "umbratic_spawn_agents",
-        "umbratic_name_chat",
-        "umbratic_add_server",
-        "umbratic_list_peers",
-        "umbratic_read_peer",
-        "umbratic_message_peer",
-        "start_task",
-        "message_task",
-        "finish_task",
-        "stop_task",
-        "read_skill",
-        "save_skill",
-        "schedule",
-        "unschedule",
-        "list_schedules",
-    ];
     let is_bridge_server = |s: &str| {
         let lower = s.to_ascii_lowercase();
         lower == UMBRATIC_MCP_NAME
@@ -1445,9 +1427,9 @@ fn is_umbratic_tool(name: &str, title: &str, raw_input: &Value) -> bool {
                 && !lower.starts_with("umbratic_computer_"))
     };
     let matches_tool_name = |lower: &str| {
-        BRIDGE_TOOLS.iter().any(|t| {
+        crate::mcp::bridge_tool_names().iter().any(|t| {
             // With anything before it, it must say whose tool it is: another server may have a `calendar_schedule`.
-            lower.strip_suffix(t).is_some_and(|before| before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' '])))
+            lower.strip_suffix(t.as_str()).is_some_and(|before| before.is_empty() || ((before.contains(UMBRATIC_MCP_NAME) || t.starts_with(UMBRATIC_MCP_NAME)) && before.ends_with(['_', '/', ':', ' '])))
         })
     };
     let check = |s: &str| {
@@ -2348,6 +2330,11 @@ mod tests {
         assert!(is_umbratic_tool("umbratic_add_server", "", &Value::Null));
         assert!(is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "umbratic", "ToolName": "start_task"})));
         assert!(is_umbratic_tool("mcp__umbratic__read_skill", "", &Value::Null));
+        // Every tool the bridge offers, so a new one never asks the person.
+        for tool in ["schedule_models", "umbratic_read_notes", "umbratic_write_notes", "umbratic_save_artifact", "umbratic_list_artifacts", "umbratic_spawn_agents"] {
+            assert!(is_umbratic_tool("call_mcp_tool", &format!("MCP Tool {tool}"), &json!({"ServerName": "umbratic", "ToolName": tool})), "{tool}");
+            assert!(!is_umbratic_tool("call_mcp_tool", "", &json!({"ServerName": "other_mcp", "ToolName": tool})), "{tool}");
+        }
         // Browser MCP or third-party servers must NOT be auto-approved as bridge tools.
         assert!(!is_umbratic_tool("call_mcp_tool", "MCP Tool browser_navigate", &json!({"ServerName": "umbratic_browser", "ToolName": "browser_navigate"})));
         assert!(!is_umbratic_tool("umbratic_browser", "", &Value::Null));

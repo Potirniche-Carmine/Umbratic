@@ -129,6 +129,31 @@ test('questionsOf parses multiple consecutive questions, strips [1] and leading 
   assert.deepEqual(matchQuestionAnswers('[1] (Recommended) Alpha', single.questions), {answers: {0: 'Alpha'}, fromCard: true});
 });
 
+test('a note in brackets after a question mark hides neither that question nor the ones above it', () => {
+  const body = [
+    'Should the daily automation publish each tweet live on X, or save it as a draft?',
+    '- [1] (Recommended) Publish automatically on X',
+    '- [2] Save as a draft on X for my review',
+    '',
+    'Which Brave Origin profile should computer use open for X? (Headless browser gets 403 from x.com and has no saved logins.)',
+    '- [1] (Recommended) Dedicated Brave Origin profile for X (sign in once; never conflicts with your open browser)',
+    '- [2] Main Brave Origin profile (uses existing X login, requires Brave closed during the 7\u20138 AM run)',
+    '',
+    'What would you like me to do right now alongside creating the automation?',
+    '- [1] (Recommended) Set up the automation and render a sample video here for you to preview first',
+    '- [2] Set up the automation only',
+  ].join('\n');
+  const parsed = questionsOf(body);
+  assert.equal(parsed.before, '');
+  assert.deepEqual(parsed.questions.map(item => item.ask), [
+    'Should the daily automation publish each tweet live on X, or save it as a draft?',
+    'Which Brave Origin profile should computer use open for X? (Headless browser gets 403 from x.com and has no saved logins.)',
+    'What would you like me to do right now alongside creating the automation?',
+  ]);
+  assert.equal(question('**Which one?** (Both work)\n- A\n- B').ask, 'Which one? (Both work)');
+  assert.equal(question('What changed (in short)\n- The parser\n- Its tests'), null);
+});
+
 test('captions say what a thread message is', () => {
   assert.deepEqual(caption(message('c', 'lead', ['worker-1'], 'task', false)), {text: 'Task from Lead', tone: 'plain'});
   assert.deepEqual(caption(message('c', 'worker-2', ['reviewer'], 'report', false)), {text: 'Report to Reviewer', tone: 'plain'});
