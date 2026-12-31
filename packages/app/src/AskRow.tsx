@@ -4,7 +4,7 @@ import {AppIcon} from './AppIcon';
 import {askDetail, askHead, askIsClipped, askLine, askLines, moreBelow} from './asking';
 import {mono} from './colors';
 import {Hoverable, Tip} from './controls';
-import {noFocusRing} from './host';
+import {ios, noFocusRing} from './host';
 import {Icon} from './Icon';
 import type {Asking} from './protocol';
 import {themed, useTheme} from './theme';
@@ -58,7 +58,7 @@ export const AskRow = memo(function AskRow({asking, onAnswer}: {asking: Asking; 
   </Hoverable>;
   const answers = <>
     {button("Don't allow", false)}
-    {asking.always ? <Tip text={asking.always}>{button('Always allow', true, true)}</Tip> : null}
+    {asking.always && !ios ? <Tip text={asking.always}>{button('Always allow', true, true)}</Tip> : null}
     {button('Allow', true)}
   </>;
 
