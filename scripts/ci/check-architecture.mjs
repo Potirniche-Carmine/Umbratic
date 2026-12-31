@@ -3,7 +3,7 @@
 // - Rust (`model.rs`, `engine.rs`, `server.rs`) <-> TypeScript (`protocol.ts`) contract parity
 // - Colours come from `colors.ts` alone
 // - Interface (`packages/app`) stays stateless, host-agnostic, and out of `apps/web`
-// - Keyboard shortcuts live in `shortcut-defaults.json` / `shortcuts.ts` and are wired in `App.tsx`
+// - Keyboard shortcuts live in `shortcut-defaults.json` / `shortcuts.ts` and are wired in `useWindowShortcuts.ts`
 // - Engine binds only to 127.0.0.1, keeps the launch key out of files/logs/CLI args, and adds no HTTP client crates
 // - CLI execution stays inside `providers.rs` / `providers/extensions.rs`
 // - Engine removes folders only through `remove_own_folder`, and never prunes the person's git worktrees
@@ -350,12 +350,12 @@ export function checkAppBoundaries(root = repositoryRoot) {
     visit(sf);
   }
 
-  // 6. Every shortcut default id must be handled in App.tsx.
+  // 6. Every shortcut default id must be handled by the window.
   const defaults = JSON.parse(read(root, 'packages/app/src/shortcut-defaults.json'));
-  const appTsx = read(root, 'packages/app/src/App.tsx');
+  const handled = read(root, 'packages/app/src/useWindowShortcuts.ts');
   for (const item of defaults) {
-    if (!appTsx.includes(`'${item.id}'`) && !appTsx.includes(`"${item.id}"`)) {
-      errors.push(`Shortcut \`${item.id}\` from shortcut-defaults.json is not handled in packages/app/src/App.tsx.`);
+    if (!handled.includes(`'${item.id}'`) && !handled.includes(`"${item.id}"`)) {
+      errors.push(`Shortcut \`${item.id}\` from shortcut-defaults.json is not handled in packages/app/src/useWindowShortcuts.ts.`);
     }
   }
 

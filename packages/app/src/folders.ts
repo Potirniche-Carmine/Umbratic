@@ -38,3 +38,10 @@ export function shortPath(path: string, home?: string): string {
   if (path === base) return '~';
   return path.startsWith(`${base}/`) || path.startsWith(`${base}\\`) ? `~${path.slice(base.length)}` : path;
 }
+
+/** A path inside `root`, written from `root`. */
+export function relativePath(root: string, path: string): string {
+  const base = root.replace(/[\\/]+$/, '');
+  if (path === base) return '.';
+  return path.startsWith(`${base}/`) || path.startsWith(`${base}\\`) ? path.slice(base.length + 1) : path;
+}
