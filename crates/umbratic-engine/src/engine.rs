@@ -6881,8 +6881,10 @@ impl Engine {
         }
 
         let mut said = format!("{named} is done.");
+        let mut work = None;
         let landed = if kept.task.writes {
             let fresh = self.store.task(channel_id, &kept.task.id)?.unwrap_or_else(|| kept.clone());
+            work.clone_from(&fresh.land_to);
             self.land_task(channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await?
         } else {
             None
@@ -6891,7 +6893,7 @@ impl Engine {
             Some(landing) if landing.status == TaskLandingStatus::Blocked => {
                 let _ = self.store.set_task_status(channel_id, &kept.task.id, TaskStatus::Waiting);
                 let reason = landing.error.clone().unwrap_or_default();
-                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
+                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person, work.as_deref())));
             }
             Some(landing) => {
                 self.end_task(&kept, TaskStatus::Done);
@@ -6987,8 +6989,10 @@ impl Engine {
             }
         };
 
+        let mut work = None;
         let landed = if kept.task.writes {
             let fresh = self.store.task(&channel_id, &kept.task.id).ok().flatten().unwrap_or_else(|| kept.clone());
+            work.clone_from(&fresh.land_to);
             match self.land_task(&channel_id, &context.folder, &context.copy_ignored, &fresh, direct.as_ref()).await {
                 Ok(landed) => landed,
                 Err(error) => {
@@ -7014,7 +7018,7 @@ impl Engine {
                     };
                     let _ = self.store.set_task_landing(&channel_id, &kept.task.id, Some(&blocked));
                     let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
-                    said.push_str(&format!("\n\n{}", team::not_applied(&blocked.branch, &error, &context.person)));
+                    said.push_str(&format!("\n\n{}", team::not_applied(&blocked.branch, &error, &context.person, fresh.land_to.as_deref())));
                     self.task_changed(&channel_id, &kept.task.id);
                     self.tell_lead(&channel_id, Item::plain(said, Vec::new(), false, None));
                     return;
@@ -7027,7 +7031,7 @@ impl Engine {
             Some(landing) if landing.status == TaskLandingStatus::Blocked => {
                 let _ = self.store.set_task_status(&channel_id, &kept.task.id, TaskStatus::Waiting);
                 let reason = landing.error.clone().unwrap_or_default();
-                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person)));
+                said.push_str(&format!("\n\n{}", team::not_applied(&landing.branch, &reason, &context.person, work.as_deref())));
             }
             Some(landing) => {
                 self.end_task(&kept, TaskStatus::Done);

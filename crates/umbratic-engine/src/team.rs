@@ -612,10 +612,11 @@ pub fn applied(branch: &str, commit: &str) -> String {
 
 /// What finish_task says of a task whose changes git would not land: the task waits for the lead, who
 /// clears the way and finishes it again. The person is asked only about edits of their own.
-pub fn not_applied(branch: &str, reason: &str, person: &str) -> String {
+pub fn not_applied(branch: &str, reason: &str, person: &str, work: Option<&str>) -> String {
     let branch = if branch.is_empty() { "the folder".to_owned() } else { branch.to_owned() };
+    let by_hand = work.map(|commit| format!(" When both changed the same places, run `git merge {}` in the folder and resolve it.", short(commit))).unwrap_or_default();
     format!("Its changes are not applied to {branch} yet: {reason} The task waits for you: clear the way, then call `finish_task` again. \
-         Commit the unsaved changes if they are yours, or have the worker bring the branch into its work with `message_task`. \
+         Commit the unsaved changes if they are yours.{by_hand} \
          Never discard or commit edits you did not make: ask {person} about those, and about nothing else here.")
 }
 

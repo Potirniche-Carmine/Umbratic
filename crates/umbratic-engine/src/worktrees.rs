@@ -1593,8 +1593,12 @@ fn some_names(names: &[String]) -> String {
 }
 
 /// Makes one commit named `title` on top of `base_ref` that changes what changed in `team_dir` from `from` to `to`,
-/// without moving the worktree's branch: the worktree is back where it was after, whatever happened.
+/// without moving the worktree's branch: the worktree is back where it was after, whatever happened. Work that the
+/// base has merged already, as when the lead brought it in by hand, brings nothing.
 async fn squash_onto(paths: &Paths, team_dir: &Path, base_ref: &str, from: &str, to: &str, title: &str) -> Result<Squashed, String> {
+    if paths.git(team_dir, &["merge-base", "--is-ancestor", to, base_ref]).await?.success {
+        return Ok(Squashed::Empty);
+    }
     let prefix = commit_prefix(paths, team_dir).await;
     let tree = format!("{to}^{{tree}}");
     let made = git_prefixed(paths, team_dir, &prefix, &["commit-tree", &tree, "-p", from, "-m", title]).await?;
@@ -2671,6 +2675,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "hello\nhost\n");
         assert_eq!(rev_parse(&paths, &wt.team_dir, "HEAD").await.unwrap(), team_head);
         assert_eq!(git_ok(&paths, &wt.team_dir, &["status", "--porcelain"]).await, "");
+
+        // Once the lead merged that work by hand, the task has nothing left to land.
+        git_ok(&paths, &repo, &["merge", "--no-verify", "--no-edit", "-X", "ours", &range.1]).await;
+        assert_eq!(squash(&paths, &repo, &wt.team_dir, &range, "Greet").await, Applied::Nothing);
 
         // A folder on no branch.
         git_ok(&paths, &repo, &["checkout", "--detach", "HEAD"]).await;
