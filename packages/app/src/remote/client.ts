@@ -6,8 +6,9 @@
  * Claim the pairing once, join the room (challenge and hello), and every time both ends are there begin a Noise
  * session (`noise.ts`); every message then goes in sealed chunks (`chunks.ts`).
  */
-import type {EngineLink, EngineStatus} from '../engine';
+import {coalesceEvents, EVENT_BATCH_MS, type EngineLink, type EngineStatus} from '../engine';
 import type {Events, Methods} from '../protocol';
+import {StreamTexts} from '../streamText';
 import {READS} from '../unreachable';
 import {concat, fromBase64url, fromUtf8, toBase64url, utf8} from './bytes';
 import {Assembler, chunksOf, MAX_FROM_COMPUTER, MAX_FROM_PHONE} from './chunks';
@@ -189,6 +190,10 @@ export class RemoteEngine implements EngineLink {
   private statusListeners = new Set<(status: EngineStatus) => void>();
   private stateListeners = new Set<(state: RemoteState) => void>();
   private behindListeners = new Set<() => void>();
+  private queuedEvents: {event: string; data: unknown}[] = [];
+  private flushTimer: unknown = null;
+  private streams = new StreamTexts();
+  private streamResyncing = new Set<string>();
   private retry: unknown = null;
   private ping: unknown = null;
   private pong: unknown = null;
@@ -418,6 +423,10 @@ export class RemoteEngine implements EngineLink {
 
   close() {
     this.stopped = true;
+    this.clearFlushTimer();
+    this.queuedEvents.length = 0;
+    this.streams.reset();
+    this.streamResyncing.clear();
     this.clearRetry();
     this.cancelClaim();
     this.leave(1000);
@@ -729,6 +738,30 @@ export class RemoteEngine implements EngineLink {
     if (message) this.deliver(JSON.parse(fromUtf8(message)));
   }
 
+  private clearFlushTimer() {
+    if (this.flushTimer !== null) this.timers.clear(this.flushTimer);
+    this.flushTimer = null;
+  }
+
+  private flushEvents() {
+    this.clearFlushTimer();
+    if (!this.queuedEvents.length) return;
+    const raw = this.queuedEvents.splice(0, this.queuedEvents.length);
+    const batch = raw.length > 1 ? coalesceEvents(raw) : raw;
+    for (let i = 0; i < batch.length; i++) {
+      const {event, data} = batch[i];
+      this.listeners.get(event)?.forEach(listener => (listener as (value: unknown) => void)(data));
+    }
+  }
+
+  private resyncStream(channelId: string) {
+    if (this.streamResyncing.has(channelId)) return;
+    this.streamResyncing.add(channelId);
+    this.call('streams.watch', {channelId, delta: true})
+      .catch(() => undefined)
+      .finally(() => { this.streamResyncing.delete(channelId); });
+  }
+
   private deliver(frame: unknown) {
     if (!frame || typeof frame !== 'object') return;
     // Events the computer held back at its pace, sent as one message: each is taken as if it came alone.
@@ -741,11 +774,33 @@ export class RemoteEngine implements EngineLink {
     }
     const said = frame as {event?: unknown; data?: unknown; id?: unknown; ok?: unknown; result?: unknown; error?: unknown};
     if (typeof said.event === 'string') {
-      if (said.event === 'behind') { this.behindListeners.forEach(listener => listener()); return; }
-      this.listeners.get(said.event)?.forEach(listener => (listener as (data: unknown) => void)(said.data));
+      if (said.event === 'behind') {
+        this.queuedEvents.length = 0;
+        this.clearFlushTimer();
+        this.streams.reset();
+        this.streamResyncing.clear();
+        this.behindListeners.forEach(listener => listener());
+        return;
+      }
+      let data: unknown = said.data;
+      if (said.event === 'stream') {
+        const rebuilt = this.streams.take(data);
+        if (!rebuilt) return;
+        if (!rebuilt.ok) { this.resyncStream(rebuilt.channelId); return; }
+        data = rebuilt.event;
+      }
+      const set = this.listeners.get(said.event);
+      if (!set || set.size === 0) return;
+      this.queuedEvents.push({event: said.event, data});
+      if (said.event === 'message' || said.event === 'messageremoved') {
+        this.flushEvents();
+      } else if (this.flushTimer === null) {
+        this.flushTimer = this.timers.set(() => this.flushEvents(), EVENT_BATCH_MS);
+      }
       return;
     }
     if (typeof said.id !== 'number') return;
+    this.flushEvents();
     const waiting = this.pending.get(said.id);
     if (!waiting) return;
     this.pending.delete(said.id);
@@ -777,6 +832,9 @@ export class RemoteEngine implements EngineLink {
     this.clearHandshakeTimer();
     if (this.awayTimer !== null) this.timers.clear(this.awayTimer);
     this.awayTimer = null;
+    this.flushEvents();
+    this.streams.reset();
+    this.streamResyncing.clear();
     this.session = null;
     const waiting = Array.from(this.pending.values());
     this.pending.clear();

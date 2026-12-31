@@ -1223,6 +1223,9 @@ export type Methods = {
   'steps': {params: {channelId: string; runId: string; handle: string; limit?: number; beforeId?: number}; result: Step[]};
   /** Subscribes this window to live `step` events for the agent logs it has open, and to none of them with no targets. */
   'steps.watch': {params: {targets?: {channelId: string; runId: string; handle: string}[]}; result: null};
+  /** Subscribes this connection to live `stream` events for one channel (or none when `channelId` is null),
+   * optionally receiving UTF-16 incremental deltas when `delta` is true. Replays active streams of that channel whole. */
+  'streams.watch': {params: {channelId: string | null; delta?: boolean}; result: null};
   /** Currently open headless browser sessions driven by running agents, oldest first. */
   'browser.list': {params: {}; result: BrowserSession[]};
   /** Subscribes this window to live `browserframe` events for one browser session, or stops watching when `id` is null.

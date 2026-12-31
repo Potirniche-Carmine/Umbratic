@@ -1,5 +1,6 @@
 import {link, written} from './link';
 import type {Events, Methods, Response} from './protocol';
+import {StreamTexts} from './streamText';
 
 export type EngineStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -35,7 +36,7 @@ export type EngineOptions = {
   answerWithinMs?: number;
 };
 
-const EVENT_BATCH_MS = 16;
+export const EVENT_BATCH_MS = 16;
 /** The longest a connection may take to be answered. A tunnel to a computer that went away takes the connection and
  * never answers it: without a limit the link would wait on it for good. */
 const ANSWER_WITHIN_MS = 10_000;
@@ -51,6 +52,8 @@ export class Engine implements EngineLink {
   private behindListeners = new Set<() => void>();
   private queuedEvents: {event: keyof Events; data: unknown}[] = [];
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private streams = new StreamTexts();
+  private streamResyncing = new Set<string>();
   private retry: ReturnType<typeof setTimeout> | null = null;
   private waiting: ReturnType<typeof setTimeout> | null = null;
   private delay = 100;
@@ -90,6 +93,8 @@ export class Engine implements EngineLink {
     this.socket = socket;
     this.mediaToken = opened.mediaToken;
     this.ready = false;
+    this.streams.reset();
+    this.streamResyncing.clear();
     this.stopWaiting();
     this.waiting = setTimeout(() => {
       this.waiting = null;
@@ -153,6 +158,8 @@ export class Engine implements EngineLink {
     this.ready = false;
     this.stopWaiting();
     this.flushEvents();
+    this.streams.reset();
+    this.streamResyncing.clear();
     this.pending.forEach(item => item.reject(new Error('The engine is not reachable.')));
     this.pending.clear();
     if (this.closed) return;
@@ -162,20 +169,37 @@ export class Engine implements EngineLink {
     this.delay = Math.min(this.delay * 2, 8000);
   }
 
+  private resyncStream(channelId: string) {
+    if (this.streamResyncing.has(channelId)) return;
+    this.streamResyncing.add(channelId);
+    this.call('streams.watch', {channelId, delta: true})
+      .catch(() => undefined)
+      .finally(() => { this.streamResyncing.delete(channelId); });
+  }
+
   private receive(frame: Frame) {
     if (!frame || typeof frame !== 'object') return;
     if ('event' in frame) {
       if (frame.event === 'behind') {
         this.queuedEvents.length = 0;
         if (this.flushTimer !== null) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+        this.streams.reset();
+        this.streamResyncing.clear();
         this.behindListeners.forEach(listener => listener());
         return;
+      }
+      let data: unknown = frame.data;
+      if (frame.event === 'stream') {
+        const rebuilt = this.streams.take(data);
+        if (!rebuilt) return;
+        if (!rebuilt.ok) { this.resyncStream(rebuilt.channelId); return; }
+        data = rebuilt.event;
       }
       const set = this.listeners.get(frame.event);
       if (!set || set.size === 0) return;
       // Deliver new/removed messages immediately (0ms delay) so replies and their image prefetches start at once;
       // coalesce high-frequency events (steps, streams, context ticks) within one frame so React batches them.
-      this.queuedEvents.push({event: frame.event, data: frame.data});
+      this.queuedEvents.push({event: frame.event, data});
       if (frame.event === 'message' || frame.event === 'messageremoved') {
         this.flushEvents();
       } else if (this.flushTimer === null) {
@@ -257,7 +281,7 @@ function httpBaseOf(wsUrl: string, suffix: string): string | null {
 
 /** Keeps only the newest event for purely latest-state event kinds (`snapshot`, `stream`, `context`, `activity`, `channel`)
  * within one batch, preserving relative order of all other events. */
-function coalesceEvents(events: {event: keyof Events; data: unknown}[]): {event: keyof Events; data: unknown}[] {
+export function coalesceEvents<E extends string = keyof Events>(events: {event: E; data: unknown}[]): {event: E; data: unknown}[] {
   const latest = new Map<string, number>();
   const keys: (string | null)[] = new Array(events.length);
   for (let i = 0; i < events.length; i++) {
@@ -282,7 +306,7 @@ function coalesceEvents(events: {event: keyof Events; data: unknown}[]): {event:
     if (key !== null) latest.set(key, i);
   }
   if (latest.size === 0) return events;
-  const out: {event: keyof Events; data: unknown}[] = [];
+  const out: {event: E; data: unknown}[] = [];
   for (let i = 0; i < events.length; i++) {
     const key = keys[i];
     if (key === null || latest.get(key) === i) out.push(events[i]);

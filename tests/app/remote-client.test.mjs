@@ -238,7 +238,7 @@ test('a tampered chunk closes the socket with 1008 and joins again at once', asy
 
 test('what the computer sent for the session before is dropped while a new one begins', async () => {
   const room = new Room();
-  const {engine} = start(room);
+  const {engine, timers} = start(room);
   for (let i = 0; i < 4; i++) await flush();
   const socket = room.current;
   const heard = [];
@@ -251,6 +251,7 @@ test('what the computer sent for the session before is dropped while a new one b
   assert.equal(room.sockets.length, 1);
   assert.equal(engine.status, 'open');
   room.send(socket, {event: 'x', data: 2});
+  timers.advance(16);
   assert.deepEqual(heard, [2]);
   engine.close();
 });
@@ -806,4 +807,64 @@ test('a throwing or closed socket on probe/send recovers immediately and periodi
     assert.deepEqual(await read, {tasks: []});
     engine.close();
   }
+});
+
+test('RemoteEngine rebuilds stream deltas, coalesces within 16 ms, flushes before answers, and resyncs on mismatch', async () => {
+  const room = new Room();
+  const {engine, timers} = start(room);
+  for (let i = 0; i < 4; i++) await flush();
+  const heard = [];
+  engine.on('stream', data => heard.push(['stream', data]));
+  engine.on('message', data => heard.push(['message', data]));
+  room.answers['streams.watch'] = null;
+  room.answers.board = {tasks: []};
+
+  // Burst of whole + UTF-16 delta frames within 16 ms is reconstructed before coalescing to the newest text.
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', text: 'hi 😀'}});
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 5, add: ' world'}});
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 11, add: '!'}});
+  assert.deepEqual(heard, []);
+  timers.advance(16);
+  assert.deepEqual(heard, [['stream', {channelId: 'c1', handle: 'lead', text: 'hi 😀 world!'}]]);
+
+  // An RPC answer flushes queued stream events first.
+  heard.length = 0;
+  const req = engine.call('board', {});
+  await flush();
+  // Send a stream delta before the RPC answer arrives.
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 12, add: ' ok'}});
+  assert.deepEqual(heard, []);
+  // Room already queued answer? No, Room answered synchronously in fromPhone, so send another delta + manual answer.
+  await req;
+  heard.length = 0;
+  delete room.answers.board;
+  const pending = engine.call('board', {});
+  await flush();
+  const reqId = room.requests[room.requests.length - 1].id;
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 15, add: '!'}});
+  assert.deepEqual(heard, []);
+  room.send(room.current, {id: reqId, ok: true, result: {tasks: []}});
+  assert.deepEqual(heard, [['stream', {channelId: 'c1', handle: 'lead', text: 'hi 😀 world! ok!'}]]);
+  await pending;
+
+  // Mismatched `at` is ignored and triggers `streams.watch` to replay whole.
+  heard.length = 0;
+  const beforeReqs = room.requests.length;
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 999, add: 'bad'}});
+  await flush();
+  timers.advance(16);
+  assert.deepEqual(heard, []);
+  assert.equal(room.requests.length, beforeReqs + 1);
+  assert.deepEqual(room.requests[room.requests.length - 1].method, 'streams.watch');
+  assert.deepEqual(room.requests[room.requests.length - 1].params, {channelId: 'c1', delta: true});
+
+  // `behind` resets held stream state so a non-zero delta after it triggers resync rather than appending to stale text.
+  room.send(room.current, {event: 'behind', data: null});
+  const afterBehind = room.requests.length;
+  room.send(room.current, {event: 'stream', data: {channelId: 'c1', handle: 'lead', at: 16, add: 'stale'}});
+  await flush();
+  timers.advance(16);
+  assert.deepEqual(heard, []);
+  assert.equal(room.requests.length, afterBehind + 1);
+  engine.close();
 });

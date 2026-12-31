@@ -36,6 +36,7 @@ const METHODS: &[(&str, &[&str])] = &[
     ("providers.limits", &["provider"]),
     ("steps", &["channelId", "runId", "handle", "limit", "beforeId"]),
     ("steps.watch", &["targets"]),
+    ("streams.watch", &["channelId", "delta"]),
     ("dms.create", &["projectId", "provider", "model", "effort", "fast"]),
     ("dms.setModel", &["id", "provider", "model", "effort", "fast"]),
     ("dms.setEffort", &["id", "effort", "fast"]),
@@ -76,6 +77,16 @@ const COMPUTER_BLOCKED: &[&str] = &["dictation.start", "dictation.stop", "dictat
 /// Events that stay on the host computer alone.
 const COMPUTER_BLOCKED_EVENTS: &[&str] = &["remote", "environments", "serverprompt", "dictation", "updateasked"];
 
+/// Whether a phone hears events named `name`.
+pub fn phone_allows_event(name: &str) -> bool {
+    EVENTS.contains(&name)
+}
+
+/// Whether a paired desktop computer hears events named `name`.
+pub fn computer_allows_event(name: &str) -> bool {
+    !COMPUTER_BLOCKED_EVENTS.contains(&name)
+}
+
 /// Whether a phone may call `method` at all.
 pub fn allowed(method: &str) -> bool {
     METHODS.iter().any(|(name, _)| *name == method)
@@ -110,30 +121,6 @@ pub fn computer_answer(wire: String) -> String {
     }
     let id = serde_json::from_str::<Value>(&wire).map(|answer| answer["id"].clone()).unwrap_or(Value::Null);
     json!({"id": id, "ok": false, "error": "That answer is too long to send to another device."}).to_string()
-}
-
-/// An event as a paired desktop computer hears it, keeping pacing subjects for high-frequency streams.
-pub fn computer_event(line: &str) -> Option<(String, Option<String>)> {
-    let name = event_name(line)?;
-    if COMPUTER_BLOCKED_EVENTS.contains(&name) {
-        return None;
-    }
-    if name == "snapshot" {
-        return Some((line.to_owned(), Some("snapshot".to_owned())));
-    }
-    if !matches!(name, "stream" | "activity" | "channel" | "context") {
-        return Some((line.to_owned(), None));
-    }
-    let parsed: Value = serde_json::from_str(line).ok()?;
-    let data = &parsed["data"];
-    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    let subject = match name {
-        "snapshot" => "snapshot".to_owned(),
-        "stream" | "activity" => format!("{name}\n{}\n{}", text(&data["channelId"]), text(&data["handle"])),
-        "channel" => format!("channel\n{}", text(&data["id"])),
-        _ => format!("context\n{}", text(&data["channelId"])),
-    };
-    Some((line.to_owned(), Some(subject)))
 }
 
 /// A refusal as the answer to a request.
@@ -413,7 +400,7 @@ mod tests {
         }
         assert!(allowed("team.set") && allowed("providers.limits") && allowed("projects.create") && allowed("projects.update") && allowed("projects.remove") && allowed("channels.create") && allowed("channels.rename") && allowed("channels.remove") && allowed("dms.create") && allowed("dms.setModel") && allowed("dms.archive") && allowed("dms.unarchive"));
         assert!(!allowed("projects.reorder") && !allowed("dms.open") && !allowed("dms.newSession") && !allowed("dms.past"));
-        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
+        assert!(allowed("dms.setEffort") && allowed("send") && allowed("channels.allow") && allowed("steps.watch") && allowed("streams.watch") && allowed("channels.git") && allowed("skills.list") && allowed("skills.get"));
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
         assert_eq!(serde_json::from_str::<Value>(&refusal(&json!(4))).unwrap(), json!({"id": 4, "ok": false, "error": "Not available from another device."}));
@@ -442,7 +429,7 @@ mod tests {
         assert_eq!(narrow(&engine, "environments.list", &json!({})).await, Err(REFUSED.to_owned()));
         let line = format!(r#"{{"event":"environments","data":{}}}"#, json!([{"id": "a", "name": "Mini PC", "pairing": {"deviceKey": "secret"}}]));
         assert!(event(&line).is_none());
-        assert!(computer_event(&line).is_none());
+        assert!(!computer_allows_event("environments"));
         assert!(!SNAPSHOT_KEPT.contains(&"environments") && !SNAPSHOT_EMPTIED.contains(&"environments"));
     }
 
@@ -457,11 +444,11 @@ mod tests {
             assert!(!computer_allowed(denied), "{denied}");
         }
         assert_eq!(computer_narrow("channels.open", &json!({"id": "c", "setCurrent": true})), json!({"id": "c", "setCurrent": false}));
-        assert!(computer_event(r#"{"event":"remote","data":{}}"#).is_none());
-        assert!(computer_event(r#"{"event":"dictation","data":{}}"#).is_none());
-        assert!(computer_event(r#"{"event":"local","data":{}}"#).is_some());
-        assert!(computer_event(r#"{"event":"updateasked","data":{"do":"check"}}"#).is_none());
-        assert!(computer_event(r#"{"event":"updatestate","data":null}"#).is_some());
+        assert!(!computer_allows_event("remote"));
+        assert!(!computer_allows_event("dictation"));
+        assert!(computer_allows_event("local"));
+        assert!(!computer_allows_event("updateasked"));
+        assert!(computer_allows_event("updatestate"));
     }
 
     #[tokio::test]

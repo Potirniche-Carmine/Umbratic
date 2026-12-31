@@ -50,7 +50,7 @@ export const REMOTE_METHODS: readonly (keyof Methods)[] = [
   'projects.create', 'projects.update', 'projects.remove',
   'channels.open', 'channels.earlier', 'channels.read', 'channels.create',
   'channels.rename', 'channels.remove', 'channels.autoContinue', 'channels.continue', 'channels.git', 'team.set', 'providers.limits',
-  'steps', 'steps.watch', 'dms.create', 'dms.setModel', 'dms.setEffort', 'dms.archive', 'dms.unarchive',
+  'steps', 'steps.watch', 'streams.watch', 'dms.create', 'dms.setModel', 'dms.setEffort', 'dms.archive', 'dms.unarchive',
   'send', 'send.now', 'send.cancel', 'stop', 'channels.allow', 'images.read', 'tasks.diff',
   'dictation.transcribe', 'dictation.feed', 'settings.set',
 ];
