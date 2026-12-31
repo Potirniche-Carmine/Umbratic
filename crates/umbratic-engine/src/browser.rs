@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -68,13 +68,8 @@ fn next_id() -> String {
     let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut raw = [0u8; 6];
     let _ = getrandom::fill(&mut raw);
-    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     format!("{seq}-{hex}")
-}
-
-fn free_loopback_port() -> Option<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-    Some(listener.local_addr().ok()?.port())
 }
 
 fn only_mine(folder: &Path) {
@@ -96,13 +91,8 @@ pub struct Browsers {
 #[derive(Default)]
 struct Inner {
     state: Mutex<State>,
-    hooks: Mutex<Hooks>,
-}
-
-#[derive(Default)]
-struct Hooks {
-    changed: Option<ChangedHook>,
-    frame: Option<FrameHook>,
+    changed: Mutex<Option<ChangedHook>>,
+    frame: Mutex<Option<FrameHook>>,
 }
 
 #[derive(Default)]
@@ -112,33 +102,25 @@ struct State {
     watchers: HashMap<String, usize>,
 }
 
+struct ActiveSession {
+    info: BrowserSession,
+    last_frame: Option<BrowserFrame>,
+}
+
+enum SessionState {
+    Idle,
+    Active(Box<ActiveSession>),
+}
+
 struct Entry {
     id: String,
     channel_id: String,
     handle: String,
-    active: bool,
-    url: String,
-    title: String,
-    started_at: i64,
-    ws_path: Option<String>,
-    last_frame: Option<BrowserFrame>,
+    state: SessionState,
     cancel: Arc<Notify>,
     nudge: Arc<Notify>,
     watch: Arc<Notify>,
     task: Option<JoinHandle<()>>,
-}
-
-impl Entry {
-    fn snapshot(&self) -> BrowserSession {
-        BrowserSession {
-            id: self.id.clone(),
-            channel_id: self.channel_id.clone(),
-            handle: self.handle.clone(),
-            title: self.title.clone(),
-            url: self.url.clone(),
-            started_at: self.started_at,
-        }
-    }
 }
 
 /// RAII guard for one turn's browser live-preview config and probe task.
@@ -170,20 +152,21 @@ impl BrowserLease {
 
 impl Drop for BrowserLease {
     fn drop(&mut self) {
-        let removed = {
+        let (entry, list) = {
             let mut state = held(&self.inner.state);
             let entry = state.sessions.remove(&self.id);
-            let list = if entry.as_ref().is_some_and(|e| e.active) { Some(active_list(&state)) } else { None };
-            (entry, list)
+            let was_active = entry.as_ref().is_some_and(|e| matches!(e.state, SessionState::Active { .. }));
+            (entry, was_active.then(|| active_list(&state)))
         };
-        if let Some(entry) = removed.0 {
+        if let Some(entry) = entry {
             entry.cancel.notify_waiters();
             if let Some(task) = entry.task {
+                // The programs it ran stop as it is dropped.
                 task.abort();
             }
         }
         crate::store::remove_own_folder(&self.tmp_root, &self.dir);
-        if let Some(list) = removed.1 {
+        if let Some(list) = list {
             self.inner.emit_changed(list);
         }
     }
@@ -207,19 +190,16 @@ impl BrowserWatchGuard {
         if let Some(old) = self.current.take() {
             decrement_watcher(&mut state, &old);
         }
-        let cached = if let Some(id) = next {
-            *state.watchers.entry(id.clone()).or_insert(0) += 1;
-            let cached = if let Some(entry) = state.sessions.get(&id) {
-                entry.watch.notify_one();
-                entry.last_frame.clone()
-            } else {
-                None
-            };
-            self.current = Some(id);
-            cached
-        } else {
-            None
-        };
+        let id = next?;
+        *state.watchers.entry(id.clone()).or_insert(0) += 1;
+        let cached = state.sessions.get(&id).and_then(|entry| {
+            entry.watch.notify_one();
+            match &entry.state {
+                SessionState::Active(active) => active.last_frame.clone(),
+                SessionState::Idle => None,
+            }
+        });
+        self.current = Some(id);
         cached
     }
 }
@@ -227,8 +207,7 @@ impl BrowserWatchGuard {
 impl Drop for BrowserWatchGuard {
     fn drop(&mut self) {
         if let Some(old) = self.current.take() {
-            let mut state = held(&self.inner.state);
-            decrement_watcher(&mut state, &old);
+            decrement_watcher(&mut held(&self.inner.state), &old);
         }
     }
 }
@@ -246,22 +225,27 @@ fn decrement_watcher(state: &mut State, id: &str) {
 }
 
 fn active_list(state: &State) -> Vec<BrowserSession> {
-    let mut list: Vec<BrowserSession> = state.sessions.values().filter(|entry| entry.active).map(Entry::snapshot).collect();
+    let mut list: Vec<BrowserSession> = state
+        .sessions
+        .values()
+        .filter_map(|e| match &e.state {
+            SessionState::Active(active) => Some(active.info.clone()),
+            SessionState::Idle => None,
+        })
+        .collect();
     list.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
     list
 }
 
 impl Inner {
     fn emit_changed(&self, list: Vec<BrowserSession>) {
-        let hook = held(&self.hooks).changed.clone();
-        if let Some(hook) = hook {
+        if let Some(hook) = held(&self.changed).clone() {
             hook(list);
         }
     }
 
     fn emit_frame(&self, frame: BrowserFrame) {
-        let hook = held(&self.hooks).frame.clone();
-        if let Some(hook) = hook {
+        if let Some(hook) = held(&self.frame).clone() {
             hook(frame);
         }
     }
@@ -271,13 +255,24 @@ impl Inner {
     }
 }
 
+struct LeaseSpec<'a> {
+    id: String,
+    channel_id: &'a str,
+    handle: &'a str,
+    port: u16,
+    tmp_root: PathBuf,
+    dir: PathBuf,
+    command: McpCommand,
+}
+
 impl Browsers {
+    /// What is told when the list changes. Set once.
     pub fn when_changed(&self, hook: impl Fn(Vec<BrowserSession>) + Send + Sync + 'static) {
-        held(&self.inner.hooks).changed = Some(Arc::new(hook));
+        *held(&self.inner.changed) = Some(Arc::new(hook));
     }
 
     pub fn when_frame(&self, hook: impl Fn(BrowserFrame) + Send + Sync + 'static) {
-        held(&self.inner.hooks).frame = Some(Arc::new(hook));
+        *held(&self.inner.frame) = Some(Arc::new(hook));
     }
 
     /// Registers one WebSocket window's `browser.watch` subscription.
@@ -292,8 +287,7 @@ impl Browsers {
 
     /// Wakes the probe for `(channel_id, handle)` when a browser tool step is observed.
     pub fn nudge(&self, channel_id: &str, handle: &str) {
-        let state = held(&self.inner.state);
-        for entry in state.sessions.values() {
+        for entry in held(&self.inner.state).sessions.values() {
             if entry.channel_id == channel_id && entry.handle == handle {
                 entry.nudge.notify_one();
             }
@@ -303,6 +297,7 @@ impl Browsers {
     /// Prepares a per-turn Playwright MCP config with a loopback CDP port and begins probing it.
     /// Returns `None` if an ephemeral loopback port or config folder cannot be created (e.g. without a Tokio runtime),
     /// so the turn still runs with the unmodified Playwright command.
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub fn prepare(
         &self,
         data_dir: &Path,
@@ -312,7 +307,7 @@ impl Browsers {
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Option<BrowserLease> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let port = free_loopback_port()?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?.local_addr().ok()?.port();
         let id = next_id();
         let tmp_root = data_dir.join("tmp");
         let dir = tmp_root.join(format!("browser-{id}"));
@@ -336,61 +331,37 @@ impl Browsers {
             return None;
         }
         let mut command = base.clone();
-        command.1.push("--config".to_owned());
-        command.1.push(config_path.to_string_lossy().into_owned());
-        Some(self.register_lease(runtime, id, channel_id, handle, port, tmp_root, dir, command, clock))
+        command.1.extend(["--config".to_owned(), config_path.to_string_lossy().into_owned()]);
+        Some(self.register_lease(&runtime, LeaseSpec { id, channel_id, handle, port, tmp_root, dir, command }, clock))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_lease(
-        &self,
-        runtime: tokio::runtime::Handle,
-        id: String,
-        channel_id: &str,
-        handle: &str,
-        port: u16,
-        tmp_root: PathBuf,
-        dir: PathBuf,
-        command: McpCommand,
-        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    ) -> BrowserLease {
-        let cancel = Arc::new(Notify::new());
-        let nudge = Arc::new(Notify::new());
-        let watch = Arc::new(Notify::new());
+    fn register_lease(&self, runtime: &tokio::runtime::Handle, spec: LeaseSpec<'_>, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> BrowserLease {
+        let (cancel, nudge, watch) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
         let inner = Arc::clone(&self.inner);
-        let entry = Entry {
-            id: id.clone(),
-            channel_id: channel_id.to_owned(),
-            handle: handle.to_owned(),
-            active: false,
-            url: String::new(),
-            title: String::new(),
-            started_at: 0,
-            ws_path: None,
-            last_frame: None,
-            cancel: Arc::clone(&cancel),
-            nudge: Arc::clone(&nudge),
-            watch: Arc::clone(&watch),
-            task: None,
-        };
-        held(&inner.state).sessions.insert(id.clone(), entry);
-        let task_inner = Arc::clone(&inner);
-        let task_id = id.clone();
-        let task = runtime.spawn(async move {
-            drive_session(task_inner, task_id, port, clock, cancel, nudge, watch).await;
-        });
-        if let Some(slot) = held(&inner.state).sessions.get_mut(&id) {
+        held(&inner.state).sessions.insert(
+            spec.id.clone(),
+            Entry {
+                id: spec.id.clone(),
+                channel_id: spec.channel_id.to_owned(),
+                handle: spec.handle.to_owned(),
+                state: SessionState::Idle,
+                cancel: Arc::clone(&cancel),
+                nudge: Arc::clone(&nudge),
+                watch: Arc::clone(&watch),
+                task: None,
+            },
+        );
+        let ctx = DriveCtx { inner: Arc::clone(&inner), id: spec.id.clone(), port: spec.port, clock, cancel, nudge, watch };
+        let task = runtime.spawn(drive_session(ctx));
+        if let Some(slot) = held(&inner.state).sessions.get_mut(&spec.id) {
             slot.task = Some(task);
         }
-        BrowserLease { inner, id, tmp_root, dir, command }
+        BrowserLease { inner, id: spec.id, tmp_root: spec.tmp_root, dir: spec.dir, command: spec.command }
     }
 
     /// Stops all background probe and screencast tasks on engine shutdown.
     pub fn shutdown(&self) {
-        let tasks: Vec<(Arc<Notify>, Option<JoinHandle<()>>)> = {
-            let mut state = held(&self.inner.state);
-            state.sessions.values_mut().map(|entry| (Arc::clone(&entry.cancel), entry.task.take())).collect()
-        };
+        let tasks: Vec<_> = held(&self.inner.state).sessions.values_mut().map(|e| (Arc::clone(&e.cancel), e.task.take())).collect();
         for (cancel, task) in tasks {
             cancel.notify_waiters();
             if let Some(task) = task {
@@ -402,7 +373,8 @@ impl Browsers {
 
 /// Whether a logged step looks like a Playwright MCP tool call, used to wake the probe immediately.
 pub fn is_browser_step(body: &str, detail: Option<&str>) -> bool {
-    body.contains("umbratic_browser") || body.contains("browser_") || detail.is_some_and(|text| text.contains("umbratic_browser") || text.contains("browser_"))
+    let has = |s: &str| s.contains("umbratic_browser") || s.contains("browser_");
+    has(body) || detail.is_some_and(has)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -424,33 +396,21 @@ struct PageTarget {
     ws_path: String,
 }
 
-fn loopback_devtools_path(ws_url: &str, port: u16) -> Option<String> {
-    let prefixes = [format!("ws://127.0.0.1:{port}"), format!("ws://localhost:{port}")];
-    let rest = prefixes.iter().find_map(|prefix| ws_url.strip_prefix(prefix.as_str()))?;
-    if !rest.starts_with("/devtools/") || rest.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
-        return None;
-    }
-    Some(rest.to_owned())
-}
-
 /// Chooses the active page target from Chromium's `/json/list` (which puts the most recently focused tab first),
 /// preferring a non-blank page when one exists and requiring a loopback DevTools WebSocket URL on `port`.
 fn pick_page(targets: &[CdpTarget], port: u16) -> Option<PageTarget> {
-    let pages = targets.iter().filter(|target| target.kind == "page").filter_map(|target| {
-        if target.url.starts_with("devtools://") || target.url.starts_with("chrome-extension://") {
-            return None;
-        }
-        let ws_path = loopback_devtools_path(&target.ws_url, port)?;
-        Some(PageTarget { title: target.title.clone(), url: target.url.clone(), ws_path })
-    });
+    let prefixes = [format!("ws://127.0.0.1:{port}"), format!("ws://localhost:{port}")];
     let mut first = None;
-    for page in pages {
+    for target in targets.iter().filter(|t| t.kind == "page" && !t.url.starts_with("devtools://") && !t.url.starts_with("chrome-extension://")) {
+        let Some(ws_path) = prefixes.iter().find_map(|p| target.ws_url.strip_prefix(p.as_str())) else { continue };
+        if !ws_path.starts_with("/devtools/") || ws_path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            continue;
+        }
+        let page = PageTarget { title: target.title.clone(), url: target.url.clone(), ws_path: ws_path.to_owned() };
         if !page.url.is_empty() && page.url != "about:blank" {
             return Some(page);
         }
-        if first.is_none() {
-            first = Some(page);
-        }
+        first.get_or_insert(page);
     }
     first
 }
@@ -458,10 +418,8 @@ fn pick_page(targets: &[CdpTarget], port: u16) -> Option<PageTarget> {
 fn decode_chunked(mut raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let crlf = raw.windows(2).position(|pair| pair == b"\r\n")?;
-        let size_line = std::str::from_utf8(&raw[..crlf]).ok()?;
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        let crlf = raw.windows(2).position(|p| p == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&raw[..crlf]).ok()?.split(';').next()?.trim(), 16).ok()?;
         raw = &raw[crlf + 2..];
         if size == 0 {
             return Some(out);
@@ -474,56 +432,43 @@ fn decode_chunked(mut raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn content_length(head: &str) -> Option<usize> {
-    head.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        if name.eq_ignore_ascii_case("content-length") {
-            value.trim().parse().ok()
-        } else {
-            None
-        }
-    })
+enum HttpBody<'a> {
+    Incomplete,
+    Invalid,
+    Slice(&'a [u8]),
+    Owned(Vec<u8>),
 }
 
-fn is_chunked(head: &str) -> bool {
-    head.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| name.eq_ignore_ascii_case("transfer-encoding") && value.to_ascii_lowercase().contains("chunked"))
-    })
-}
-
-/// Whether `buf` holds a complete HTTP/1.1 response (Chromium's DevTools server may keep the socket open even when
+/// Extracts a complete HTTP/1.x 200 body (Chromium's DevTools server may keep the socket open even when
 /// `Connection: close` is sent, so stop reading as soon as `Content-Length` or the terminal chunk arrives).
-fn response_complete(buf: &[u8]) -> bool {
-    let Some(split) = buf.windows(4).position(|win| win == b"\r\n\r\n") else { return false };
-    let Ok(head) = std::str::from_utf8(&buf[..split]) else { return true };
+fn http_body(buf: &[u8], eof: bool) -> HttpBody<'_> {
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return HttpBody::Incomplete };
+    let Ok(head) = std::str::from_utf8(&buf[..split]) else { return HttpBody::Invalid };
+    let mut lines = head.lines();
+    if !lines.next().is_some_and(|s| s.starts_with("HTTP/1.") && s.contains(" 200")) {
+        return HttpBody::Invalid;
+    }
     let body = &buf[split + 4..];
-    if is_chunked(head) {
-        return decode_chunked(body).is_some();
+    let headers: Vec<_> = lines.filter_map(|l| l.split_once(':')).collect();
+    if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")) {
+        return decode_chunked(body).map_or(HttpBody::Incomplete, HttpBody::Owned);
     }
-    if let Some(len) = content_length(head) {
-        return body.len() >= len;
+    if let Some(len) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()) {
+        return body.get(..len).map_or(HttpBody::Incomplete, HttpBody::Slice);
     }
-    false
+    if eof {
+        HttpBody::Slice(body)
+    } else {
+        HttpBody::Incomplete
+    }
 }
 
 fn parse_http_json_list(response: &[u8]) -> Result<Vec<CdpTarget>, ()> {
-    let split = response.windows(4).position(|win| win == b"\r\n\r\n").ok_or(())?;
-    let head = std::str::from_utf8(&response[..split]).map_err(|_| ())?;
-    let status_line = head.lines().next().ok_or(())?;
-    if !status_line.starts_with("HTTP/1.") || !status_line.contains(" 200") {
-        return Err(());
+    match http_body(response, true) {
+        HttpBody::Slice(s) => serde_json::from_slice(s).map_err(|_| ()),
+        HttpBody::Owned(v) => serde_json::from_slice(&v).map_err(|_| ()),
+        HttpBody::Incomplete | HttpBody::Invalid => Err(()),
     }
-    let body = &response[split + 4..];
-    let owned;
-    let slice = if is_chunked(head) {
-        owned = decode_chunked(body).ok_or(())?;
-        owned.as_slice()
-    } else if let Some(len) = content_length(head) {
-        body.get(..len).ok_or(())?
-    } else {
-        body
-    };
-    serde_json::from_slice(slice).map_err(|_| ())
 }
 
 async fn fetch_targets(port: u16) -> Result<Vec<CdpTarget>, ()> {
@@ -543,7 +488,7 @@ async fn fetch_targets(port: u16) -> Result<Vec<CdpTarget>, ()> {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "response too large"));
             }
             buf.extend_from_slice(&chunk[..n]);
-            if response_complete(&buf) {
+            if !matches!(http_body(&buf, false), HttpBody::Incomplete) {
                 break;
             }
         }
@@ -565,6 +510,8 @@ impl Streamer {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    /// Closes the microphone of dictation `id`, or of whichever is going when none is named, and gives all that was
+    /// said once the last of it is written. Nothing when that one is not going: another has taken its place.
     fn stop(mut self) {
         self.stop.notify_waiters();
         if let Some(task) = self.task.take() {
@@ -585,7 +532,7 @@ impl Drop for Streamer {
     }
 }
 
-async fn drive_session(
+struct DriveCtx {
     inner: Arc<Inner>,
     id: String,
     port: u16,
@@ -593,136 +540,225 @@ async fn drive_session(
     cancel: Arc<Notify>,
     nudge: Arc<Notify>,
     watch: Arc<Notify>,
-) {
-    let mut empty_misses = 0u8;
-    let mut nudge_until: Option<Instant> = None;
-    let mut streamer: Option<Streamer> = None;
-    let mut active = false;
-
-    loop {
-        if let Some(current) = streamer.as_ref() {
-            if current.is_finished() {
-                streamer = None;
-            }
-        }
-        match fetch_targets(port).await {
-            Ok(targets) => {
-                if let Some(page) = pick_page(&targets, port) {
-                    empty_misses = 0;
-                    nudge_until = None;
-                    let (changed, watching) = {
-                        let mut state = held(&inner.state);
-                        let watchers = state.watchers.get(&id).copied().unwrap_or(0);
-                        let Some(entry) = state.sessions.get_mut(&id) else {
-                            break;
-                        };
-                        let was_active = entry.active;
-                        let meta_changed = !was_active || entry.url != page.url || entry.title != page.title;
-                        if !was_active {
-                            entry.active = true;
-                            entry.started_at = clock();
-                        }
-                        entry.url = page.url.clone();
-                        entry.title = page.title.clone();
-                        entry.ws_path = Some(page.ws_path.clone());
-                        (meta_changed.then(|| active_list(&state)), watchers > 0)
-                    };
-                    active = true;
-                    if let Some(list) = changed {
-                        inner.emit_changed(list);
-                    }
-                    if watching {
-                        let needs_start = streamer.as_ref().is_none_or(|s| s.ws_path != page.ws_path || s.is_finished());
-                        if needs_start {
-                            if let Some(old) = streamer.take() {
-                                old.stop();
-                            }
-                            let stop = Arc::new(Notify::new());
-                            let task = tokio::spawn(stream_target(Arc::clone(&inner), id.clone(), port, page.ws_path.clone(), Arc::clone(&stop)));
-                            streamer = Some(Streamer { ws_path: page.ws_path, stop, task: Some(task) });
-                        }
-                    } else if let Some(old) = streamer.take() {
-                        old.stop();
-                    }
-                } else {
-                    empty_misses = empty_misses.saturating_add(1);
-                    if empty_misses >= 2 && active {
-                        active = false;
-                        if let Some(old) = streamer.take() {
-                            old.stop();
-                        }
-                        deactivate(&inner, &id);
-                    }
-                }
-            }
-            Err(()) => {
-                empty_misses = 0;
-                if active {
-                    active = false;
-                    if let Some(old) = streamer.take() {
-                        old.stop();
-                    }
-                    deactivate(&inner, &id);
-                }
-            }
-        }
-
-        let delay = if active {
-            ACTIVE_POLL
-        } else if nudge_until.is_some_and(|until| Instant::now() < until) {
-            NUDGE_POLL
-        } else {
-            IDLE_POLL
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.notified() => break,
-            _ = watch.notified() => {}
-            _ = nudge.notified() => {
-                nudge_until = Some(Instant::now() + NUDGE_WINDOW);
-            }
-            _ = tokio::time::sleep(delay) => {}
-        }
-    }
-
-    drop(streamer);
 }
 
-fn deactivate(inner: &Inner, id: &str) {
+fn activate_page(ctx: &DriveCtx, page: &PageTarget) -> Option<(Option<Vec<BrowserSession>>, bool)> {
+    let mut state = held(&ctx.inner.state);
+    let watchers = state.watchers.get(&ctx.id).copied().unwrap_or(0);
+    let entry = state.sessions.get_mut(&ctx.id)?;
+    let meta_changed = match &mut entry.state {
+        SessionState::Active(active) => {
+            let diff = active.info.url != page.url || active.info.title != page.title;
+            active.info.url = page.url.clone();
+            active.info.title = page.title.clone();
+            diff
+        }
+        SessionState::Idle => {
+            entry.state = SessionState::Active(Box::new(ActiveSession {
+                info: BrowserSession {
+                    id: entry.id.clone(),
+                    channel_id: entry.channel_id.clone(),
+                    handle: entry.handle.clone(),
+                    title: page.title.clone(),
+                    url: page.url.clone(),
+                    started_at: (ctx.clock)(),
+                },
+                last_frame: None,
+            }));
+            true
+        }
+    };
+    Some((meta_changed.then(|| active_list(&state)), watchers > 0))
+}
+
+fn sync_streamer(streamer: &mut Option<Streamer>, watching: bool, ctx: &DriveCtx, ws_path: String) {
+    if watching && streamer.as_ref().is_some_and(|s| s.ws_path == ws_path && !s.is_finished()) {
+        return;
+    }
+    if let Some(old) = streamer.take() {
+        old.stop();
+    }
+    if watching {
+        let stop = Arc::new(Notify::new());
+        let task = tokio::spawn(stream_target(Arc::clone(&ctx.inner), ctx.id.clone(), ctx.port, ws_path.clone(), Arc::clone(&stop)));
+        *streamer = Some(Streamer { ws_path, stop, task: Some(task) });
+    }
+}
+
+fn deactivate_session(inner: &Inner, id: &str) {
     let changed = {
         let mut state = held(&inner.state);
-        if let Some(entry) = state.sessions.get_mut(id) {
-            if entry.active {
-                entry.active = false;
-                entry.ws_path = None;
-                entry.last_frame = None;
-                Some(active_list(&state))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        let deactivated = state.sessions.get_mut(id).is_some_and(|entry| {
+            let was = matches!(entry.state, SessionState::Active(_));
+            entry.state = SessionState::Idle;
+            was
+        });
+        deactivated.then(|| active_list(&state))
     };
     if let Some(list) = changed {
         inner.emit_changed(list);
     }
 }
 
+fn poll_delay(active: bool, nudge_until: Option<Instant>) -> Duration {
+    if active {
+        ACTIVE_POLL
+    } else if nudge_until.is_some_and(|u| Instant::now() < u) {
+        NUDGE_POLL
+    } else {
+        IDLE_POLL
+    }
+}
+
+async fn drive_session(ctx: DriveCtx) {
+    let mut empty_misses = 0u8;
+    let mut nudge_until: Option<Instant> = None;
+    let mut streamer: Option<Streamer> = None;
+    let mut active = false;
+
+    loop {
+        if streamer.as_ref().is_some_and(Streamer::is_finished) {
+            streamer = None;
+        }
+        let page = match fetch_targets(ctx.port).await {
+            Ok(targets) => pick_page(&targets, ctx.port),
+            Err(()) => {
+                empty_misses = 2;
+                None
+            }
+        };
+        if let Some(page) = page {
+            empty_misses = 0;
+            nudge_until = None;
+            let Some((changed, watching)) = activate_page(&ctx, &page) else { break };
+            active = true;
+            if let Some(list) = changed {
+                ctx.inner.emit_changed(list);
+            }
+            sync_streamer(&mut streamer, watching, &ctx, page.ws_path);
+        } else {
+            empty_misses = empty_misses.saturating_add(1);
+            if empty_misses >= 2 && active {
+                active = false;
+                if let Some(old) = streamer.take() {
+                    old.stop();
+                }
+                deactivate_session(&ctx.inner, &ctx.id);
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.notified() => break,
+            _ = ctx.watch.notified() => {}
+            _ = ctx.nudge.notified() => nudge_until = Some(Instant::now() + NUDGE_WINDOW),
+            _ = tokio::time::sleep(poll_delay(active, nudge_until)) => {}
+        }
+    }
+    drop(streamer);
+}
+
+#[derive(Deserialize)]
+struct CdpMessage {
+    id: Option<u64>,
+    method: Option<String>,
+    params: Option<ScreencastParams>,
+    result: Option<ScreenshotResult>,
+}
+
+#[derive(Deserialize)]
+struct ScreencastParams {
+    data: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<i64>,
+    metadata: Option<ScreencastMeta>,
+}
+
+#[derive(Deserialize)]
+struct ScreencastMeta {
+    #[serde(rename = "deviceWidth")]
+    device_width: Option<f64>,
+    #[serde(rename = "deviceHeight")]
+    device_height: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotResult {
+    data: Option<String>,
+}
+
+type CdpSocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+
+async fn connect_cdp(port: u16, ws_path: &str, stop: &Notify) -> Option<CdpSocket> {
+    let connected = async {
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(("127.0.0.1", port))).await.ok()?.ok()?;
+        let _ = stream.set_nodelay(true);
+        let mut cfg = WebSocketConfig::default();
+        (cfg.max_message_size, cfg.max_frame_size) = (Some(MAX_WS_MESSAGE_BYTES), Some(MAX_WS_MESSAGE_BYTES));
+        let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+        tokio::time::timeout(READ_TIMEOUT, tokio_tungstenite::client_async_with_config(ws_url, stream, Some(cfg))).await.ok()?.ok().map(|(ws, _)| ws)
+    }
+    .await;
+    if connected.is_none() {
+        tokio::select! { _ = stop.notified() => {} _ = tokio::time::sleep(RECONNECT_DELAY) => {} }
+    }
+    connected
+}
+
+struct StreamState<'a> {
+    inner: &'a Inner,
+    id: &'a str,
+    stop: &'a Notify,
+    next_rpc_id: u64,
+    saw_frame: bool,
+    last_emit: Option<Instant>,
+}
+
+impl StreamState<'_> {
+    fn emit_data(&mut self, data: Option<&str>, width: u32, height: u32) -> bool {
+        let Some(data) = data.filter(|d| !d.is_empty() && d.len() <= MAX_FRAME_BASE64_BYTES) else { return false };
+        self.saw_frame = true;
+        if let Some(frame) = record_frame(self.inner, self.id, data, width, height) {
+            self.inner.emit_frame(frame);
+        }
+        true
+    }
+
+    async fn handle_text(&mut self, text: &str, ws: &mut CdpSocket) -> bool {
+        let Ok(parsed) = serde_json::from_str::<CdpMessage>(text) else { return true };
+        if parsed.method.as_deref() == Some("Page.screencastFrame") {
+            let Some(params) = parsed.params else { return true };
+            let dim = |v: Option<f64>, fb: u32| v.map(|n| n.round() as u32).filter(|&n| n > 0).unwrap_or(fb);
+            let width = dim(params.metadata.as_ref().and_then(|m| m.device_width), DEFAULT_WIDTH);
+            let height = dim(params.metadata.as_ref().and_then(|m| m.device_height), DEFAULT_HEIGHT);
+            if self.emit_data(params.data.as_deref(), width, height) {
+                self.last_emit = Some(Instant::now());
+            }
+            if let Some(session_id) = params.session_id {
+                if let Some(wait) = self.last_emit.and_then(|prev| FRAME_INTERVAL.checked_sub(prev.elapsed())) {
+                    tokio::select! { biased; _ = self.stop.notified() => return false, _ = tokio::time::sleep(wait) => {} }
+                }
+                let ack = json!({"id": self.next_rpc_id, "method": "Page.screencastFrameAck", "params": {"sessionId": session_id}}).to_string();
+                self.next_rpc_id += 1;
+                return ws.send(Message::Text(ack.into())).await.is_ok();
+            }
+        } else if !self.saw_frame && parsed.id == Some(2) {
+            self.emit_data(parsed.result.as_ref().and_then(|r| r.data.as_deref()), DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        }
+        true
+    }
+
+    async fn handle_msg(&mut self, msg: Message, ws: &mut CdpSocket) -> bool {
+        match msg {
+            Message::Text(text) => self.handle_text(text.as_str(), ws).await,
+            Message::Ping(payload) => ws.send(Message::Pong(payload)).await.is_ok(),
+            Message::Close(_) => false,
+            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => true,
+        }
+    }
+}
+
 async fn stream_target(inner: Arc<Inner>, id: String, port: u16, ws_path: String, stop: Arc<Notify>) {
-    let Ok(Ok(stream)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(("127.0.0.1", port))).await else {
-        tokio::select! { _ = stop.notified() => {} _ = tokio::time::sleep(RECONNECT_DELAY) => {} }
-        return;
-    };
-    let _ = stream.set_nodelay(true);
-    let mut cfg = WebSocketConfig::default();
-    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
-    cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
-    let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
-    let Ok(Ok((mut ws, _))) = tokio::time::timeout(READ_TIMEOUT, tokio_tungstenite::client_async_with_config(ws_url, stream, Some(cfg))).await else {
-        tokio::select! { _ = stop.notified() => {} _ = tokio::time::sleep(RECONNECT_DELAY) => {} }
-        return;
-    };
+    let Some(mut ws) = connect_cdp(port, &ws_path, &stop).await else { return };
     let start = json!({
         "id": 1,
         "method": "Page.startScreencast",
@@ -739,98 +775,30 @@ async fn stream_target(inner: Arc<Inner>, id: String, port: u16, ws_path: String
         return;
     }
 
-    let mut next_rpc_id = 3u64;
-    let mut saw_frame = false;
+    let mut st = StreamState { inner: &inner, id: &id, stop: &stop, next_rpc_id: 3, saw_frame: false, last_emit: None };
     let mut requested_fallback = false;
-    let mut last_emit: Option<Instant> = None;
     let fallback_sleep = tokio::time::sleep(FIRST_FRAME_FALLBACK);
     tokio::pin!(fallback_sleep);
 
-    loop {
-        if inner.watcher_count(&id) == 0 {
-            break;
-        }
+    while inner.watcher_count(&id) > 0 {
         let msg = tokio::select! {
             biased;
             _ = stop.notified() => break,
-            _ = &mut fallback_sleep, if !saw_frame && !requested_fallback => {
+            _ = &mut fallback_sleep, if !st.saw_frame && !requested_fallback => {
                 requested_fallback = true;
-                let snap = json!({
-                    "id": 2,
-                    "method": "Page.captureScreenshot",
-                    "params": {"format": "jpeg", "quality": FRAME_QUALITY},
-                })
-                .to_string();
-                if ws.send(Message::Text(snap.into())).await.is_err() {
-                    break;
-                }
+                let snap = json!({"id": 2, "method": "Page.captureScreenshot", "params": {"format": "jpeg", "quality": FRAME_QUALITY}}).to_string();
+                if ws.send(Message::Text(snap.into())).await.is_err() { break; }
                 continue;
             }
             incoming = ws.next() => incoming,
         };
         let Some(Ok(msg)) = msg else { break };
-        let text = match msg {
-            Message::Text(ref text) => text.as_str(),
-            Message::Ping(payload) => {
-                if ws.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            Message::Close(_) => break,
-            _ => continue,
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(text) else { continue };
-        if parsed.get("method").and_then(Value::as_str) == Some("Page.screencastFrame") {
-            let params = &parsed["params"];
-            let session_id = params.get("sessionId").cloned().unwrap_or(Value::Null);
-            if let Some(data) = params.get("data").and_then(Value::as_str) {
-                if !data.is_empty() && data.len() <= MAX_FRAME_BASE64_BYTES {
-                    let meta = &params["metadata"];
-                    let width = meta.get("deviceWidth").and_then(Value::as_f64).map(|v| v.round() as u32).filter(|&v| v > 0).unwrap_or(DEFAULT_WIDTH);
-                    let height = meta.get("deviceHeight").and_then(Value::as_f64).map(|v| v.round() as u32).filter(|&v| v > 0).unwrap_or(DEFAULT_HEIGHT);
-                    saw_frame = true;
-                    if let Some(frame) = record_frame(&inner, &id, data, width, height) {
-                        inner.emit_frame(frame);
-                    }
-                    last_emit = Some(Instant::now());
-                }
-            }
-            if !session_id.is_null() {
-                if let Some(prev) = last_emit {
-                    let elapsed = prev.elapsed();
-                    if elapsed < FRAME_INTERVAL {
-                        tokio::select! {
-                            biased;
-                            _ = stop.notified() => break,
-                            _ = tokio::time::sleep(FRAME_INTERVAL - elapsed) => {}
-                        }
-                    }
-                }
-                let ack = json!({
-                    "id": next_rpc_id,
-                    "method": "Page.screencastFrameAck",
-                    "params": {"sessionId": session_id},
-                })
-                .to_string();
-                next_rpc_id += 1;
-                if ws.send(Message::Text(ack.into())).await.is_err() {
-                    break;
-                }
-            }
-        } else if !saw_frame && parsed.get("id").and_then(Value::as_u64) == Some(2) {
-            if let Some(data) = parsed["result"]["data"].as_str() {
-                if !data.is_empty() && data.len() <= MAX_FRAME_BASE64_BYTES {
-                    saw_frame = true;
-                    if let Some(frame) = record_frame(&inner, &id, data, DEFAULT_WIDTH, DEFAULT_HEIGHT) {
-                        inner.emit_frame(frame);
-                    }
-                }
-            }
+        if !st.handle_msg(msg, &mut ws).await {
+            break;
         }
     }
 
-    let stop_cmd = json!({"id": next_rpc_id, "method": "Page.stopScreencast", "params": {}}).to_string();
+    let stop_cmd = json!({"id": st.next_rpc_id, "method": "Page.stopScreencast", "params": {}}).to_string();
     let _ = tokio::time::timeout(STOP_TIMEOUT, ws.send(Message::Text(stop_cmd.into()))).await;
     let _ = tokio::time::timeout(STOP_TIMEOUT, ws.close(None)).await;
 }
@@ -840,16 +808,25 @@ fn record_frame(inner: &Inner, id: &str, data: &str, width: u32, height: u32) ->
     if state.watchers.get(id).copied().unwrap_or(0) == 0 {
         return None;
     }
-    let entry = state.sessions.get_mut(id)?;
-    let frame =
-        BrowserFrame { id: entry.id.clone(), uri: format!("data:image/jpeg;base64,{data}"), width, height, url: entry.url.clone(), title: entry.title.clone() };
-    entry.last_frame = Some(frame.clone());
+    let SessionState::Active(active) = &mut state.sessions.get_mut(id)?.state else {
+        return None;
+    };
+    let frame = BrowserFrame {
+        id: active.info.id.clone(),
+        uri: format!("data:image/jpeg;base64,{data}"),
+        width,
+        height,
+        url: active.info.url.clone(),
+        title: active.info.title.clone(),
+    };
+    active.last_frame = Some(frame.clone());
     Some(frame)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use tokio::net::TcpListener;
 
     #[test]
@@ -872,8 +849,8 @@ mod tests {
 
         // Chromium's DevTools HTTP server uses keep-alive and omits a space after `Content-Length:`.
         let compact = format!("HTTP/1.1 200 OK\r\nContent-Length:{}\r\n\r\n{body}", body.len());
-        assert!(!response_complete(&compact.as_bytes()[..compact.len() - 1]));
-        assert!(response_complete(compact.as_bytes()));
+        assert!(matches!(http_body(&compact.as_bytes()[..compact.len() - 1], false), HttpBody::Incomplete));
+        assert!(!matches!(http_body(compact.as_bytes(), false), HttpBody::Incomplete));
         assert_eq!(parse_http_json_list(compact.as_bytes()).unwrap(), parsed);
     }
 
@@ -906,6 +883,55 @@ mod tests {
         assert!(!is_browser_step("Reading src/main.rs", Some("src/main.rs")));
     }
 
+    async fn handle_mock_ws(mut socket: axum::extract::ws::WebSocket, sc: Arc<AtomicU64>, ac: Arc<AtomicU64>, stc: Arc<AtomicU64>) {
+        while let Some(Ok(msg)) = socket.recv().await {
+            let axum::extract::ws::Message::Text(text) = msg else { continue };
+            let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+            match val.get("method").and_then(Value::as_str) {
+                Some("Page.startScreencast") => {
+                    sc.fetch_add(1, Ordering::Relaxed);
+                    let frame = json!({
+                        "method": "Page.screencastFrame",
+                        "params": {"data": "/9j/4AAQ", "sessionId": 7, "metadata": {"deviceWidth": 1024, "deviceHeight": 640}}
+                    });
+                    let _ = socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await;
+                }
+                Some("Page.screencastFrameAck") => {
+                    ac.fetch_add(1, Ordering::Relaxed);
+                }
+                Some("Page.stopScreencast") => {
+                    stc.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn spawn_mock_cdp(listener: TcpListener, port: u16, sc: Arc<AtomicU64>, ac: Arc<AtomicU64>, stc: Arc<AtomicU64>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let app = axum::Router::new()
+                .route(
+                    "/json/list",
+                    axum::routing::get(move || async move {
+                        let payload = json!([{
+                            "type": "page", "title": "Demo", "url": "http://127.0.0.1:3000/app",
+                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/p1"),
+                        }]);
+                        ([(axum::http::header::CONTENT_TYPE, "application/json")], payload.to_string())
+                    }),
+                )
+                .route(
+                    "/devtools/page/p1",
+                    axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| {
+                        let (sc, ac, stc) = (Arc::clone(&sc), Arc::clone(&ac), Arc::clone(&stc));
+                        std::future::ready(ws.on_upgrade(move |socket| handle_mock_ws(socket, sc, ac, stc)))
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        })
+    }
+
     #[tokio::test]
     async fn lease_writes_and_removes_config_and_streams_only_while_watched() {
         let dir = tempfile::tempdir().unwrap();
@@ -916,77 +942,20 @@ mod tests {
             Err(error) => panic!("bind loopback failed: {error}"),
         };
         let port = listener.local_addr().unwrap().port();
-        let started_count = Arc::new(AtomicU64::new(0));
-        let ack_count = Arc::new(AtomicU64::new(0));
-        let stopped_count = Arc::new(AtomicU64::new(0));
-        let (sc, ac, stc) = (Arc::clone(&started_count), Arc::clone(&ack_count), Arc::clone(&stopped_count));
-
-        let server = tokio::spawn(async move {
-            let app = axum::Router::new()
-                .route(
-                    "/json/list",
-                    axum::routing::get(move || async move {
-                        let payload = json!([{
-                            "type": "page",
-                            "title": "Demo",
-                            "url": "http://127.0.0.1:3000/app",
-                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/p1"),
-                        }]);
-                        ([(axum::http::header::CONTENT_TYPE, "application/json")], payload.to_string())
-                    }),
-                )
-                .route(
-                    "/devtools/page/p1",
-                    axum::routing::get(move |ws: axum::extract::ws::WebSocketUpgrade| {
-                        let (sc, ac, stc) = (Arc::clone(&sc), Arc::clone(&ac), Arc::clone(&stc));
-                        async move {
-                            ws.on_upgrade(move |mut socket| async move {
-                                while let Some(Ok(msg)) = socket.recv().await {
-                                    let axum::extract::ws::Message::Text(text) = msg else { continue };
-                                    let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                                    match val.get("method").and_then(Value::as_str) {
-                                        Some("Page.startScreencast") => {
-                                            sc.fetch_add(1, Ordering::Relaxed);
-                                            let frame = json!({
-                                                "method": "Page.screencastFrame",
-                                                "params": {
-                                                    "data": "/9j/4AAQ",
-                                                    "sessionId": 7,
-                                                    "metadata": {"deviceWidth": 1024, "deviceHeight": 640}
-                                                }
-                                            });
-                                            let _ = socket.send(axum::extract::ws::Message::Text(frame.to_string().into())).await;
-                                        }
-                                        Some("Page.screencastFrameAck") => {
-                                            ac.fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        Some("Page.stopScreencast") => {
-                                            stc.fetch_add(1, Ordering::Relaxed);
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            })
-                        }
-                    }),
-                );
-            let _ = axum::serve(listener, app).await;
-        });
+        let (started_count, ack_count, stopped_count) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let server = spawn_mock_cdp(listener, port, Arc::clone(&started_count), Arc::clone(&ack_count), Arc::clone(&stopped_count));
 
         let browsers = Browsers::default();
         let seen_lists = Arc::new(Mutex::new(Vec::<Vec<BrowserSession>>::new()));
         let seen_frames = Arc::new(Mutex::new(Vec::<BrowserFrame>::new()));
-        let sl = Arc::clone(&seen_lists);
+        let (sl, sf) = (Arc::clone(&seen_lists), Arc::clone(&seen_frames));
         browsers.when_changed(move |list| sl.lock().unwrap().push(list));
-        let sf = Arc::clone(&seen_frames);
         browsers.when_frame(move |frame| sf.lock().unwrap().push(frame));
 
         // Verify `prepare` writes a valid loopback config and cleans it up on drop.
         let base = ("npx".to_owned(), vec!["-y".to_owned(), "@playwright/mcp@0.0.87".to_owned()]);
         let prepared = browsers.prepare(dir.path(), "c1", "lead", &base, Arc::new(|| 1234)).unwrap();
-        let cfg_path = prepared.dir().join("playwright.json");
-        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(prepared.dir().join("playwright.json")).unwrap()).unwrap();
         let args = cfg["browser"]["launchOptions"]["args"].as_array().unwrap();
         assert_eq!(args[0], "--remote-debugging-address=127.0.0.1");
         assert!(args[1].as_str().unwrap().starts_with("--remote-debugging-port="));
@@ -1000,14 +969,8 @@ mod tests {
         let lease_dir = tmp_root.join("browser-mock");
         std::fs::create_dir_all(&lease_dir).unwrap();
         let lease = browsers.register_lease(
-            tokio::runtime::Handle::current(),
-            "mock".to_owned(),
-            "c1",
-            "lead",
-            port,
-            tmp_root,
-            lease_dir.clone(),
-            base,
+            &tokio::runtime::Handle::current(),
+            LeaseSpec { id: "mock".to_owned(), channel_id: "c1", handle: "lead", port, tmp_root, dir: lease_dir.clone(), command: base },
             Arc::new(|| 5000),
         );
 
@@ -1016,9 +979,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let active = browsers.list();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].url, "http://127.0.0.1:3000/app");
-        assert_eq!(active[0].started_at, 5000);
+        assert_eq!((active.len(), active[0].url.as_str(), active[0].started_at), (1, "http://127.0.0.1:3000/app", 5000));
         // Not watched yet -> no screencast started.
         assert_eq!(started_count.load(Ordering::Relaxed), 0);
 
@@ -1030,8 +991,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let frames = seen_frames.lock().unwrap().clone();
-        assert_eq!(frames[0].uri, "data:image/jpeg;base64,/9j/4AAQ");
-        assert_eq!((frames[0].width, frames[0].height), (1024, 640));
+        assert_eq!((frames[0].uri.as_str(), frames[0].width, frames[0].height), ("data:image/jpeg;base64,/9j/4AAQ", 1024, 640));
 
         // Second watcher gets the cached frame immediately.
         let mut guard2 = browsers.register_watcher();
@@ -1046,8 +1006,7 @@ mod tests {
         assert!(stopped_count.load(Ordering::Relaxed) >= 1);
 
         drop(lease);
-        assert!(browsers.list().is_empty());
-        assert!(!lease_dir.exists());
+        assert!(browsers.list().is_empty() && !lease_dir.exists());
         server.abort();
     }
 }

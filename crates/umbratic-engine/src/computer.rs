@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -35,7 +36,7 @@ pub const DEFAULT_WIDTH: u32 = 1280;
 pub const DEFAULT_HEIGHT: u32 = 820;
 const MIN_DIM: u32 = 320;
 const MAX_DIM: u32 = 2560;
-/// Live preview capture cadence (~5 FPS) while a viewer is open.
+/// Minimum interval between emitted frames (~7 FPS), applied via `Page.screencastFrameAck` backpressure.
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
 /// JPEG quality for window screenshots.
 const JPEG_QUALITY: u8 = 85;
@@ -125,19 +126,104 @@ pub struct Computers {
 #[derive(Default)]
 struct Inner {
     state: Mutex<State>,
-    hooks: Mutex<Hooks>,
-}
-
-#[derive(Default)]
-struct Hooks {
-    changed: Option<ChangedHook>,
-    frame: Option<FrameHook>,
+    changed: Mutex<Option<ChangedHook>>,
+    frame: Mutex<Option<FrameHook>>,
 }
 
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Arc<SessionEntry>>,
     watchers: HashMap<String, usize>,
+}
+
+enum SessionBackend {
+    Platform(platform::Backend),
+    #[cfg(test)]
+    Dummy,
+}
+
+impl SessionBackend {
+    fn is_background(&self) -> bool {
+        match self {
+            SessionBackend::Platform(b) => b.is_background(),
+            #[cfg(test)]
+            SessionBackend::Dummy => true,
+        }
+    }
+
+    fn capture(&mut self) -> Result<RawCapture, String> {
+        match self {
+            SessionBackend::Platform(b) => b.capture(),
+            #[cfg(test)]
+            SessionBackend::Dummy => Ok(RawCapture { jpeg: vec![0xff, 0xd8, 0xff, 0xd9], width: 800, height: 600, title: None }),
+        }
+    }
+
+    fn act(&mut self, input: Input) -> Result<(), String> {
+        match self {
+            SessionBackend::Platform(b) => b.act(input),
+            #[cfg(test)]
+            SessionBackend::Dummy => Ok(()),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        match self {
+            SessionBackend::Platform(b) => b.cleanup(),
+            #[cfg(test)]
+            SessionBackend::Dummy => {}
+        }
+    }
+}
+
+enum Input {
+    Click { x: i32, y: i32, button: MouseButton, clicks: u8 },
+    Move { x: i32, y: i32 },
+    Drag { x1: i32, y1: i32, x2: i32, y2: i32 },
+    Scroll { x: i32, y: i32, delta_x: i32, delta_y: i32 },
+    Type(String),
+    Key(String),
+}
+
+impl Input {
+    fn label(&self) -> &'static str {
+        match self {
+            Input::Click { .. } => "Click",
+            Input::Move { .. } => "Cursor move",
+            Input::Drag { .. } => "Drag",
+            Input::Scroll { .. } => "Scroll",
+            Input::Type(_) => "Typing",
+            Input::Key(_) => "Key press",
+        }
+    }
+
+    fn settle(&self) -> Duration {
+        Duration::from_millis(if matches!(self, Input::Move { .. }) { 60 } else { 80 })
+    }
+}
+
+struct LaunchSpec<'a> {
+    tmp_root: &'a Path,
+    session_dir: &'a Path,
+    command: &'a str,
+    args: &'a [String],
+    #[cfg(target_os = "macos")]
+    app_name: &'a str,
+    cwd: Option<&'a Path>,
+    extra_env: &'a HashMap<String, String>,
+    width: u32,
+    height: u32,
+}
+
+struct SessionSpec<'a> {
+    id: String,
+    lease_id: &'a str,
+    channel_id: &'a str,
+    handle: &'a str,
+    app: String,
+    width: u32,
+    height: u32,
+    backend: SessionBackend,
 }
 
 struct SessionEntry {
@@ -148,7 +234,7 @@ struct SessionEntry {
     started_at: i64,
     background: bool,
     meta: Mutex<SessionMeta>,
-    backend: Mutex<Backend>,
+    backend: Mutex<SessionBackend>,
     cancel: Arc<Notify>,
     watch: Arc<Notify>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -248,17 +334,14 @@ impl ComputerWatchGuard {
         if let Some(old) = self.current.take() {
             decrement_watcher(&mut state, &old);
         }
-        if let Some(id) = next {
-            *state.watchers.entry(id.clone()).or_insert(0) += 1;
-            let cached = state.sessions.get(&id).and_then(|entry| {
-                entry.watch.notify_one();
-                held(&entry.meta).last_frame.clone()
-            });
-            self.current = Some(id);
-            cached
-        } else {
-            None
-        }
+        let id = next?;
+        *state.watchers.entry(id.clone()).or_insert(0) += 1;
+        let cached = state.sessions.get(&id).and_then(|entry| {
+            entry.watch.notify_one();
+            held(&entry.meta).last_frame.clone()
+        });
+        self.current = Some(id);
+        cached
     }
 }
 
@@ -291,15 +374,13 @@ fn active_list(state: &State) -> Vec<ComputerSession> {
 
 impl Inner {
     fn emit_changed(&self, list: Vec<ComputerSession>) {
-        let hook = held(&self.hooks).changed.clone();
-        if let Some(hook) = hook {
+        if let Some(hook) = held(&self.changed).clone() {
             hook(list);
         }
     }
 
     fn emit_frame(&self, frame: ComputerFrame) {
-        let hook = held(&self.hooks).frame.clone();
-        if let Some(hook) = hook {
+        if let Some(hook) = held(&self.frame).clone() {
             hook(frame);
         }
     }
@@ -307,21 +388,68 @@ impl Inner {
     fn watcher_count(&self, id: &str) -> usize {
         held(&self.state).watchers.get(id).copied().unwrap_or(0)
     }
+
+    async fn capture_entry(&self, entry: &Arc<SessionEntry>) -> Result<CapturedWindow, String> {
+        let target = Arc::clone(entry);
+        let (jpeg_base64, width, height, title) = tokio::task::spawn_blocking(move || {
+            let shot = held(&target.backend).capture()?;
+            Ok::<_, String>((BASE64.encode(&shot.jpeg), shot.width, shot.height, shot.title))
+        })
+        .await
+        .map_err(|error| format!("Screenshot failed: {error}"))??;
+        let mut meta_changed = false;
+        let (captured, frame) = {
+            let mut meta = held(&entry.meta);
+            if let Some(title) = title.filter(|t| !t.trim().is_empty() && meta.title != *t) {
+                meta.title = title;
+                meta_changed = true;
+            }
+            if width > 0 && (meta.width != width || meta.height != height) {
+                (meta.width, meta.height, meta_changed) = (width, height, true);
+            }
+            let captured = CapturedWindow {
+                session: ComputerSession {
+                    id: entry.id.clone(),
+                    channel_id: entry.channel_id.clone(),
+                    handle: entry.handle.clone(),
+                    app: meta.app.clone(),
+                    title: meta.title.clone(),
+                    width: meta.width,
+                    height: meta.height,
+                    started_at: entry.started_at,
+                    background: entry.background,
+                },
+                jpeg_base64,
+                mime_type: "image/jpeg",
+            };
+            let frame = captured.frame();
+            meta.last_frame = Some(frame.clone());
+            (captured, frame)
+        };
+        if meta_changed {
+            self.emit_changed(active_list(&held(&self.state)));
+        }
+        if self.watcher_count(&entry.id) > 0 {
+            self.emit_frame(frame);
+        }
+        Ok(captured)
+    }
 }
 
 impl Computers {
     pub fn when_changed(&self, hook: impl Fn(Vec<ComputerSession>) + Send + Sync + 'static) {
-        held(&self.inner.hooks).changed = Some(Arc::new(hook));
+        *held(&self.inner.changed) = Some(Arc::new(hook));
     }
 
     pub fn when_frame(&self, hook: impl Fn(ComputerFrame) + Send + Sync + 'static) {
-        held(&self.inner.hooks).frame = Some(Arc::new(hook));
+        *held(&self.inner.frame) = Some(Arc::new(hook));
     }
 
     pub fn register_watcher(&self) -> ComputerWatchGuard {
         ComputerWatchGuard { inner: Arc::clone(&self.inner), current: None }
     }
 
+    /// The local models and where each stands: those Umbratic offers, then those brought into the models folder.
     pub fn list(&self) -> Vec<ComputerSession> {
         active_list(&held(&self.inner.state))
     }
@@ -379,7 +507,7 @@ impl Computers {
     }
 
     /// Launches an app/command in an isolated background window and returns its session + initial screenshot.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub async fn open_app(
         &self,
         data_dir: &Path,
@@ -405,21 +533,29 @@ impl Computers {
         let session_dir = tmp_root.join(format!("computer-{id}"));
         let app_label = app_name.as_deref().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or_else(|| infer_app_name(&command));
 
-        let launch_id = id.clone();
-        let launch_cmd = command.clone();
-        let launch_args = args.clone();
+        let (launch_cmd, launch_args, launch_root, launch_dir) = (command.clone(), args.clone(), tmp_root.clone(), session_dir.clone());
+        #[cfg(target_os = "macos")]
         let launch_app = app_label.clone();
-        let launch_root = tmp_root.clone();
-        let launch_dir = session_dir.clone();
         let backend = tokio::task::spawn_blocking(move || {
-            platform::launch_background(&launch_id, &launch_root, &launch_dir, &launch_cmd, &launch_args, &launch_app, cwd.as_deref(), &env, width, height)
+            platform::launch_background(&LaunchSpec {
+                tmp_root: &launch_root,
+                session_dir: &launch_dir,
+                command: &launch_cmd,
+                args: &launch_args,
+                #[cfg(target_os = "macos")]
+                app_name: &launch_app,
+                cwd: cwd.as_deref(),
+                extra_env: &env,
+                width,
+                height,
+            })
         })
         .await
         .map_err(|error| format!("Background app launch failed: {error}"))??;
 
-        let background = backend.is_background();
-        let entry = self.register_session(id, lease_id, channel_id, handle, app_label, width, height, background, backend);
-        match self.capture_entry(&entry).await {
+        let entry =
+            self.register_session(SessionSpec { id, lease_id, channel_id, handle, app: app_label, width, height, backend: SessionBackend::Platform(backend) });
+        match self.inner.capture_entry(&entry).await {
             Ok(captured) => Ok(captured),
             Err(error) => {
                 let _ = self.close_session(lease_id, &entry.id);
@@ -429,7 +565,6 @@ impl Computers {
     }
 
     /// Attaches to an existing desktop window by `window_id` or `app`/`title` filter without capturing the full desktop.
-    #[allow(clippy::too_many_arguments)]
     /// Whether `session_id` is a window this lease has already.
     pub fn has_session(&self, lease_id: &str, session_id: &str) -> bool {
         self.session_for_lease(lease_id, session_id).is_some()
@@ -437,15 +572,19 @@ impl Computers {
 
     /// Lets an agent see and control `matched`, a window found by `find_window`.
     pub async fn attach_window(&self, lease_id: &str, channel_id: &str, handle: &str, matched: WindowInfo) -> Result<CapturedWindow, String> {
-        let id = next_id();
         let backend = platform::attach_desktop_window(&matched)?;
-        let background = backend.is_background();
-        let entry =
-            self.register_session(id, lease_id, channel_id, handle, matched.app.clone(), matched.width.max(1), matched.height.max(1), background, backend);
-        {
-            held(&entry.meta).title = matched.title;
-        }
-        match self.capture_entry(&entry).await {
+        let entry = self.register_session(SessionSpec {
+            id: next_id(),
+            lease_id,
+            channel_id,
+            handle,
+            app: matched.app,
+            width: matched.width.max(1),
+            height: matched.height.max(1),
+            backend: SessionBackend::Platform(backend),
+        });
+        held(&entry.meta).title = matched.title;
+        match self.inner.capture_entry(&entry).await {
             Ok(captured) => Ok(captured),
             Err(error) => {
                 let _ = self.close_session(lease_id, &entry.id);
@@ -456,10 +595,26 @@ impl Computers {
 
     pub async fn screenshot(&self, lease_id: &str, session_id: &str) -> Result<CapturedWindow, String> {
         let entry = self.require_session(lease_id, session_id)?;
-        self.capture_entry(&entry).await
+        self.inner.capture_entry(&entry).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    async fn run_input(&self, lease_id: &str, session_id: &str, input: Input, capture: bool) -> Result<Option<CapturedWindow>, String> {
+        let entry = self.require_session(lease_id, session_id)?;
+        let (label, settle) = (input.label(), input.settle());
+        let target = Arc::clone(&entry);
+        tokio::task::spawn_blocking(move || held(&target.backend).act(input)).await.map_err(|error| format!("{label} failed: {error}"))??;
+        tokio::time::sleep(settle).await;
+        if capture {
+            Ok(Some(self.inner.capture_entry(&entry).await?))
+        } else {
+            if self.inner.watcher_count(&entry.id) > 0 {
+                let _ = self.inner.capture_entry(&entry).await;
+            }
+            Ok(None)
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub async fn click(
         &self,
         lease_id: &str,
@@ -470,48 +625,20 @@ impl Computers {
         clicks: u8,
         capture: bool,
     ) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).click(x, y, button, clicks.clamp(1, 3)))
-            .await
-            .map_err(|error| format!("Click failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Click { x, y, button, clicks: clicks.clamp(1, 3) }, capture).await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub async fn move_cursor(&self, lease_id: &str, session_id: &str, x: i32, y: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).move_cursor(x, y)).await.map_err(|error| format!("Cursor move failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Move { x, y }, capture).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub async fn drag(&self, lease_id: &str, session_id: &str, x1: i32, y1: i32, x2: i32, y2: i32, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).drag(x1, y1, x2, y2)).await.map_err(|error| format!("Drag failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Drag { x1, y1, x2, y2 }, capture).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "pub signature frozen for engine.rs")]
     pub async fn scroll(
         &self,
         lease_id: &str,
@@ -522,50 +649,21 @@ impl Computers {
         delta_y: i32,
         capture: bool,
     ) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).scroll(x, y, delta_x, delta_y))
-            .await
-            .map_err(|error| format!("Scroll failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Scroll { x, y, delta_x, delta_y }, capture).await
     }
 
     pub async fn type_text(&self, lease_id: &str, session_id: &str, text: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).type_text(&text)).await.map_err(|error| format!("Typing failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Type(text), capture).await
     }
 
     pub async fn press_key(&self, lease_id: &str, session_id: &str, key: String, capture: bool) -> Result<Option<CapturedWindow>, String> {
-        let entry = self.require_session(lease_id, session_id)?;
-        let target = Arc::clone(&entry);
-        tokio::task::spawn_blocking(move || held(&target.backend).press_key(&key)).await.map_err(|error| format!("Key press failed: {error}"))??;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        if capture {
-            Ok(Some(self.capture_entry(&entry).await?))
-        } else {
-            self.refresh_if_watched(&entry).await;
-            Ok(None)
-        }
+        self.run_input(lease_id, session_id, Input::Key(key), capture).await
     }
 
     pub async fn wait(&self, lease_id: &str, session_id: &str, ms: u64) -> Result<CapturedWindow, String> {
         let entry = self.require_session(lease_id, session_id)?;
         tokio::time::sleep(Duration::from_millis(ms.min(MAX_WAIT_MS))).await;
-        self.capture_entry(&entry).await
+        self.inner.capture_entry(&entry).await
     }
 
     pub fn close_session(&self, lease_id: &str, session_id: &str) -> Result<String, String> {
@@ -582,8 +680,7 @@ impl Computers {
         };
         let app = entry.snapshot().app;
         entry.shutdown();
-        let list = active_list(&held(&self.inner.state));
-        self.inner.emit_changed(list);
+        self.inner.emit_changed(active_list(&held(&self.inner.state)));
         Ok(app)
     }
 
@@ -596,106 +693,30 @@ impl Computers {
             .ok_or_else(|| format!("No active computer-use session `{id}`. Call `computer_open_app` or `computer_attach_window` first."))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_session(
-        &self,
-        id: String,
-        lease_id: &str,
-        channel_id: &str,
-        handle: &str,
-        app: String,
-        width: u32,
-        height: u32,
-        background: bool,
-        backend: Backend,
-    ) -> Arc<SessionEntry> {
+    fn register_session(&self, spec: SessionSpec<'_>) -> Arc<SessionEntry> {
+        let background = spec.backend.is_background();
         let entry = Arc::new(SessionEntry {
-            id: id.clone(),
-            lease_id: lease_id.to_owned(),
-            channel_id: channel_id.to_owned(),
-            handle: handle.to_owned(),
+            id: spec.id.clone(),
+            lease_id: spec.lease_id.to_owned(),
+            channel_id: spec.channel_id.to_owned(),
+            handle: spec.handle.to_owned(),
             started_at: crate::store::now(),
             background,
-            meta: Mutex::new(SessionMeta { app, title: String::new(), width, height, last_frame: None }),
-            backend: Mutex::new(backend),
+            meta: Mutex::new(SessionMeta { app: spec.app, title: String::new(), width: spec.width, height: spec.height, last_frame: None }),
+            backend: Mutex::new(spec.backend),
             cancel: Arc::new(Notify::new()),
             watch: Arc::new(Notify::new()),
             task: Mutex::new(None),
         });
-        let inner = Arc::clone(&self.inner);
-        let loop_entry = Arc::clone(&entry);
-        let task = tokio::spawn(async move {
-            stream_loop(inner, loop_entry).await;
-        });
-        *held(&entry.task) = Some(task);
-
+        let (inner, loop_entry) = (Arc::clone(&self.inner), Arc::clone(&entry));
+        *held(&entry.task) = Some(tokio::spawn(stream_loop(inner, loop_entry)));
         let list = {
             let mut state = held(&self.inner.state);
-            state.sessions.insert(id, Arc::clone(&entry));
+            state.sessions.insert(spec.id, Arc::clone(&entry));
             active_list(&state)
         };
         self.inner.emit_changed(list);
         entry
-    }
-
-    async fn refresh_if_watched(&self, entry: &Arc<SessionEntry>) {
-        if self.inner.watcher_count(&entry.id) > 0 {
-            let _ = self.capture_entry(entry).await;
-        }
-    }
-
-    async fn capture_entry(&self, entry: &Arc<SessionEntry>) -> Result<CapturedWindow, String> {
-        let target = Arc::clone(entry);
-        let (jpeg_base64, width, height, title) = tokio::task::spawn_blocking(move || {
-            let shot = held(&target.backend).capture()?;
-            Ok::<_, String>((BASE64.encode(&shot.jpeg), shot.width, shot.height, shot.title))
-        })
-        .await
-        .map_err(|error| format!("Screenshot failed: {error}"))??;
-        let mut meta_changed = false;
-        let (session, frame) = {
-            let mut meta = held(&entry.meta);
-            if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
-                if meta.title != title {
-                    meta.title = title;
-                    meta_changed = true;
-                }
-            }
-            if width > 0 && (meta.width != width || meta.height != height) {
-                meta.width = width;
-                meta.height = height;
-                meta_changed = true;
-            }
-            let session = ComputerSession {
-                id: entry.id.clone(),
-                channel_id: entry.channel_id.clone(),
-                handle: entry.handle.clone(),
-                app: meta.app.clone(),
-                title: meta.title.clone(),
-                width: meta.width,
-                height: meta.height,
-                started_at: entry.started_at,
-                background: entry.background,
-            };
-            let frame = ComputerFrame {
-                id: session.id.clone(),
-                uri: format!("data:image/jpeg;base64,{jpeg_base64}"),
-                width: session.width,
-                height: session.height,
-                app: session.app.clone(),
-                title: session.title.clone(),
-            };
-            meta.last_frame = Some(frame.clone());
-            (session, frame)
-        };
-        if meta_changed {
-            let list = active_list(&held(&self.inner.state));
-            self.inner.emit_changed(list);
-        }
-        if self.inner.watcher_count(&entry.id) > 0 {
-            self.inner.emit_frame(frame);
-        }
-        Ok(CapturedWindow { session, jpeg_base64, mime_type: "image/jpeg" })
     }
 }
 
@@ -708,46 +729,7 @@ async fn stream_loop(inner: Arc<Inner>, entry: Arc<SessionEntry>) {
                 _ = entry.watch.notified() => continue,
             }
         }
-        let target = Arc::clone(&entry);
-        let shot = tokio::task::spawn_blocking(move || {
-            let shot = held(&target.backend).capture()?;
-            Ok::<_, String>((BASE64.encode(&shot.jpeg), shot.width, shot.height, shot.title))
-        })
-        .await;
-        if let Ok(Ok((jpeg_base64, width, height, title))) = shot {
-            let mut meta_changed = false;
-            let frame = {
-                let mut meta = held(&entry.meta);
-                if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
-                    if meta.title != title {
-                        meta.title = title;
-                        meta_changed = true;
-                    }
-                }
-                if width > 0 && (meta.width != width || meta.height != height) {
-                    meta.width = width;
-                    meta.height = height;
-                    meta_changed = true;
-                }
-                let frame = ComputerFrame {
-                    id: entry.id.clone(),
-                    uri: format!("data:image/jpeg;base64,{jpeg_base64}"),
-                    width: meta.width,
-                    height: meta.height,
-                    app: meta.app.clone(),
-                    title: meta.title.clone(),
-                };
-                meta.last_frame = Some(frame.clone());
-                frame
-            };
-            if meta_changed {
-                let list = active_list(&held(&inner.state));
-                inner.emit_changed(list);
-            }
-            if inner.watcher_count(&entry.id) > 0 {
-                inner.emit_frame(frame);
-            }
-        }
+        let _ = inner.capture_entry(&entry).await;
         tokio::select! {
             _ = entry.cancel.notified() => break,
             _ = tokio::time::sleep(FRAME_INTERVAL) => {}
@@ -815,41 +797,57 @@ pub fn match_window(windows: &[WindowInfo], window_id: Option<&str>, app: Option
 
 /// Parses a human key chord like `"ctrl+shift+k"` or `"Return"` into `(modifiers, key)`.
 pub fn parse_key_chord(spec: &str) -> (Vec<String>, String) {
+    const MODS: &[(&str, &str)] = &[
+        ("ctrl", "ctrl"),
+        ("control", "ctrl"),
+        ("alt", "alt"),
+        ("option", "alt"),
+        ("opt", "alt"),
+        ("shift", "shift"),
+        ("super", "logo"),
+        ("meta", "logo"),
+        ("cmd", "logo"),
+        ("command", "logo"),
+        ("win", "logo"),
+        ("logo", "logo"),
+    ];
+    const KEYS: &[(&str, &str)] = &[
+        ("enter", "Return"),
+        ("return", "Return"),
+        ("esc", "Escape"),
+        ("escape", "Escape"),
+        ("tab", "Tab"),
+        ("space", "space"),
+        ("backspace", "BackSpace"),
+        ("delete", "Delete"),
+        ("del", "Delete"),
+        ("up", "Up"),
+        ("arrowup", "Up"),
+        ("down", "Down"),
+        ("arrowdown", "Down"),
+        ("left", "Left"),
+        ("arrowleft", "Left"),
+        ("right", "Right"),
+        ("arrowright", "Right"),
+        ("home", "Home"),
+        ("end", "End"),
+        ("pageup", "Prior"),
+        ("pgup", "Prior"),
+        ("pagedown", "Next"),
+        ("pgdn", "Next"),
+    ];
     let parts: Vec<&str> = spec.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() {
-        return (Vec::new(), String::new());
-    }
-    let mut mods = Vec::new();
-    for part in &parts[..parts.len() - 1] {
-        let lower = part.to_ascii_lowercase();
-        let norm = match lower.as_str() {
-            "ctrl" | "control" => "ctrl",
-            "alt" | "option" | "opt" => "alt",
-            "shift" => "shift",
-            "super" | "meta" | "cmd" | "command" | "win" | "logo" => "logo",
-            other => other,
-        };
-        mods.push(norm.to_owned());
-    }
-    let last = parts[parts.len() - 1];
-    let key = match last.to_ascii_lowercase().as_str() {
-        "enter" | "return" => "Return",
-        "esc" | "escape" => "Escape",
-        "tab" => "Tab",
-        "space" => "space",
-        "backspace" => "BackSpace",
-        "delete" | "del" => "Delete",
-        "up" | "arrowup" => "Up",
-        "down" | "arrowdown" => "Down",
-        "left" | "arrowleft" => "Left",
-        "right" | "arrowright" => "Right",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" | "pgup" => "Prior",
-        "pagedown" | "pgdn" => "Next",
-        _ => last,
-    };
-    (mods, key.to_owned())
+    let Some((&last, mod_parts)) = parts.split_last() else { return (Vec::new(), String::new()) };
+    let mods = mod_parts
+        .iter()
+        .map(|p| {
+            let low = p.to_ascii_lowercase();
+            MODS.iter().find(|&&(a, _)| a == low).map_or(low, |&(_, k)| k.to_owned())
+        })
+        .collect();
+    let low = last.to_ascii_lowercase();
+    let key = KEYS.iter().find(|&&(a, _)| a == low).map_or(last, |&(_, k)| k).to_owned();
+    (mods, key)
 }
 
 #[cfg(unix)]
@@ -887,201 +885,159 @@ fn kill_process_group(child: &mut Child) {
     let _ = child.wait();
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MAC_NAMED: &[(&str, u16)] = &[
+    ("Return", 36),
+    ("Tab", 48),
+    ("space", 49),
+    ("BackSpace", 51),
+    ("Escape", 53),
+    ("Delete", 117),
+    ("Home", 115),
+    ("End", 119),
+    ("Prior", 116),
+    ("Next", 121),
+    ("Left", 123),
+    ("Right", 124),
+    ("Down", 125),
+    ("Up", 126),
+];
+#[cfg(any(target_os = "macos", test))]
+const MAC_FKEYS: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+/// Pairs of (unshifted, shifted, macOS virtual keycode) for letters, digits and punctuation.
+#[cfg(any(target_os = "macos", test))]
+const MAC_KEYS: &[(u8, u8, u16)] = &[
+    (b'a', b'A', 0),
+    (b's', b'S', 1),
+    (b'd', b'D', 2),
+    (b'f', b'F', 3),
+    (b'h', b'H', 4),
+    (b'g', b'G', 5),
+    (b'z', b'Z', 6),
+    (b'x', b'X', 7),
+    (b'c', b'C', 8),
+    (b'v', b'V', 9),
+    (b'b', b'B', 11),
+    (b'q', b'Q', 12),
+    (b'w', b'W', 13),
+    (b'e', b'E', 14),
+    (b'r', b'R', 15),
+    (b'y', b'Y', 16),
+    (b't', b'T', 17),
+    (b'1', b'!', 18),
+    (b'2', b'@', 19),
+    (b'3', b'#', 20),
+    (b'4', b'$', 21),
+    (b'6', b'^', 22),
+    (b'5', b'%', 23),
+    (b'=', b'+', 24),
+    (b'9', b'(', 25),
+    (b'7', b'&', 26),
+    (b'-', b'_', 27),
+    (b'8', b'*', 28),
+    (b'0', b')', 29),
+    (b']', b'}', 30),
+    (b'o', b'O', 31),
+    (b'u', b'U', 32),
+    (b'[', b'{', 33),
+    (b'i', b'I', 34),
+    (b'p', b'P', 35),
+    (b'l', b'L', 37),
+    (b'j', b'J', 38),
+    (b'\'', b'"', 39),
+    (b'k', b'K', 40),
+    (b';', b':', 41),
+    (b'\\', b'|', 42),
+    (b',', b'<', 43),
+    (b'/', b'?', 44),
+    (b'n', b'N', 45),
+    (b'm', b'M', 46),
+    (b'.', b'>', 47),
+    (b'`', b'~', 50),
+];
+
 /// Maps a normalized key name from `parse_key_chord` to a macOS virtual keycode and whether Shift is implied.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn mac_keycode(key: &str) -> Option<(u16, bool)> {
-    match key {
-        "Return" => return Some((36, false)),
-        "Tab" => return Some((48, false)),
-        "space" => return Some((49, false)),
-        "BackSpace" => return Some((51, false)),
-        "Escape" => return Some((53, false)),
-        "Delete" => return Some((117, false)),
-        "Home" => return Some((115, false)),
-        "End" => return Some((119, false)),
-        "Prior" => return Some((116, false)),
-        "Next" => return Some((121, false)),
-        "Left" => return Some((123, false)),
-        "Right" => return Some((124, false)),
-        "Down" => return Some((125, false)),
-        "Up" => return Some((126, false)),
-        _ => {}
+    if let Some(&(_, code)) = MAC_NAMED.iter().find(|&&(k, _)| k == key) {
+        return Some((code, false));
     }
-    match key.to_ascii_lowercase().as_str() {
-        "f1" => return Some((122, false)),
-        "f2" => return Some((120, false)),
-        "f3" => return Some((99, false)),
-        "f4" => return Some((118, false)),
-        "f5" => return Some((96, false)),
-        "f6" => return Some((97, false)),
-        "f7" => return Some((98, false)),
-        "f8" => return Some((100, false)),
-        "f9" => return Some((101, false)),
-        "f10" => return Some((109, false)),
-        "f11" => return Some((103, false)),
-        "f12" => return Some((111, false)),
-        _ => {}
+    if let Some(n) = key.strip_prefix(['f', 'F']).and_then(|s| s.parse::<usize>().ok()).filter(|&n| (1..=12).contains(&n)) {
+        return Some((MAC_FKEYS[n - 1], false));
     }
-    let mut chars = key.chars();
-    let (Some(ch), None) = (chars.next(), chars.next()) else {
-        return None;
-    };
-    let shifted = ch.is_ascii_uppercase();
-    let code = match ch.to_ascii_lowercase() {
-        'a' => 0,
-        's' => 1,
-        'd' => 2,
-        'f' => 3,
-        'h' => 4,
-        'g' => 5,
-        'z' => 6,
-        'x' => 7,
-        'c' => 8,
-        'v' => 9,
-        'b' => 11,
-        'q' => 12,
-        'w' => 13,
-        'e' => 14,
-        'r' => 15,
-        'y' => 16,
-        't' => 17,
-        '1' => 18,
-        '2' => 19,
-        '3' => 20,
-        '4' => 21,
-        '6' => 22,
-        '5' => 23,
-        '=' => 24,
-        '9' => 25,
-        '7' => 26,
-        '-' => 27,
-        '8' => 28,
-        '0' => 29,
-        ']' => 30,
-        'o' => 31,
-        'u' => 32,
-        '[' => 33,
-        'i' => 34,
-        'p' => 35,
-        'l' => 37,
-        'j' => 38,
-        '\'' => 39,
-        'k' => 40,
-        ';' => 41,
-        '\\' => 42,
-        ',' => 43,
-        '/' => 44,
-        'n' => 45,
-        'm' => 46,
-        '.' => 47,
-        '`' => 50,
-        '!' => return Some((18, true)),
-        '@' => return Some((19, true)),
-        '#' => return Some((20, true)),
-        '$' => return Some((21, true)),
-        '%' => return Some((23, true)),
-        '^' => return Some((22, true)),
-        '&' => return Some((26, true)),
-        '*' => return Some((28, true)),
-        '(' => return Some((25, true)),
-        ')' => return Some((29, true)),
-        '_' => return Some((27, true)),
-        '+' => return Some((24, true)),
-        '{' => return Some((33, true)),
-        '}' => return Some((30, true)),
-        '|' => return Some((42, true)),
-        ':' => return Some((41, true)),
-        '"' => return Some((39, true)),
-        '<' => return Some((43, true)),
-        '>' => return Some((47, true)),
-        '?' => return Some((44, true)),
-        '~' => return Some((50, true)),
-        _ => return None,
-    };
-    Some((code, shifted))
+    let [b] = key.as_bytes() else { return None };
+    MAC_KEYS.iter().find_map(|&(lo, hi, code)| {
+        if *b == lo {
+            Some((code, false))
+        } else if *b == hi {
+            Some((code, true))
+        } else {
+            None
+        }
+    })
 }
 
 /// Maps a normalized key name from `parse_key_chord` to a Windows virtual-key code, `(vk, extended, needs_shift)`.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn win_vk(key: &str) -> Option<(u16, bool, bool)> {
-    match key {
-        "Return" => return Some((0x0D, false, false)),
-        "Tab" => return Some((0x09, false, false)),
-        "Escape" => return Some((0x1B, false, false)),
-        "space" => return Some((0x20, false, false)),
-        "BackSpace" => return Some((0x08, false, false)),
-        "Delete" => return Some((0x2E, true, false)),
-        "Left" => return Some((0x25, true, false)),
-        "Up" => return Some((0x26, true, false)),
-        "Right" => return Some((0x27, true, false)),
-        "Down" => return Some((0x28, true, false)),
-        "Home" => return Some((0x24, true, false)),
-        "End" => return Some((0x23, true, false)),
-        "Prior" => return Some((0x21, true, false)),
-        "Next" => return Some((0x22, true, false)),
-        _ => {}
+    const NAMED: &[(&str, u16, bool)] = &[
+        ("Return", 0x0D, false),
+        ("Tab", 0x09, false),
+        ("Escape", 0x1B, false),
+        ("space", 0x20, false),
+        ("BackSpace", 0x08, false),
+        ("Delete", 0x2E, true),
+        ("Left", 0x25, true),
+        ("Up", 0x26, true),
+        ("Right", 0x27, true),
+        ("Down", 0x28, true),
+        ("Home", 0x24, true),
+        ("End", 0x23, true),
+        ("Prior", 0x21, true),
+        ("Next", 0x22, true),
+    ];
+    const PUNCT: &[(u8, u8, u16)] = &[
+        (b';', b':', 0xBA),
+        (b'=', b'+', 0xBB),
+        (b',', b'<', 0xBC),
+        (b'-', b'_', 0xBD),
+        (b'.', b'>', 0xBE),
+        (b'/', b'?', 0xBF),
+        (b'`', b'~', 0xC0),
+        (b'[', b'{', 0xDB),
+        (b'\\', b'|', 0xDC),
+        (b']', b'}', 0xDD),
+        (b'\'', b'"', 0xDE),
+        (b'0', b')', 0x30),
+        (b'1', b'!', 0x31),
+        (b'2', b'@', 0x32),
+        (b'3', b'#', 0x33),
+        (b'4', b'$', 0x34),
+        (b'5', b'%', 0x35),
+        (b'6', b'^', 0x36),
+        (b'7', b'&', 0x37),
+        (b'8', b'*', 0x38),
+        (b'9', b'(', 0x39),
+    ];
+    if let Some(&(_, vk, ext)) = NAMED.iter().find(|&&(k, _, _)| k == key) {
+        return Some((vk, ext, false));
     }
-    match key.to_ascii_lowercase().as_str() {
-        "f1" => return Some((0x70, false, false)),
-        "f2" => return Some((0x71, false, false)),
-        "f3" => return Some((0x72, false, false)),
-        "f4" => return Some((0x73, false, false)),
-        "f5" => return Some((0x74, false, false)),
-        "f6" => return Some((0x75, false, false)),
-        "f7" => return Some((0x76, false, false)),
-        "f8" => return Some((0x77, false, false)),
-        "f9" => return Some((0x78, false, false)),
-        "f10" => return Some((0x79, false, false)),
-        "f11" => return Some((0x7A, false, false)),
-        "f12" => return Some((0x7B, false, false)),
-        _ => {}
+    if let Some(n) = key.strip_prefix(['f', 'F']).and_then(|s| s.parse::<u16>().ok()).filter(|&n| (1..=12).contains(&n)) {
+        return Some((0x6F + n, false, false));
     }
-    let mut chars = key.chars();
-    let (Some(ch), None) = (chars.next(), chars.next()) else {
-        return None;
-    };
-    if ch.is_ascii_alphabetic() {
-        return Some((ch.to_ascii_uppercase() as u16, false, ch.is_ascii_uppercase()));
+    let [b] = key.as_bytes() else { return None };
+    if b.is_ascii_alphabetic() {
+        return Some((u16::from(b.to_ascii_uppercase()), false, b.is_ascii_uppercase()));
     }
-    if ch.is_ascii_digit() {
-        return Some((ch as u16, false, false));
-    }
-    let (vk, shifted) = match ch {
-        ';' => (0xBA, false),
-        ':' => (0xBA, true),
-        '=' => (0xBB, false),
-        '+' => (0xBB, true),
-        ',' => (0xBC, false),
-        '<' => (0xBC, true),
-        '-' => (0xBD, false),
-        '_' => (0xBD, true),
-        '.' => (0xBE, false),
-        '>' => (0xBE, true),
-        '/' => (0xBF, false),
-        '?' => (0xBF, true),
-        '`' => (0xC0, false),
-        '~' => (0xC0, true),
-        '[' => (0xDB, false),
-        '{' => (0xDB, true),
-        '\\' => (0xDC, false),
-        '|' => (0xDC, true),
-        ']' => (0xDD, false),
-        '}' => (0xDD, true),
-        '\'' => (0xDE, false),
-        '"' => (0xDE, true),
-        '!' => (0x31, true),
-        '@' => (0x32, true),
-        '#' => (0x33, true),
-        '$' => (0x34, true),
-        '%' => (0x35, true),
-        '^' => (0x36, true),
-        '&' => (0x37, true),
-        '*' => (0x38, true),
-        '(' => (0x39, true),
-        ')' => (0x30, true),
-        _ => return None,
-    };
-    Some((vk, false, shifted))
+    PUNCT.iter().find_map(|&(lo, hi, vk)| {
+        if *b == lo {
+            Some((vk, false, false))
+        } else if *b == hi {
+            Some((vk, false, true))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1109,15 +1065,23 @@ pub(crate) fn win_wheel_delta(delta: i32, invert: bool) -> i16 {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn win_key_lparam(scancode: u32, extended: bool, alt_down: bool, key_up: bool) -> isize {
+#[derive(Clone, Copy)]
+pub(crate) struct WinKeyFlags {
+    pub(crate) extended: bool,
+    pub(crate) alt_down: bool,
+    pub(crate) key_up: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn win_key_lparam(scancode: u32, flags: WinKeyFlags) -> isize {
     let mut lp: u32 = 1 | ((scancode & 0xff) << 16);
-    if extended {
+    if flags.extended {
         lp |= 1 << 24;
     }
-    if alt_down {
+    if flags.alt_down {
         lp |= 1 << 29;
     }
-    if key_up {
+    if flags.key_up {
         lp |= (1 << 30) | (1 << 31);
     }
     lp as usize as isize
@@ -1127,181 +1091,53 @@ pub(crate) fn win_key_lparam(scancode: u32, extended: bool, alt_down: bool, key_
 // Platform backends
 // ---------------------------------------------------------------------------
 
-enum Backend {
-    #[cfg(target_os = "linux")]
-    LinuxHeadlessSway(platform::HeadlessSway),
-    #[cfg(target_os = "linux")]
-    LinuxAttached(platform::AttachedLinuxWindow),
-    #[cfg(target_os = "macos")]
-    MacWindow(platform::MacWindow),
-    #[cfg(target_os = "windows")]
-    WinWindow(platform::WinWindow),
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    Unsupported,
-    #[cfg(test)]
-    Dummy,
-}
-
-impl Backend {
-    fn is_background(&self) -> bool {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(_) => true,
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.is_x11,
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(_) => true,
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(_) => true,
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => false,
-            #[cfg(test)]
-            Backend::Dummy => true,
-        }
-    }
-
-    fn capture(&mut self) -> Result<RawCapture, String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.capture(),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.capture(),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.capture(),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.capture(),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(RawCapture { jpeg: vec![0xff, 0xd8, 0xff, 0xd9], width: 800, height: 600, title: None }),
-        }
-    }
-
-    fn click(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.click(x, y, button, clicks),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.click(x, y, button, clicks),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.click(x, y, button, clicks),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.click(x, y, button, clicks),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.move_cursor(x, y),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.move_cursor(x, y),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.move_cursor(x, y),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.move_cursor(x, y),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.drag(x1, y1, x2, y2),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.drag(x1, y1, x2, y2),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.drag(x1, y1, x2, y2),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.drag(x1, y1, x2, y2),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn scroll(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.scroll(x, y, delta_x, delta_y),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.scroll(x, y, delta_x, delta_y),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.scroll(x, y, delta_x, delta_y),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.scroll(x, y, delta_x, delta_y),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn type_text(&mut self, text: &str) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.type_text(text),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.type_text(text),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.type_text(text),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.type_text(text),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn press_key(&mut self, key: &str) -> Result<(), String> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.press_key(key),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(w) => w.press_key(key),
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.press_key(key),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.press_key(key),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => Err("Computer use is not supported on this OS.".to_owned()),
-            #[cfg(test)]
-            Backend::Dummy => Ok(()),
-        }
-    }
-
-    fn cleanup(&mut self) {
-        match self {
-            #[cfg(target_os = "linux")]
-            Backend::LinuxHeadlessSway(s) => s.cleanup(),
-            #[cfg(target_os = "linux")]
-            Backend::LinuxAttached(_) => {}
-            #[cfg(target_os = "macos")]
-            Backend::MacWindow(m) => m.cleanup(),
-            #[cfg(target_os = "windows")]
-            Backend::WinWindow(w) => w.cleanup(),
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-            Backend::Unsupported => {}
-            #[cfg(test)]
-            Backend::Dummy => {}
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 mod platform {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    pub(super) enum Backend {
+        HeadlessSway(HeadlessSway),
+        Attached(AttachedLinuxWindow),
+    }
+
+    impl Backend {
+        pub(super) fn is_background(&self) -> bool {
+            match self {
+                Backend::HeadlessSway(_) => true,
+                Backend::Attached(w) => w.is_x11,
+            }
+        }
+
+        pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
+            match self {
+                Backend::HeadlessSway(s) => s.capture(),
+                Backend::Attached(w) => w.capture(),
+            }
+        }
+
+        pub(super) fn act(&mut self, input: Input) -> Result<(), String> {
+            match self {
+                Backend::HeadlessSway(s) => s.act(input),
+                Backend::Attached(w) => w.act(input),
+            }
+        }
+
+        pub(super) fn cleanup(&mut self) {
+            if let Backend::HeadlessSway(s) = self {
+                s.cleanup();
+            }
+        }
+    }
+
+    fn wl_words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_ne_bytes()).collect()
+    }
+
+    fn read_u32(bytes: &[u8]) -> u32 {
+        u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
 
     /// Minimal pure-Rust Wayland client speaking `zwlr_virtual_pointer_v1` over the headless Sway socket.
     /// Keeping this open gives `seat0` a real `WL_SEAT_CAPABILITY_POINTER` device so GTK/WebKit/Qt/XWayland
@@ -1330,42 +1166,31 @@ mod platform {
 
             let mut mgr: Option<(u32, u32)> = None;
             Self::read_until_sync(&mut stream, 3, |obj, opcode, payload| {
-                // wl_registry(2)::global(opcode=0): name:u32, interface:string, version:u32
-                if obj == 2 && opcode == 0 && payload.len() >= 12 {
-                    let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
-                    let str_len = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
-                    let padded = (str_len + 3) & !3;
-                    if 8 + padded + 4 <= payload.len() && str_len > 0 {
-                        let iface = std::str::from_utf8(&payload[8..8 + str_len - 1]).unwrap_or("");
-                        let version = u32::from_ne_bytes(payload[8 + padded..8 + padded + 4].try_into().unwrap());
-                        if iface == "zwlr_virtual_pointer_manager_v1" {
-                            mgr = Some((name, version));
-                        }
-                    }
+                if obj != 2 || opcode != 0 || payload.len() < 12 {
+                    return;
+                }
+                let name = read_u32(&payload[0..4]);
+                let str_len = read_u32(&payload[4..8]) as usize;
+                let padded = (str_len + 3) & !3;
+                if 8 + padded + 4 > payload.len() || str_len == 0 {
+                    return;
+                }
+                let iface = std::str::from_utf8(&payload[8..8 + str_len - 1]).unwrap_or("");
+                let version = read_u32(&payload[8 + padded..8 + padded + 4]);
+                if iface == "zwlr_virtual_pointer_manager_v1" {
+                    mgr = Some((name, version));
                 }
             })?;
 
             let (mgr_name, mgr_ver) = mgr.ok_or_else(|| "Headless compositor does not expose zwlr_virtual_pointer_manager_v1.".to_owned())?;
-            let bind_ver = mgr_ver.min(2);
             // 3. wl_registry(2)::bind(opcode=0): name:u32, interface:string, version:u32, new_id:u32(4)
             let iface = b"zwlr_virtual_pointer_manager_v1\0";
-            let mut bind_payload = Vec::new();
-            bind_payload.extend_from_slice(&mgr_name.to_ne_bytes());
-            bind_payload.extend_from_slice(&(iface.len() as u32).to_ne_bytes());
-            bind_payload.extend_from_slice(iface);
-            while !bind_payload.len().is_multiple_of(4) {
-                bind_payload.push(0);
-            }
-            bind_payload.extend_from_slice(&bind_ver.to_ne_bytes());
-            bind_payload.extend_from_slice(&4u32.to_ne_bytes());
-            Self::send_msg(&mut stream, 2, 0, &bind_payload)?;
-
-            // 4. zwlr_virtual_pointer_manager_v1(4)::create_virtual_pointer(opcode=0): seat:object(0=null), new_id:u32(5)
-            let mut create_payload = Vec::with_capacity(8);
-            create_payload.extend_from_slice(&0u32.to_ne_bytes());
-            create_payload.extend_from_slice(&5u32.to_ne_bytes());
-            Self::send_msg(&mut stream, 4, 0, &create_payload)?;
-
+            let mut bind = wl_words(&[mgr_name, iface.len() as u32]);
+            bind.extend_from_slice(iface);
+            bind.resize((bind.len() + 3) & !3, 0);
+            bind.extend_from_slice(&wl_words(&[mgr_ver.min(2), 4]));
+            Self::send_msg(&mut stream, 2, 0, &bind)?;
+            Self::send_msg(&mut stream, 4, 0, &wl_words(&[0, 5]))?;
             // 5. sync(new_id=6) so Sway registers the virtual pointer on seat0 before any app connects.
             Self::send_msg(&mut stream, 1, 0, &6u32.to_ne_bytes())?;
             Self::read_until_sync(&mut stream, 6, |_, _, _| {})?;
@@ -1375,27 +1200,22 @@ mod platform {
 
         fn send_msg(stream: &mut UnixStream, obj_id: u32, opcode: u16, payload: &[u8]) -> Result<(), String> {
             let size = (8 + payload.len()) as u16;
-            let header_hi = ((size as u32) << 16) | (opcode as u32);
-            let mut buf = Vec::with_capacity(size as usize);
-            buf.extend_from_slice(&obj_id.to_ne_bytes());
-            buf.extend_from_slice(&header_hi.to_ne_bytes());
+            let mut buf = wl_words(&[obj_id, ((size as u32) << 16) | (opcode as u32)]);
             buf.extend_from_slice(payload);
-            stream.write_all(&buf).map_err(|error| format!("Wayland virtual pointer write failed: {error}"))?;
-            stream.flush().map_err(|error| format!("Wayland virtual pointer flush failed: {error}"))
+            stream.write_all(&buf).map_err(|e| format!("Wayland virtual pointer write failed: {e}"))?;
+            stream.flush().map_err(|e| format!("Wayland virtual pointer flush failed: {e}"))
         }
 
         fn read_until_sync(stream: &mut UnixStream, callback_id: u32, mut on_event: impl FnMut(u32, u16, &[u8])) -> Result<(), String> {
             let mut hdr = [0u8; 8];
             loop {
-                stream.read_exact(&mut hdr).map_err(|error| format!("Wayland virtual pointer read failed: {error}"))?;
-                let obj = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
-                let word = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
-                let opcode = (word & 0xffff) as u16;
-                let size = (word >> 16) as usize;
-                let body_len = size.saturating_sub(8);
+                stream.read_exact(&mut hdr).map_err(|e| format!("Wayland virtual pointer read failed: {e}"))?;
+                let obj = read_u32(&hdr[0..4]);
+                let word = read_u32(&hdr[4..8]);
+                let (opcode, body_len) = ((word & 0xffff) as u16, ((word >> 16) as usize).saturating_sub(8));
                 let mut body = vec![0u8; body_len];
                 if body_len > 0 {
-                    stream.read_exact(&mut body).map_err(|error| format!("Wayland virtual pointer body read failed: {error}"))?;
+                    stream.read_exact(&mut body).map_err(|e| format!("Wayland virtual pointer body read failed: {e}"))?;
                 }
                 if obj == callback_id && opcode == 0 {
                     return Ok(());
@@ -1404,66 +1224,45 @@ mod platform {
             }
         }
 
-        fn time_ms(&self) -> u32 {
-            self.start.elapsed().as_millis() as u32
-        }
-
-        fn sync(&mut self) -> Result<(), String> {
+        fn send_and_sync(&mut self, opcode: u16, words: &[u32]) -> Result<(), String> {
+            Self::send_msg(&mut self.stream, self.pointer_id, opcode, &wl_words(words))?;
+            Self::send_msg(&mut self.stream, self.pointer_id, 4, &[])?;
             let id = self.next_sync_id;
             self.next_sync_id += 1;
             Self::send_msg(&mut self.stream, 1, 0, &id.to_ne_bytes())?;
             Self::read_until_sync(&mut self.stream, id, |_, _, _| {})
         }
 
-        fn frame(&mut self) -> Result<(), String> {
-            Self::send_msg(&mut self.stream, self.pointer_id, 4, &[])
-        }
-
         fn motion_absolute(&mut self, x: i32, y: i32, extent_w: u32, extent_h: u32) -> Result<(), String> {
-            let t = self.time_ms();
+            let t = self.start.elapsed().as_millis() as u32;
             let x = x.clamp(0, extent_w.saturating_sub(1) as i32) as u32;
             let y = y.clamp(0, extent_h.saturating_sub(1) as i32) as u32;
-            let mut p = Vec::with_capacity(20);
-            p.extend_from_slice(&t.to_ne_bytes());
-            p.extend_from_slice(&x.to_ne_bytes());
-            p.extend_from_slice(&y.to_ne_bytes());
-            p.extend_from_slice(&extent_w.max(1).to_ne_bytes());
-            p.extend_from_slice(&extent_h.max(1).to_ne_bytes());
-            Self::send_msg(&mut self.stream, self.pointer_id, 1, &p)?;
-            self.frame()?;
-            self.sync()
+            self.send_and_sync(1, &[t, x, y, extent_w.max(1), extent_h.max(1)])
         }
 
         fn button(&mut self, button: MouseButton, pressed: bool) -> Result<(), String> {
-            let t = self.time_ms();
+            let t = self.start.elapsed().as_millis() as u32;
             let code = match button {
                 MouseButton::Left => Self::BTN_LEFT,
                 MouseButton::Right => Self::BTN_RIGHT,
                 MouseButton::Middle => Self::BTN_MIDDLE,
             };
-            let state: u32 = if pressed { 1 } else { 0 };
-            let mut p = Vec::with_capacity(12);
-            p.extend_from_slice(&t.to_ne_bytes());
-            p.extend_from_slice(&code.to_ne_bytes());
-            p.extend_from_slice(&state.to_ne_bytes());
-            Self::send_msg(&mut self.stream, self.pointer_id, 2, &p)?;
-            self.frame()?;
-            self.sync()
+            self.send_and_sync(2, &[t, code, u32::from(pressed)])
         }
 
         fn axis(&mut self, horizontal: bool, value_px: i32) -> Result<(), String> {
-            let t = self.time_ms();
-            let axis: u32 = if horizontal { 1 } else { 0 };
+            let t = self.start.elapsed().as_millis() as u32;
             // Wayland wl_fixed_t: 24.8 signed fixed-point.
-            let fixed: i32 = value_px.saturating_mul(256);
-            let mut p = Vec::with_capacity(12);
-            p.extend_from_slice(&t.to_ne_bytes());
-            p.extend_from_slice(&axis.to_ne_bytes());
-            p.extend_from_slice(&fixed.to_ne_bytes());
-            Self::send_msg(&mut self.stream, self.pointer_id, 3, &p)?;
-            self.frame()?;
-            self.sync()
+            self.send_and_sync(3, &[t, u32::from(horizontal), value_px.saturating_mul(256) as u32])
         }
+    }
+
+    fn run_cmd(cmd: &mut Command, label: &str) -> Result<Vec<u8>, String> {
+        let out = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| format!("{label} failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("{label} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(out.stdout)
     }
 
     pub(super) struct HeadlessSway {
@@ -1479,34 +1278,21 @@ mod platform {
     }
 
     impl HeadlessSway {
-        fn sway_cmd(&self) -> Command {
+        fn sway_ipc(&self, args: &[&str]) -> Result<Vec<u8>, String> {
             let mut cmd = Command::new("swaymsg");
-            cmd.env("XDG_RUNTIME_DIR", &self.session_dir)
-                .env("WAYLAND_DISPLAY", &self.wayland_display)
-                .env("SWAYSOCK", &self.sway_sock)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            cmd
+            cmd.env("XDG_RUNTIME_DIR", &self.session_dir).env("WAYLAND_DISPLAY", &self.wayland_display).env("SWAYSOCK", &self.sway_sock).args(args);
+            run_cmd(&mut cmd, &format!("swaymsg {}", args.join(" ")))
         }
 
-        fn sway_ipc(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-            let output = self.sway_cmd().args(args).output().map_err(|error| format!("swaymsg failed: {error}"))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("swaymsg {} failed: {}", args.join(" "), err.trim()));
-            }
-            Ok(output.stdout)
+        fn wtype(&self, args: &[&str], label: &str) -> Result<(), String> {
+            let mut cmd = Command::new("wtype");
+            cmd.env("XDG_RUNTIME_DIR", &self.session_dir).env("WAYLAND_DISPLAY", &self.wayland_display).args(args);
+            run_cmd(&mut cmd, label).map(|_| ())
         }
 
         fn focused_window_rect(&self) -> (i32, i32, u32, u32, Option<String>) {
-            let Ok(out) = self.sway_ipc(&["-t", "get_tree"]) else {
-                return (0, 0, self.width, self.height, None);
-            };
-            let Ok(tree) = serde_json::from_slice::<Value>(&out) else {
-                return (0, 0, self.width, self.height, None);
-            };
-            if let Some((x, y, w, h, title)) = find_sway_app_window(&tree) {
+            let tree = self.sway_ipc(&["-t", "get_tree"]).ok().and_then(|out| serde_json::from_slice::<SwayNode>(&out).ok());
+            if let Some((x, y, w, h, title)) = tree.as_ref().and_then(find_sway_app_window) {
                 if w >= 64 && h >= 64 {
                     return (x, y, w, h, title);
                 }
@@ -1514,70 +1300,53 @@ mod platform {
             (0, 0, self.width, self.height, None)
         }
 
-        pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
+        fn capture(&mut self) -> Result<RawCapture, String> {
             let (x, y, w, h, title) = self.focused_window_rect();
             let mut cmd = Command::new("grim");
-            cmd.env("XDG_RUNTIME_DIR", &self.session_dir)
-                .env("WAYLAND_DISPLAY", &self.wayland_display)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            cmd.env("XDG_RUNTIME_DIR", &self.session_dir).env("WAYLAND_DISPLAY", &self.wayland_display);
             // Crop to the specific window rectangle when it doesn't fill the full virtual output.
             if x != 0 || y != 0 || w != self.width || h != self.height {
                 cmd.args(["-g", &format!("{x},{y} {w}x{h}")]);
             }
             cmd.args(["-t", "jpeg", "-q", &JPEG_QUALITY.to_string(), "-"]);
-            let output = cmd.output().map_err(|error| format!("grim screenshot failed: {error}"))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("grim failed: {}", err.trim()));
-            }
-            Ok(RawCapture { jpeg: output.stdout, width: w, height: h, title })
+            Ok(RawCapture { jpeg: run_cmd(&mut cmd, "grim")?, width: w, height: h, title })
         }
 
         fn to_output_coords(&self, x: i32, y: i32) -> (i32, i32) {
             let (wx, wy, w, h, _) = self.focused_window_rect();
-            let cx = x.clamp(0, w.saturating_sub(1) as i32);
-            let cy = y.clamp(0, h.saturating_sub(1) as i32);
-            (wx + cx, wy + cy)
+            (wx + x.clamp(0, w.saturating_sub(1) as i32), wy + y.clamp(0, h.saturating_sub(1) as i32))
         }
 
-        pub(super) fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), String> {
-            let (ox, oy) = self.to_output_coords(x, y);
+        fn move_to(&mut self, ox: i32, oy: i32) -> Result<(), String> {
             let (w, h) = (self.width, self.height);
             if let Some(pointer) = self.pointer.as_mut() {
                 return pointer.motion_absolute(ox, oy, w, h);
             }
-            self.sway_ipc(&["seat", "seat0", "cursor", "set", &ox.to_string(), &oy.to_string()])?;
-            Ok(())
+            self.sway_ipc(&["seat", "seat0", "cursor", "set", &ox.to_string(), &oy.to_string()]).map(|_| ())
         }
 
-        pub(super) fn click(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
-            let (ox, oy) = self.to_output_coords(x, y);
-            let (w, h) = (self.width, self.height);
+        fn set_button(&mut self, button: MouseButton, pressed: bool) -> Result<(), String> {
             if let Some(pointer) = self.pointer.as_mut() {
-                pointer.motion_absolute(ox, oy, w, h)?;
-                std::thread::sleep(Duration::from_millis(20));
-                for i in 0..clicks {
-                    pointer.button(button, true)?;
-                    std::thread::sleep(Duration::from_millis(30));
-                    pointer.button(button, false)?;
-                    if i + 1 < clicks {
-                        std::thread::sleep(Duration::from_millis(60));
-                    }
-                }
-                return Ok(());
+                return pointer.button(button, pressed);
             }
             let btn = match button {
                 MouseButton::Left => "button1",
                 MouseButton::Middle => "button2",
                 MouseButton::Right => "button3",
             };
-            self.sway_ipc(&["seat", "seat0", "cursor", "set", &ox.to_string(), &oy.to_string()])?;
+            self.sway_ipc(&["seat", "seat0", "cursor", if pressed { "press" } else { "release" }, btn]).map(|_| ())
+        }
+
+        fn click_at(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
+            let (ox, oy) = self.to_output_coords(x, y);
+            self.move_to(ox, oy)?;
+            if self.pointer.is_some() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             for i in 0..clicks {
-                self.sway_ipc(&["seat", "seat0", "cursor", "press", btn])?;
-                std::thread::sleep(Duration::from_millis(25));
-                self.sway_ipc(&["seat", "seat0", "cursor", "release", btn])?;
+                self.set_button(button, true)?;
+                std::thread::sleep(Duration::from_millis(30));
+                self.set_button(button, false)?;
                 if i + 1 < clicks {
                     std::thread::sleep(Duration::from_millis(60));
                 }
@@ -1585,41 +1354,10 @@ mod platform {
             Ok(())
         }
 
-        pub(super) fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
-            let (ox1, oy1) = self.to_output_coords(x1, y1);
-            let (ox2, oy2) = self.to_output_coords(x2, y2);
-            let (w, h) = (self.width, self.height);
-            if let Some(pointer) = self.pointer.as_mut() {
-                pointer.motion_absolute(ox1, oy1, w, h)?;
-                pointer.button(MouseButton::Left, true)?;
-                let steps = 8;
-                for step in 1..=steps {
-                    let sx = ox1 + (ox2 - ox1) * step / steps;
-                    let sy = oy1 + (oy2 - oy1) * step / steps;
-                    std::thread::sleep(Duration::from_millis(16));
-                    let _ = pointer.motion_absolute(sx, sy, w, h);
-                }
-                pointer.button(MouseButton::Left, false)?;
-                return Ok(());
-            }
-            self.sway_ipc(&["seat", "seat0", "cursor", "set", &ox1.to_string(), &oy1.to_string()])?;
-            self.sway_ipc(&["seat", "seat0", "cursor", "press", "button1"])?;
-            let steps = 8;
-            for step in 1..=steps {
-                let sx = ox1 + (ox2 - ox1) * step / steps;
-                let sy = oy1 + (oy2 - oy1) * step / steps;
-                std::thread::sleep(Duration::from_millis(16));
-                let _ = self.sway_ipc(&["seat", "seat0", "cursor", "set", &sx.to_string(), &sy.to_string()]);
-            }
-            self.sway_ipc(&["seat", "seat0", "cursor", "release", "button1"])?;
-            Ok(())
-        }
-
-        pub(super) fn scroll(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
+        fn scroll_at(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<(), String> {
             let (ox, oy) = self.to_output_coords(x, y);
-            let (w, h) = (self.width, self.height);
+            self.move_to(ox, oy)?;
             if let Some(pointer) = self.pointer.as_mut() {
-                pointer.motion_absolute(ox, oy, w, h)?;
                 if delta_y != 0 {
                     pointer.axis(false, delta_y.clamp(-1200, 1200))?;
                 }
@@ -1628,82 +1366,68 @@ mod platform {
                 }
                 return Ok(());
             }
-            self.sway_ipc(&["seat", "seat0", "cursor", "set", &ox.to_string(), &oy.to_string()])?;
-            let v_steps = (delta_y.abs() / 100).max(if delta_y != 0 { 1 } else { 0 }).min(20);
-            let v_btn = if delta_y < 0 { "button4" } else { "button5" };
-            for _ in 0..v_steps {
-                let _ = self.sway_ipc(&["seat", "seat0", "cursor", "press", v_btn]);
-                let _ = self.sway_ipc(&["seat", "seat0", "cursor", "release", v_btn]);
-            }
-            let h_steps = (delta_x.abs() / 100).max(if delta_x != 0 { 1 } else { 0 }).min(20);
-            let h_btn = if delta_x < 0 { "button6" } else { "button7" };
-            for _ in 0..h_steps {
-                let _ = self.sway_ipc(&["seat", "seat0", "cursor", "press", h_btn]);
-                let _ = self.sway_ipc(&["seat", "seat0", "cursor", "release", h_btn]);
+            for (delta, neg, pos) in [(delta_y, "button4", "button5"), (delta_x, "button6", "button7")] {
+                if delta == 0 {
+                    continue;
+                }
+                let btn = if delta < 0 { neg } else { pos };
+                for _ in 0..(delta.abs() / 100).clamp(1, 20) {
+                    let _ = self.sway_ipc(&["seat", "seat0", "cursor", "press", btn]);
+                    let _ = self.sway_ipc(&["seat", "seat0", "cursor", "release", btn]);
+                }
             }
             Ok(())
         }
 
-        pub(super) fn type_text(&mut self, text: &str) -> Result<(), String> {
-            if text.is_empty() {
-                return Ok(());
+        fn act(&mut self, input: Input) -> Result<(), String> {
+            match input {
+                Input::Move { x, y } => {
+                    let (ox, oy) = self.to_output_coords(x, y);
+                    self.move_to(ox, oy)
+                }
+                Input::Click { x, y, button, clicks } => self.click_at(x, y, button, clicks),
+                Input::Drag { x1, y1, x2, y2 } => {
+                    let ((ox1, oy1), (ox2, oy2)) = (self.to_output_coords(x1, y1), self.to_output_coords(x2, y2));
+                    self.move_to(ox1, oy1)?;
+                    self.set_button(MouseButton::Left, true)?;
+                    for step in 1..=8 {
+                        std::thread::sleep(Duration::from_millis(16));
+                        let _ = self.move_to(ox1 + (ox2 - ox1) * step / 8, oy1 + (oy2 - oy1) * step / 8);
+                    }
+                    self.set_button(MouseButton::Left, false)
+                }
+                Input::Scroll { x, y, delta_x, delta_y } => self.scroll_at(x, y, delta_x, delta_y),
+                Input::Type(text) => {
+                    if text.is_empty() {
+                        Ok(())
+                    } else {
+                        self.wtype(&["--", &text], "wtype")
+                    }
+                }
+                Input::Key(spec) => {
+                    let (mods, key) = parse_key_chord(&spec);
+                    if key.is_empty() {
+                        return Err("Key cannot be empty.".to_owned());
+                    }
+                    let mut args: Vec<String> = Vec::new();
+                    for m in &mods {
+                        args.extend(["-M".to_owned(), m.clone()]);
+                    }
+                    if key.chars().count() == 1 && !mods.is_empty() {
+                        args.extend(["-P".to_owned(), key.clone(), "-p".to_owned(), key]);
+                    } else {
+                        args.extend(["-k".to_owned(), key]);
+                    }
+                    for m in mods.iter().rev() {
+                        args.extend(["-m".to_owned(), m.clone()]);
+                    }
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    self.wtype(&refs, &format!("wtype key `{spec}`"))
+                }
             }
-            let output = Command::new("wtype")
-                .env("XDG_RUNTIME_DIR", &self.session_dir)
-                .env("WAYLAND_DISPLAY", &self.wayland_display)
-                .args(["--", text])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| format!("wtype failed: {error}"))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("wtype failed: {}", err.trim()));
-            }
-            Ok(())
         }
 
-        pub(super) fn press_key(&mut self, spec: &str) -> Result<(), String> {
-            let (mods, key) = parse_key_chord(spec);
-            if key.is_empty() {
-                return Err("Key cannot be empty.".to_owned());
-            }
-            let mut args: Vec<String> = Vec::new();
-            for m in &mods {
-                args.push("-M".to_owned());
-                args.push(m.clone());
-            }
-            if key.chars().count() == 1 && !mods.is_empty() {
-                args.push("-P".to_owned());
-                args.push(key.clone());
-                args.push("-p".to_owned());
-                args.push(key.clone());
-            } else {
-                args.push("-k".to_owned());
-                args.push(key.clone());
-            }
-            for m in mods.iter().rev() {
-                args.push("-m".to_owned());
-                args.push(m.clone());
-            }
-            let output = Command::new("wtype")
-                .env("XDG_RUNTIME_DIR", &self.session_dir)
-                .env("WAYLAND_DISPLAY", &self.wayland_display)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| format!("wtype key press failed: {error}"))?;
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("wtype key `{spec}` failed: {}", err.trim()));
-            }
-            Ok(())
-        }
-
-        pub(super) fn cleanup(&mut self) {
+        fn cleanup(&mut self) {
             self.pointer = None;
             if let Some(mut app) = self.app.take() {
                 kill_process_group(&mut app);
@@ -1711,10 +1435,7 @@ mod platform {
             if let Some(mut comp) = self.compositor.take() {
                 let _ = self.sway_ipc(&["exit"]);
                 let deadline = Instant::now() + Duration::from_millis(800);
-                while Instant::now() < deadline {
-                    if matches!(comp.try_wait(), Ok(Some(_))) {
-                        break;
-                    }
+                while Instant::now() < deadline && !matches!(comp.try_wait(), Ok(Some(_))) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let _ = comp.kill();
@@ -1726,7 +1447,7 @@ mod platform {
 
     pub(super) struct AttachedLinuxWindow {
         window_id: String,
-        pub(super) is_x11: bool,
+        is_x11: bool,
         x: i32,
         y: i32,
         width: u32,
@@ -1736,316 +1457,267 @@ mod platform {
 
     impl AttachedLinuxWindow {
         fn refresh_bounds(&mut self) {
-            for w in list_desktop_windows() {
-                if w.id == self.window_id {
-                    self.x = w.x;
-                    self.y = w.y;
-                    self.width = w.width.max(1);
-                    self.height = w.height.max(1);
-                    self.title = w.title;
-                    break;
-                }
+            if let Some(w) = list_desktop_windows().into_iter().find(|w| w.id == self.window_id) {
+                (self.x, self.y, self.width, self.height, self.title) = (w.x, w.y, w.width.max(1), w.height.max(1), w.title);
             }
         }
 
-        pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
+        fn xdotool(&self, args: &[&str], label: &str) -> Result<(), String> {
+            run_cmd(Command::new("xdotool").args(args), label).map(|_| ())
+        }
+
+        fn capture(&mut self) -> Result<RawCapture, String> {
             self.refresh_bounds();
-            if self.is_x11 {
+            let jpeg = if self.is_x11 {
                 // Capture only the target X11 window by id using ImageMagick `import` if available.
-                let output = Command::new("import")
-                    .args(["-window", &self.window_id, "-quality", &JPEG_QUALITY.to_string(), "jpg:-"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .output()
-                    .map_err(|error| format!("X11 window capture failed (`import` not found): {error}"))?;
-                if !output.status.success() {
-                    return Err(format!("X11 capture failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-                }
-                return Ok(RawCapture { jpeg: output.stdout, width: self.width, height: self.height, title: Some(self.title.clone()) });
-            }
-            let geom = format!("{},{} {}x{}", self.x, self.y, self.width, self.height);
-            let output = Command::new("grim")
-                .args(["-g", &geom, "-t", "jpeg", "-q", &JPEG_QUALITY.to_string(), "-"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|error| format!("grim window capture failed: {error}"))?;
-            if !output.status.success() {
-                return Err(format!("grim failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-            }
-            Ok(RawCapture { jpeg: output.stdout, width: self.width, height: self.height, title: Some(self.title.clone()) })
+                run_cmd(Command::new("import").args(["-window", &self.window_id, "-quality", &JPEG_QUALITY.to_string(), "jpg:-"]), "X11 capture")?
+            } else {
+                let geom = format!("{},{} {}x{}", self.x, self.y, self.width, self.height);
+                run_cmd(Command::new("grim").args(["-g", &geom, "-t", "jpeg", "-q", &JPEG_QUALITY.to_string(), "-"]), "grim")?
+            };
+            Ok(RawCapture { jpeg, width: self.width, height: self.height, title: Some(self.title.clone()) })
         }
 
-        pub(super) fn click(&mut self, x: i32, y: i32, button: MouseButton, clicks: u8) -> Result<(), String> {
+        fn act(&mut self, input: Input) -> Result<(), String> {
             if !self.is_x11 {
                 return Err("Background input to an existing Wayland desktop window is blocked by Wayland isolation. Use `computer_open_app` to launch the app in an isolated background window instead.".to_owned());
             }
-            let btn = match button {
-                MouseButton::Left => "1",
-                MouseButton::Middle => "2",
-                MouseButton::Right => "3",
-            };
-            let output = Command::new("xdotool")
-                .args([
-                    "mousemove",
-                    "--window",
-                    &self.window_id,
-                    &x.to_string(),
-                    &y.to_string(),
-                    "click",
-                    "--window",
-                    &self.window_id,
-                    "--repeat",
-                    &clicks.to_string(),
-                    btn,
-                ])
-                .output()
-                .map_err(|error| format!("xdotool click failed: {error}"))?;
-            if !output.status.success() {
-                return Err(format!("xdotool failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+            let id = self.window_id.clone();
+            match input {
+                Input::Click { x, y, button, clicks } => {
+                    let btn = match button {
+                        MouseButton::Left => "1",
+                        MouseButton::Middle => "2",
+                        MouseButton::Right => "3",
+                    };
+                    self.xdotool(
+                        &["mousemove", "--window", &id, &x.to_string(), &y.to_string(), "click", "--window", &id, "--repeat", &clicks.to_string(), btn],
+                        "xdotool click",
+                    )
+                }
+                Input::Move { x, y } => {
+                    let _ = self.xdotool(&["mousemove", "--window", &id, &x.to_string(), &y.to_string()], "xdotool move");
+                    Ok(())
+                }
+                Input::Drag { x1, y1, x2, y2 } => {
+                    let _ = self.xdotool(
+                        &[
+                            "mousemove",
+                            "--window",
+                            &id,
+                            &x1.to_string(),
+                            &y1.to_string(),
+                            "mousedown",
+                            "--window",
+                            &id,
+                            "1",
+                            "mousemove",
+                            "--window",
+                            &id,
+                            &x2.to_string(),
+                            &y2.to_string(),
+                            "mouseup",
+                            "--window",
+                            &id,
+                            "1",
+                        ],
+                        "xdotool drag",
+                    );
+                    Ok(())
+                }
+                Input::Scroll { x, y, delta_y, .. } => {
+                    let btn = if delta_y < 0 { "4" } else { "5" };
+                    let steps = (delta_y.abs() / 100).clamp(1, 20);
+                    let _ = self.xdotool(
+                        &["mousemove", "--window", &id, &x.to_string(), &y.to_string(), "click", "--window", &id, "--repeat", &steps.to_string(), btn],
+                        "xdotool scroll",
+                    );
+                    Ok(())
+                }
+                Input::Type(text) => self.xdotool(&["type", "--window", &id, "--clearmodifiers", "--", &text], "xdotool type"),
+                Input::Key(key) => self.xdotool(&["key", "--window", &id, &key], "xdotool key"),
             }
-            Ok(())
         }
+    }
 
-        pub(super) fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), String> {
-            if !self.is_x11 {
-                return Err("Background cursor move on an existing Wayland window requires `computer_open_app`.".to_owned());
-            }
-            let _ = Command::new("xdotool").args(["mousemove", "--window", &self.window_id, &x.to_string(), &y.to_string()]).output();
-            Ok(())
-        }
+    #[derive(Deserialize)]
+    struct HyprClient {
+        #[serde(default = "default_true")]
+        mapped: bool,
+        #[serde(default)]
+        address: String,
+        #[serde(default)]
+        class: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        at: [i32; 2],
+        #[serde(default)]
+        size: [u32; 2],
+        #[serde(default)]
+        pid: Option<u32>,
+    }
 
-        pub(super) fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
-            if !self.is_x11 {
-                return Err("Background drag on an existing Wayland window requires `computer_open_app`.".to_owned());
-            }
-            let _ = Command::new("xdotool")
-                .args([
-                    "mousemove",
-                    "--window",
-                    &self.window_id,
-                    &x1.to_string(),
-                    &y1.to_string(),
-                    "mousedown",
-                    "--window",
-                    &self.window_id,
-                    "1",
-                    "mousemove",
-                    "--window",
-                    &self.window_id,
-                    &x2.to_string(),
-                    &y2.to_string(),
-                    "mouseup",
-                    "--window",
-                    &self.window_id,
-                    "1",
-                ])
-                .output();
-            Ok(())
-        }
+    fn default_true() -> bool {
+        true
+    }
 
-        pub(super) fn scroll(&mut self, x: i32, y: i32, _delta_x: i32, delta_y: i32) -> Result<(), String> {
-            if !self.is_x11 {
-                return Err("Background scroll on an existing Wayland window requires `computer_open_app`.".to_owned());
-            }
-            let btn = if delta_y < 0 { "4" } else { "5" };
-            let steps = (delta_y.abs() / 100).max(1).min(20);
-            let _ = Command::new("xdotool")
-                .args([
-                    "mousemove",
-                    "--window",
-                    &self.window_id,
-                    &x.to_string(),
-                    &y.to_string(),
-                    "click",
-                    "--window",
-                    &self.window_id,
-                    "--repeat",
-                    &steps.to_string(),
-                    btn,
-                ])
-                .output();
-            Ok(())
-        }
+    #[derive(Deserialize)]
+    struct SwayRect {
+        #[serde(default)]
+        x: i32,
+        #[serde(default)]
+        y: i32,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+    }
 
-        pub(super) fn type_text(&mut self, text: &str) -> Result<(), String> {
-            if !self.is_x11 {
-                return Err("Background typing on an existing Wayland window requires `computer_open_app`.".to_owned());
-            }
-            let output = Command::new("xdotool")
-                .args(["type", "--window", &self.window_id, "--clearmodifiers", "--", text])
-                .output()
-                .map_err(|error| format!("xdotool type failed: {error}"))?;
-            if !output.status.success() {
-                return Err(format!("xdotool failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-            }
-            Ok(())
-        }
+    #[derive(Deserialize, Default)]
+    struct SwayWinProps {
+        class: Option<String>,
+    }
 
-        pub(super) fn press_key(&mut self, key: &str) -> Result<(), String> {
-            if !self.is_x11 {
-                return Err("Background key press on an existing Wayland window requires `computer_open_app`.".to_owned());
+    #[derive(Deserialize)]
+    struct SwayNode {
+        #[serde(default)]
+        id: i64,
+        pid: Option<i64>,
+        app_id: Option<String>,
+        #[serde(default)]
+        window_properties: SwayWinProps,
+        #[serde(default)]
+        name: Option<String>,
+        rect: Option<SwayRect>,
+        #[serde(default)]
+        nodes: Vec<SwayNode>,
+        #[serde(default)]
+        floating_nodes: Vec<SwayNode>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Desktop {
+        Hyprland,
+        Sway,
+        X11,
+    }
+
+    impl Desktop {
+        fn list_windows(self) -> Vec<WindowInfo> {
+            match self {
+                Desktop::Hyprland => {
+                    let Ok(stdout) = run_cmd(Command::new("hyprctl").args(["clients", "-j"]), "hyprctl") else { return Vec::new() };
+                    let Ok(clients) = serde_json::from_slice::<Vec<HyprClient>>(&stdout) else { return Vec::new() };
+                    clients
+                        .into_iter()
+                        .filter(|c| c.mapped && !c.address.is_empty() && c.size[0] > 0 && c.size[1] > 0)
+                        .map(|c| WindowInfo {
+                            id: c.address,
+                            app: if c.class.is_empty() { "App".to_owned() } else { c.class },
+                            title: c.title,
+                            x: c.at[0],
+                            y: c.at[1],
+                            width: c.size[0],
+                            height: c.size[1],
+                            background: false,
+                            pid: c.pid.filter(|&p| p > 0),
+                        })
+                        .collect()
+                }
+                Desktop::Sway => {
+                    let Ok(stdout) = run_cmd(Command::new("swaymsg").args(["-t", "get_tree"]), "swaymsg") else { return Vec::new() };
+                    let Ok(tree) = serde_json::from_slice::<SwayNode>(&stdout) else { return Vec::new() };
+                    let mut out = Vec::new();
+                    collect_sway_windows(&tree, &mut out);
+                    out
+                }
+                Desktop::X11 => {
+                    let Ok(stdout) = run_cmd(Command::new("xdotool").args(["search", "--onlyvisible", "--name", "."]), "xdotool") else { return Vec::new() };
+                    let query = |cmd: &str, id: &str| {
+                        run_cmd(Command::new("xdotool").args([cmd, id]), "xdotool").ok().map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+                    };
+                    String::from_utf8_lossy(&stdout)
+                        .lines()
+                        .take(50)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(|id| {
+                            let (x, y, width, height) = xdotool_geometry(id).unwrap_or((0, 0, 800, 600));
+                            WindowInfo {
+                                id: format!("x11:{id}"),
+                                app: query("getwindowclassname", id).filter(|s| !s.is_empty()).unwrap_or_else(|| "App".to_owned()),
+                                title: query("getwindowname", id).unwrap_or_default(),
+                                x,
+                                y,
+                                width,
+                                height,
+                                background: true,
+                                pid: query("getwindowpid", id).and_then(|s| s.parse::<u32>().ok()).filter(|&p| p > 0),
+                            }
+                        })
+                        .collect()
+                }
             }
-            let output =
-                Command::new("xdotool").args(["key", "--window", &self.window_id, key]).output().map_err(|error| format!("xdotool key failed: {error}"))?;
-            if !output.status.success() {
-                return Err(format!("xdotool failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
-            }
-            Ok(())
         }
     }
 
     pub(super) fn list_desktop_windows() -> Vec<WindowInfo> {
-        // 1. Hyprland
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            if let Ok(output) = Command::new("hyprctl").args(["clients", "-j"]).output() {
-                if output.status.success() {
-                    if let Ok(clients) = serde_json::from_slice::<Vec<Value>>(&output.stdout) {
-                        let mut out = Vec::new();
-                        for client in clients {
-                            let mapped = client["mapped"].as_bool().unwrap_or(true);
-                            if !mapped {
-                                continue;
-                            }
-                            let id = client["address"].as_str().unwrap_or_default().to_owned();
-                            let app = client["class"].as_str().filter(|s| !s.is_empty()).unwrap_or("App").to_owned();
-                            let title = client["title"].as_str().unwrap_or_default().to_owned();
-                            let x = client["at"][0].as_i64().unwrap_or(0) as i32;
-                            let y = client["at"][1].as_i64().unwrap_or(0) as i32;
-                            let width = client["size"][0].as_u64().unwrap_or(0) as u32;
-                            let height = client["size"][1].as_u64().unwrap_or(0) as u32;
-                            let pid = client["pid"].as_u64().filter(|p| *p > 0).map(|p| p as u32);
-                            if !id.is_empty() && width > 0 && height > 0 {
-                                out.push(WindowInfo { id, app, title, x, y, width, height, background: false, pid });
-                            }
-                        }
-                        if !out.is_empty() {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-        // 2. Sway
-        if std::env::var_os("SWAYSOCK").is_some() {
-            if let Ok(output) = Command::new("swaymsg").args(["-t", "get_tree"]).output() {
-                if output.status.success() {
-                    if let Ok(tree) = serde_json::from_slice::<Value>(&output.stdout) {
-                        let mut out = Vec::new();
-                        collect_sway_windows(&tree, &mut out);
-                        if !out.is_empty() {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-        // 3. X11 fallback via xdotool
-        if std::env::var_os("DISPLAY").is_some() {
-            if let Ok(output) = Command::new("xdotool").args(["search", "--onlyvisible", "--name", "."]).output() {
-                if output.status.success() {
-                    let mut out = Vec::new();
-                    for line in String::from_utf8_lossy(&output.stdout).lines().take(50) {
-                        let id = line.trim();
-                        if id.is_empty() {
-                            continue;
-                        }
-                        let title = Command::new("xdotool")
-                            .args(["getwindowname", id])
-                            .output()
-                            .ok()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                            .unwrap_or_default();
-                        let app = Command::new("xdotool")
-                            .args(["getwindowclassname", id])
-                            .output()
-                            .ok()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "App".to_owned());
-                        let (x, y, width, height) = xdotool_geometry(id).unwrap_or((0, 0, 800, 600));
-                        let pid = Command::new("xdotool")
-                            .args(["getwindowpid", id])
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-                            .filter(|p| *p > 0);
-                        out.push(WindowInfo { id: format!("x11:{id}"), app, title, x, y, width, height, background: true, pid });
-                    }
-                    return out;
-                }
-            }
-        }
-        Vec::new()
+        const ORDER: &[(&str, Desktop)] = &[("HYPRLAND_INSTANCE_SIGNATURE", Desktop::Hyprland), ("SWAYSOCK", Desktop::Sway), ("DISPLAY", Desktop::X11)];
+        ORDER
+            .iter()
+            .filter(|(env, _)| std::env::var_os(env).is_some())
+            .find_map(|&(_, d)| {
+                let list = d.list_windows();
+                (!list.is_empty()).then_some(list)
+            })
+            .unwrap_or_default()
     }
 
     fn xdotool_geometry(id: &str) -> Option<(i32, i32, u32, u32)> {
         let out = Command::new("xdotool").args(["getwindowgeometry", "--shell", id]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let mut x = 0i32;
-        let mut y = 0i32;
-        let mut w = 0u32;
-        let mut h = 0u32;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("X=") {
-                x = v.parse().ok()?;
-            } else if let Some(v) = line.strip_prefix("Y=") {
-                y = v.parse().ok()?;
-            } else if let Some(v) = line.strip_prefix("WIDTH=") {
-                w = v.parse().ok()?;
-            } else if let Some(v) = line.strip_prefix("HEIGHT=") {
-                h = v.parse().ok()?;
-            }
-        }
-        Some((x, y, w.max(1), h.max(1)))
+        let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.parse::<i32>().ok());
+        Some((field("X=").unwrap_or(0), field("Y=").unwrap_or(0), field("WIDTH=").unwrap_or(0).max(1) as u32, field("HEIGHT=").unwrap_or(0).max(1) as u32))
     }
 
-    fn collect_sway_windows(node: &Value, out: &mut Vec<WindowInfo>) {
-        let is_leaf = node["nodes"].as_array().is_none_or(|a| a.is_empty()) && node["floating_nodes"].as_array().is_none_or(|a| a.is_empty());
-        let has_pid = node["pid"].as_i64().is_some_and(|p| p > 0);
-        if is_leaf && has_pid {
-            let id = node["id"].as_i64().map(|n| n.to_string()).unwrap_or_default();
-            let app = node["app_id"].as_str().or_else(|| node["window_properties"]["class"].as_str()).unwrap_or("App").to_owned();
-            let title = node["name"].as_str().unwrap_or_default().to_owned();
-            let rect = &node["rect"];
-            let x = rect["x"].as_i64().unwrap_or(0) as i32;
-            let y = rect["y"].as_i64().unwrap_or(0) as i32;
-            let width = rect["width"].as_u64().unwrap_or(0) as u32;
-            let height = rect["height"].as_u64().unwrap_or(0) as u32;
-            let pid = node["pid"].as_u64().filter(|p| *p > 0).map(|p| p as u32);
-            if !id.is_empty() && width > 0 && height > 0 {
-                out.push(WindowInfo { id, app, title, x, y, width, height, background: false, pid });
+    fn collect_sway_windows(node: &SwayNode, out: &mut Vec<WindowInfo>) {
+        if node.nodes.is_empty() && node.floating_nodes.is_empty() {
+            if let (Some(pid), Some(rect)) = (node.pid.filter(|&p| p > 0), node.rect.as_ref()) {
+                if rect.width > 0 && rect.height > 0 {
+                    out.push(WindowInfo {
+                        id: node.id.to_string(),
+                        app: node.app_id.clone().or_else(|| node.window_properties.class.clone()).unwrap_or_else(|| "App".to_owned()),
+                        title: node.name.clone().unwrap_or_default(),
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        background: false,
+                        pid: Some(pid as u32),
+                    });
+                }
             }
         }
-        if let Some(nodes) = node["nodes"].as_array() {
-            for child in nodes {
-                collect_sway_windows(child, out);
-            }
-        }
-        if let Some(nodes) = node["floating_nodes"].as_array() {
-            for child in nodes {
-                collect_sway_windows(child, out);
-            }
+        for child in node.nodes.iter().chain(&node.floating_nodes) {
+            collect_sway_windows(child, out);
         }
     }
 
-    fn find_sway_app_window(node: &Value) -> Option<(i32, i32, u32, u32, Option<String>)> {
+    fn find_sway_app_window(node: &SwayNode) -> Option<(i32, i32, u32, u32, Option<String>)> {
         let mut windows = Vec::new();
         collect_sway_windows(node, &mut windows);
         let chosen = windows.into_iter().next()?;
-        let title = (!chosen.title.is_empty()).then_some(chosen.title);
-        Some((chosen.x, chosen.y, chosen.width, chosen.height, title))
+        Some((chosen.x, chosen.y, chosen.width, chosen.height, (!chosen.title.is_empty()).then_some(chosen.title)))
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "fallible on macOS and Windows")]
     pub(super) fn attach_desktop_window(info: &WindowInfo) -> Result<Backend, String> {
         let (is_x11, window_id) = match info.id.strip_prefix("x11:") {
             Some(raw) => (true, raw.to_owned()),
             None => (false, info.id.clone()),
         };
-        Ok(Backend::LinuxAttached(AttachedLinuxWindow {
+        Ok(Backend::Attached(AttachedLinuxWindow {
             window_id,
             is_x11,
             x: info.x,
@@ -2056,19 +1728,35 @@ mod platform {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_background(
-        _id: &str,
-        tmp_root: &Path,
-        session_dir: &Path,
-        command: &str,
-        args: &[String],
-        _app_name: &str,
-        cwd: Option<&Path>,
-        extra_env: &HashMap<String, String>,
-        width: u32,
-        height: u32,
-    ) -> Result<Backend, String> {
+    fn wait_for_sway_sockets(compositor: &mut Child, tmp_root: &Path, session_dir: &Path) -> Result<(String, PathBuf), String> {
+        let deadline = Instant::now() + COMPOSITOR_READY_TIMEOUT;
+        let (mut wayland_display, mut sway_sock) = (None, None);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = compositor.try_wait() {
+                crate::store::remove_own_folder(tmp_root, session_dir);
+                return Err(format!("Headless sway exited early with status {status}."));
+            }
+            for entry in std::fs::read_dir(session_dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if wayland_display.is_none() && name.starts_with("wayland-") && !name.ends_with(".lock") {
+                    wayland_display = Some(name);
+                } else if sway_sock.is_none() && name.starts_with("sway-ipc.") && name.ends_with(".sock") {
+                    sway_sock = Some(entry.path());
+                }
+            }
+            if let (Some(w), Some(s)) = (wayland_display.as_ref(), sway_sock.as_ref()) {
+                return Ok((w.clone(), s.clone()));
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let _ = compositor.kill();
+        let _ = compositor.wait();
+        crate::store::remove_own_folder(tmp_root, session_dir);
+        Err("Timed out waiting for background headless compositor to start.".to_owned())
+    }
+
+    pub(super) fn launch_background(spec: &LaunchSpec<'_>) -> Result<Backend, String> {
+        let (tmp_root, session_dir, command, width, height) = (spec.tmp_root, spec.session_dir, spec.command, spec.width, spec.height);
         std::fs::create_dir_all(session_dir).map_err(|error| format!("Could not create computer-use directory: {error}"))?;
         only_mine(session_dir);
 
@@ -2076,8 +1764,7 @@ mod platform {
         let config = format!("output HEADLESS-1 resolution {width}x{height} position 0,0\ndefault_border none\ngaps inner 0\nxwayland enable\n");
         std::fs::write(&config_path, config).map_err(|error| format!("Could not write headless compositor config: {error}"))?;
 
-        let mut comp_cmd = Command::new("sway");
-        comp_cmd
+        let mut compositor = Command::new("sway")
             .args(["-c", &config_path.display().to_string()])
             .env("XDG_RUNTIME_DIR", session_dir)
             .env("WLR_BACKENDS", "headless")
@@ -2090,54 +1777,23 @@ mod platform {
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut compositor = comp_cmd.spawn().map_err(|error| {
-            crate::store::remove_own_folder(tmp_root, session_dir);
-            format!("Could not start background headless compositor (`sway` is needed on Linux): {error}")
-        })?;
-
-        let deadline = Instant::now() + COMPOSITOR_READY_TIMEOUT;
-        let mut wayland_display: Option<String> = None;
-        let mut sway_sock: Option<PathBuf> = None;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = compositor.try_wait() {
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
                 crate::store::remove_own_folder(tmp_root, session_dir);
-                return Err(format!("Headless sway exited early with status {status}."));
-            }
-            if let Ok(entries) = std::fs::read_dir(session_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if wayland_display.is_none() && name.starts_with("wayland-") && !name.ends_with(".lock") {
-                        wayland_display = Some(name.into_owned());
-                    } else if sway_sock.is_none() && name.starts_with("sway-ipc.") && name.ends_with(".sock") {
-                        sway_sock = Some(entry.path());
-                    }
-                }
-            }
-            if wayland_display.is_some() && sway_sock.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
+                format!("Could not start background headless compositor (`sway` is needed on Linux): {error}")
+            })?;
 
-        let (Some(wayland_display), Some(sway_sock)) = (wayland_display, sway_sock) else {
-            let _ = compositor.kill();
-            let _ = compositor.wait();
-            crate::store::remove_own_folder(tmp_root, session_dir);
-            return Err("Timed out waiting for background headless compositor to start.".to_owned());
-        };
-
+        let (wayland_display, sway_sock) = wait_for_sway_sockets(&mut compositor, tmp_root, session_dir)?;
         // Register a virtual pointer on seat0 BEFORE launching the app so GTK/WebKit/Qt/XWayland
         // see `WL_SEAT_CAPABILITY_POINTER` immediately on startup.
         let pointer = VirtualPointer::connect(&session_dir.join(&wayland_display)).ok();
 
         use std::os::unix::process::CommandExt;
-
         let mut app_cmd = Command::new(command);
         app_cmd
             .process_group(0)
-            .args(args)
+            .args(spec.args)
             .env("XDG_RUNTIME_DIR", session_dir)
             .env("WAYLAND_DISPLAY", &wayland_display)
             .env("SWAYSOCK", &sway_sock)
@@ -2152,10 +1808,10 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(dir) = cwd {
+        if let Some(dir) = spec.cwd {
             app_cmd.current_dir(dir);
         }
-        for (k, v) in extra_env {
+        for (k, v) in spec.extra_env {
             app_cmd.env(k, v);
         }
         let app = app_cmd.spawn().map_err(|error| {
@@ -2176,22 +1832,26 @@ mod platform {
             compositor: Some(compositor),
             app: Some(app),
         };
+        wait_for_sway_window(&session);
+        Ok(Backend::HeadlessSway(session))
+    }
 
+    fn wait_for_sway_window(session: &HeadlessSway) {
         // Wait briefly for the app's window to appear and paint its first frame.
-        let appear_deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
-        while Instant::now() < appear_deadline {
-            if let Ok(out) = session.sway_ipc(&["-t", "get_tree"]) {
-                if let Ok(tree) = serde_json::from_slice::<Value>(&out) {
-                    if find_sway_app_window(&tree).is_some() {
-                        std::thread::sleep(Duration::from_millis(350));
-                        break;
-                    }
-                }
+        let deadline = Instant::now() + WINDOW_APPEAR_TIMEOUT;
+        while Instant::now() < deadline {
+            let found = session
+                .sway_ipc(&["-t", "get_tree"])
+                .ok()
+                .and_then(|out| serde_json::from_slice::<SwayNode>(&out).ok())
+                .and_then(|t| find_sway_app_window(&t))
+                .is_some();
+            if found {
+                std::thread::sleep(Duration::from_millis(350));
+                break;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
-
-        Ok(Backend::LinuxHeadlessSway(session))
     }
 }
 
@@ -2276,6 +1936,8 @@ mod platform {
         Ok(())
     }
 
+    pub(super) type Backend = MacWindow;
+
     pub(super) struct MacWindow {
         window_id: u32,
         pid: i32,
@@ -2291,6 +1953,20 @@ mod platform {
     }
 
     impl MacWindow {
+        pub(super) fn is_background(&self) -> bool {
+            true
+        }
+
+        pub(super) fn act(&mut self, input: Input) -> Result<(), String> {
+            match input {
+                Input::Click { x, y, button, clicks } => self.click(x, y, button, clicks),
+                Input::Move { x, y } => self.move_cursor(x, y),
+                Input::Drag { x1, y1, x2, y2 } => self.drag(x1, y1, x2, y2),
+                Input::Scroll { x, y, delta_x, delta_y } => self.scroll(x, y, delta_x, delta_y),
+                Input::Type(text) => self.type_text(&text),
+                Input::Key(key) => self.press_key(&key),
+            }
+        }
         fn refresh(&mut self) {
             for w in list_desktop_windows() {
                 if w.id == self.window_id.to_string() {
@@ -2498,7 +2174,7 @@ JSON.stringify(out);
     pub(super) fn attach_desktop_window(info: &WindowInfo) -> Result<Backend, String> {
         let window_id: u32 = info.id.parse().map_err(|_| format!("Invalid macOS window id `{}`.", info.id))?;
         let pid = pid_for_window(window_id);
-        Ok(Backend::MacWindow(MacWindow {
+        Ok(MacWindow {
             window_id,
             pid,
             app: info.app.clone(),
@@ -2510,22 +2186,12 @@ JSON.stringify(out);
             launched: None,
             tmp_root: None,
             session_dir: None,
-        }))
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_background(
-        _id: &str,
-        tmp_root: &Path,
-        session_dir: &Path,
-        command: &str,
-        args: &[String],
-        app_name: &str,
-        cwd: Option<&Path>,
-        extra_env: &HashMap<String, String>,
-        _width: u32,
-        _height: u32,
-    ) -> Result<Backend, String> {
+    pub(super) fn launch_background(spec: &LaunchSpec<'_>) -> Result<Backend, String> {
+        let (tmp_root, session_dir, command, args, app_name, cwd, extra_env) =
+            (spec.tmp_root, spec.session_dir, spec.command, spec.args, spec.app_name, spec.cwd, spec.extra_env);
         let mut launched = if Path::new(command).exists() && !command.ends_with(".app") {
             let mut cmd = Command::new(command);
             cmd.process_group(0).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -2559,13 +2225,11 @@ JSON.stringify(out);
                 match_window(&plain, None, Some(app_name), None)
             };
             if let Some(found) = found {
-                let mut b = attach_desktop_window(&found)?;
-                if let Backend::MacWindow(ref mut m) = b {
-                    m.launched = launched;
-                    m.tmp_root = Some(tmp_root.to_owned());
-                    m.session_dir = Some(session_dir.to_owned());
-                }
-                return Ok(b);
+                let mut m = attach_desktop_window(&found)?;
+                m.launched = launched;
+                m.tmp_root = Some(tmp_root.to_owned());
+                m.session_dir = Some(session_dir.to_owned());
+                return Ok(m);
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -2867,6 +2531,8 @@ mod platform {
         }
     }
 
+    pub(super) type Backend = WinWindow;
+
     pub(super) struct WinWindow {
         hwnd: isize,
         app: String,
@@ -2909,6 +2575,21 @@ mod platform {
     }
 
     impl WinWindow {
+        pub(super) fn is_background(&self) -> bool {
+            true
+        }
+
+        pub(super) fn act(&mut self, input: Input) -> Result<(), String> {
+            match input {
+                Input::Click { x, y, button, clicks } => self.click(x, y, button, clicks),
+                Input::Move { x, y } => self.move_cursor(x, y),
+                Input::Drag { x1, y1, x2, y2 } => self.drag(x1, y1, x2, y2),
+                Input::Scroll { x, y, delta_x, delta_y } => self.scroll(x, y, delta_x, delta_y),
+                Input::Type(text) => self.type_text(&text),
+                Input::Key(key) => self.press_key(&key),
+            }
+        }
+
         pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
             let hwnd = self.hwnd as HWND;
             if unsafe { IsWindow(hwnd) } == 0 {
@@ -3041,17 +2722,17 @@ mod platform {
                 let sc = unsafe { MapVirtualKeyW(mvk as u32, 0) };
                 let is_alt = mvk == 0x12;
                 let msg = if is_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
-                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, mext, is_alt, false))?;
+                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, WinKeyFlags { extended: mext, alt_down: is_alt, key_up: false }))?;
             }
             let sc = unsafe { MapVirtualKeyW(vk as u32, 0) };
             let (down_msg, up_msg) = if alt_down { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
-            post_msg(self.hwnd, down_msg, vk as usize, win_key_lparam(sc, extended, alt_down, false))?;
-            post_msg(self.hwnd, up_msg, vk as usize, win_key_lparam(sc, extended, alt_down, true))?;
+            post_msg(self.hwnd, down_msg, vk as usize, win_key_lparam(sc, WinKeyFlags { extended, alt_down, key_up: false }))?;
+            post_msg(self.hwnd, up_msg, vk as usize, win_key_lparam(sc, WinKeyFlags { extended, alt_down, key_up: true }))?;
             for &(mvk, mext) in mod_vks.iter().rev() {
                 let sc = unsafe { MapVirtualKeyW(mvk as u32, 0) };
                 let is_alt = mvk == 0x12;
                 let msg = if is_alt { WM_SYSKEYUP } else { WM_KEYUP };
-                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, mext, false, true))?;
+                post_msg(self.hwnd, msg, mvk as usize, win_key_lparam(sc, WinKeyFlags { extended: mext, alt_down: false, key_up: true }))?;
             }
             Ok(())
         }
@@ -3118,7 +2799,7 @@ mod platform {
 
     pub(super) fn attach_desktop_window(info: &WindowInfo) -> Result<Backend, String> {
         let hwnd: isize = info.id.parse().map_err(|_| format!("Invalid HWND `{}`.", info.id))?;
-        Ok(Backend::WinWindow(WinWindow {
+        Ok(WinWindow {
             hwnd,
             app: info.app.clone(),
             title: info.title.clone(),
@@ -3126,22 +2807,11 @@ mod platform {
             height: info.height.max(1),
             launched: None,
             job: None,
-        }))
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_background(
-        _id: &str,
-        _tmp_root: &Path,
-        _session_dir: &Path,
-        command: &str,
-        args: &[String],
-        _app_name: &str,
-        cwd: Option<&Path>,
-        extra_env: &HashMap<String, String>,
-        _width: u32,
-        _height: u32,
-    ) -> Result<Backend, String> {
+    pub(super) fn launch_background(spec: &LaunchSpec<'_>) -> Result<Backend, String> {
+        let (command, args, cwd, extra_env) = (spec.command, spec.args, spec.cwd, spec.extra_env);
         let mut cmd = Command::new(command);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(dir) = cwd {
@@ -3158,12 +2828,10 @@ mod platform {
             let windows = list_desktop_windows_with_pids();
             let found = windows.into_iter().find(|(_, pid)| *pid == launched_pid || job.as_ref().is_some_and(|j| j.contains_pid(*pid))).map(|(w, _)| w);
             if let Some(found) = found {
-                let mut b = attach_desktop_window(&found)?;
-                if let Backend::WinWindow(ref mut w) = b {
-                    w.launched = Some(launched);
-                    w.job = job;
-                }
-                return Ok(b);
+                let mut w = attach_desktop_window(&found)?;
+                w.launched = Some(launched);
+                w.job = job;
+                return Ok(w);
             }
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -3180,6 +2848,21 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub(super) struct Backend;
+
+    impl Backend {
+        pub(super) fn is_background(&self) -> bool {
+            false
+        }
+        pub(super) fn capture(&mut self) -> Result<RawCapture, String> {
+            Err("Computer use is not supported on this OS.".to_owned())
+        }
+        pub(super) fn act(&mut self, _: Input) -> Result<(), String> {
+            Err("Computer use is not supported on this OS.".to_owned())
+        }
+        pub(super) fn cleanup(&mut self) {}
+    }
+
     pub(super) fn list_desktop_windows() -> Vec<WindowInfo> {
         Vec::new()
     }
@@ -3188,19 +2871,7 @@ mod platform {
         Err("Computer use is not supported on this OS.".to_owned())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_background(
-        _id: &str,
-        _tmp_root: &Path,
-        _session_dir: &Path,
-        _command: &str,
-        _args: &[String],
-        _app_name: &str,
-        _cwd: Option<&Path>,
-        _extra_env: &HashMap<String, String>,
-        _width: u32,
-        _height: u32,
-    ) -> Result<Backend, String> {
+    pub(super) fn launch_background(_spec: &LaunchSpec<'_>) -> Result<Backend, String> {
         Err("Computer use is not supported on this OS.".to_owned())
     }
 }
@@ -3286,7 +2957,7 @@ mod tests {
                 started_at: 1,
                 background: true,
                 meta: Mutex::new(SessionMeta { app: "TestApp".to_owned(), title: id.to_owned(), width: 800, height: 600, last_frame: None }),
-                backend: Mutex::new(Backend::Dummy),
+                backend: Mutex::new(SessionBackend::Dummy),
                 cancel: Arc::new(Notify::new()),
                 watch: Arc::new(Notify::new()),
                 task: Mutex::new(None),
@@ -3339,11 +3010,23 @@ mod tests {
         assert_eq!(win_wheel_delta(200, false), 240);
         assert_eq!(win_wheel_delta(-100, false), -120);
         // Key-up lParam sets repeat count + transition/previous state bits.
-        let up = win_key_lparam(0x1E, false, true, true) as usize;
+        let up = win_key_lparam(0x1E, WinKeyFlags { extended: false, alt_down: true, key_up: true }) as usize;
         assert_eq!(up & 0xffff, 1);
         assert_ne!(up & (1 << 29), 0);
         assert_ne!(up & (1 << 30), 0);
         assert_ne!(up & (1 << 31), 0);
+    }
+
+    #[cfg(unix)]
+    fn is_pid_dead(pid: libc::pid_t) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+            return status.lines().any(|line| line.starts_with("State:") && line.contains('Z'));
+        }
+        false
     }
 
     #[cfg(unix)]
@@ -3380,23 +3063,10 @@ mod tests {
         let mut tail = Vec::new();
         let _ = stdout.read_to_end(&mut tail);
 
-        let is_dead = |pid: libc::pid_t| -> bool {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return true;
-            }
-            #[cfg(target_os = "linux")]
-            if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
-                return status.lines().any(|line| line.starts_with("State:") && line.contains('Z'));
-            }
-            false
-        };
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if is_dead(grandchild) {
-                break;
-            }
+        while Instant::now() < deadline && !is_pid_dead(grandchild) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(is_dead(grandchild), "grandchild process {grandchild} survived process-group cleanup");
+        assert!(is_pid_dead(grandchild), "grandchild process {grandchild} survived process-group cleanup");
     }
 }

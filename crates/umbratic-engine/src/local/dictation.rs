@@ -1,20 +1,21 @@
-//! The model that takes dictation on this computer, in place of the system's dictation: Cohere Transcribe 2.0 Nano, a
-//! small model that writes what it hears in fourteen languages. llama.cpp's server transcribes with it, so it runs
-//! wherever llama.cpp is published for, a Mac too, where the local models run in Splash. Its two files and llama.cpp
-//! are fetched when the person turns it on, with the checks of every download here:
-//!
-//! ```text
-//! <data>/local/
-//!   engines/<llama.cpp>/     llama.cpp, the release Umbratic comes with: on Windows the local models' own
-//!   dictation/               the model's two files; `.ready` once whole; its server's log and its process
-//! ```
-//!
-//! Its server starts on 127.0.0.1, offline, the first time it is asked what a recording says (`transcribe`), and stops
-//! after `idle` without being asked, when the person turns dictation with the model off, and with the engine. It hears
-//! a recording whole; `crate::dictation` asks it again and again as the recording grows.
+//! The model that takes dictation on this computer: Cohere Transcribe 2.0 Nano, served locally by llama.cpp.
 
-use super::*;
-use crate::model::DictationModel;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::model::{DictationModel, LocalEngine, LocalState, LocalStep};
+use crate::providers::Process;
+
+use super::catalog::{gguf, llama_release, File, Release};
+use super::install::Step;
+use super::scan::llama_server;
+use super::server::{free_port, start_and_wait, StartSpec};
+use super::{Job, Local, Progress, READY, SERVER, STOP_GRACE};
 
 /// Its place among the downloads.
 const DICTATION: &str = ".dictation";
@@ -35,12 +36,6 @@ pub(super) struct Listens {
     pub(super) release: Release,
     pub(super) writes: File,
     pub(super) hears: File,
-}
-
-impl Listens {
-    fn files(&self) -> [File; 2] {
-        [self.writes.clone(), self.hears.clone()]
-    }
 }
 
 /// What takes dictation on this computer: the llama.cpp Umbratic comes with, which the model was tried in. None where
@@ -71,7 +66,6 @@ impl Local {
     pub(super) fn dictation_dir(&self) -> PathBuf {
         self.root.join("dictation")
     }
-
     /// llama.cpp as dictation runs it. On Windows it is the local models' own unless the person brought theirs up to
     /// a later release, which the model was not tried in.
     fn dictation_engine(&self) -> Option<PathBuf> {
@@ -80,7 +74,7 @@ impl Local {
 
     /// Whether the model and llama.cpp are both here, whole.
     pub fn dictation_ready(&self) -> bool {
-        self.dictation_dir().join(READY).is_file() && self.dictation_engine().is_some_and(|engine| engine.join(READY).is_file())
+        self.dictation_dir().join(READY).is_file() && self.dictation_engine().is_some_and(|e| e.join(READY).is_file())
     }
 
     /// Where dictation's model stands.
@@ -88,16 +82,15 @@ impl Local {
         let Some(listens) = &self.listens else {
             return DictationModel { supported: false, size: 0, state: LocalState::Absent, done: 0, total: 0, error: None };
         };
-        let engine_here = self.dictation_engine().is_some_and(|engine| engine.join(READY).is_file());
+        let engine_here = self.dictation_engine().is_some_and(|e| e.join(READY).is_file());
         let size = listens.writes.size + listens.hears.size + if engine_here { 0 } else { listens.release.size };
         let state = self.held();
-        let (now, done, total) = match state.downloads.get(DICTATION) {
-            Some(download) => (LocalState::Downloading, download.progress.done, download.progress.total),
-            None if engine_here && self.dictation_dir().join(READY).is_file() => (LocalState::Ready, size, size),
-            None if state.failed.contains_key(DICTATION) => (LocalState::Failed, 0, size),
-            None => (LocalState::Absent, 0, size),
+        let (now, done, total, error) = match state.jobs.get(DICTATION) {
+            Some(Job::Running { progress, .. }) => (LocalState::Downloading, progress.done, progress.total, None),
+            _ if engine_here && self.dictation_dir().join(READY).is_file() => (LocalState::Ready, size, size, None),
+            Some(Job::Failed { error, .. }) => (LocalState::Failed, 0, size, Some(error.clone())),
+            None => (LocalState::Absent, 0, size, None),
         };
-        let error = state.failed.get(DICTATION).filter(|_| now == LocalState::Failed).cloned();
         DictationModel { supported: true, size, state: now, done, total, error }
     }
 
@@ -107,27 +100,11 @@ impl Local {
         if self.listens.is_none() {
             return Err("This computer has no llama.cpp to dictate with a model in.".to_owned());
         }
-        if self.dictation_ready() {
+        if self.dictation_ready() || self.held().is_running(DICTATION) {
             return Ok(());
         }
         let total = self.dictation().size;
-        {
-            let mut state = self.held();
-            if state.downloads.contains_key(DICTATION) {
-                return Ok(());
-            }
-            state.failed.remove(DICTATION);
-            state.downloads.insert(DICTATION.to_owned(), Download::new(Progress { done: 0, total, step: Some(LocalStep::Model) }));
-        }
-        let local = self.clone();
-        let task = tokio::spawn(async move {
-            let done = local.dictation_fetch().await;
-            local.finished(DICTATION, done);
-        });
-        if let Some(download) = self.held().downloads.get_mut(DICTATION) {
-            download.task = Some(task.abort_handle());
-        }
-        self.tell(false);
+        self.spawn_job(DICTATION, Progress { done: 0, total, step: Some(LocalStep::Model) }, None, |local, _| async move { local.dictation_fetch().await });
         Ok(())
     }
 
@@ -135,21 +112,22 @@ impl Local {
         let listens = self.listens.as_ref().ok_or("This computer has no llama.cpp to dictate with a model in.")?;
         let engine = self.dictation_engine().ok_or("This computer has no llama.cpp to dictate with a model in.")?;
         let dir = self.dictation_dir();
-        std::fs::create_dir_all(&dir).map_err(|error| format!("{} could not be made: {error}.", dir.display()))?;
         let model = listens.writes.size + listens.hears.size;
         let engine_total = if engine.join(READY).is_file() { 0 } else { listens.release.size };
-        {
-            let _one = self.fetching_engine.lock().await;
-            if !engine.join(READY).is_file() {
-                self.fetch_engine(DICTATION, &listens.release, engine_total + model).await?;
-            }
-        }
+        self.run_steps(DICTATION, &[Step::EnsureEngine { release: listens.release.clone(), total: engine_total + model }]).await?;
         if llama_server(&engine).is_none() {
             return Err("llama-server is not in llama.cpp's folder.".to_owned());
         }
-        let at = |done: u64, step: LocalStep| Progress { done: engine_total + done, total: engine_total + model, step: Some(step) };
-        self.fetch_files(DICTATION, &dir, &listens.files(), at).await?;
-        std::fs::write(dir.join(READY), b"").map_err(|error| format!("Dictation's model could not be kept: {error}."))
+        let steps = [
+            Step::FetchFiles {
+                dir: dir.clone(),
+                files: vec![listens.writes.clone(), listens.hears.clone()],
+                offset: engine_total,
+                total: engine_total + model,
+            },
+            Step::MarkReady { dir, label: "Dictation's model".to_owned() },
+        ];
+        self.run_steps(DICTATION, &steps).await
     }
 
     /// Turns dictation with the model off: its download and its server stop, and its files leave this computer.
@@ -161,68 +139,56 @@ impl Local {
             self.dictation_stopped(listening).await;
         }
         crate::store::remove_own_folder(&self.root, &self.dictation_dir());
-        let shared = self.catalog.as_ref().is_some_and(|catalog| catalog.engine == LocalEngine::Llamacpp);
+        let shared = self.catalog.as_ref().is_some_and(|c| c.engine == LocalEngine::Llamacpp);
         if let (false, Some(engine)) = (shared, self.dictation_engine()) {
             crate::store::remove_own_folder(&self.root.join("engines"), &engine);
         }
-        self.held().failed.remove(DICTATION);
+        self.held().jobs.remove(DICTATION);
         self.tell(was_ready);
+    }
+
+    async fn prune_dead_dictation(&self, listening: &mut Option<Listening>) {
+        // One that ended by itself is started again.
+        if let Some(gone) = listening.take_if(|r| !matches!(r.process.child.try_wait(), Ok(None))) {
+            self.dictation_stopped(gone).await;
+        }
+    }
+
+    async fn ensure_dictation(&self) -> Result<u16, String> {
+        let mut listening = self.listening.lock().await;
+        self.prune_dead_dictation(&mut listening).await;
+        let running = match listening.as_mut() {
+            Some(running) => running,
+            None => listening.insert(self.dictation_start().await?),
+        };
+        running.last = Instant::now();
+        Ok(running.port)
     }
 
     /// Whether the dictation model server is currently loaded and responding.
     pub async fn dictation_loaded(&self) -> bool {
         let mut listening = self.listening.lock().await;
-        if let Some(gone) = listening.take_if(|running| !matches!(running.process.child.try_wait(), Ok(None))) {
-            self.dictation_stopped(gone).await;
-        }
+        self.prune_dead_dictation(&mut listening).await;
         listening.is_some()
     }
 
     /// Starts the dictation model server when not already running, keeping it warm for upcoming requests.
     pub async fn warm_dictation(&self) -> Result<(), String> {
-        let mut listening = self.listening.lock().await;
-        if let Some(gone) = listening.take_if(|running| !matches!(running.process.child.try_wait(), Ok(None))) {
-            self.dictation_stopped(gone).await;
-        }
-        match listening.as_mut() {
-            Some(running) => running.last = Instant::now(),
-            None => {
-                let started = self.dictation_start().await?;
-                *listening = Some(started);
-            }
-        }
-        Ok(())
+        self.ensure_dictation().await.map(|_| ())
     }
 
     /// What a recording says, as the model writes it: nothing when it hears no words. `wav` is the recording as a WAV
     /// file's bytes. The server is started first when it is not running, which takes a few seconds.
     pub async fn transcribe(&self, wav: &[u8]) -> Result<String, String> {
-        let port = {
-            let mut listening = self.listening.lock().await;
-            // One that ended by itself is started again.
-            if let Some(gone) = listening.take_if(|running| !matches!(running.process.child.try_wait(), Ok(None))) {
-                self.dictation_stopped(gone).await;
-            }
-            let running = match listening.as_mut() {
-                Some(running) => running,
-                None => listening.insert(self.dictation_start().await?),
-            };
-            running.last = Instant::now();
-            running.port
-        };
-        heard(port, wav).await
+        heard(self.ensure_dictation().await?, wav).await
     }
 
     /// Starts the model's server and waits until it answers. One that does not start is stopped.
     async fn dictation_start(&self) -> Result<Listening, String> {
         let listens = self.listens.as_ref().filter(|_| self.dictation_ready()).ok_or("Dictation's model is not on this computer. Turn it on in Settings.")?;
-        let server = self.dictation_engine().and_then(|engine| llama_server(&engine)).ok_or("llama-server is not in llama.cpp's folder.")?;
+        let server = self.dictation_engine().and_then(|e| llama_server(&e)).ok_or("llama-server is not in llama.cpp's folder.")?;
         let dir = self.dictation_dir();
-        let cannot = |error: std::io::Error| format!("Dictation's model could not be started: {error}.");
         let port = free_port()?;
-        let log_path = dir.join(SERVER_LOG);
-        let log = std::fs::File::create(&log_path).map_err(cannot)?;
-        let errors = log.try_clone().map_err(cannot)?;
         let arguments: Vec<OsString> = vec![
             "-m".into(),
             dir.join(&listens.writes.name).into(),
@@ -234,27 +200,23 @@ impl Local {
             port.to_string().into(),
             "--offline".into(),
         ];
-        let mut process =
-            providers::start_process(&server, &arguments, &self.environment(Some(&dir), false), None, Stdio::from(log), Stdio::from(errors)).map_err(cannot)?;
-        if let Some(pid) = process.id() {
-            let _ = std::fs::write(dir.join(SERVER), json!({"pid": pid}).to_string());
-        }
-        let started = Instant::now();
-        loop {
-            if let Ok(Some(status)) = process.child.try_wait() {
-                self.dictation_stopped(Listening { port, process, last: started }).await;
-                let said = std::fs::read_to_string(&log_path).unwrap_or_default();
-                return Err(format!("Dictation's model could not start ({status}): {}", tail(&said.lines().map(str::to_owned).collect::<Vec<_>>())));
-            }
-            if get(port, "/health").await.is_some_and(|(status, body)| status == 200 && body.contains("ok")) {
-                return Ok(Listening { port, process, last: Instant::now() });
-            }
-            if started.elapsed() > LOAD_LIMIT {
-                self.dictation_stopped(Listening { port, process, last: started }).await;
-                return Err(format!("Dictation's model took more than {} minutes to load.", LOAD_LIMIT.as_secs() / 60));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        let env = self.environment(Some(&dir), false);
+        let process = start_and_wait(
+            port,
+            &StartSpec {
+                label: "Dictation's model",
+                record_dir: &dir,
+                program: &server,
+                arguments: &arguments,
+                cwd: None,
+                environment: &env,
+                ready_path: "/health",
+                load_limit: LOAD_LIMIT,
+                poll: Duration::from_millis(200),
+            },
+        )
+        .await?;
+        Ok(Listening { port, process, last: Instant::now() })
     }
 
     async fn dictation_stopped(&self, listening: Listening) {
@@ -265,8 +227,7 @@ impl Local {
     /// Stops the server once it has not been asked anything for `DICTATION_IDLE` (3 minutes), freeing its memory.
     pub(super) async fn stop_idle_dictation(&self) {
         let limit = self.idle.min(DICTATION_IDLE);
-        let idle = self.listening.lock().await.take_if(|running| running.last.elapsed() >= limit);
-        if let Some(listening) = idle {
+        if let Some(listening) = self.listening.lock().await.take_if(|r| r.last.elapsed() >= limit) {
             crate::log_info!("local", "stopping dictation's idle server");
             self.dictation_stopped(listening).await;
         }
@@ -287,6 +248,17 @@ impl Local {
     async fn dictation_serving(&self) -> bool {
         self.listening.lock().await.is_some()
     }
+}
+
+#[derive(Deserialize)]
+struct Heard {
+    text: Option<String>,
+    error: Option<HeardError>,
+}
+
+#[derive(Deserialize)]
+struct HeardError {
+    message: Option<String>,
 }
 
 /// Sends the server on `port` a recording, and gives the words it heard in it.
@@ -312,14 +284,14 @@ async fn heard(port: u16, wav: &[u8]) -> Result<String, String> {
     let answer = tokio::time::timeout(ANSWER_LIMIT, ask)
         .await
         .map_err(|_| "Dictation's model took too long to write what it heard.".to_owned())?
-        .map_err(|error| format!("Dictation's model could not be asked: {error}."))?;
+        .map_err(|e| format!("Dictation's model could not be asked: {e}."))?;
     let answer = String::from_utf8_lossy(&answer);
-    let status = answer.split_whitespace().nth(1).and_then(|status| status.parse::<u16>().ok());
-    let said = answer.split_once("\r\n\r\n").and_then(|(_, body)| serde_json::from_str::<Value>(body.trim()).ok());
+    let status = answer.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok());
+    let said = answer.split_once("\r\n\r\n").and_then(|(_, b)| serde_json::from_str::<Heard>(b.trim()).ok());
     match (status, said) {
-        (Some(200), Some(said)) => Ok(said["text"].as_str().unwrap_or_default().trim().to_owned()),
+        (Some(200), Some(said)) => Ok(said.text.unwrap_or_default().trim().to_owned()),
         (_, Some(said)) => {
-            Err(format!("Dictation's model could not write what it heard: {}", said["error"]["message"].as_str().unwrap_or("it did not say why.")))
+            Err(format!("Dictation's model could not write what it heard: {}", said.error.and_then(|e| e.message).as_deref().unwrap_or("it did not say why.")))
         }
         _ => Err("Dictation's model gave no answer.".to_owned()),
     }
@@ -328,7 +300,10 @@ async fn heard(port: u16, wav: &[u8]) -> Result<String, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::super::tests::{script, sha, until, url};
+    use super::super::{Catalog, Local, IDLE, STALL};
     use super::*;
+    use serde_json::Value;
+    use std::path::Path;
 
     /// A stand-in for llama-server: it answers once loaded, writes down how it was started, and of a recording says
     /// how many bytes it was sent and whether they came as a WAV file named in a form.
@@ -372,13 +347,13 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
             .arg(source.join("pack"))
             .arg("llama-b1")
             .status()
-            .unwrap()
+            .expect("tar status")
             .success());
-        let archive_bytes = std::fs::read(&archive).unwrap();
+        let archive_bytes = std::fs::read(&archive).expect("read archive");
         let writes: Vec<u8> = (0..40_000u32).flat_map(|n| n.to_le_bytes()).collect();
         let hears: Vec<u8> = (0..90_000u32).flat_map(|n| (n * 7).to_le_bytes()).collect();
-        std::fs::write(source.join("writes.gguf"), &writes).unwrap();
-        std::fs::write(source.join("hears.gguf"), &hears).unwrap();
+        std::fs::write(source.join("writes.gguf"), &writes).expect("write writes.gguf");
+        std::fs::write(source.join("hears.gguf"), &hears).expect("write hears.gguf");
         let file = |name: &str, bytes: &[u8]| File { url: url(&source.join(name)), name: name.into(), size: bytes.len() as u64, sha256: sha(bytes) };
         let listens = Listens {
             release: Release { name: "llama-b1".into(), url: url(&archive), size: archive_bytes.len() as u64, sha256: sha(&archive_bytes) },
@@ -423,7 +398,6 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         local.dictation_download().unwrap();
         assert_eq!(local.dictation().state, LocalState::Downloading);
         until("dictation's download", || local.dictation().state != LocalState::Downloading).await;
-        // With llama.cpp here, the model's files are all there is to it.
         assert_eq!(
             local.dictation(),
             DictationModel { supported: true, size: model_size, state: LocalState::Ready, done: model_size, total: model_size, error: None }
@@ -437,9 +411,10 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
 
         let mut wav = b"RIFF".to_vec();
         wav.resize(44 + 3200, 7);
+        // The same server answers the next, and says why when it cannot.
         assert_eq!(local.transcribe(&wav).await.unwrap(), "3244 bytes heard.");
         let started: Vec<Value> =
-            std::fs::read_to_string(root.join("engines/llama-b1/started.log")).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            std::fs::read_to_string(root.join("engines/llama-b1/started.log")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(started.len(), 1);
         let args: Vec<&str> = started[0]["args"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
         let (writes_at, hears_at) = (root.join("dictation/writes.gguf"), root.join("dictation/hears.gguf"));
@@ -449,7 +424,6 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
         assert_eq!(started[0]["env"]["HOME"], root.join("dictation").to_str().unwrap());
         assert!(started[0]["env"].get("USER").is_none());
         assert!(root.join("dictation/server.json").is_file());
-        // The same server answers the next, and says why when it cannot.
         assert_eq!(local.transcribe(&wav).await.unwrap(), "3244 bytes heard.");
         wav[44..48].copy_from_slice(b"none");
         assert_eq!(local.transcribe(&wav).await.unwrap_err(), "Dictation's model could not write what it heard: It heard nothing it could write.");

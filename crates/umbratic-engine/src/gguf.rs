@@ -48,19 +48,11 @@ impl Header {
     /// None when the header does not say enough to tell.
     pub fn kv_bytes_per_token(&self) -> Option<u64> {
         let layers = self.layers?;
-        let attending = match self.full_attention_interval {
-            Some(interval) if interval > 1 => layers.div_ceil(interval),
-            _ => layers,
-        };
-        let heads = self.heads.unwrap_or(0);
-        let head_size = match (self.embedding, heads) {
-            (Some(embedding), heads) if heads > 0 => Some(embedding / heads),
-            _ => None,
-        };
+        let attending = self.full_attention_interval.filter(|&i| i > 1).map_or(layers, |i| layers.div_ceil(i));
+        let head_size = self.embedding.zip(self.heads.filter(|&h| h > 0)).map(|(e, h)| e / h);
         let key = self.key_length.or(head_size)?;
         let value = self.value_length.or(head_size)?;
-        let kv_heads = self.kv_heads.or(self.heads)?;
-        attending.checked_mul(kv_heads)?.checked_mul(key + value)?.checked_mul(2)
+        attending.checked_mul(self.kv_heads.or(self.heads)?)?.checked_mul(key + value)?.checked_mul(2)
     }
 }
 
@@ -69,25 +61,14 @@ pub type Refusal = String;
 
 /// Reads the header of the GGUF at `path`.
 pub fn read(path: &Path) -> Result<Header, Refusal> {
-    let file = std::fs::File::open(path).map_err(|error| format!("It could not be read: {error}."))?;
-    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+    let file = std::fs::File::open(path).map_err(|e| format!("It could not be read: {e}."))?;
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     read_from(BufReader::with_capacity(1 << 16, file), size)
 }
 
 /// Reads a header from `source`, a file of `size` bytes.
 pub fn read_from<R: Read + Seek>(source: R, size: u64) -> Result<Header, Refusal> {
-    let mut reader = Reader { source, size, at: 0 };
-    reader.header().map_err(|why| match why {
-        Bad::Short => "It is not a model: the file ends inside its header.".to_owned(),
-        Bad::Said(why) => format!("It is not a model: {why}."),
-        Bad::Read(error) => format!("It could not be read: {error}."),
-    })
-}
-
-enum Bad {
-    Short,
-    Said(&'static str),
-    Read(std::io::Error),
+    Reader { source, size, at: 0 }.header()
 }
 
 struct Reader<R> {
@@ -96,63 +77,41 @@ struct Reader<R> {
     at: u64,
 }
 
-/// A value of the header, as far as it is kept.
-enum Value {
-    Number(u64),
-    Text(String),
-    Other,
+fn scalar_width(kind: u32) -> Option<u64> {
+    match kind {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    }
 }
 
 impl<R: Read + Seek> Reader<R> {
-    fn header(&mut self) -> Result<Header, Bad> {
-        let mut magic = [0u8; 4];
-        self.exact(&mut magic)?;
-        if &magic != MAGIC {
-            return Err(Bad::Said("it is not a GGUF file"));
+    fn header(&mut self) -> Result<Header, Refusal> {
+        if &self.array::<4>()? != MAGIC {
+            return Err("It is not a model: it is not a GGUF file.".to_owned());
         }
-        let version = self.u32()?;
-        if !(2..=3).contains(&version) {
-            return Err(Bad::Said("it is a GGUF of a version Umbratic does not read"));
+        if !(2..=3).contains(&self.u32()?) {
+            return Err("It is not a model: it is a GGUF of a version Umbratic does not read.".to_owned());
         }
-        let _tensors = self.u64()?;
-        let pairs = self.u64()?;
+        let (_tensors, pairs) = (self.u64()?, self.u64()?);
         if pairs > MOST_PAIRS {
-            return Err(Bad::Said("its header says it holds more than any model does"));
+            return Err("It is not a model: its header says it holds more than any model does.".to_owned());
         }
         let mut header = Header { split_count: 1, ..Header::default() };
         let mut numbers: Vec<(String, u64)> = Vec::new();
         for _ in 0..pairs {
-            let key = self.string(LONGEST_KEY)?.ok_or(Bad::Said("a key of its header is too long"))?;
-            let kind = self.u32()?;
-            let value = self.value(kind, &key)?;
-            match value {
-                Value::Text(text) => match key.as_str() {
-                    "general.architecture" => header.architecture = text,
-                    "general.name" => header.name = Some(text),
-                    "general.size_label" => header.size_label = Some(text),
-                    "general.type" => header.kind = Some(text),
-                    _ => {}
-                },
-                Value::Number(number) => {
-                    if key == "general.file_type" {
-                        header.quantization = file_type(number).map(str::to_owned);
-                    } else if key == "split.count" {
-                        header.split_count = number.max(1);
-                    } else {
-                        numbers.push((key, number));
-                    }
-                }
-                Value::Other => {}
-            }
+            self.read_pair(&mut header, &mut numbers)?;
             if self.at > MOST_HEADER {
-                return Err(Bad::Said("its header is larger than any model's"));
+                return Err("It is not a model: its header is larger than any model's.".to_owned());
             }
         }
         if header.architecture.is_empty() {
-            return Err(Bad::Said("its header does not say what kind of model it is"));
+            return Err("It is not a model: its header does not say what kind of model it is.".to_owned());
         }
-        let arch = header.architecture.clone();
-        let of = |name: &str| numbers.iter().find(|(key, _)| key.strip_prefix(&arch).and_then(|rest| rest.strip_prefix('.')) == Some(name)).map(|(_, n)| *n);
+        let of =
+            |name: &str| numbers.iter().find(|(k, _)| k.strip_prefix(&header.architecture).and_then(|r| r.strip_prefix('.')) == Some(name)).map(|(_, n)| *n);
         header.context = of("context_length");
         header.layers = of("block_count");
         header.heads = of("attention.head_count");
@@ -164,75 +123,74 @@ impl<R: Read + Seek> Reader<R> {
         Ok(header)
     }
 
-    fn value(&mut self, kind: u32, key: &str) -> Result<Value, Bad> {
-        Ok(match kind {
-            0 | 1 | 7 => Value::Number(u64::from(self.byte()?)),
-            2 | 3 => Value::Number(u64::from(u16::from_le_bytes(self.array::<2>()?))),
-            4 | 5 => Value::Number(u64::from(self.u32()?)),
+    fn read_pair(&mut self, header: &mut Header, numbers: &mut Vec<(String, u64)>) -> Result<(), Refusal> {
+        let key = self.string(LONGEST_KEY)?.ok_or_else(|| "It is not a model: a key of its header is too long.".to_owned())?;
+        let number = match self.u32()? {
+            0 | 1 | 7 => Some(u64::from(self.array::<1>()?[0])),
+            2 | 3 => Some(u64::from(u16::from_le_bytes(self.array()?))),
+            4 | 5 => Some(u64::from(self.u32()?)),
+            10 | 11 => Some(self.u64()?),
             6 => {
                 self.skip(4)?;
-                Value::Other
+                None
             }
-            10 | 11 => Value::Number(self.u64()?),
             12 => {
                 self.skip(8)?;
-                Value::Other
+                None
             }
             8 => {
                 // Only the strings a model is told by are kept; the rest (a chat template) are stepped over.
-                let kept = matches!(key, "general.architecture" | "general.name" | "general.size_label" | "general.type");
-                match self.string(if kept { LONGEST_KEPT } else { 0 })? {
-                    Some(text) if kept => Value::Text(text),
-                    _ => Value::Other,
+                let kept = matches!(key.as_str(), "general.architecture" | "general.name" | "general.size_label" | "general.type");
+                if let Some(text) = self.string(if kept { LONGEST_KEPT } else { 0 })?.filter(|_| kept) {
+                    match key.as_str() {
+                        "general.architecture" => header.architecture = text,
+                        "general.name" => header.name = Some(text),
+                        "general.size_label" => header.size_label = Some(text),
+                        "general.type" => header.kind = Some(text),
+                        _ => {}
+                    }
                 }
+                None
             }
             9 => {
-                let item = self.u32()?;
-                let count = self.u64()?;
+                let (item, count) = (self.u32()?, self.u64()?);
                 self.skip_array(item, count, 0)?;
-                Value::Other
+                None
             }
-            _ => return Err(Bad::Said("its header holds a value of an unknown type")),
-        })
-    }
-
-    /// Steps over an array, holding none of it. An array of arrays is followed one level down, as GGUF allows.
-    fn skip_array(&mut self, item: u32, count: u64, depth: u32) -> Result<(), Bad> {
-        let width = match item {
-            0 | 1 | 7 => Some(1),
-            2 | 3 => Some(2),
-            4..=6 => Some(4),
-            10..=12 => Some(8),
-            _ => None,
+            _ => return Err("It is not a model: its header holds a value of an unknown type.".to_owned()),
         };
-        if let Some(width) = width {
-            let bytes = count.checked_mul(width).ok_or(Bad::Said("an array of its header is larger than the file"))?;
-            return self.skip(bytes);
-        }
-        // Each item takes at least 8 bytes: a count larger than the rest of the file cannot be.
-        if count > self.size.saturating_sub(self.at) / 8 {
-            return Err(Bad::Said("an array of its header is larger than the file"));
-        }
-        match item {
-            8 => {
-                for _ in 0..count {
-                    self.string(0)?;
-                }
+        if let Some(n) = number {
+            match key.as_str() {
+                "general.file_type" => header.quantization = FILE_TYPES.iter().find(|&&(k, _)| k == n).map(|&(_, s)| s.to_owned()),
+                "split.count" => header.split_count = n.max(1),
+                _ => numbers.push((key, n)),
             }
-            9 if depth == 0 => {
-                for _ in 0..count {
-                    let inner = self.u32()?;
-                    let count = self.u64()?;
-                    self.skip_array(inner, count, depth + 1)?;
-                }
-            }
-            _ => return Err(Bad::Said("its header holds an array of an unknown type")),
         }
         Ok(())
     }
 
+    /// Steps over an array, holding none of it. An array of arrays is followed one level down, as GGUF allows.
+    fn skip_array(&mut self, item: u32, count: u64, depth: u32) -> Result<(), Refusal> {
+        if let Some(width) = scalar_width(item) {
+            let bytes = count.checked_mul(width).ok_or_else(|| "It is not a model: an array of its header is larger than the file.".to_owned())?;
+            return self.skip(bytes);
+        }
+        // Each item takes at least 8 bytes: a count larger than the rest of the file cannot be.
+        if count > self.size.saturating_sub(self.at) / 8 {
+            return Err("It is not a model: an array of its header is larger than the file.".to_owned());
+        }
+        match item {
+            8 => (0..count).try_for_each(|_| self.string(0).map(|_| ())),
+            9 if depth == 0 => (0..count).try_for_each(|_| {
+                let (inner, len) = (self.u32()?, self.u64()?);
+                self.skip_array(inner, len, 1)
+            }),
+            _ => Err("It is not a model: its header holds an array of an unknown type.".to_owned()),
+        }
+    }
+
     /// A string: kept when it is at most `longest` bytes, else stepped over. None when it was stepped over.
-    fn string(&mut self, longest: u64) -> Result<Option<String>, Bad> {
+    fn string(&mut self, longest: u64) -> Result<Option<String>, Refusal> {
         let length = self.u64()?;
         if length > longest {
             self.skip(length)?;
@@ -243,92 +201,88 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
-    fn skip(&mut self, bytes: u64) -> Result<(), Bad> {
-        let to = self.at.checked_add(bytes).ok_or(Bad::Short)?;
-        if to > self.size {
-            return Err(Bad::Short);
-        }
+    fn skip(&mut self, bytes: u64) -> Result<(), Refusal> {
+        let short = || "It is not a model: the file ends inside its header.".to_owned();
+        let to = self.at.checked_add(bytes).filter(|&to| to <= self.size).ok_or_else(short)?;
         if bytes <= 1 << 16 {
             // Read past, from what is buffered already: a seek would throw the buffer away.
-            let read = std::io::copy(&mut (&mut self.source).take(bytes), &mut std::io::sink()).map_err(Bad::Read)?;
+            let read = std::io::copy(&mut (&mut self.source).take(bytes), &mut std::io::sink()).map_err(|e| format!("It could not be read: {e}."))?;
             if read != bytes {
-                return Err(Bad::Short);
+                return Err(short());
             }
         } else {
-            let step = i64::try_from(bytes).map_err(|_| Bad::Short)?;
-            self.source.seek(SeekFrom::Current(step)).map_err(Bad::Read)?;
+            let step = i64::try_from(bytes).map_err(|_| short())?;
+            self.source.seek(SeekFrom::Current(step)).map_err(|e| format!("It could not be read: {e}."))?;
         }
         self.at = to;
         Ok(())
     }
 
-    fn exact(&mut self, into: &mut [u8]) -> Result<(), Bad> {
+    fn exact(&mut self, into: &mut [u8]) -> Result<(), Refusal> {
         if self.at + into.len() as u64 > self.size {
-            return Err(Bad::Short);
+            return Err("It is not a model: the file ends inside its header.".to_owned());
         }
-        self.source.read_exact(into).map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { Bad::Short } else { Bad::Read(error) })?;
+        self.source.read_exact(into).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                "It is not a model: the file ends inside its header.".to_owned()
+            } else {
+                format!("It could not be read: {e}.")
+            }
+        })?;
         self.at += into.len() as u64;
         Ok(())
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Bad> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Refusal> {
         let mut bytes = [0u8; N];
         self.exact(&mut bytes)?;
         Ok(bytes)
     }
 
-    fn byte(&mut self) -> Result<u8, Bad> {
-        Ok(self.array::<1>()?[0])
-    }
-
-    fn u32(&mut self) -> Result<u32, Bad> {
+    fn u32(&mut self) -> Result<u32, Refusal> {
         Ok(u32::from_le_bytes(self.array()?))
     }
-
-    fn u64(&mut self) -> Result<u64, Bad> {
+    fn u64(&mut self) -> Result<u64, Refusal> {
         Ok(u64::from_le_bytes(self.array()?))
     }
 }
 
 /// llama.cpp's name of a `general.file_type`.
-fn file_type(number: u64) -> Option<&'static str> {
-    Some(match number {
-        0 => "F32",
-        1 => "F16",
-        2 => "Q4_0",
-        3 => "Q4_1",
-        7 => "Q8_0",
-        8 => "Q5_0",
-        9 => "Q5_1",
-        10 => "Q2_K",
-        11 => "Q3_K_S",
-        12 => "Q3_K_M",
-        13 => "Q3_K_L",
-        14 => "Q4_K_S",
-        15 => "Q4_K_M",
-        16 => "Q5_K_S",
-        17 => "Q5_K_M",
-        18 => "Q6_K",
-        19 => "IQ2_XXS",
-        20 => "IQ2_XS",
-        21 => "Q2_K_S",
-        22 => "IQ3_XS",
-        23 => "IQ3_XXS",
-        24 => "IQ1_S",
-        25 => "IQ4_NL",
-        26 => "IQ3_S",
-        27 => "IQ3_M",
-        28 => "IQ2_S",
-        29 => "IQ2_M",
-        30 => "IQ4_XS",
-        31 => "IQ1_M",
-        32 => "BF16",
-        36 => "TQ1_0",
-        37 => "TQ2_0",
-        38 => "MXFP4",
-        _ => return None,
-    })
-}
+const FILE_TYPES: &[(u64, &str)] = &[
+    (0, "F32"),
+    (1, "F16"),
+    (2, "Q4_0"),
+    (3, "Q4_1"),
+    (7, "Q8_0"),
+    (8, "Q5_0"),
+    (9, "Q5_1"),
+    (10, "Q2_K"),
+    (11, "Q3_K_S"),
+    (12, "Q3_K_M"),
+    (13, "Q3_K_L"),
+    (14, "Q4_K_S"),
+    (15, "Q4_K_M"),
+    (16, "Q5_K_S"),
+    (17, "Q5_K_M"),
+    (18, "Q6_K"),
+    (19, "IQ2_XXS"),
+    (20, "IQ2_XS"),
+    (21, "Q2_K_S"),
+    (22, "IQ3_XS"),
+    (23, "IQ3_XXS"),
+    (24, "IQ1_S"),
+    (25, "IQ4_NL"),
+    (26, "IQ3_S"),
+    (27, "IQ3_M"),
+    (28, "IQ2_S"),
+    (29, "IQ2_M"),
+    (30, "IQ4_XS"),
+    (31, "IQ1_M"),
+    (32, "BF16"),
+    (36, "TQ1_0"),
+    (37, "TQ2_0"),
+    (38, "MXFP4"),
+];
 
 #[cfg(test)]
 pub(crate) mod tests {
