@@ -20,7 +20,10 @@ pub use browser::{
     playwright_mcp_command, McpCommand, BROWSER_MCP_NAME, CHROMIUM_MEGABYTES,
 };
 pub(crate) use cli::limit_notice;
-pub use cli::{agent_name, context_window_for, goal, is_auth_error, later, sign_in_arguments, strip_ansi, takes_system, tells_limits, usage_limit, version_in};
+pub use cli::{
+    agent_name, context_window_for, goal, is_auth_error, is_burst_rate_limit, later, sign_in_arguments, strip_ansi, takes_system, tells_limits, usage_limit,
+    version_in,
+};
 pub use events::{Did, Heard, Seen, TurnUsage, STEP_PICTURES, STEP_PICTURE_BYTES};
 pub use limits::{account, newest};
 pub use rules::{AllowRule, Asked};
@@ -1572,12 +1575,14 @@ cat > /dev/null
         assert_eq!(limit(ProviderId::Codex, "You've hit your usage limit. Try again in 3h 20m."), Some(Some(now + 3 * 3_600 + 20 * 60)));
         assert_eq!(limit(ProviderId::Codex, "usage limit reached; resets at 2025-12-15T13:00:00Z"), Some(Some(1_765_803_600)));
         assert_eq!(limit(ProviderId::Antigravity, "RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Generate Content'"), Some(None));
-        assert_eq!(limit(ProviderId::Grok, "Grok Build could not finish its turn: 429 Too Many Requests"), Some(None));
         assert_eq!(limit(ProviderId::Grok, "You are out of credits for this period."), Some(None));
+        assert!(is_burst_rate_limit(ProviderId::Grok, "Grok Build could not finish its turn: 429 Too Many Requests"));
+        assert!(!is_burst_rate_limit(ProviderId::Grok, "You are out of credits for this period."));
         // What is not a limit of the account is not one.
         for (id, error) in [
             (ProviderId::Codex, "error: model gpt-stand-in is overloaded"),
             (ProviderId::Codex, "exceeded retry limit, last status: 429 Too Many Requests"),
+            (ProviderId::Grok, "Grok Build could not finish its turn: 429 Too Many Requests"),
             (ProviderId::Claude, "Not logged in"),
             (ProviderId::Claude, "API Error: 529 Overloaded"),
             (ProviderId::Antigravity, "Couldn't start session: ..."),
@@ -2695,6 +2700,8 @@ cat > /dev/null
         assert_eq!(limit("Your 5-hour limit is used (provider.go-limit)"), Some(None));
         assert_eq!(limit("Budget reached (provider.budget-limit)"), Some(None));
         assert_eq!(limit("Too Many Requests (HTTP 429). Try again in 30 seconds."), Some(Some(now + 30)));
+        assert_eq!(limit("Too Many Requests (HTTP 429)"), None);
+        assert!(is_burst_rate_limit(ProviderId::OpenCode, "Too Many Requests (HTTP 429)"));
         for error in ["Model not found: nope/nope", "Bad key (provider.auth)", "Overloaded (provider.internal)", "Upstream (HTTP 500)"] {
             assert_eq!(limit(error), None, "{error}");
         }

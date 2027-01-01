@@ -254,8 +254,10 @@ function ExtensionsSection({provider, cached, extensions, onAskLimits, onOpenFil
  * The plugins on offer are whatever the CLI's marketplaces say: the page starts with the first of them, shows more
  * when asked, and the search looks through them all.
  */
-export const ProviderPage = memo(function ProviderPage({provider, cached, actions, extensions, browserEnabled, onToggleBrowser, computerEnabled, onToggleComputer, onAskLimits, onOpenFile, onError}: {
+export const ProviderPage = memo(function ProviderPage({provider, computer, manualUpdate, cached, actions, extensions, browserEnabled, onToggleBrowser, computerEnabled, onToggleComputer, onAskLimits, onOpenFile, onError}: {
   provider: Provider;
+  computer?: string;
+  manualUpdate?: boolean;
   cached?: Extensions | null;
   actions: ProviderActions;
   extensions: ExtensionActions;
@@ -279,7 +281,7 @@ export const ProviderPage = memo(function ProviderPage({provider, cached, action
   const row = !!provider.account || !!planLink || provider.canSignOut;
 
   return <>
-    <ProviderList providers={[provider]} {...actions} />
+    <ProviderList providers={[provider]} computer={computer} manualUpdate={manualUpdate} {...actions} />
     {provider.signedIn && (row || provider.limits.length) ? <View style={[styles.list, styles.account]}>
       {row ? <View style={[styles.row, styles.who]}>
         <Text selectable numberOfLines={1} style={styles.signedIn}>{provider.account?.name ?? 'Signed in'}</Text>

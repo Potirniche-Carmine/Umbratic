@@ -1,6 +1,50 @@
 //! Usage limits: noticing when a CLI hits its limit, pausing work until it resets, and resuming when it does.
 
 use super::*;
+use crate::model::{Limit, Model};
+
+enum LimitTrigger {
+    Said(Option<i64>),
+    Full(Option<i64>),
+}
+
+impl LimitTrigger {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Said(_) => "said",
+            Self::Full(_) => "full",
+        }
+    }
+
+    fn reset_secs(&self) -> Option<i64> {
+        match *self {
+            Self::Said(secs) | Self::Full(secs) => secs,
+        }
+    }
+}
+
+/// Whether a cached limit bucket is currently exhausted and applies to `model`.
+/// Expired buckets (`resets_at <= now_secs`) and buckets scoped to another model are ignored.
+fn limit_applies(limit: &Limit, model: &str, catalog: &[Model], now_secs: i64) -> bool {
+    if limit.used < 100.0 || limit.resets_at.is_some_and(|at| at <= now_secs) {
+        return false;
+    }
+    let Some(label) = limit.label.as_deref() else { return true };
+    let scope = label.trim().strip_suffix(" weekly limit").unwrap_or(label.trim()).trim().to_ascii_lowercase();
+    if scope.is_empty() {
+        return true;
+    }
+    let effective = if model.is_empty() || model == DEFAULT {
+        catalog.iter().find(|entry| entry.default).or_else(|| catalog.first())
+    } else {
+        crate::model::listed(catalog, model)
+    };
+    let matches = |text: &str| text.to_ascii_lowercase().contains(&scope);
+    if let Some(entry) = effective {
+        return matches(&entry.id) || matches(&entry.label);
+    }
+    !model.is_empty() && model != DEFAULT && matches(model)
+}
 
 impl Engine {
     /// Until when a CLI is at its usage limit, while it is.
@@ -9,26 +53,33 @@ impl Engine {
         held(&self.providers).iter().find(|known| known.id == id).and_then(|known| known.limited_until).filter(|until| *until > now)
     }
 
-    /// Whether a turn of `provider` that failed with `error` stopped at the account's usage limit: its CLI says so, or a
-    /// window of its limits is full. Then the CLI is at its limit until it resets (an hour when nothing says when), its
-    /// limits are asked again then, and that time is returned.
-    pub(super) fn hit_limit(self: &Arc<Self>, provider: ProviderId, error: &str) -> Option<i64> {
-        let now = crate::store::now();
-        let said = providers::usage_limit(provider, error, now / 1000);
-        let full: Option<Option<i64>> = {
-            let providers = held(&self.providers);
-            providers.iter().find(|known| known.id == provider).and_then(|known| {
-                let mut hit = false;
-                let max = known.limits.iter().filter(|limit| limit.used >= 100.0).inspect(|_| hit = true).filter_map(|limit| limit.resets_at).max();
-                hit.then_some(max)
-            })
-        };
-        if said.is_none() && full.is_none() {
+    /// Whether a turn of `provider` on `model` that failed with `error` stopped at the account's usage limit: its CLI
+    /// says so, or an active, applicable window of its limits is full. Then the CLI is at its limit until it resets
+    /// (an hour when nothing says when), its limits are asked again then, and that time is returned.
+    pub(super) fn hit_limit(self: &Arc<Self>, provider: ProviderId, model: &str, error: &str) -> Option<i64> {
+        if providers::is_auth_error(error) {
             return None;
         }
-        let reset = said.flatten().or(full.flatten()).map(|seconds| seconds * 1000).filter(|at| *at > now);
+        let now = crate::store::now();
+        let now_secs = now / 1000;
+        let trigger = if let Some(reset) = providers::usage_limit(provider, error, now_secs) {
+            LimitTrigger::Said(reset)
+        } else {
+            let providers = held(&self.providers);
+            let known = providers.iter().find(|known| known.id == provider)?;
+            let mut hit = false;
+            let max = known
+                .limits
+                .iter()
+                .filter(|limit| limit_applies(limit, model, &known.models, now_secs))
+                .inspect(|_| hit = true)
+                .filter_map(|limit| limit.resets_at)
+                .max();
+            hit.then_some(LimitTrigger::Full(max))?
+        };
+        let reset = trigger.reset_secs().map(|seconds| seconds * 1000).filter(|at| *at > now);
         let until = reset.unwrap_or(now + LIMIT_WAIT);
-        crate::log_info!("engine", "{} is at its usage limit until {until}", provider.as_str());
+        crate::log_warn!("engine", "{} ({}) hit usage limit ({}) until {until}: {}", provider.as_str(), model, trigger.kind(), providers::clip_end(error));
         self.provider(provider, |known| known.limited_until = Some(known.limited_until.map_or(until, |was| was.max(until))));
         self.wake_at(until);
         Some(until)
@@ -96,11 +147,11 @@ impl Engine {
     }
 
     /// Pauses a task whose worker is at a usage limit, until `until`, and tells the lead.
-    pub(super) fn pause_task(self: &Arc<Self>, kept: &StoredTask, until: i64) {
+    pub(super) fn pause_task(self: &Arc<Self>, kept: &StoredTask, until: i64, error: &str) {
         let channel_id = &kept.task.channel_id;
         let _ = self.store.pause_task(channel_id, &kept.task.id, until);
         self.task_changed(channel_id, &kept.task.id);
-        self.tell_lead_later(channel_id, team::task_paused(&kept.task.handle, &team::named_task(&kept.task.id, &kept.task.title)));
+        self.tell_lead_later(channel_id, team::task_paused(&kept.task.handle, &team::named_task(&kept.task.id, &kept.task.title), error));
         self.wake_at(until);
         self.changed_channel(channel_id);
     }

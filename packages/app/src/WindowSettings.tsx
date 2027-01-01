@@ -1,6 +1,8 @@
 import React, {useEffect, useMemo, useRef} from 'react';
 import {Animated, StyleSheet} from 'react-native';
 import type {Elsewhere} from './Computers';
+import {isLinuxEngine} from './environments';
+import {linux} from './host';
 import type {Settings, Snapshot} from './protocol';
 import {SettingsPage} from './SettingsPage';
 import {themed} from './theme';
@@ -81,13 +83,14 @@ export function WindowSettings({api, home, now, moves, change, snapshot, elsewhe
   // Another computer's Umbratic is updated by its own window: this one sees where it stands and asks it to act. A
   // server over SSH needs none, since it is set up again with this computer's version as it connects.
   const updater = elsewhere && !elsewhere.ssh && elsewhere.fullControl ? parts.updates : undefined;
+  const manualProviderUpdate = isLinuxEngine(snapshot, {localLinux: linux, away, ssh: elsewhere?.ssh});
   if (!fade) return null;
   return <Animated.View pointerEvents={open ? 'auto' : 'none'} accessibilityElementsHidden={!open}
     importantForAccessibility={open ? 'auto' : 'no-hide-descendants'} style={[styles.over, fade]}>
     <SettingsPage section={section} onSection={on.section} provider={provider} onProvider={on.provider}
       settings={now.settings} error={api.settingsError} onSet={on.set} active={open} onClose={moves.closeSettings} onEditProfile={on.editProfile}
       extensions={parts.extensions} approvals={actions} local={parts.local} providers={parts.providers}
-      remote={!elsewhere || elsewhere.ssh ? parts.remote : undefined} awayName={elsewhere?.name} awayUpdates={updater} serverUpdates={elsewhere?.server?.update}
+      remote={!elsewhere || elsewhere.ssh ? parts.remote : undefined} awayName={elsewhere?.name} manualProviderUpdate={manualProviderUpdate} awayUpdates={updater} serverUpdates={elsewhere?.server?.update}
       extensionsByProvider={api.extensionsByProvider} skills={api.skills} automations={api.automations}
       onOpenSkill={may('skills.get', moves.openSkill)} onRemoveSkill={may('skills.remove', actions.removeSkill)}
       onAskLimits={actions.askLimits} onOpenSkillFile={moves.openGiven}

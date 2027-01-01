@@ -12,10 +12,10 @@ import {Connect} from './Connect';
 import {Button} from './controls';
 import {homeDictation} from './dictating';
 import {dmModels} from './dms';
-import {canCall, desktopConnectionView, environmentLoadingLabel, RECONNECT_RETRY_MS, thisComputer, viewSettings} from './environments';
+import {canCall, desktopConnectionView, environmentLoadingLabel, isLinuxEngine, RECONNECT_RETRY_MS, thisComputer, viewSettings} from './environments';
 import {FeedbackLink} from './FeedbackDialog';
 import {FreshStart} from './FreshStart';
-import {macos, windows, type NotificationTarget} from './host';
+import {linux, macos, windows, type NotificationTarget} from './host';
 import {appleKeys} from './keys';
 import {loadedLocal, type LoadedLocal} from './localModels';
 import {BOARD, placeKey, visit, withoutGone, type Page, type Place} from './place';
@@ -358,7 +358,9 @@ function WindowBody({api, now, moves, change, environments, elsewhere, stage, fe
       onReset={async () => { await actions.resetApp(); change({freshSetup: true}); }} onCreateProject={draft => actions.createProject(draft, false)}
       onRemoveProject={may('projects.remove', (project: Project) => actions.removeProject(project.id))}
       onFinish={project => { change({freshSetup: false}); if (project) moves.openProject(project); }} />;
-    case 'connect': return <Connect providers={snapshot?.providers ?? NO_PROVIDERS} computer={elsewhere?.name} onRefresh={actions.refreshProviders} onInstall={actions.install}
+    case 'connect': return <Connect providers={snapshot?.providers ?? NO_PROVIDERS} computer={elsewhere?.name}
+      manualUpdate={isLinuxEngine(snapshot, {localLinux: linux, away: Boolean(elsewhere), ssh: elsewhere?.ssh})}
+      onRefresh={actions.refreshProviders} onInstall={actions.install}
       onUpdate={actions.update} onSignIn={actions.signIn} onSignOut={actions.signOut} onSubmitCode={actions.submitCode} onCancel={actions.cancel}
       onContinue={() => change({connecting: false})} />;
     case 'empty': return <Centered action={may('projects.create', <Button label="New project" primary onPress={() => change({dialog: {kind: 'newProject'}})} />)} />;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverMayAnswer, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
+import {canCall, defaultName, desktopConnectionView, deviceName, environmentLoadingLabel, environmentPresence, isLinuxEngine, namedAfter, RECONNECT_RETRY_MS, REMOTE_METHODS, remoteWords, serverMayAnswer, serverSetup, serverVersionDiffers, sshAddress, thisComputer, viewSettings} from '../../packages/app/src/environments.ts';
 
 const mac = {macos: true, windows: false};
 const pc = {macos: false, windows: true};
@@ -202,4 +202,15 @@ test('a server is tried again by itself only when nothing refused this computer'
   assert.equal(serverMayAnswer('Could not connect to box over SSH: Host key verification failed.'), false);
   assert.equal(serverMayAnswer('box could not start Umbratic.'), false);
   assert.equal(serverMayAnswer('box runs an older Umbratic whose agents are still at work. It updates once they finish.'), true);
+});
+
+test('isLinuxEngine identifies local Linux, SSH servers, and paired Linux machines from another OS', () => {
+  assert.equal(isLinuxEngine({home: '/Users/ada', data: '/Users/ada/Library/Application Support/Umbratic'}, {localLinux: false, away: false}), false);
+  assert.equal(isLinuxEngine({home: '/home/ada', data: '/home/ada/.local/share/umbratic'}, {localLinux: true, away: false}), true);
+  assert.equal(isLinuxEngine(null, {localLinux: false, away: true, ssh: true}), true);
+  assert.equal(isLinuxEngine({home: '/home/carmine', data: '/home/carmine/.local/share/umbratic'}, {localLinux: false, away: true}), true);
+  assert.equal(isLinuxEngine({home: '/root', data: '/srv/umbratic'}, {localLinux: false, away: true}), true);
+  assert.equal(isLinuxEngine({home: '/Users/ada', data: '/Users/ada/Library/Application Support/Umbratic'}, {localLinux: false, away: true}), false);
+  assert.equal(isLinuxEngine({home: 'C:\\Users\\ada', data: 'C:\\Users\\ada\\AppData\\Roaming\\Umbratic'}, {localLinux: false, away: true}), false);
+  assert.equal(isLinuxEngine(null, {localLinux: false, away: true}), false);
 });

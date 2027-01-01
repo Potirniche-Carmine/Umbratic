@@ -2,6 +2,8 @@
 
 ## [0.5.6](docs/releases/0.5.6.md)
 
+- **Update coding agents on a Linux computer from your Mac or PC.** Opening a Linux computer under **Environments** in **Settings › Coding agents** now shows the **Update** button on each connected coding agent, and checks for newer CLI versions right at startup instead of waiting for plugin scans.
+- **No false usage-limit pauses.** Short bursts of `429 Too Many Requests` when several workers start together now retry briefly instead of pausing the team for an hour, expired or other-model usage buckets no longer hijack unrelated failures, and any real usage-limit pause logs and reports the CLI's actual reason.
 - **Keep working after a usage limit.** Check **Continue when limits reset** to resume automatically, or leave it unchecked and press **Continue** after the reset. The controls stay visible even while other workers are busy.
 - **Worker changes apply during a run.** New tasks use the workers you selected, even if the lead started earlier.
 - **Watch videos right in the chat.** When an agent shows or links to a video it made, the chat now shows a still of it with a play button. Press it and the video plays in Umbratic, also when the agent works on another computer. MP4, MOV and WebM up to 64 MB play, and any such file in your project opens the same way. The still needs FFmpeg or a Mac on the computer the agent works on; without it you get a plain play button. On Linux, playing needs GStreamer’s “good” and “libav” plugins, and Umbratic says so when they are missing. The iPhone app shows the still.

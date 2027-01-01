@@ -235,7 +235,7 @@ impl Engine {
             self.resumes(context, session.is_some());
         }
         let (after, told, saved_session) = (AtomicI64::new(self.store.newest(&context.channel_id).unwrap_or(0)), AtomicBool::new(false), Mutex::new(None));
-        let mut first_error = None;
+        let (mut first_error, mut burst_retries) = (None, 0u8);
         let reply = loop {
             let steering = live.as_ref().map(|l| l.steering.as_ref());
             let args = (cwd, agent, prompt, images, session.as_deref());
@@ -245,8 +245,29 @@ impl Engine {
                 // Some CLIs return a quota notice as a successful, one-line answer.
                 Some(Ok(Some(reply))) if pause_on_limit && providers::limit_notice(agent.provider, &reply.text) => break Err(reply.text),
                 Some(Ok(Some(reply))) => break Ok(reply),
+                // Transient 429 burst throttling (e.g. parallel workers starting together): back off briefly and retry
+                // instead of locking the account for an hour.
+                Some(Err(error)) if providers::is_burst_rate_limit(agent.provider, &error) && burst_retries < 2 => {
+                    burst_retries += 1;
+                    let mut jitter = [0u8; 1];
+                    let _ = getrandom::fill(&mut jitter);
+                    let wait = Duration::from_millis(2_000 * u64::from(burst_retries) + u64::from(jitter[0]) * 12);
+                    crate::log_warn!(
+                        "engine",
+                        "{} ({}) hit transient 429 burst (retry {burst_retries}/2 in {}ms): {}",
+                        agent.provider.as_str(),
+                        agent.model,
+                        wait.as_millis(),
+                        providers::clip_end(&error)
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = cancel.notified() => return TurnOutcome::Stopped,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
                 Some(Err(error)) if session.take().is_some() && !providers::is_auth_error(&error) => {
-                    if let Some(until) = pause_on_limit.then(|| self.hit_limit(agent.provider, &error)).flatten() {
+                    if let Some(until) = pause_on_limit.then(|| self.hit_limit(agent.provider, &agent.model, &error)).flatten() {
                         self.flush_steps().await;
                         self.recheck_signed_in(agent.provider, &error);
                         return TurnOutcome::Limited { until, error };
@@ -270,7 +291,7 @@ impl Engine {
                     held(&self.handoffs).insert(context.channel_id.clone(), summary);
                 }
                 self.recheck_signed_in(agent.provider, &error);
-                match pause_on_limit.then(|| self.hit_limit(agent.provider, &error)).flatten() {
+                match pause_on_limit.then(|| self.hit_limit(agent.provider, &agent.model, &error)).flatten() {
                     Some(until) => TurnOutcome::Limited { until, error },
                     None => TurnOutcome::Failed(error),
                 }

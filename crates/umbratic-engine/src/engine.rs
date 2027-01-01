@@ -5247,4 +5247,48 @@ mod tests {
         assert_eq!(after_proj.len(), 1);
         assert_eq!(after_proj[0]["kind"], "app");
     }
+
+    #[tokio::test]
+    async fn hit_limit_ignores_expired_and_other_model_buckets() {
+        use crate::model::{Limit, Model};
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        engine.ready().await;
+        let now_secs = crate::store::now() / 1000;
+        let past = now_secs - 60;
+        let future = now_secs + 1800;
+        let model = |id: &str, label: &str, default: bool| Model {
+            id: id.into(),
+            label: label.into(),
+            efforts: Vec::new(),
+            context_window: None,
+            fast: false,
+            default,
+            local: false,
+        };
+        let set_limits = |limits: Vec<Limit>| {
+            engine.provider(ProviderId::Claude, |known| {
+                known.connection.signed_in = true;
+                known.limited_until = None;
+                known.models = vec![model("opus", "Opus 5.5", true), model("sonnet", "Sonnet 5.5", false)];
+                known.limits = limits;
+            });
+        };
+
+        // An expired 100% bucket must not hijack an unrelated failure into a 1-hour usage limit.
+        set_limits(vec![Limit { minutes: 300, used: 100.0, resets_at: Some(past), label: None }]);
+        assert_eq!(engine.hit_limit(ProviderId::Claude, "opus", "Connection reset"), None);
+
+        // A model-scoped 100% bucket must not pause a different model, but must apply to its own model.
+        set_limits(vec![Limit { minutes: 10_080, used: 100.0, resets_at: Some(future), label: Some("Opus weekly limit".into()) }]);
+        assert_eq!(engine.hit_limit(ProviderId::Claude, "sonnet", "The turn failed."), None);
+        assert_eq!(engine.hit_limit(ProviderId::Claude, "opus", "The turn failed."), Some(future * 1000));
+
+        // An auth failure must never be turned into a usage limit even when a window is full.
+        set_limits(vec![Limit { minutes: 300, used: 100.0, resets_at: Some(future), label: None }]);
+        assert_eq!(engine.hit_limit(ProviderId::Claude, "opus", "Not logged in"), None);
+
+        // An active account-wide 100% bucket uses its reset timestamp.
+        assert_eq!(engine.hit_limit(ProviderId::Claude, "sonnet", "The turn failed."), Some(future * 1000));
+    }
 }

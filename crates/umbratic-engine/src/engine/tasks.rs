@@ -446,7 +446,7 @@ impl Engine {
             let kind = TurnKind::Task { task_id: &kept.task.id, access, session: kept.session.as_deref(), is_review: false };
             let (turned, asks) = match self.execute_turn(&context, kind, (&place, &agent, &cancel), (&prompt, &images)).await {
                 TurnOutcome::Stopped => return,
-                TurnOutcome::Limited { until, .. } => return self.pause_task(&kept, until),
+                TurnOutcome::Limited { until, error } => return self.pause_task(&kept, until, &error),
                 TurnOutcome::Failed(error) => {
                     let item = self.fail_task(&context, &kept, &error, Some(Author::from(&agent)));
                     self.dispatch_queued(&context).await;

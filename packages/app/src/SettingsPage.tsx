@@ -194,7 +194,7 @@ function TeamSection({settings, onSet}: {settings: Settings; onSet: SetSettings}
  * Every control saves at once; a change the engine refuses is taken back and the reason shown above the rows. In
  * Coding agents a CLI's row opens its page, which Escape or the section's name leaves again.
  */
-export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, approvals, local, remote, awayName, awayUpdates, serverUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
+export const SettingsPage = memo(function SettingsPage({section, onSection, provider, onProvider, settings, error, providerList, version, dataPath, readLogs, working, recording, onRecord, onSet, browser, onDownloadBrowser, providers, extensions, approvals, local, remote, awayName, manualProviderUpdate, awayUpdates, serverUpdates, extensionsByProvider, skills, automations, onOpenSkill, onRemoveSkill, onAskLimits, onOpenSkillFile, onEditProfile, active = true, onClose}: {
   section: SettingsSection; onSection: (section: SettingsSection) => void;
   /** The CLI whose page is open in Coding agents. */
   provider: ProviderId | null; onProvider: (id: ProviderId | null) => void;
@@ -217,6 +217,8 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
   remote?: RemoteActions;
   /** Name of the remote computer when viewing its Settings from another desktop window. */
   awayName?: string;
+  /** True when the computer being viewed runs Linux and offers on-demand CLI updates. */
+  manualProviderUpdate?: boolean;
   /** The remote computer's own updater, driven from here, when it has one. */
   awayUpdates?: RemoteUpdater;
   /** The SSH server's version and update action, when viewing a server over SSH. */
@@ -341,13 +343,13 @@ export const SettingsPage = memo(function SettingsPage({section, onSection, prov
       case 'skills': return <SkillsPage skills={skills ?? []} automations={automations ?? []} onOpen={onOpenSkill ?? (() => undefined)} onRemove={onRemoveSkill} />;
       case 'connections':
         return opened
-          ? <ProviderPage key={opened.id} provider={opened} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
+          ? <ProviderPage key={opened.id} provider={opened} computer={awayName} manualUpdate={manualProviderUpdate} cached={extensionsByProvider?.[opened.id]} actions={providers} extensions={extensions}
             browserEnabled={settings.browser[opened.id]} onToggleBrowser={on => setBrowser({...settings.browser, [opened.id]: on})}
             computerEnabled={settings.computer[opened.id]} onToggleComputer={on => onSet({computer: {...settings.computer, [opened.id]: on}})}
             onAskLimits={onAskLimits} onOpenFile={onOpenSkillFile} onError={setRefused} />
           : <>
             <Text style={styles.lead}>The coding agents Umbratic can run. Connect at least one; a team can mix them.</Text>
-            <ProviderList providers={providerList} computer={awayName} {...providers} onOpen={onProvider} />
+            <ProviderList providers={providerList} computer={awayName} manualUpdate={manualProviderUpdate} {...providers} onOpen={onProvider} />
             <View style={[styles.footer, styles.afterList]}>
               <RefreshButton onRefresh={() => providers.onRefresh(true)} accessibilityLabel="Refresh coding agents and their updates" style={styles.look} />
             </View>

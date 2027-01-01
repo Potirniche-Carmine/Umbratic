@@ -97,10 +97,10 @@ export function RefreshButton({onRefresh, disabled, quiet, label = 'Refresh', ac
 const DOING = {installing: 'installing', updating: 'updating', signingIn: 'signing in to', signingOut: 'signing out of'};
 
 type RowProps = {
-  provider: Provider; last: boolean; onDetails: (id: ProviderId) => void; onOpen?: (id: ProviderId) => void;
+  provider: Provider; last: boolean; manualUpdate: boolean; onDetails: (id: ProviderId) => void; onOpen?: (id: ProviderId) => void;
 } & Omit<ProviderActions, 'onRefresh'>;
 
-function ProviderRowActions({provider, error, onDetails, onInstall, onUpdate, onSignIn, onCancel}: {error: string | null} & Omit<RowProps, 'last' | 'onOpen' | 'onSignOut' | 'onSubmitCode'>) {
+function ProviderRowActions({provider, error, manualUpdate, onDetails, onInstall, onUpdate, onSignIn, onCancel}: {error: string | null} & Omit<RowProps, 'last' | 'onOpen' | 'onSignOut' | 'onSubmitCode'>) {
   const styles = useStyles();
   const busy = provider.busy;
   if (busy) {
@@ -117,7 +117,7 @@ function ProviderRowActions({provider, error, onDetails, onInstall, onUpdate, on
       {provider.freeOnly && !error ? <Button label="Add a provider" quiet onPress={() => onDetails(provider.id)} accessibilityLabel={`Add a provider to ${provider.name}`} /> : null}
       {provider.newer ? <Button label={`Update to ${provider.newer}`} onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name} to ${provider.newer}`} />
         // On Linux an update is the installer run again, which the person can ask for at any time.
-        : linux ? <Button label="Update" quiet onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name}`} /> : null}
+        : manualUpdate ? <Button label="Update" quiet onPress={() => onUpdate(provider.id)} accessibilityLabel={`Update ${provider.name}`} /> : null}
     </>
     : !provider.installed ? <Button label="Install" primary style={styles.next} onPress={() => onInstall(provider.id)} accessibilityLabel={`Install ${provider.name}`} />
     : provider.canSignIn ? <Button label="Sign in" primary style={styles.next} onPress={() => onSignIn(provider.id)} accessibilityLabel={`Sign in to ${provider.name}`} />
@@ -131,7 +131,7 @@ function ProviderRowActions({provider, error, onDetails, onInstall, onUpdate, on
  * row is the same height and its name and line are in the same place whatever it says, so nothing moves when a CLI
  * changes. With `onOpen`, the row of an installed CLI is pressed to open its page.
  */
-function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: RowProps) {
+function ProviderRow({provider, last, manualUpdate, onDetails, onOpen, onInstall, onUpdate, onSignIn, onSubmitCode, onCancel}: RowProps) {
   const {colors} = useTheme(); const styles = useStyles();
   const [code, setCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -180,7 +180,7 @@ function ProviderRow({provider, last, onDetails, onOpen, onInstall, onUpdate, on
       </View>
     </View>
     <View style={styles.actions}>
-      <ProviderRowActions provider={provider} error={error} onDetails={onDetails} onInstall={onInstall} onUpdate={onUpdate} onSignIn={onSignIn} onCancel={onCancel} />
+      <ProviderRowActions provider={provider} error={error} manualUpdate={manualUpdate} onDetails={onDetails} onInstall={onInstall} onUpdate={onUpdate} onSignIn={onSignIn} onCancel={onCancel} />
     </View>
     {opens ? <AnimatedChevron hovered={hovered} color={colors.muted} activeColor={colors.text} size={14} /> : null}
   </>;
@@ -240,10 +240,12 @@ export type ProviderActions = {
  * The CLIs in a framed list, each with what it needs next. The Connect screen and Settings both show it. With
  * `onOpen`, a row opens its CLI's page.
  */
-export function ProviderList({providers, computer, onRefresh, onOpen, ...actions}: {
+export function ProviderList({providers, computer, manualUpdate = linux, onRefresh, onOpen, ...actions}: {
   providers: Provider[]; onOpen?: (id: ProviderId) => void;
   /** The other computer whose CLIs these are, by name: its terminal is where one signs in. */
   computer?: string;
+  /** True when the target computer runs Linux, where signed-in CLIs can always be updated on demand. */
+  manualUpdate?: boolean;
 } & Omit<ProviderActions, 'onRefresh'> & {onRefresh?: ProviderActions['onRefresh']}) {
   const styles = useStyles();
   const [details, setDetails] = useState<ProviderId | null>(null);
@@ -255,7 +257,7 @@ export function ProviderList({providers, computer, onRefresh, onOpen, ...actions
   const explained = providers.find(provider => provider.id === details && !provider.busy && (Boolean(provider.error) || !provider.signedIn || provider.freeOnly));
   return <View style={styles.list}>
     {providers.map((provider, index) => <ProviderRow key={provider.id} provider={provider} last={index === providers.length - 1}
-      onDetails={setDetails} onOpen={onOpen} {...actions} />)}
+      manualUpdate={manualUpdate} onDetails={setDetails} onOpen={onOpen} {...actions} />)}
     {explained ? <ProviderDetails provider={explained} computer={computer} onClose={closeDetails} /> : null}
   </View>;
 }
@@ -271,14 +273,16 @@ export function Logo({style, color}: {style?: StyleProp<ViewStyle>; color?: stri
 }
 
 /** Shown until a CLI is connected: the CLIs, how to connect each, and manual refresh / continue controls. */
-export function Connect({providers, computer, onContinue, ...actions}: {providers: Provider[]; computer?: string; onContinue: () => void} & ProviderActions) {
+export function Connect({providers, computer, manualUpdate, onContinue, ...actions}: {
+  providers: Provider[]; computer?: string; manualUpdate?: boolean; onContinue: () => void;
+} & ProviderActions) {
   const styles = useStyles();
   const ready = providers.some(provider => provider.signedIn);
   return <ScrollView {...noFocusRing} contentContainerStyle={styles.page} keyboardShouldPersistTaps="handled">
     <View style={styles.column}>
       <Logo style={styles.logo} />
       <Text style={styles.title}>Connect at least one</Text>
-      <ProviderList providers={providers} computer={computer} {...actions} />
+      <ProviderList providers={providers} computer={computer} manualUpdate={manualUpdate} {...actions} />
       <View style={styles.connectActions}>
         <RefreshButton onRefresh={() => actions.onRefresh(true)} accessibilityLabel="Refresh coding agents" style={styles.connectRefresh} />
         <Button label="Continue" primary disabled={!ready} onPress={onContinue} style={styles.connectContinue} />

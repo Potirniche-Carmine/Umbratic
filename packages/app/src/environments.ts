@@ -190,6 +190,22 @@ export function serverVersionDiffers(server: string | undefined, local: string |
   return a.length > 0 && b.length > 0 && a !== b;
 }
 
+/** Whether the computer behind `snapshot` runs Linux: local Linux app, SSH server, or paired Linux machine. */
+export function isLinuxEngine(
+  snapshot: {home: string; data: string} | null | undefined,
+  options: {localLinux: boolean; away: boolean; ssh?: boolean},
+): boolean {
+  if (!options.away) return options.localLinux;
+  if (options.ssh) return true;
+  if (!snapshot) return false;
+  const home = snapshot.home.trim();
+  const data = snapshot.data.trim();
+  if (!home && !data) return false;
+  if (/[\\:]/.test(home) || /[\\:]/.test(data)) return false;
+  if (home.startsWith('/Users/') || data.includes('/Library/Application Support/')) return false;
+  return home.startsWith('/') || data.startsWith('/');
+}
+
 /**
  * What opening a server does for its CLIs: each one signed in on this computer that is not yet in `done` (set up there
  * before) is installed there when it is not, and becomes done, so one the person later removes there stays removed.

@@ -770,8 +770,13 @@ pub fn start_over(brief: &str, handoff: &str, message: &str) -> String {
 }
 
 /// What the lead is told when a task waits for a usage limit to reset.
-pub fn task_paused(handle: &str, task: &str) -> String {
-    format!("{task} is paused: {handle} reached a usage limit. It goes on by itself when the limit resets.")
+pub fn task_paused(handle: &str, task: &str, error: &str) -> String {
+    let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() {
+        format!("{task} is paused: {handle} reached a usage limit. It goes on by itself when the limit resets.")
+    } else {
+        format!("{task} is paused: {handle} reached a usage limit ({reason}). It goes on by itself when the limit resets.")
+    }
 }
 
 /// The most of the person's request a wake quotes: of each message, and how many messages, the newest.

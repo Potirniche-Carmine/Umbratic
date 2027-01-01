@@ -169,12 +169,12 @@ impl Engine {
         let mut last_updates: Option<Instant> = None;
         loop {
             let look = self.settings().is_ok_and(|settings| settings.check_updates);
-            for id in ProviderId::ALL {
-                self.renew_one(id, look).await;
-            }
             if look && last_updates.is_none_or(|when| when.elapsed() >= LOOK_FOR_UPDATES) {
                 self.look_for_updates(paths).await;
                 last_updates = Some(Instant::now());
+            }
+            for id in ProviderId::ALL {
+                self.renew_one(id, look).await;
             }
             tokio::time::sleep(REFRESH_EVERY).await;
         }

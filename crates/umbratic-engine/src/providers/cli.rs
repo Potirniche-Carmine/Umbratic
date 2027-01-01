@@ -299,8 +299,8 @@ const GROK: Cli = Cli {
     newest: NewestUrl::Fixed("https://x.ai/cli/stable"),
     transport: Transport::Acp(AcpModes { read: &["plan"], auto: &["auto", "default"], full: &["bypassPermissions", "auto", "default"] }),
     default_window: 500_000,
-    // Its "too many requests" reaches a turn only once it has tried again `GROK_RATE_LIMIT_ATTEMPTS` times.
-    limit_phrases: &["individual quota reached", "usage limit", "out of credits", "credit limit", "insufficient credits", "too many requests"],
+    // Its "too many requests" is short-term burst throttling, handled as a transient retry rather than an account quota pause.
+    limit_phrases: &["individual quota reached", "usage limit", "out of credits", "credit limit", "insufficient credits"],
     tells_limits: true,
     takes_system: true,
     live_steering: false,
@@ -346,8 +346,8 @@ const OPENCODE: Cli = Cli {
     newest: NewestUrl::Fixed("https://registry.npmjs.org/@opencode/cli/latest"),
     transport: Transport::Acp(AcpModes { read: &["plan"], auto: &["build", "default"], full: &["build", "default"] }),
     default_window: 128_000,
-    // What `opencode_error` writes of a provider's limit: its type on OpenCode 2, its HTTP status on OpenCode 1.
-    limit_phrases: &["provider.rate-limit", "provider.quota", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit", "http 429"],
+    // What `opencode_error` writes of a provider's limit on OpenCode 2; OpenCode 1's `HTTP 429` counts only with a reset time.
+    limit_phrases: &["provider.rate-limit", "provider.quota", "provider.go-limit", "provider.budget-limit", "provider.model-budget-limit"],
     tells_limits: false,
     takes_system: false,
     live_steering: false,
@@ -480,7 +480,22 @@ pub(crate) fn limit_notice(id: ProviderId, reply: &str) -> bool {
 pub fn usage_limit(id: ProviderId, error: &str, now: i64) -> Option<Option<i64>> {
     let clean = strip_ansi(error);
     let lower = clean.to_ascii_lowercase();
-    cli(id).limit_phrases.iter().any(|phrase| lower.contains(phrase)).then(|| reset_in(&lower, now).or_else(|| reset_clock(&clean, now)))
+    if cli(id).limit_phrases.iter().any(|phrase| lower.contains(phrase)) {
+        return Some(reset_in(&lower, now).or_else(|| reset_clock(&clean, now)));
+    }
+    if id == ProviderId::OpenCode && lower.contains("http 429") {
+        return reset_in(&lower, now).map(Some);
+    }
+    None
+}
+
+/// Whether a turn's error is a transient HTTP 429 / concurrency burst throttle rather than an exhausted account quota.
+pub fn is_burst_rate_limit(id: ProviderId, error: &str) -> bool {
+    if usage_limit(id, error, 0).is_some() {
+        return false;
+    }
+    let lower = strip_ansi(error).to_ascii_lowercase();
+    ["too many requests", "http 429", "status: 429", " 429 "].iter().any(|needle| lower.contains(needle))
 }
 
 // The CLI prints the account's local clock and IANA zone, which can differ from the engine's.
