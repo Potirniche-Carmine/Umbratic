@@ -776,7 +776,9 @@ impl Remote {
     }
 
     async fn forget_relay(&self) {
-        for id in held(&self.inner).kept.phones.iter().map(|p| p.id.clone()).collect::<Vec<_>>() {
+        // Read before the loop: a guard in a `for`'s own line is held through its body, which takes it again.
+        let ids: Vec<String> = held(&self.inner).kept.phones.iter().map(|p| p.id.clone()).collect();
+        for id in ids {
             self.forget(&id, true);
         }
         self.cancel_pair();

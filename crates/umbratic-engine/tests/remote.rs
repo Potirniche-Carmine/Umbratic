@@ -819,11 +819,14 @@ async fn a_phone_drives_the_engine_through_the_relay() {
     phone.handshake(noise::HELLO_SESSION, None).await;
     assert_eq!(phone.ask("board", json!({})).await["ok"], true);
 
-    // A pairing that is not finished in time ends, and so does one with three failed handshakes.
+    // A pairing that is not finished in time is replaced by a new one, and one with three failed handshakes ends.
     lock(&relay).pairing_lasts = 1500;
     let short = call(&engine, "remote.pair", json!({})).await;
     assert!(!short["pairing"].is_null());
-    until(&engine, "the pairing expired", |state| state["pairing"].is_null()).await;
+    until(&engine, "a new pairing replaced the expired one", |state| {
+        state["pairing"]["link"].is_string() && state["pairing"]["link"] != short["pairing"]["link"]
+    })
+    .await;
     lock(&relay).pairing_lasts = 0;
     let failing = call(&engine, "remote.pair", json!({})).await;
     let failing_link = failing["pairing"]["link"].as_str().unwrap().to_owned();
