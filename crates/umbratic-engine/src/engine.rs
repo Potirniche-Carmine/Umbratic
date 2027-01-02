@@ -5105,16 +5105,17 @@ mod tests {
             let asked = providers::Asked::read(&ev, to.downgrade()).unwrap();
             (asked, to, rx)
         };
-        let codex_ask = |tool: &str, input: Value| {
+        let agy_ask = |named: (&str, &str), input: Value, shown: (&str, &str)| {
             let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-            let asked = providers::Asked::by_codex(&json!({"tool_name": tool, "tool_input": input}), tx).unwrap();
-            (asked, rx)
+            let rule = providers::acp_allow_rule("Antigravity", named, &input, &[], shown);
+            (providers::Asked::by_acp(crate::link::fresh_token(), shown.0.to_owned(), shown.1.to_owned(), rule, tx), rx)
         };
+        let agy_runs = |command: &str| agy_ask(("run_command", "execute"), json!({"CommandLine": command}), ("Command", command));
 
         // Pending twins in the same project are answered when one is Always-allowed; another project stays pending.
         let (a1, _k1, mut r1) = claude_ask("cmd-1", "Bash", json!({"command": "git push"}));
-        let (a1_twin, mut r1_twin) = codex_ask("Bash", json!({"command": "git push"}));
-        let (a2_other, mut r2_other) = codex_ask("Bash", json!({"command": "git push"}));
+        let (a1_twin, mut r1_twin) = agy_runs("git push");
+        let (a2_other, mut r2_other) = agy_runs("git push");
         engine.asks_person(&ch1, &lead, a1);
         engine.asks_person(&ch1b, &lead, a1_twin);
         engine.asks_person(&ch2, &lead, a2_other);
@@ -5130,21 +5131,21 @@ mod tests {
 
         // Exact match only: another `git push` in project 1 auto-allows with no UI/flicker; variants still ask.
         let mut events = engine.events.subscribe();
-        let (exact, mut rx_exact) = codex_ask("Bash", json!({"command": "git push"}));
+        let (exact, mut rx_exact) = agy_runs("git push");
         engine.asks_person(&ch1, &lead, exact);
         assert_eq!(rx_exact.try_recv().unwrap(), true);
         assert!(engine.pending_for(&ch1).asking.is_none());
         assert!(events.try_recv().is_err(), "matched rule must not emit a channel event flicker");
 
         for variant in ["git push --force", "git push && rm x"] {
-            let (q, mut rx) = codex_ask("Bash", json!({"command": variant}));
+            let (q, mut rx) = agy_runs(variant);
             engine.asks_person(&ch1, &lead, q);
             assert!(rx.try_recv().is_err(), "{variant} must still ask");
             let asking_id = engine.pending_for(&ch1).asking.unwrap().id;
             engine.call("channels.allow", &json!({"channelId": ch1, "id": asking_id, "allow": false})).await.unwrap();
         }
 
-        // Tool-wide MCP rule per provider: Claude rule covers different inputs in Claude, not Codex.
+        // Tool-wide MCP rule per provider: Claude rule covers different inputs in Claude, not Antigravity.
         let (m1, _km1, mut rm1) = claude_ask("mcp-1", "mcp__notes__add", json!({"text": "first"}));
         engine.asks_person(&ch1, &lead, m1);
         assert_eq!(engine.pending_for(&ch1).asking.as_ref().unwrap().always.as_deref(), Some("add from notes"));
@@ -5155,11 +5156,12 @@ mod tests {
         engine.asks_person(&ch1, &lead, m2);
         assert!(rm2.try_recv().unwrap().contains("\"allow\""));
 
-        let (m_codex, mut rm_codex) = codex_ask("mcp__notes__add", json!({"text": "first"}));
-        engine.asks_person(&ch1, &lead, m_codex);
-        assert!(rm_codex.try_recv().is_err(), "Claude MCP rule must not cover Codex");
-        let codex_id = engine.pending_for(&ch1).asking.unwrap().id;
-        engine.call("channels.allow", &json!({"channelId": ch1, "id": codex_id, "allow": false})).await.unwrap();
+        let (m_agy, mut rm_agy) =
+            agy_ask(("call_mcp_tool", "other"), json!({"ServerName": "notes", "ToolName": "add", "Arguments": {"text": "first"}}), ("notes / add", "first"));
+        engine.asks_person(&ch1, &lead, m_agy);
+        assert!(rm_agy.try_recv().is_err(), "Claude MCP rule must not cover Antigravity");
+        let agy_id = engine.pending_for(&ch1).asking.unwrap().id;
+        engine.call("channels.allow", &json!({"channelId": ch1, "id": agy_id, "allow": false})).await.unwrap();
 
         // App rule covers Open app + Use app, NOT open with a command; user-writable app never gets an app rule.
         let installed_open = crate::apps::Described {
@@ -5225,7 +5227,7 @@ mod tests {
         let cmd_rule_id = items[2]["id"].as_str().unwrap().to_owned();
         let after_remove = engine.call("approvals.remove", &json!({"id": cmd_rule_id})).await.unwrap();
         assert_eq!(after_remove.as_array().unwrap().len(), 2);
-        let (q_again, mut rx_again) = codex_ask("Bash", json!({"command": "git push"}));
+        let (q_again, mut rx_again) = agy_runs("git push");
         engine.asks_person(&ch1, &lead, q_again);
         assert!(rx_again.try_recv().is_err(), "removed rule must ask again");
         let again_id = engine.pending_for(&ch1).asking.unwrap().id;

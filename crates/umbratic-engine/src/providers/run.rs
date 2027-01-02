@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -31,8 +30,6 @@ const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
 const ANTIGRAVITY_MIN_ACP_VERSION: &str = "1.5.0";
 /// How long Codex waits on one of Umbratic's tools: `finish_task` waits for the reviewer.
 const TOOL_TIMEOUT_SECS: u64 = 3600;
-/// How long Codex waits on its hook for the person's answer: a day.
-const ASK_WAITS_SECS: u64 = 86_400;
 /// How often Grok Build sends a call again that was answered "too many requests": as often as any other failed call.
 const GROK_RATE_LIMIT_ATTEMPTS: u64 = 15;
 /// The variable Grok Build reads settings from, laid over its own files.
@@ -1022,25 +1019,6 @@ pub(crate) fn toml_escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// What Codex is told so that it asks the person: the hook it runs where it would ask, which is this program
-/// (`binary --ask`), and that the hook is one it may run. Codex runs a hook only once it is told to trust it, and
-/// knows the one it was told of by a SHA-256 of what the hook is: `hook_hash` in its `hooks/src/engine/discovery.rs`,
-/// which hashes these fields as JSON with its keys in order. The trust is kept nowhere: it is told with the run, as
-/// the hook is. Should a later Codex know its hooks another way, it does not run this one, and goes without what it
-/// would have asked for.
-pub(crate) fn codex_hook(binary: &str, windows: bool) -> (String, String) {
-    // Codex hands the line to the person's shell, or to `cmd.exe`.
-    let cmd = if windows { format!("\"{binary}\" --ask") } else { format!("'{}' --ask", binary.replace('\'', "'\\''")) };
-    let hook = format!("hooks.PermissionRequest=[{{matcher=\".*\",hooks=[{{type=\"command\",command=\"{}\",timeout={ASK_WAITS_SECS}}}]}}]", toml_escape(&cmd));
-    let known = format!("{{\"event_name\":\"permission_request\",\"hooks\":[{{\"async\":false,\"command\":{},\"timeout\":{ASK_WAITS_SECS},\"type\":\"command\"}}],\"matcher\":\".*\"}}", Value::String(cmd));
-    let hash: String = Sha256::digest(known.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    // Codex names a hook by where it was told of it: what a run is told with `-c` is a file of no folder, which on
-    // Windows it puts on `C:`.
-    let places: &[&str] = if windows { &["C:\\<session-flags>\\config.toml", "C:\\<session-flags>/config.toml"] } else { &["/<session-flags>/config.toml"] };
-    let trusted: Vec<String> = places.iter().map(|p| format!("\"{}:permission_request:0:0\"={{trusted_hash=\"sha256:{hash}\"}}", toml_escape(p))).collect();
-    (hook, format!("hooks.state={{{}}}", trusted.join(",")))
-}
-
 pub(crate) fn encode_image(image: &MessageImage) -> Result<String, String> {
     let bytes = std::fs::read(&image.path).map_err(|e| format!("Could not read attached image {}: {e}.", image.path))?;
     Ok(crate::store::encode_base64(&bytes))
@@ -1148,7 +1126,8 @@ fn claude_arguments(turn: &Turn, model: Option<&str>, effort: Option<&str>, comp
 fn codex_arguments(turn: &Turn, model: Option<&str>, effort: Option<&str>, computer_allowed: bool) -> Result<(Vec<String>, Option<String>), String> {
     let mut args: Vec<String> = Vec::new();
     let mut add = |w: &[&str]| args.extend(w.iter().map(|s| (*s).to_owned()));
-    // Where it would ask a person it asks its hook, which asks the person (`ask.rs`); told `never`, it goes
+    // What its sandbox does not let it do goes to Codex's own reviewer on Auto, as Claude Code's auto mode decides for
+    // itself: nobody is at its terminal. What the reviewer refuses, the agent says in its reply. Told `never`, it goes
     // without whatever would need a yes.
     let asks = asks_person(turn);
     let (flag, mode) = match turn.access {
@@ -1165,6 +1144,9 @@ fn codex_arguments(turn: &Turn, model: Option<&str>, effort: Option<&str>, compu
         "-c",
         if asks { "approval_policy=\"on-request\"" } else { "approval_policy=\"never\"" },
     ]);
+    if asks {
+        add(&["-c", "approvals_reviewer=\"auto_review\""]);
+    }
     add(flag);
     if turn.session.is_some() {
         add(&["-c", mode]);
@@ -1213,10 +1195,6 @@ fn codex_arguments(turn: &Turn, model: Option<&str>, effort: Option<&str>, compu
         ] {
             args.extend(["-c".to_owned(), kv]);
         }
-    }
-    if asks {
-        let (hook, trusted) = codex_hook(&bridge_binary()?, cfg!(windows));
-        args.extend(["-c".into(), hook, "-c".into(), trusted]);
     }
     // What applies to the whole run goes before `resume`; `-` reads the prompt from stdin.
     if let Some(ses) = turn.session {
@@ -1522,13 +1500,6 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
     } else {
         cmd.env_remove(crate::mcp::ENV_COMPUTER_PORT).env_remove(crate::mcp::ENV_COMPUTER_TOKEN);
     }
-    let (hooked_to, mut hooked) = mpsc::unbounded_channel::<Heard>();
-    // A CLI that asks the person through a hook is told the turn's door, where the hook asks (`ask.rs`).
-    let door = if asks_person(&turn) && turn.provider == ProviderId::Codex { Some(crate::ask::Door::open(hooked_to).await?) } else { None };
-    match &door {
-        Some(d) => cmd.env(crate::ask::ENV, d.told()),
-        None => cmd.env_remove(crate::ask::ENV),
-    };
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -1569,7 +1540,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
     // `rollout` is the file a Codex turn's session is kept in, once found.
     let (mut last_doing, mut reported_session, mut rollout) = (None::<String>, None::<String>, None::<PathBuf>);
     // `said_apart`: an answer of this turn was told by itself already (`Turn::replies`).
-    // `whole_line`: false when a hook question or grace timer interrupted mid-line.
+    // `whole_line`: false when the grace timer interrupted mid-line.
     let (mut said_apart, mut whole_line, mut grace_armed) = (false, true, false);
     // Brief grace window after background tasks clear around a turn boundary so Claude can start its relay turn
     // before stdin closes with EOF.
@@ -1590,7 +1561,6 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
         }
         let line = tokio::select! {
             line = reader.read_until(b'\n', &mut line_buf) => line,
-            Some(asked) = hooked.recv(), if door.is_some() => { heard(asked); whole_line = false; continue; }
             _ = &mut grace, if grace_armed => { grace_armed = false; if let Some(l) = live { l.finish_grace(); } whole_line = false; continue; }
         };
         whole_line = true;
@@ -1700,7 +1670,7 @@ async fn run_inner(paths: &Paths, turn: Turn<'_>, allow_empty_reply: bool, mut h
     if let Some(l) = live {
         l.close();
     }
-    drop((answers_to, door));
+    drop(answers_to);
     if let Some(t) = stdin_task {
         let _ = t.await;
     }
@@ -1781,8 +1751,7 @@ async fn run_acp_turn(
             .env_remove(crate::mcp::ENV_TOKEN)
             .env_remove(crate::mcp::ENV_TOOLS)
             .env_remove(crate::mcp::ENV_COMPUTER_PORT)
-            .env_remove(crate::mcp::ENV_COMPUTER_TOKEN)
-            .env_remove(crate::ask::ENV);
+            .env_remove(crate::mcp::ENV_COMPUTER_TOKEN);
         if let Some(bounds) = turn.sandbox.filter(|_| crate::sandbox::private(turn.provider, turn.model)) {
             cmd.envs(crate::sandbox::private_folders(bounds.data, &home())?);
         }

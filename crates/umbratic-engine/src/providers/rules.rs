@@ -71,8 +71,8 @@ pub struct Asked {
 enum Answers {
     /// To Claude Code, which reads it as a line, with what the tool was given handed back as it is.
     Claude { input: Value, to: mpsc::WeakUnboundedSender<String> },
-    /// To the hook that asked for its CLI (`ask.rs`).
-    Hook(oneshot::Sender<bool>),
+    /// To what waits for it: an ACP CLI's turn, or Umbratic's computer tools.
+    Waiting(oneshot::Sender<bool>),
 }
 
 pub(crate) fn text_of(value: &Value) -> Option<String> {
@@ -329,31 +329,14 @@ impl Asked {
         })
     }
 
-    /// Codex's question, as it writes it to its `PermissionRequest` hook: a command, or a tool with what Codex
-    /// would ask a person about it.
-    pub(crate) fn by_codex(event: &Value, to: oneshot::Sender<bool>) -> Option<Asked> {
-        let tool = event["tool_name"].as_str()?;
-        let input = &event["tool_input"];
-        // Only a shell command or a patch is all of what is run; any other tool is shown everything it was given.
-        let command = text_of(&input["command"]).filter(|_| tool == "Bash" || tool == "apply_patch");
-        let shown_detail = whole(&command.or_else(|| given(input)).unwrap_or_default());
-        let always = match tool {
-            "Bash" => input["command"].as_str().and_then(|cmd| command_rule(cmd, &shown_detail, input, None)),
-            "apply_patch" => None,
-            _ => parse_mcp_name(tool).and_then(|(server, name)| mcp_rule("codex", server, name)),
-        };
-        // Codex gives its questions no name of their own.
-        Some(Asked { id: crate::link::fresh_token(), tool: tool.to_owned(), detail: shown_detail, questions: None, app: None, always, to: Answers::Hook(to) })
-    }
-
     /// An ACP CLI's permission question (`session/request_permission`): answered over the ACP stream.
     pub(crate) fn by_acp(id: String, tool: String, detail: String, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool, detail, questions: None, app: None, always, to: Answers::Hook(to) }
+        Asked { id, tool, detail, questions: None, app: None, always, to: Answers::Waiting(to) }
     }
 
     /// Host-enforced approval for opening an app, or using an open one, via `umbratic_computer` in `Access::Auto`.
     pub(crate) fn by_computer(id: String, (tool, detail): (&str, String), app: AskApp, always: Option<AllowRule>, to: oneshot::Sender<bool>) -> Asked {
-        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), always, to: Answers::Hook(to) }
+        Asked { id, tool: tool.to_owned(), detail, questions: None, app: Some(app), always, to: Answers::Waiting(to) }
     }
 
     /// Tells the CLI the person's answer: to questions, what they chose for each, by its text; without any, or not
@@ -374,13 +357,13 @@ impl Asked {
                 let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": self.id, "response": said}});
                 to.upgrade().is_some_and(|to| to.send(format!("{line}\n")).is_ok())
             }
-            Answers::Hook(to) => to.send(allow).is_ok(),
+            Answers::Waiting(to) => to.send(allow).is_ok(),
         }
     }
 }
 
-/// Whether a turn's CLI asks the person before it uses a tool that needs a yes, instead of going without it: Claude
-/// Code and Codex on Auto, where the engine shows the question (`Turn::asks`). On Read nothing that needs a yes is
+/// Whether a turn's CLI asks the person before it uses a tool that needs a yes, instead of going without it: on
+/// Auto, where the engine shows the question (`Turn::asks`). Codex asks its own reviewer there. On Read nothing that needs a yes is
 /// done, and Full access asks nothing.
 pub(crate) fn asks_person(turn: &Turn) -> bool {
     turn.asks && turn.access == Access::Auto

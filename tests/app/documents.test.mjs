@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {isVideo, pageLayout, pagePixels, pagesInView, parseDelimited, previewKind, videoPage, videoParts, videoType} from '../../packages/app/src/documents.ts';
+import {isVideo, pageLayout, pagePixels, pagesInView, parseDelimited, previewKind, videoPage, videoParts, videoType, withPlayableMedia} from '../../packages/app/src/documents.ts';
 
 test('previewKind names the text files that have a preview', () => {
   assert.equal(previewKind('README.MD'), 'markdown');
@@ -42,4 +42,18 @@ test('a video is read a piece at a time, and stops when the viewer is closed or 
   assert.equal(await videoParts(10, load, () => undefined, () => true), null);
   await assert.rejects(videoParts(12, load, () => undefined, () => false), /could not be read/);
   assert.match(videoPage(parts, 'video/mp4', '#000000', '#ffffff'), /\["MDEyMw==","NDU2Nw==","ODk="\]/);
+});
+
+test('a video written into a page is handed over as a Blob, and any other page stays as it is', () => {
+  const plain = '<p>src="data:image/png;base64,AA=="</p><video src="film.mp4"></video>';
+  assert.equal(withPlayableMedia(plain), plain);
+  const page = '<video controls src="data:video/mp4;base64,AQID#t=0.1"></video>';
+  const shown = withPlayableMedia(page);
+  assert.ok(shown.startsWith(page));
+  const media = {src: '', loads: 0, getAttribute: () => 'data:video/mp4;base64,AQID#t=0.1', querySelectorAll: () => [], load() { this.loads++; }};
+  const blobs = [];
+  new Function('document', 'URL', 'Blob', shown.slice(page.length).replace(/<\/?script>/g, ''))(
+    {querySelectorAll: () => [media]}, {createObjectURL: blob => `blob:${blobs.push(blob)}`},
+    function Blob(parts, options) { return {bytes: [...parts[0]], type: options.type}; });
+  assert.deepEqual([media.src, media.loads, blobs], ['blob:1#t=0.1', 1, [{bytes: [1, 2, 3], type: 'video/mp4'}]]);
 });

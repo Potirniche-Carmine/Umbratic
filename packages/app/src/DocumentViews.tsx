@@ -1,7 +1,7 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
-import {joined, pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType} from './documents';
+import {joined, pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType, withPlayableMedia} from './documents';
 import {noFocusRing, web, whyNoVideo} from './host';
 import {Markdown} from './Markdown';
 import {NativePage} from './NativePage';
@@ -235,8 +235,9 @@ const dropBlobUrl = (url: string | null) => {
   if (url?.startsWith('blob:') && hasUrl && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
 };
 
-export function HtmlPreview({html, title}: {html: string; title: string}) {
+export function HtmlPreview({html: source, title}: {html: string; title: string}) {
   const styles = useStyles();
+  const html = useMemo(() => withPlayableMedia(source), [source]);
   const blobUrl = useMemo(() => (web ? makeBlobUrl([html], 'text/html;charset=utf-8') : null), [html]);
   useEffect(() => () => dropBlobUrl(blobUrl), [blobUrl]);
   // Fall back to data: URI only when Blob URLs are unavailable; `sandbox` omits `allow-same-origin` so the frame gets an opaque origin.

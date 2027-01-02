@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! `umbratic-engine [--port <n>] [--web <folder>] [--owned] [--server]`, and `--mcp-bridge` and `--ask`, which a CLI starts.
+//! `umbratic-engine [--port <n>] [--web <folder>] [--owned] [--server]`, and `--mcp-bridge`, which a CLI starts.
 //!
 //! Prints one line when it is listening, `{"url": "ws://127.0.0.1:<port>/ws", "key": "<64 hex digits>"}`, which is
 //! how the app that started it finds it and gets the key that opens that socket (`link.rs`).
@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use umbratic_engine::engine::Engine;
 use umbratic_engine::link::Key;
 use umbratic_engine::logging::{self, Level};
-use umbratic_engine::{ask, mcp, providers, remote, server};
+use umbratic_engine::{mcp, providers, remote, server};
 
 /// How long an engine waits for the one before it to let go of the data folder.
 const HANDOVER: Duration = Duration::from_secs(5);
@@ -211,9 +211,9 @@ async fn terminated() {
 #[cfg(all(windows, not(debug_assertions)))]
 fn attach_parent_console_if_interactive() {
     // Release builds use the Windows GUI subsystem so launching the engine from Umbratic.exe (or from a CLI as
-    // `--mcp-bridge` / `--ask`) never allocates or flashes a console window. When run directly in a terminal without
+    // `--mcp-bridge`) never allocates or flashes a console window. When run directly in a terminal without
     // redirected stdout (e.g. `--web`), attach to the parent console so its output still appears there.
-    let owned_or_helper = std::env::args().skip(1).any(|arg| matches!(arg.as_str(), "--owned" | "--mcp-bridge" | "--ask"));
+    let owned_or_helper = std::env::args().skip(1).any(|arg| matches!(arg.as_str(), "--owned" | "--mcp-bridge"));
     if owned_or_helper {
         return;
     }
@@ -236,17 +236,12 @@ fn attach_parent_console_if_interactive() {
 fn main() -> ExitCode {
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console_if_interactive();
-    // A CLI's hook, which asks the person for it (`ask.rs`): what it ends with is its answer too.
     // `ssh`'s SSH_ASKPASS, for a server over SSH (`remote/ssh.rs`): it gives the question as the one argument.
     if let Some(told) = std::env::var(remote::ssh::ASK_ENV).ok().filter(|told| !told.is_empty()) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
         return ExitCode::from(runtime.block_on(remote::ssh::run_askpass(&told)));
     }
     let first_arg = std::env::args().nth(1);
-    if first_arg.as_deref() == Some("--ask") {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");
-        return ExitCode::from(runtime.block_on(ask::run_hook()));
-    }
     // Each CLI's MCP stdio bridge is a tiny single-client relay: avoid spawning 2-8 worker threads per CLI.
     if first_arg.as_deref() == Some("--mcp-bridge") {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("Failed to start Tokio runtime");

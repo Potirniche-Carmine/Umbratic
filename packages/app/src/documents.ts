@@ -132,4 +132,24 @@ video.src=URL.createObjectURL(new Blob([bytes],{type:${JSON.stringify(type)}}));
 </script>`;
 }
 
+/** An agent's page whose videos and sounds play in WebKit, which plays none written into a page as a `data:` address:
+ * each is handed over as a Blob once the page is read. */
+export function withPlayableMedia(html: string): string {
+  if (!/\bsrc\s*=\s*["']?data:(?:video|audio)\//i.test(html)) return html;
+  return `${html}<script>
+for(const media of document.querySelectorAll('video,audio')){
+  let moved=false;
+  for(const each of [media,...media.querySelectorAll('source')]){
+    const [src,start]=(each.getAttribute('src')||'').split('#'),head=/^data:((?:video|audio)\\/[^,]*);base64,/i.exec(src);
+    if(!head)continue;
+    const text=atob(src.slice(head[0].length)),bytes=new Uint8Array(text.length);
+    for(let i=0;i<text.length;i++)bytes[i]=text.charCodeAt(i);
+    each.src=URL.createObjectURL(new Blob([bytes],{type:head[1]}))+(start?'#'+start:'');
+    moved=true;
+  }
+  if(moved)media.load();
+}
+</script>`;
+}
+
 export const UNPLAYABLE = 'This video could not be played here.';

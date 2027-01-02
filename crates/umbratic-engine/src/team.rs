@@ -540,7 +540,8 @@ pub const NAME_CHAT: &str = "As soon as you have understood the first request, c
 pub const PICTURES: &str =
     "To show a picture that is a file on this computer, such as a screenshot, write `![what it shows](/full/path.png)` on a line of its own in your reply: \
      it is drawn there, on the person's phone too. PNG, JPEG, GIF and WebP work. \
-     Show a video the same way: MP4, MOV and WebM up to 64 MB play when the person presses them.";
+     Show a video the same way: MP4, MOV and WebM up to 64 MB play when the person presses them. \
+     Give the video file itself, and never a page made to hold it.";
 
 /// Lightweight initial brief when running directly with a single CLI ("you are the Lead").
 pub fn direct_brief(folder: &str, extra_folders: &[String], person: &str, connected: Option<&[&str]>, (self_provider, self_model): (&str, &str)) -> String {

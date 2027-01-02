@@ -55,9 +55,7 @@ use limits::{
 #[cfg(test)]
 use rules::answered_by_access;
 #[cfg(test)]
-use run::{
-    acp_launch, arguments, check_antigravity_version_str, codex_hook, grok_config, is_retryable_acp_startup_error, opencode_config, sandbox_starts, toml_escape,
-};
+use run::{acp_launch, arguments, check_antigravity_version_str, grok_config, is_retryable_acp_startup_error, opencode_config, sandbox_starts, toml_escape};
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -68,7 +66,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::model::{Access, Account, AskOption, AskQuestion, Browser, Limit, MessageImage, Model, ProviderId, StepAct, StepKind, DEFAULT};
     use serde_json::{json, Value};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
 
     fn feed(provider: ProviderId, lines: &[Value]) -> (Progress, Vec<String>) {
         let mut progress = Progress::default();
@@ -642,18 +640,12 @@ pub(crate) mod tests {
             let ev = json!({"type": "control_request", "request_id": "r-1", "request": {"subtype": "can_use_tool", "tool_name": tool, "display_name": display, "input": input}});
             Asked::read(&ev, to.downgrade()).unwrap()
         };
-        let codex = |tool: &str, input: Value| {
-            let (tx, _rx) = oneshot::channel();
-            Asked::by_codex(&json!({"tool_name": tool, "tool_input": input}), tx).unwrap()
-        };
 
         // Shell commands match across CLIs by exact raw command text, never by display name.
         let c_bash = claude("Bash", "Anything the agent wrote", json!({"command": "git push"})).always.unwrap();
-        let x_bash = codex("Bash", json!({"command": "git push"})).always.unwrap();
         let a_exec = acp_allow_rule("Antigravity", ("run_command", "execute"), &json!({"CommandLine": "git push"}), &[], ("Command", "git push")).unwrap();
         assert_eq!(c_bash.kind, "command");
         assert_eq!(c_bash.key, "git push");
-        assert_eq!(c_bash.key, x_bash.key);
         assert_eq!(c_bash.key, a_exec.key);
         assert_eq!(c_bash.label(), "git push");
         assert!(c_bash.project);
@@ -675,7 +667,6 @@ pub(crate) mod tests {
         // MCP tools are tool-wide per provider, with readable tool name and server detail.
         let c_mcp = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "a"})).always.unwrap();
         let c_mcp2 = claude("mcp__notes__add", "mcp__notes__add", json!({"text": "different"})).always.unwrap();
-        let x_mcp = codex("mcp__notes__add", json!({"text": "a"})).always.unwrap();
         let a_mcp = acp_allow_rule(
             "Antigravity",
             ("call_mcp_tool", "other"),
@@ -686,12 +677,11 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(c_mcp.kind, "tool");
         assert_eq!(c_mcp.key, c_mcp2.key);
-        assert_ne!(c_mcp.key, x_mcp.key);
         assert_ne!(c_mcp.key, a_mcp.key);
         assert_eq!((c_mcp.name.as_str(), c_mcp.detail.as_deref()), ("add", Some("notes")));
         assert_eq!(c_mcp.label(), "add from notes");
 
-        // None for AskUserQuestion, ExitPlanMode, apply_patch, other tools, empty keys, and cut-short questions.
+        // None for AskUserQuestion, ExitPlanMode, other tools, empty keys, and cut-short questions.
         assert!(claude(
             "AskUserQuestion",
             "AskUserQuestion",
@@ -700,7 +690,6 @@ pub(crate) mod tests {
         .always
         .is_none());
         assert!(claude("ExitPlanMode", "ExitPlanMode", json!({"plan": "Do it"})).always.is_none());
-        assert!(codex("apply_patch", json!({"command": "*** Begin Patch"})).always.is_none());
         assert!(claude("WebFetch", "WebFetch", json!({"url": "https://example.com"})).always.is_none());
         assert!(claude("Bash", "Bash", json!({"command": "   "})).always.is_none());
         assert!(claude("Write", "Write", json!({"file_path": ""})).always.is_none());
@@ -798,15 +787,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(claude_multi.detail, multiline);
-
-        let (tx, _rx) = oneshot::channel();
-        let codex_multi = Asked::by_codex(&json!({"tool_name": "Bash", "tool_input": {"command": multiline}}), tx).unwrap();
-        assert_eq!(codex_multi.detail, multiline);
-
-        // A Codex tool that is not the shell shows everything it was given, not its description alone.
-        let (tx, _rx) = oneshot::channel();
-        let tool = Asked::by_codex(&json!({"tool_name": "mcp__x__run", "tool_input": {"description": "Tidy up", "command": "rm -rf /tmp/x"}}), tx).unwrap();
-        assert!(tool.detail.contains("Tidy up") && tool.detail.contains("rm -rf /tmp/x"), "{}", tool.detail);
 
         assert_eq!(whole("  alpha\nbeta  "), "alpha\nbeta");
         assert_eq!(visible("echo a\r\necho b\rrm \u{202E}x\u{200B}\ty"), "echo a\necho b\\u{000D}rm \\u{202E}x\\u{200B}\ty");
@@ -1798,7 +1778,7 @@ cat > /dev/null
         let quiet_lead =
             Turn { bridge: Some(BridgeEnv { port: 1, token: "t", lead: true, allow_subagents: true }), ..turn(ProviderId::Claude, Access::Read, None) };
         assert!(line(quiet_lead).contains("--permission-prompts none --permission-mode dontAsk --model"));
-        // Codex asks through a hook it is told with the run, and to trust: on Auto (including channel leads).
+        // Codex asks its own reviewer, and never the person: on Auto (including channel leads).
         let codex = |access, lead| Turn {
             asks: true,
             bridge: Some(BridgeEnv { port: 1, token: "t", lead, allow_subagents: true }),
@@ -1806,28 +1786,15 @@ cat > /dev/null
         };
         for asked_turn in [codex(Access::Auto, false), codex(Access::Auto, true)] {
             let asked = line(asked_turn);
-            assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" --sandbox workspace-write --model m "));
-            let (hook, trusted) = codex_hook(&bridge_binary().unwrap(), cfg!(windows));
-            assert!(asked.contains(&format!(" -c {hook} -c {trusted}")), "{asked}");
+            assert!(asked.starts_with("exec --json --skip-git-repo-check --color never -c approval_policy=\"on-request\" -c approvals_reviewer=\"auto_review\" --sandbox workspace-write --model m "));
+            assert!(!asked.contains("hooks."), "{asked}");
         }
         for quiet in [codex(Access::Read, false), codex(Access::Read, true), codex(Access::Full, false), codex(Access::Full, true)] {
             let told = line(quiet);
-            assert!(told.contains("approval_policy=\"never\"") && !told.contains("hooks."), "{told}");
+            assert!(told.contains("approval_policy=\"never\"") && !told.contains("approvals_reviewer"), "{told}");
         }
         assert!(acp_launch(&Turn { asks: true, ..turn(ProviderId::Grok, Access::Auto, None) }, false).1.asks);
         assert!(!acp_launch(&Turn { asks: true, ..turn(ProviderId::Grok, Access::Full, None) }, false).1.asks);
-        // The hook is this program, as the shell that runs it reads it, and trusted by the hash Codex 0.178.0 gives
-        // it (its `hooks/list`).
-        let (hook, trusted) = codex_hook("/Applications/Umbratic.app/Contents/MacOS/umbratic-engine", false);
-        assert_eq!(
-            hook,
-            "hooks.PermissionRequest=[{matcher=\".*\",hooks=[{type=\"command\",command=\"'/Applications/Umbratic.app/Contents/MacOS/umbratic-engine' --ask\",timeout=86400}]}]"
-        );
-        assert_eq!(trusted, "hooks.state={\"/<session-flags>/config.toml:permission_request:0:0\"={trusted_hash=\"sha256:ac60e3aa191bfd1bf84ed56a57dc3ae7fba6960d0338a59ec1f63de03042be33\"}}");
-        let (hook, trusted) = codex_hook("C:\\Program Files\\Umbratic\\umbratic-engine.exe", true);
-        assert!(hook.contains("command=\"\\\"C:\\\\Program Files\\\\Umbratic\\\\umbratic-engine.exe\\\" --ask\""), "{hook}");
-        assert!(trusted.starts_with("hooks.state={\"C:\\\\<session-flags>\\\\config.toml:permission_request:0:0\"={trusted_hash=\"sha256:"), "{trusted}");
-        assert!(codex_hook("/it's/engine", false).0.contains("command=\"'/it'\\\\''s/engine' --ask\""));
         let leading = |provider| Turn { teammates: true, ..turn(provider, Access::Auto, None) };
         assert_eq!(
             line(leading(ProviderId::Claude)),
