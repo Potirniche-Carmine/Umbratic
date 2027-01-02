@@ -35,7 +35,7 @@ function dmAgent(seat: Seat, name: string): Agent {
 export type ChatProps = {
   channel: Channel; teamAgents: Agent[]; providers: Provider[]; userName: string; suggestReplies: boolean;
   messages: Message[] | undefined; tasks: Task[] | undefined; activity: Record<string, Activity> | undefined;
-  loading: boolean; hasMoreEarlier: boolean; loadingEarlier: boolean; automations: Automation[]; steps: StepsSource;
+  loading: boolean; hasMoreEarlier: boolean; loadingEarlier: boolean; automations: Automation[]; onOpenAutomation: (automation: Automation) => void; steps: StepsSource;
   /** Whether the computer can be reached now. */
   connected: boolean;
   error: string | null; onDismissError: () => void;
@@ -127,7 +127,7 @@ export const ChatScreen = memo(function ChatScreen(props: ChatProps) {
         landing={null} providers={providers} activity={props.activity ?? NOBODY} userName={props.userName} direct={direct}
         loading={props.loading} hasMoreEarlier={props.hasMoreEarlier} loadingEarlier={props.loadingEarlier} onLoadEarlier={props.onLoadEarlier}
         steps={props.steps} onSend={onSend} onOpenThreads={noop} onOpenAgent={openAgent}
-        onOpenTask={props.onOpenTask} automations={props.automations}
+        onOpenTask={props.onOpenTask} automations={props.automations} onOpenAutomation={props.onOpenAutomation}
         queued={channel.queued} sent={channel.sent} read={channel.read} />
     </View>
     {props.error ? <Text accessibilityRole="alert" style={styles.error} onPress={props.onDismissError}>{props.error}</Text> : null}

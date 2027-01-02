@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {automationRun, byNextRun, deletingWords, formSchedule, nextRunWords, queuedMessagePreview, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords} from '../../packages/app/src/schedules.ts';
+import {automationRun, byNextRun, deletingWords, formSchedule, nextRunWords, queuedMessagePreview, readTime, scheduledBy, scheduledLine, scheduleForm, scheduleWords, timeWords, withDay, withWindow} from '../../packages/app/src/schedules.ts';
 import {automationRunnerLabel} from '../../packages/app/src/team.ts';
 
 // Local times, so the words are the same in any time zone the tests run in. Tuesday 15 December 2026, 10:00.
 const at = (month, day, hours, minutes = 0, year = 2026) => new Date(year, month - 1, day, hours, minutes).getTime();
 const NOW = at(12, 15, 10);
+
+test('the editors switch days and a window', () => {
+  const form = scheduleForm({kind: 'weekly', days: ['fri'], time: '09:00'}, NOW);
+  assert.deepEqual(withDay(form, 'mon'), {days: ['fri', 'mon']});
+  assert.deepEqual(withDay(form, 'fri'), {days: []});
+  assert.deepEqual(withWindow({...form, until: '9:00 AM'}), {window: true, until: '10:00 AM'});
+  assert.deepEqual(withWindow({...form, until: '11:30 AM'}), {window: true, until: '11:30 AM'});
+  assert.deepEqual(withWindow({...form, window: true}), {window: false});
+});
 
 test('a schedule is said in words', () => {
   assert.equal(scheduleWords({kind: 'weekly', days: ['fri'], time: '09:00'}), 'Fridays at 9:00 AM');

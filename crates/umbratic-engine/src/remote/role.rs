@@ -17,6 +17,9 @@ const METHODS: &[(&str, &[&str])] = &[
     ("snapshot", &["fast"]),
     ("board", &[]),
     ("automations.list", &[]),
+    ("automations.set", &["id", "title", "prompt", "schedule", "model", "paused"]),
+    ("automations.remove", &["id"]),
+    ("automations.run", &["id"]),
     ("skills.list", &[]),
     ("skills.get", &["name"]),
     ("projects.create", &["name", "folder"]),
@@ -192,6 +195,10 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
                     return Err(REFUSED.to_owned());
                 }
             }
+        }
+        // A null model is the chat's team, not a param left out.
+        "automations.set" if params.get("model").is_some_and(Value::is_null) => {
+            kept.insert("model".to_owned(), Value::Null);
         }
         // Nothing but the settings listed: a change of none of them is no change.
         "settings.set" => {
@@ -455,7 +462,6 @@ mod tests {
             "skills.read",
             "skills.save",
             "skills.remove",
-            "automations.run",
         ] {
             assert!(!allowed(method), "{method}");
         }
@@ -483,6 +489,9 @@ mod tests {
                 && allowed("channels.git")
                 && allowed("skills.list")
                 && allowed("skills.get")
+                && allowed("automations.set")
+                && allowed("automations.remove")
+                && allowed("automations.run")
         );
         // A phone dictates with the computer's model, sending what its own microphone heard, never opening the computer's.
         assert!(allowed("dictation.feed") && allowed("dictation.transcribe") && !allowed("dictation.devices"));
@@ -599,6 +608,9 @@ mod tests {
             narrow(&engine, "projects.update", &json!({"id": "p1", "name": "Renamed", "folder": "/etc", "picture": "/etc/passwd"})).await,
             Ok(json!({"id": "p1", "name": "Renamed"}))
         );
+        // An automation handed back to the team says so with null; one only paused says nothing of its model.
+        assert_eq!(narrow(&engine, "automations.set", &json!({"id": "a", "model": null, "channelId": "c"})).await, Ok(json!({"id": "a", "model": null})));
+        assert_eq!(narrow(&engine, "automations.set", &json!({"id": "a", "paused": true})).await, Ok(json!({"id": "a", "paused": true})));
         let path = json!({"channelId": "c", "body": "hi", "images": [{"uri": "/Users/ada/.ssh/id_ed25519"}]});
         assert_eq!(narrow(&engine, "send", &path).await, Err(REFUSED.to_owned()));
         let file = json!({"channelId": "c", "body": "hi", "images": [{"uri": "file:///etc/passwd"}]});

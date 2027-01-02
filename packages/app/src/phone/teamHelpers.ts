@@ -72,10 +72,10 @@ export function limitRingColor(
   return providerId === 'claude' ? palette.claude : providerId === 'antigravity' ? palette.antigravityRing : palette.text;
 }
 
-/** Drops screens whose project or chat is gone once the snapshot is loaded, and any model picker opened over one. */
-export function pruneScreens<S extends {kind: string; projectId?: string; channelId?: string}>(
+/** Drops screens whose project, chat or automation is gone once the snapshot is loaded, and any model picker opened over one. */
+export function pruneScreens<S extends {kind: string; projectId?: string; channelId?: string; automationId?: string}>(
   screens: S[],
-  state: {projectIds: ReadonlySet<string>; channelIds: ReadonlySet<string>; hasOpenChannel: boolean; creatingChat: boolean},
+  state: {projectIds: ReadonlySet<string>; channelIds: ReadonlySet<string>; automationIds: ReadonlySet<string>; hasOpenChannel: boolean; creatingChat: boolean},
 ): S[] {
   const kept: S[] = [];
   let prevKept = true;
@@ -84,6 +84,7 @@ export function pruneScreens<S extends {kind: string; projectId?: string; channe
     if (screen.kind === 'project' || screen.kind === 'notes' || screen.kind === 'dmChats') keep = screen.projectId !== undefined && state.projectIds.has(screen.projectId);
     else if (screen.kind === 'chat') keep = state.hasOpenChannel || state.creatingChat;
     else if (screen.kind === 'team' || screen.kind === 'task') keep = screen.channelId !== undefined && state.channelIds.has(screen.channelId);
+    else if (screen.kind === 'automation') keep = screen.automationId !== undefined && state.automationIds.has(screen.automationId);
     else if (screen.kind === 'model') keep = prevKept;
     if (keep) kept.push(screen);
     prevKept = keep;

@@ -46,7 +46,7 @@ export function environmentPresence(state: RemoteState | undefined): Environment
 
 /** What another computer lets this one do, as it lets a phone (`crates/umbratic-engine/src/remote/role.rs`). */
 export const REMOTE_METHODS: readonly (keyof Methods)[] = [
-  'snapshot', 'board', 'automations.list', 'skills.list', 'skills.get',
+  'snapshot', 'board', 'automations.list', 'automations.set', 'automations.remove', 'automations.run', 'skills.list', 'skills.get',
   'projects.create', 'projects.update', 'projects.remove',
   'channels.open', 'channels.earlier', 'channels.read', 'channels.create',
   'channels.rename', 'channels.remove', 'channels.autoContinue', 'channels.continue', 'channels.git', 'team.set', 'providers.limits',

@@ -2,12 +2,11 @@
  * The phone's Settings: the open computer (how it is reached, and the few of its settings a phone may change),
  * the phone's own notifications and appearance, and Unpair.
  */
-import React, {useEffect, useState, type ReactNode} from 'react';
-import {ActionSheetIOS, Alert, AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, View} from 'react-native';
+import React, {useEffect, useState} from 'react';
+import {Alert, AppState, Linking, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {AUTO_ARCHIVE_CHOICES, autoArchiveCaption, autoArchiveLabel} from '../archive';
 import {Avatar} from '../Avatar';
 import {dmModels} from '../dms';
-import {Icon} from '../Icon';
 import type {NoticeKind} from '../notify';
 import type {KeepAwake, Provider, Settings, Theme} from '../protocol';
 import type {RemoteState, StoredPairing} from '../remote/client';
@@ -17,7 +16,7 @@ import {seatName} from './Lists';
 import {noticeStatus, type NoticeStatus} from './native';
 import type {PhonePrefs} from './prefs';
 import {removeDmModel} from './teamHelpers';
-import {Bar, GlyphButton, Heading, WideButton} from './ui';
+import {Bar, choose, GlyphButton, Group, Heading, Line, Toggle, WideButton} from './ui';
 
 const KEEP_AWAKE: {id: KeepAwake; label: string}[] = [{id: 'off', label: 'Off'}, {id: 'working', label: 'While working'}, {id: 'always', label: 'Always'}];
 const BOARD_HOURS: {hours: number; label: string}[] = [{hours: 12, label: '12 hours'}, {hours: 24, label: '24 hours'}, {hours: 168, label: '7 days'}];
@@ -29,15 +28,6 @@ const THEMES: {id: Theme; label: string}[] = [{id: 'system', label: 'System'}, {
 /** How the phone reaches a computer: over Tailscale, where the computer is its own relay, or through a relay. */
 export function reachedThrough(pairing: Pick<StoredPairing, 'relay' | 'computerDns'>): string {
   return pairing.computerDns || pairing.relay.startsWith('http://') ? 'Tailscale' : relayHost(pairing.relay);
-}
-
-/** Picks one of `choices` from an action sheet, the chosen one ticked. */
-function choose<T>(title: string, choices: {label: string; value: T}[], chosen: T, pick: (value: T) => void) {
-  const options = [...choices.map(choice => (choice.value === chosen ? `${choice.label} ✓` : choice.label)), 'Cancel'];
-  ActionSheetIOS.showActionSheetWithOptions({title, options, cancelButtonIndex: choices.length}, index => {
-    const hit = choices.at(index);
-    if (hit) pick(hit.value);
-  });
 }
 
 export function PhoneSettings({computer, pairing, state, settings, providers = [], connected, prefs, onPrefs, onSet, onRename, onUnpair, onLimits, onAddDmModel}: {
@@ -147,46 +137,13 @@ function stateWords(state: RemoteState): string | null {
   }
 }
 
-function Group({children}: {children: ReactNode}) {
-  const styles = useStyles();
-  return <View style={styles.group}>{children}</View>;
-}
-
-/** A row: its name, and its value or a tick; with `onPress` a button. */
-function Line({label, value, checked, chevron, onPress, first, disabled}: {
-  label: string; value?: string; checked?: boolean; chevron?: boolean; onPress?: () => void; first?: boolean; disabled?: boolean;
-}) {
-  const {colors} = useTheme(); const styles = useStyles();
-  const body = <>
-    <Text style={[styles.name, styles.grow, disabled && styles.dim]}>{label}</Text>
-    {value !== undefined ? <Text numberOfLines={1} style={styles.value}>{value}</Text> : null}
-    {checked ? <Icon name="check" size={18} color={colors.text} /> : null}
-    {chevron ? <Icon name="chevronRight" size={16} color={colors.muted} /> : null}
-  </>;
-  if (!onPress) return <View style={[styles.setting, !first && styles.rule]}>{body}</View>;
-  return <Pressable accessibilityRole="button" accessibilityState={{disabled, selected: checked}} disabled={disabled} onPress={onPress}
-    style={({pressed}) => [styles.setting, !first && styles.rule, pressed && styles.pressed]}>{body}</Pressable>;
-}
-
-function Toggle({label, value, onChange, first, disabled}: {label: string; value: boolean; onChange: (on: boolean) => void; first?: boolean; disabled?: boolean}) {
-  const styles = useStyles();
-  return <View style={[styles.setting, !first && styles.rule]}>
-    <Text style={[styles.name, styles.grow, disabled && styles.dim]}>{label}</Text>
-    <Switch accessibilityLabel={label} value={value} disabled={disabled} onValueChange={onChange} />
-  </View>;
-}
-
 const useStyles = themed(colors => StyleSheet.create({
   screen: {flex: 1, backgroundColor: colors.bg},
   list: {paddingBottom: 32},
-  group: {marginHorizontal: 16, marginBottom: 8, borderRadius: 12, backgroundColor: colors.panel, overflow: 'hidden'},
   setting: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 10},
   rule: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
   name: {fontSize: 17, color: colors.text},
   grow: {flex: 1},
-  dim: {opacity: 0.45},
-  value: {flexShrink: 1, fontSize: 17, color: colors.muted, textAlign: 'right'},
   caption: {fontSize: 13, lineHeight: 18, color: colors.muted, paddingHorizontal: 24, marginTop: -2, marginBottom: 8},
-  pressed: {backgroundColor: colors.fill},
   unpair: {marginTop: 24, marginHorizontal: 16},
 }));

@@ -9,28 +9,15 @@ import {ModelPicker} from './ModelPicker';
 import {Portal} from './Portal';
 import {ProviderMark} from './ProviderMark';
 import type {Automation, Provider, Schedule, Seat, UmbraticSkill} from './protocol';
-import {DAY_LETTERS, DAYS, formSchedule, nextHourWords, readTime, scheduleForm, type ScheduleForm} from './schedules';
+import {DAY_LETTERS, DAYS, formSchedule, SCHEDULE_KINDS, scheduleForm, withDay, withWindow, type ScheduleForm} from './schedules';
 import {automationRunnerLabel} from './team';
 import {themed, useTheme} from './theme';
-
-const KINDS: {id: Schedule['kind']; label: string}[] = [
-  {id: 'once', label: 'Once'}, {id: 'daily', label: 'Daily'}, {id: 'weekly', label: 'Weekly'}, {id: 'every', label: 'Every N hours'},
-];
 
 export type AutomationChange = {title: string; prompt: string; schedule: Schedule; model: Seat | null};
 
 function ScheduleWhen({form, onChange}: {form: ScheduleForm; onChange: (part: Partial<ScheduleForm>) => void}) {
   const {colors} = useTheme();
   const styles = useStyles();
-  const toggleDay = (day: string) => onChange({days: form.days.includes(day) ? form.days.filter(each => each !== day) : [...form.days, day]});
-  const toggleWindow = () => {
-    if (form.window) {
-      onChange({window: false});
-      return;
-    }
-    const start = readTime(form.time), end = readTime(form.until);
-    onChange({window: true, until: !end || (start && end === start) ? nextHourWords(form.time) : form.until});
-  };
   return <View style={styles.when}>
     {form.kind === 'once'
       ? <SingleLineInput value={form.date} onChangeText={date => onChange({date})}
@@ -40,7 +27,7 @@ function ScheduleWhen({form, onChange}: {form: ScheduleForm; onChange: (part: Pa
     {form.kind === 'weekly' ? <View style={styles.days}>
       {DAYS.map((day, index) => {
         const on = form.days.includes(day);
-        return <Hoverable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => toggleDay(day)}
+        return <Hoverable key={day} accessibilityRole="checkbox" accessibilityLabel={day} accessibilityState={{checked: on}} onPress={() => onChange(withDay(form, day))}
           style={({hovered, pressed}) => [styles.day,
             on
             ? {backgroundColor: colors.ink, borderColor: colors.ink}
@@ -59,7 +46,7 @@ function ScheduleWhen({form, onChange}: {form: ScheduleForm; onChange: (part: Pa
         accessibilityLabel="Hours" style={styles.hours} />
       <Text selectable={false} style={styles.words}>hours</Text>
     </> : <View style={styles.range}>
-      <Hoverable accessibilityRole="button" accessibilityLabel={form.window ? 'Use an exact time' : 'Use a time window'} onPress={toggleWindow}
+      <Hoverable accessibilityRole="button" accessibilityLabel={form.window ? 'Use an exact time' : 'Use a time window'} onPress={() => onChange(withWindow(form))}
         style={({hovered, pressed}) => [styles.mode, hovered && {backgroundColor: colors.fill}, pressed && {opacity: 0.72}]}>
         <Text selectable={false} style={styles.words}>{form.window ? 'between' : 'at'}</Text>
       </Hoverable>
@@ -148,7 +135,7 @@ function AutomationDialogBody({automation, providers, skills, onOpenSkill, onSav
           value={prompt} onChangeText={setPrompt} textAlignVertical="top" placeholder="What to do each time" accessibilityLabel="Prompt" style={styles.prompt} />
       </DialogField>
       <DialogField label="Schedule">
-        <Segmented label="Schedule" value={form.kind} options={KINDS} onChange={kind => change({kind})} />
+        <Segmented label="Schedule" value={form.kind} options={SCHEDULE_KINDS} onChange={kind => change({kind})} />
         <ScheduleWhen form={form} onChange={change} />
       </DialogField>
       <DialogField label="Runs with">

@@ -159,11 +159,11 @@ export const DmChats = memo(function DmChats({project, seat, channels, providers
 });
 
 /** The Board as one list: Needs you, Working, Scheduled and Done, one after another. */
-export const BoardList = memo(function BoardList({tasksById, channels, automations, settings, onCard}: {
+export const BoardList = memo(function BoardList({tasksById, channels, automations, settings, onCard, onAutomationMenu}: {
   tasksById: Record<string, Task[]>; channels: Channel[]; automations: Automation[]; settings: Settings;
-  onCard: (card: BoardCard) => void;
+  onCard: (card: BoardCard) => void; onAutomationMenu: (automation: Automation) => void;
 }) {
-  const styles = useStyles();
+  const {colors} = useTheme(); const styles = useStyles();
   const now = useNow();
   const columns = boardColumns(tasksById, channels, now, automations, settings.boardWorkers);
   const nameOf = (id: string) => channels.find(channel => channel.id === id)?.name ?? '';
@@ -178,11 +178,13 @@ export const BoardList = memo(function BoardList({tasksById, channels, automatio
           const where = card.kind === 'automation' ? nameOf(card.automation.channelId) : card.kind === 'task' ? nameOf(card.task.channelId) : card.channel.name;
           const title = cardTitle(card);
           const meta = [where === title ? null : where, status, changes].filter(Boolean).join(' · ');
-          return <Row key={card.key} label={title} onPress={() => onCard(card)}>
+          const menu = card.kind === 'automation' ? () => onAutomationMenu(card.automation) : undefined;
+          return <Row key={card.key} label={title} onPress={() => onCard(card)} onLongPress={menu} style={menu && styles.withMenu}>
             <View style={styles.lines}>
               <Text numberOfLines={2} style={styles.name}>{title}</Text>
               {meta ? <Text numberOfLines={1} style={styles.meta}>{meta}</Text> : null}
             </View>
+            {menu ? <GlyphButton name="more" label={`Options for ${title}`} color={colors.muted} onPress={menu} /> : null}
             {column.id === 'done' ? <Text style={styles.meta}>{since(card.at, now)}</Text> : null}
           </Row>;
         })}
@@ -210,6 +212,7 @@ const useStyles = themed(colors => StyleSheet.create({
   list: {paddingBottom: 32},
   badge: {position: 'absolute', top: 9, right: 9},
   face: {width: 30, alignItems: 'center'},
+  withMenu: {paddingRight: 6},
   lines: {flex: 1, minWidth: 0, gap: 2},
   name: {fontSize: 17, color: colors.text},
   grow: {flex: 1},

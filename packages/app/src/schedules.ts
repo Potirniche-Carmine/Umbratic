@@ -141,6 +141,11 @@ export function scheduledLine(title: string, automation: Automation | undefined)
   return automation ? `Scheduled ${automation.title} · ${scheduleWords(automation.schedule)}` : `Scheduled ${title}`;
 }
 
+/** The kinds of schedule the editors offer, in order. */
+export const SCHEDULE_KINDS: {id: Schedule['kind']; label: string}[] = [
+  {id: 'once', label: 'Once'}, {id: 'daily', label: 'Daily'}, {id: 'weekly', label: 'Weekly'}, {id: 'every', label: 'Every N hours'},
+];
+
 /** What the editor's schedule picker holds, as typed. */
 export type ScheduleForm = {
   kind: Schedule['kind'];
@@ -179,6 +184,18 @@ export function scheduleForm(schedule: Schedule, now = Date.now()): ScheduleForm
     }
     case 'every': return {...base, hours: String(Math.round((schedule.minutes / 60) * 100) / 100)};
   }
+}
+
+/** The picker's days with `day` switched on or off. */
+export function withDay(form: ScheduleForm, day: string): Partial<ScheduleForm> {
+  return {days: form.days.includes(day) ? form.days.filter(each => each !== day) : [...form.days, day]};
+}
+
+/** The picker switched between an exact time and a window, which starts an hour long unless it has an end of its own. */
+export function withWindow(form: ScheduleForm): Partial<ScheduleForm> {
+  if (form.window) return {window: false};
+  const start = readTime(form.time), end = readTime(form.until);
+  return {window: true, until: !end || end === start ? nextHourWords(form.time) : form.until};
 }
 
 /** A typed time of day as the engine keeps it, "09:00": "9:00 AM", "9am", "17:30" and "5:30 pm" all read. */

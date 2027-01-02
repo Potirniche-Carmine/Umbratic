@@ -1,6 +1,6 @@
 /** The few pieces every phone screen is made of: its bar, a button that is a glyph, a row of a list, and a dot. */
 import React, {memo, type ReactNode} from 'react';
-import {Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle} from 'react-native';
+import {ActionSheetIOS, Pressable, StyleSheet, Switch, Text, View, type StyleProp, type ViewStyle} from 'react-native';
 import type {Dot} from '../attention';
 import {Icon, type IconName} from '../Icon';
 import {themed, useTheme} from '../theme';
@@ -82,6 +82,46 @@ export function WideButton({label, onPress, plain, danger}: {label: string; onPr
   </Pressable>;
 }
 
+/** Rows that belong together, on one panel. */
+export function Group({children}: {children: ReactNode}) {
+  const styles = useStyles();
+  return <View style={styles.group}>{children}</View>;
+}
+
+/** A row: its name, and its value or a tick; with `onPress` a button. */
+export function Line({label, value, checked, chevron, onPress, first, disabled}: {
+  label: string; value?: string; checked?: boolean; chevron?: boolean; onPress?: () => void; first?: boolean; disabled?: boolean;
+}) {
+  const {colors} = useTheme(); const styles = useStyles();
+  const body = <>
+    <Text style={[styles.name, styles.grow, disabled && styles.settingDim]}>{label}</Text>
+    {value !== undefined ? <Text numberOfLines={1} style={styles.value}>{value}</Text> : null}
+    {checked ? <Icon name="check" size={18} color={colors.text} /> : null}
+    {chevron ? <Icon name="chevronRight" size={16} color={colors.muted} /> : null}
+  </>;
+  if (!onPress) return <View style={[styles.setting, !first && styles.rule]}>{body}</View>;
+  return <Pressable accessibilityRole="button" accessibilityState={{disabled, selected: checked}} disabled={disabled} onPress={onPress}
+    style={({pressed}) => [styles.setting, !first && styles.rule, pressed && styles.rowPressed]}>{body}</Pressable>;
+}
+
+/** A row with a switch. */
+export function Toggle({label, value, onChange, first, disabled}: {label: string; value: boolean; onChange: (on: boolean) => void; first?: boolean; disabled?: boolean}) {
+  const styles = useStyles();
+  return <View style={[styles.setting, !first && styles.rule]}>
+    <Text style={[styles.name, styles.grow, disabled && styles.settingDim]}>{label}</Text>
+    <Switch accessibilityLabel={label} value={value} disabled={disabled} onValueChange={onChange} />
+  </View>;
+}
+
+/** Picks one of `choices` from an action sheet, the chosen one ticked. */
+export function choose<T>(title: string, choices: {label: string; value: T}[], chosen: T, pick: (value: T) => void) {
+  const options = [...choices.map(choice => (choice.value === chosen ? `${choice.label} ✓` : choice.label)), 'Cancel'];
+  ActionSheetIOS.showActionSheetWithOptions({title, options, cancelButtonIndex: choices.length}, index => {
+    const hit = choices.at(index);
+    if (hit) pick(hit.value);
+  });
+}
+
 const useStyles = themed(colors => StyleSheet.create({
   bar: {height: BAR, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.hairline, backgroundColor: colors.bg},
   side: {minWidth: 88, flexDirection: 'row', alignItems: 'center'},
@@ -98,6 +138,13 @@ const useStyles = themed(colors => StyleSheet.create({
   heading: {fontSize: 13, fontWeight: '600', color: colors.muted, paddingHorizontal: 16, paddingTop: 22, paddingBottom: 6},
   headingRow: {flexDirection: 'row', alignItems: 'flex-end', paddingRight: 6},
   headingText: {flex: 1, paddingBottom: 12},
+  group: {marginHorizontal: 16, marginBottom: 8, borderRadius: 12, backgroundColor: colors.panel, overflow: 'hidden'},
+  setting: {minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 10},
+  settingDim: {opacity: 0.45},
+  rule: {borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.hairline},
+  name: {fontSize: 17, color: colors.text},
+  grow: {flex: 1},
+  value: {flexShrink: 1, fontSize: 17, color: colors.muted, textAlign: 'right'},
   wide: {minHeight: 50, borderRadius: 14, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 20, paddingVertical: 12},
   widePlain: {backgroundColor: colors.fill},
   wideLabel: {fontSize: 17, fontWeight: '600'},

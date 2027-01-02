@@ -110,6 +110,7 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
   assert.equal(pruneScreens(live, {
     projectIds: new Set(['p1']),
     channelIds: new Set(['c1']),
+    automationIds: new Set(['a1']),
     hasOpenChannel: true,
     creatingChat: false,
   }), live);
@@ -118,6 +119,7 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
   assert.deepEqual(pruneScreens([{kind: 'project', projectId: 'p1'}, {kind: 'chat'}], {
     projectIds: new Set(['p2']),
     channelIds: new Set(['c2']),
+    automationIds: new Set(['a1']),
     hasOpenChannel: true,
     creatingChat: false,
   }), [{kind: 'chat'}]);
@@ -127,12 +129,14 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
   assert.equal(pruneScreens(creating, {
     projectIds: new Set(['p1']),
     channelIds: new Set(),
+    automationIds: new Set(['a1']),
     hasOpenChannel: false,
     creatingChat: true,
   }), creating);
   assert.deepEqual(pruneScreens(creating, {
     projectIds: new Set(['p1']),
     channelIds: new Set(),
+    automationIds: new Set(['a1']),
     hasOpenChannel: false,
     creatingChat: false,
   }), [{kind: 'project', projectId: 'p1'}]);
@@ -141,6 +145,7 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
   assert.deepEqual(pruneScreens(live, {
     projectIds: new Set(['p1']),
     channelIds: new Set(['c2']),
+    automationIds: new Set(['a1']),
     hasOpenChannel: true,
     creatingChat: false,
   }), [{kind: 'project', projectId: 'p1'}, {kind: 'chat'}]);
@@ -149,14 +154,25 @@ test('pruneScreens drops gone projects, gone chats, and dependent model pickers'
   assert.deepEqual(pruneScreens(live, {
     projectIds: new Set(),
     channelIds: new Set(),
+    automationIds: new Set(['a1']),
     hasOpenChannel: false,
     creatingChat: false,
   }), []);
+
+  // An automation deleted on the computer drops its editor and the model picker over it.
+  assert.deepEqual(pruneScreens([{kind: 'board'}, {kind: 'automation', automationId: 'a2'}, {kind: 'model'}], {
+    projectIds: new Set(),
+    channelIds: new Set(),
+    automationIds: new Set(['a1']),
+    hasOpenChannel: false,
+    creatingChat: false,
+  }), [{kind: 'board'}]);
 
   // Dropping a project also drops its dmChats screen.
   assert.deepEqual(pruneScreens([{kind: 'project', projectId: 'p1'}, {kind: 'dmChats', projectId: 'p1'}], {
     projectIds: new Set(['p2']),
     channelIds: new Set(),
+    automationIds: new Set(['a1']),
     hasOpenChannel: false,
     creatingChat: false,
   }), []);

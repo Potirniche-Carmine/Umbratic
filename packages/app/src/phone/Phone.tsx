@@ -7,12 +7,13 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActionSheetIOS, ActivityIndicator, Alert, Animated, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
-import type {Channel, Project, Seat} from '../protocol';
+import type {Automation, Channel, Project, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {EASE_OUT, useReducedMotion} from '../motion';
 import {dmModels} from '../dms';
 import {newSeed} from '../projectArt';
 import {automationTargetChannel} from '../projects';
+import {deletingWords} from '../schedules';
 import {newPairing, RemoteEngine, type RemoteState, type StoredPairing} from '../remote/client';
 import {parsePairInput, relayHost} from '../remote/pairing';
 import {useLinkState} from '../remote/useLinkState';
@@ -30,6 +31,7 @@ import {BoardList, DmChats, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {ArchivedScreen} from './ArchivedScreen';
+import {AutomationScreen} from './AutomationScreen';
 import {NotesScreen} from './NotesScreen';
 import {Pair} from './Pair';
 import {isFirstPairing, PAIRING_WAIT_MAX_MS, pairingWaitLabel, phoneConnectingLabel, phoneConnectionBanner, type PhoneBanner} from './pairingStatus';
@@ -345,6 +347,7 @@ type Screen =
   | {kind: 'model'; props: ModelSelectProps}
   | {kind: 'task'; channelId: string; taskId: string}
   | {kind: 'board'}
+  | {kind: 'automation'; automationId: string}
   | {kind: 'pair'}
   | {kind: 'settings'};
 
@@ -418,7 +421,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
       : current));
   }, [pendingChat, channel]);
 
-  // Drop screens whose project or chat is gone once the snapshot is loaded.
+  // Drop screens whose project, chat or automation is gone once the snapshot is loaded.
   useEffect(() => {
     if (!snapshot) return;
     const projectIds = new Set(snapshot.projects.map(item => item.id));
@@ -426,13 +429,14 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     const next = pruneScreens(screens, {
       projectIds,
       channelIds,
+      automationIds: new Set(api.automations.map(item => item.id)),
       hasOpenChannel: !!channel,
       creatingChat: pendingChat > 0,
     });
     if (next === screens) return;
     if (!next.some(screen => screen.kind === 'chat')) actions.goHome();
     setScreens(next);
-  }, [snapshot, screens, channel, pendingChat, actions]);
+  }, [snapshot, screens, channel, pendingChat, actions, api.automations]);
 
   const environments = computers.list.map(item => ({id: item.pairing.pairingId, name: computerName(item), open: item === open}));
   const openChannel = (target: Channel) => { actions.open(target.id); push({kind: 'chat'}); };
@@ -498,6 +502,23 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
       },
     );
   };
+  const editAutomation = (target: Automation) => push({kind: 'automation', automationId: target.id});
+  const automationMenu = (target: Automation) => {
+    ActionSheetIOS.showActionSheetWithOptions(
+      {title: target.title, options: ['Run now', target.paused ? 'Resume' : 'Pause', 'Edit…', 'Delete…', 'Cancel'], destructiveButtonIndex: 3, cancelButtonIndex: 4},
+      index => {
+        if (index === 0) actions.runAutomation(target.id);
+        else if (index === 1) actions.setAutomation(target.id, {paused: !target.paused}).catch(() => undefined);
+        else if (index === 2) editAutomation(target);
+        else if (index === 3) {
+          Alert.alert(`Delete ${target.title}?`, deletingWords(target, api.automations, api.skills), [
+            {text: 'Cancel', style: 'cancel'},
+            {text: 'Delete', style: 'destructive', onPress: () => actions.removeAutomation(target.id)},
+          ]);
+        }
+      },
+    );
+  };
   const withPending = (work: Promise<unknown>) => {
     setPendingChat(count => count + 1);
     void work.finally(() => setPendingChat(count => Math.max(0, count - 1)));
@@ -539,7 +560,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
     return <ChatScreen channel={channel} teamAgents={channel.team?.agents ?? snapshot?.team.agents ?? []} providers={providers}
       userName={settings.userName} suggestReplies={settings.suggestReplies} messages={chat?.messages} tasks={api.tasksById[channel.id]} activity={chat?.activity}
       loading={chat?.loading === 'chat'} hasMoreEarlier={chat?.hasMore ?? false} loadingEarlier={chat?.loading === 'earlier'}
-      automations={api.automations} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
+      automations={api.automations} onOpenAutomation={editAutomation} steps={steps} connected={state.kind === 'ready'} error={api.error} onDismissError={actions.dismissError}
       onAutoContinue={actions.setAutoContinue} onContinue={actions.continueChat}
       onLoadEarlier={() => actions.loadEarlierMessages(channel.id)}
       onSend={(body, images) => actions.send({channelId: channel.id, body, images})} onStop={() => actions.stop(channel.id)}
@@ -600,7 +621,13 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
   const render = (screen: Screen): React.ReactNode => {
     switch (screen.kind) {
       case 'chat': return renderChat();
-      case 'board': return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings} onCard={openCard} />;
+      case 'board': return <BoardList tasksById={api.tasksById} channels={channels ?? []} automations={api.automations} settings={settings}
+        onCard={openCard} onAutomationMenu={automationMenu} />;
+      case 'automation': {
+        const target = api.automations.find(item => item.id === screen.automationId);
+        return target ? <AutomationScreen automation={target} providers={providers} connected={state.kind === 'ready'}
+          onSave={change => actions.setAutomation(target.id, change)} onPickModel={openModelPicker} /> : <MissingFallback />;
+      }
       case 'project': {
         const target = projects?.find(item => item.id === screen.projectId);
         return target ? <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
