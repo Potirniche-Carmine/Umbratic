@@ -3,7 +3,7 @@ import type {Methods} from './protocol';
 
 /** What only asks: asked again by itself on the next connection when one is lost before the answer came. */
 export const READS: ReadonlySet<keyof Methods> = new Set<keyof Methods>(['snapshot', 'board', 'automations.list',
-  'skills.list', 'skills.get', 'artifacts.list', 'artifacts.read', 'artifacts.claude', 'artifacts.claudeRead',
+  'skills.list', 'skills.get', 'artifacts.list', 'artifacts.read',
   'channels.open',
   'channels.earlier', 'channels.git', 'steps', 'images.read', 'tasks.diff', 'files.read', 'files.part',
   'files.find', 'browse', 'browser.list', 'computer.list']);

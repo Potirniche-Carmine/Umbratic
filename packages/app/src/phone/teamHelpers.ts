@@ -81,7 +81,7 @@ export function pruneScreens<S extends {kind: string; projectId?: string; channe
   let prevKept = true;
   for (const screen of screens) {
     let keep = true;
-    if (screen.kind === 'project' || screen.kind === 'notes' || screen.kind === 'dmChats') keep = screen.projectId !== undefined && state.projectIds.has(screen.projectId);
+    if (['project', 'notes', 'artifacts', 'artifact', 'dmChats'].includes(screen.kind)) keep = screen.projectId !== undefined && state.projectIds.has(screen.projectId);
     else if (screen.kind === 'chat') keep = state.hasOpenChannel || state.creatingChat;
     else if (screen.kind === 'team' || screen.kind === 'task') keep = screen.channelId !== undefined && state.channelIds.has(screen.channelId);
     else if (screen.kind === 'automation') keep = screen.automationId !== undefined && state.automationIds.has(screen.automationId);

@@ -1571,29 +1571,6 @@ pub struct Artifact {
     pub updated_at: i64,
 }
 
-/// An artifact on the person's Claude account.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaudeArtifact {
-    pub title: String,
-    pub url: String,
-    /// When it last changed, as claude.ai writes it (RFC 3339).
-    pub updated_at: String,
-    /// A web page, which can be shown here; anything else opens on claude.ai.
-    pub page: bool,
-    /// The kind claude.ai listed it as (e.g. "web page", "Design", "Docs").
-    #[serde(default)]
-    pub kind: String,
-}
-
-/// The person's Claude artifacts as they were last listed; `at` is none when they never were.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClaudeArtifacts {
-    pub at: Option<i64>,
-    pub items: Vec<ClaudeArtifact>,
-}
-
 /// One file read from a workspace folder for the in-app file viewer.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

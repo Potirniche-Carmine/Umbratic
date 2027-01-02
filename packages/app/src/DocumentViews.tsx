@@ -1,11 +1,11 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PixelRatio, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {brandColors} from './colors';
-import {joined, pageLayout, pagePixels, pagesInView, UNPLAYABLE, videoPage, videoParts, videoType, withPlayableMedia} from './documents';
+import {joined, pageLayout, pagePixels, pagesInView, type Preview, svgDataUrl, UNPLAYABLE, videoPage, videoParts, videoType, withPlayableMedia} from './documents';
 import {noFocusRing, web, whyNoVideo} from './host';
 import {Markdown} from './Markdown';
 import {NativePage} from './NativePage';
-import type {DocumentBlock, DocumentView, PageImage} from './protocol';
+import type {DocumentBlock, DocumentView, FileView, PageImage} from './protocol';
 import {themed} from './theme';
 import {Picture} from './Thumb';
 
@@ -278,6 +278,23 @@ export function VideoView({name, size, load}: {name: string; size: number; load:
     src: source, controls: true, autoPlay: true, playsInline: true, 'aria-label': name, onError: () => setError(UNPLAYABLE),
     style: {flex: 1, minHeight: 0, width: '100%', height: '100%', outline: 'none', background: brandColors.videoGround},
   });
+}
+
+/** What a file holds, drawn: a document, or the preview of a text file that is not a page. */
+export function FileContent({file, preview, table, size, drawPage, readPart, onOpenFile}: {
+  file: FileView; preview: Preview | null; table: {rows: string[][]} | null; size: Size;
+  drawPage: (page: number, width: number) => Promise<PageImage>; readPart: (offset: number) => Promise<string>; onOpenFile?: (path: string) => void;
+}) {
+  const styles = useStyles();
+  const shown = file.document;
+  if (shown?.kind === 'none') return <View style={styles.centered}><Text selectable={false} style={styles.quiet}>{shown.message ?? ''}</Text></View>;
+  if (shown?.kind === 'pdf') return <PdfPages key={file.path} view={shown} size={size} load={drawPage} cacheKey={`${file.path}:${file.size}`} />;
+  if (shown?.kind === 'image' && shown.url) return <PictureView uri={shown.url} size={size} />;
+  if (shown?.kind === 'video') return <VideoView key={file.path} name={file.name} size={file.size} load={readPart} />;
+  if (shown) return <SectionsView key={file.path} view={shown} width={size.width} />;
+  if (preview === 'markdown') return <MarkdownPreview body={file.content} onOpenFile={onOpenFile} />;
+  if (preview === 'svg') return <PictureView uri={svgDataUrl(file.content)} size={size} />;
+  return table ? <TableView rows={table.rows} width={size.width} /> : null;
 }
 
 const useStyles = themed(colors => StyleSheet.create({

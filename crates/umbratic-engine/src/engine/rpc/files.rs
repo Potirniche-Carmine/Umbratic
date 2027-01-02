@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::super::{find_file, held, Answer, Engine, WorkspaceFile};
 use super::{reply, Reply};
-use crate::model::{ClaudeArtifact, FilePart, FileView, Found};
+use crate::model::{FilePart, FileView, Found};
 use crate::providers::extensions;
 use crate::{artifacts, documents, finder, previews, skills};
 
@@ -28,9 +28,6 @@ pub(super) enum Artifacts {
     Read { path: String },
     Preview { path: PathBuf, dark: bool },
     Remove { project_id: String, id: String },
-    Claude { refresh: bool },
-    ClaudeRead { url: String, version: String },
-    ClaudePreview { url: String, version: String, dark: bool },
 }
 
 #[derive(Deserialize)]
@@ -63,7 +60,7 @@ impl Engine {
                 reply(documents::page(kind, &file.path, file.size, &self.documents_dir(), (page, width)).await?)
             }
             Files::Part { channel_id, path, offset } => {
-                let file = self.channel_file(&channel_id, &path).await?;
+                let file = self.shown_file(&channel_id, &path).await?;
                 if documents::kind(&file.path) != Some(documents::Kind::Video) {
                     return Err("This file is not a video.".to_owned());
                 }
@@ -109,45 +106,6 @@ impl Engine {
                 artifacts::remove(&self.data_dir, &project_id, &id)?;
                 self.emit("artifacts", &json!({"projectId": project_id}));
                 reply(())
-            }
-            Artifacts::Claude { refresh } => {
-                let listed = artifacts::claude(self.ready().await, &self.data_dir, refresh).await?;
-                if refresh {
-                    self.warm_previews(listed.items.clone());
-                }
-                reply(listed)
-            }
-            Artifacts::ClaudeRead { url, version } => {
-                let file = artifacts::claude_read(self.ready().await, &self.data_dir, &url, &version).await?;
-                reply(self.artifact_file(&file).await?)
-            }
-            Artifacts::ClaudePreview { url, version, dark } => reply(self.claude_preview(&url, &version, dark).await?),
-        }
-    }
-
-    /// Draws the pictures of the newest pages ahead of being asked.
-    fn warm_previews(self: &Arc<Self>, items: Vec<ClaudeArtifact>) {
-        let engine = self.clone();
-        previews::warm_claude(self.previews.clone(), self.data_dir.clone(), items, self.preview_themes(), move |url, version| {
-            let engine = engine.clone();
-            async move { artifacts::claude_read(engine.paths(), &engine.data_dir, &url, &version).await }
-        });
-    }
-
-    /// Reading a page takes a little of the person's Claude plan: only the newest are read for their picture.
-    async fn claude_preview(&self, url: &str, version: &str, dark: bool) -> Answer<Option<String>> {
-        let paths = self.ready().await;
-        if !artifacts::claude_has_version(&self.data_dir, url, version) {
-            let listed = artifacts::claude(paths, &self.data_dir, false).await?;
-            if !previews::newest_pages(listed.items).iter().any(|item| item.url == url) {
-                return Ok(None);
-            }
-        }
-        match artifacts::claude_read(paths, &self.data_dir, url, version).await {
-            Ok(file) => Ok(self.previews.render(&self.data_dir, &file, dark).await),
-            Err(error) => {
-                crate::log_debug!("previews", "claude artifact preview failed for {url}: {error}");
-                Ok(None)
             }
         }
     }

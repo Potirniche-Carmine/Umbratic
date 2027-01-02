@@ -304,11 +304,7 @@ function fileActions(state: EngineState) {
     artifacts(projectId: string): Promise<Artifact[]> { return call('artifacts.list', {projectId}); },
     readArtifact(path: string): Promise<FileView> { return call('artifacts.read', {path}); },
     removeArtifact(projectId: string, id: string) { return call('artifacts.remove', {projectId, id}); },
-    /** Those of the Claude account: `refresh` asks claude.ai anew. */
-    claudeArtifacts(refresh: boolean) { return call('artifacts.claude', {refresh}); },
-    readClaudeArtifact(url: string, version: string) { return call('artifacts.claudeRead', {url, version}); },
     artifactPreview(path: string, dark: boolean) { return call('artifacts.preview', {path, dark}); },
-    claudeArtifactPreview(url: string, version: string, dark: boolean) { return call('artifacts.claudePreview', {url, version, dark}); },
     previewUrl(path: string, dark: boolean, version?: number | string) { return link.previewUrl?.(path, dark, version) ?? null; },
     onArtifacts(heard: (projectId: string) => void) { return on('artifacts')(changed => heard(changed.projectId)); },
     readSkill(path: string) { return call('skills.read', {path}); },

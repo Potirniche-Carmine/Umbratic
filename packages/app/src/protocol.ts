@@ -1000,10 +1000,6 @@ export type GitState = {
 
 /** A page, document or picture an agent kept for the person, in its project. */
 export type Artifact = {id: string; projectId: string; channelId: string; title: string; path: string; provider: ProviderId | null; createdAt: number; updatedAt: number};
-/** An artifact on the person's Claude account. `page` is a web page, which can be shown here. */
-export type ClaudeArtifact = {title: string; url: string; updatedAt: string; page: boolean; kind: string};
-/** The Claude account's artifacts as last listed; `at` is null when they never were. */
-export type ClaudeArtifacts = {at: number | null; items: ClaudeArtifact[]};
 
 export type FileView = {
   path: string;
@@ -1156,12 +1152,6 @@ export type Methods = {
   /** Pre-rendered preview thumbnail of an artifact as a data URL, or null when unavailable. */
   'artifacts.preview': {params: {path: string; dark: boolean}; result: string | null};
   'artifacts.remove': {params: {projectId: string; id: string}; result: null};
-  /** The Claude account's artifacts as last listed, or asked anew through Claude Code, which takes some seconds. */
-  'artifacts.claude': {params: {refresh: boolean}; result: ClaudeArtifacts};
-  /** A page of the Claude account; `version` is its `updatedAt`: each is fetched once. */
-  'artifacts.claudeRead': {params: {url: string; version: string}; result: FileView};
-  /** Pre-rendered preview thumbnail of a Claude account page as a data URL, or null when unavailable. */
-  'artifacts.claudePreview': {params: {url: string; version: string; dark: boolean}; result: string | null};
   'skills.list': {params: Record<string, never>; result: UmbraticSkill[]};
   'skills.get': {params: {name: string}; result: SkillText};
   'skills.save': {params: {name: string; description: string; body: string}; result: SkillText};

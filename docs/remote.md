@@ -349,14 +349,15 @@ Allowed: `snapshot`, `board`, `automations.list`, `automations.set`, `automation
 `projects.remove`, `channels.open`, `channels.earlier`, `channels.read`, `channels.create`, `channels.rename`,
 `channels.remove`, `channels.git`, `channels.autoContinue`, `channels.continue`, `team.set`, `providers.limits`, `steps`, `steps.watch`, `streams.watch`, `dms.create`, `dms.setModel`,
 `dms.setEffort`, `dms.archive`, `dms.unarchive`, `send`, `send.now`, `send.cancel`, `stop`, `channels.allow`,
-`images.read`, `tasks.diff`, `dictation.transcribe`, `dictation.feed`, `settings.set`.
+`images.read`, `tasks.diff`, `artifacts.list`, `artifacts.read`, `artifacts.preview`, `files.page`, `files.part`,
+`dictation.transcribe`, `dictation.feed`, `settings.set`.
 
 Narrowed: `channels.open` never makes the chat `current` on the computer. `channels.allow` drops `always` so a phone
 answers once and never keeps a rule. `projects.create` takes only `name` and a
 `folder` that a project or chat already has (or none). `projects.update` takes only `id`, `name` and `notes`. `settings.set`
 takes only what the phone's Settings shows of the computer (`userName`, `queueMessages`, `suggestReplies`, `keepAwake`,
 `boardWorkers`, `boardHours`) and the effort last chosen for a model (`efforts`), and a change of none of them is refused. `send` takes
-images only as `data:` URLs, never paths.
+images only as `data:` URLs, never paths. `files.page` and `files.part` read only the file of an artifact.
 
 Dictation: the phone records with its own microphone and sends the sound as it goes, never opening the computer's. While
 it records it sends what it heard every 0.6 seconds with `dictation.feed` (`{id, audio, end}`: base64 16-bit
@@ -373,7 +374,7 @@ chat's folders, running shell commands, applying or pushing changes, local model
 and `environments.*`, among them `environments.resolve`. They are held back by not being listed.
 
 What the phone hears is narrowed too: only the events `snapshot`, `settings`, `channel`, `message`, `messageremoved`,
-`activity`, `context`, `step`, `task`, `automations`, `skills` and `stream`. In a snapshot, a sign-in link or code of a
+`activity`, `context`, `step`, `task`, `automations`, `artifacts`, `skills` and `stream`. In a snapshot, a sign-in link or code of a
 CLI, its account, and unsent drafts are left out.
 
 Notifications: the phone posts them itself (`native/ios/UMNotifications.mm`) from the events it hears, as the desktop

@@ -7,7 +7,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActionSheetIOS, ActivityIndicator, Alert, Animated, AppState, KeyboardAvoidingView, Linking, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 import {summary} from '../attention';
 import type {BoardCard} from '../boardColumns';
-import type {Automation, Channel, Project, Seat} from '../protocol';
+import type {Artifact, Automation, Channel, Project, Seat} from '../protocol';
 import {PortalHost} from '../Portal';
 import {EASE_OUT, useReducedMotion} from '../motion';
 import {dmModels} from '../dms';
@@ -31,6 +31,7 @@ import {BoardList, DmChats, Home, ProjectScreen, stateWords} from './Lists';
 import {ModelSelectScreen, type ModelSelectProps} from './ModelSelect';
 import {askToNotify, deviceName, endAwhile, forget, installSystemRandom, keep, keepAwhile, keepPrefs, keptPrefs, noticeStatus, readKept} from './native';
 import {ArchivedScreen} from './ArchivedScreen';
+import {ArtifactScreen, ArtifactsScreen} from './ArtifactsScreen';
 import {AutomationScreen} from './AutomationScreen';
 import {NotesScreen} from './NotesScreen';
 import {Pair} from './Pair';
@@ -339,6 +340,8 @@ type Screen =
   | {kind: 'project'; projectId: string}
   | {kind: 'dmChats'; projectId: string; seat: Seat}
   | {kind: 'notes'; projectId: string}
+  | {kind: 'artifacts'; projectId: string}
+  | {kind: 'artifact'; projectId: string; artifact: Artifact}
   | {kind: 'archived'; projectId: string}
   | {kind: 'chat'}
   | {kind: 'team'; channelId: string}
@@ -632,6 +635,7 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
         const target = projects?.find(item => item.id === screen.projectId);
         return target ? <ProjectScreen project={target} channels={channels} providers={providers} settings={settings}
           onOpen={openChannel} onNotes={() => push({kind: 'notes', projectId: target.id})}
+          onArtifacts={() => push({kind: 'artifacts', projectId: target.id})}
           onArchived={() => push({kind: 'archived', projectId: target.id})}
           onNewChat={() => startTeamChat(target.id)}
           onOpenDmModel={seat => push({kind: 'dmChats', projectId: target.id, seat})}
@@ -646,6 +650,12 @@ function Paired({computer: open, linked, computers, error, onLink, onSwitch, onM
         const target = projects?.find(item => item.id === screen.projectId);
         return target ? <NotesScreen project={target} onSave={actions.saveNotes} /> : <MissingFallback />;
       }
+      case 'artifacts': {
+        const target = projects?.find(item => item.id === screen.projectId);
+        return target ? <ArtifactsScreen project={target} actions={actions}
+          onOpen={artifact => push({kind: 'artifact', projectId: target.id, artifact})} /> : <MissingFallback />;
+      }
+      case 'artifact': return <ArtifactScreen artifact={screen.artifact} actions={actions} />;
       case 'archived':
         return <ArchivedScreen channels={channels ?? []} projects={projects ?? []} openProjectId={screen.projectId}
           onOpen={openChannel} onUnarchive={target => actions.archiveChats([target.id], false)}

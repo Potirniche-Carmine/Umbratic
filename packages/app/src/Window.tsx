@@ -184,7 +184,7 @@ function projectAt(place: Place | null, channel: Channel | null, projects: Proje
 
 /** The viewer open, unless it belongs to a chat that is not on screen. */
 function viewerOf({viewer}: Ui, channel: Channel | null) {
-  return viewer && (viewer.kind === 'given' || viewer.chatId === channel?.id) ? viewer : null;
+  return viewer && (!('chatId' in viewer) || viewer.chatId === channel?.id) ? viewer : null;
 }
 
 /** Whether the Connect screen is due. With no CLI signed in it shows at once; having shown, it stays until Continue. A
@@ -389,8 +389,7 @@ function WindowPage({api, now, moves, change, snapshot, place, feedback}: PartPr
   switch (place.kind) {
     case 'notes': return openProject && <ProjectNotes key={openProject.id} project={openProject} onSave={actions.saveNotes} error={api.error} onDismissError={actions.dismissError} />;
     case 'artifacts': return openProject && <ArtifactsPage key={openProject.id} project={openProject} actions={actions} paused={paused}
-      claude={snapshot.providers.some(provider => provider.id === 'claude' && provider.signedIn)}
-      onOpen={moves.openGiven} onNew={may('channels.create', on.newArtifact)} onDelete={on.deleteArtifact} />;
+      onOpen={moves.openArtifact} onNew={may('channels.create', on.newArtifact)} onDelete={on.deleteArtifact} />;
     case 'archived': return <ArchivedPage channels={channels} projects={snapshot.projects} openProjectId={openProject?.id ?? null} paused={paused} onOpen={moves.openChat}
       onUnarchive={may('dms.archive', on.unarchive)} onDelete={may('channels.remove', on.deleteChat)} />;
     case 'board': return <View style={styles.main}>

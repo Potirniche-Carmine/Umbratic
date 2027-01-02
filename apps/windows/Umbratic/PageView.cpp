@@ -1,7 +1,7 @@
 // A page an agent made, drawn by Edge's WebView2: `html` whole, as packages/app/src/DocumentViews.tsx has it. The page is
 // somebody else's, so it gets no origin, no files and nothing kept: it is answered from memory at an address that is
 // nowhere, sandboxed, in a private profile. A link opens in the person's browser and never here. The Mac's is
-// native/macos/UMPageView.mm.
+// native/shared/UMPageView.mm.
 //
 // WinUI 2's own WebView2 control is for UWP windows. Here the page has a window of its own over the island, which keeps
 // to the place its element has in the interface; what the interface draws over that place is under the page.

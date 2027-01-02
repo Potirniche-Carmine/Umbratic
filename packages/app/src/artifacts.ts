@@ -1,39 +1,17 @@
-// What the Artifacts page works out, without any view: one list from a project's artifacts or a Claude account's.
-import type {Artifact, ClaudeArtifact, ClaudeArtifacts, FileView, ProviderId} from './protocol';
+// What the Artifacts page works out, without any view.
+import type {Artifact, FileView} from './protocol';
 
-/** One row: a project's own has `artifact`, one of the Claude account `url` and `version`. */
-export type ArtifactItem = {
-  key: string; title: string; at: number; page: boolean; provider: ProviderId | null; kind?: string;
-  artifact?: Artifact; url?: string; version?: string;
-};
-
-/** The Claude account is asked again when it was last asked longer ago than this. */
-export const STALE_AFTER = 10 * 60_000;
 export const CARD_GAP = 20;
 /** What a new chat's message box holds when it is opened to make an artifact. */
 export const NEW_ARTIFACT = 'Make an artifact: ';
 const CARD_LEAST = 250, MOST_ARTIFACT_FILES = 16, MOST_PREVIEWS = 160, AT_ONCE = 6;
 
-export const stale = (list: ClaudeArtifacts, now: number) => list.at === null || now - list.at > STALE_AFTER;
-
-export function newestFirst(list: (Artifact | ClaudeArtifact)[]): ArtifactItem[] {
-  return list.map((item): ArtifactItem => ('url' in item
-    ? {key: item.url, title: item.title, at: Date.parse(item.updatedAt) || 0, page: item.page, provider: null,
-      url: item.url, version: item.updatedAt, kind: item.kind}
-    : {key: item.id, title: item.title, at: item.updatedAt, page: true, provider: item.provider, artifact: item}))
-    .sort((a, b) => b.at - a.at);
-}
-
-/** An artifact's file under its title: where it is kept says nothing to the person. */
-export function pageOf(file: FileView, title: string): FileView {
-  const ext = /\.[a-z0-9]+$/i.exec(file.name)?.at(0) ?? '';
-  const name = `${title}${ext}`;
-  return {...file, name, relativePath: name};
-}
+/** One version of an artifact: what was read or drawn of it holds for this one alone. */
+export const versionOf = (artifact: Artifact) => `${artifact.path}@${artifact.updatedAt}`;
 
 /** How many cards stand beside each other in `width`, and how wide each is. */
-export function cardGrid(width: number): {columns: number; card: number} {
-  const columns = Math.max(1, Math.floor((width + CARD_GAP) / (CARD_LEAST + CARD_GAP)));
+export function cardGrid(width: number, least = CARD_LEAST): {columns: number; card: number} {
+  const columns = Math.max(1, Math.floor((width + CARD_GAP) / (least + CARD_GAP)));
   return {columns, card: Math.floor((width - CARD_GAP * (columns - 1)) / columns)};
 }
 

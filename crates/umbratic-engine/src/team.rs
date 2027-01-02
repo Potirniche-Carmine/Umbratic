@@ -528,6 +528,7 @@ pub const NOTES_TOOL: &str =
 /// How an agent that writes to the person is told about artifacts.
 pub const ARTIFACTS: &str = "When the person asks for an artifact, or for a page, report, dashboard or mockup to look at that is not part of the project's own files, \
      write it as one file in a temporary folder (.html unless they ask for another kind) and keep it with `umbratic_save_artifact`: they find it under Artifacts in this project. \
+     An artifact is always one of these, never a page published online. Keep a video as its own .mp4, never inside a page. \
      Link it once in your reply as `[its title](<the path the tool gives>)`. To change one, save it again with its `id`.";
 
 /// How a chat's agent is told to name its chat.

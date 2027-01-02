@@ -349,12 +349,17 @@ const KeptVideo = memo(function KeptVideo({image, videoPath, bounds, label, onPr
       {image.path ? <VideoStill path={image.path} bounds={bounds} initialSize={initialSize} /> : <View style={[styles.picture, styles.bareVideo,
         {maxWidth: bounds.width}]} />}
       <View pointerEvents="none" style={styles.playPlace}>
-        <View style={[styles.play, hovered && styles.playHovered]}><View style={styles.playMark}><Icon name="play" size={22} color={brandColors.playMark} />
-          </View></View>
+        <PlayMark hovered={hovered} />
       </View>
     </>}
   </Hoverable>;
 });
+
+/** The round play button over a video's still. */
+export function PlayMark({hovered}: {hovered?: boolean}) {
+  const styles = useStyles();
+  return <View style={[styles.play, hovered && styles.playHovered]}><View style={styles.playMark}><Icon name="play" size={22} color={brandColors.playMark} /></View></View>;
+}
 
 /** `REPLY_PICTURE` for each narrower room, kept so a size known for one stays known (`KNOWN`). */
 const REPLY_BOUNDS = new Map<number, PictureBounds>();

@@ -3,7 +3,7 @@ import {dmLastChatKey, modelChat, nextModelChat} from './dms';
 import {relativePath, withFolder} from './folders';
 import {BOARD, step, type Page} from './place';
 import {chatAfter, projectChat} from './projects';
-import type {Access, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, Methods, Project, ProviderId, Seat, Settings, Snapshot, Task, TeamSetup} from './protocol';
+import type {Access, Artifact, Automation, Channel, FileView, ImageAttachment, LandingAction, Message, Methods, Project, ProviderId, Seat, Settings, Snapshot, Task, TeamSetup} from './protocol';
 import type {Rect} from './Portal';
 import type {SettingsSection} from './SettingsPage';
 import {openTaskOf} from './tasks';
@@ -113,7 +113,8 @@ function placeMoves(now: () => Now, change: ChangeUi, {closeSettings, openChat, 
       show(task ? {kind: 'task', taskId: task.id} : {kind: 'agent', handle, runId, call});
     },
     openFile: inChat((channel, path: string) => change({viewer: {kind: 'file', chatId: channel.id, path}})),
-    openGiven: (file: FileView, link?: string, from?: Rect) => change({viewer: {kind: 'given', file, link, from}}),
+    openGiven: (file: FileView) => change({viewer: {kind: 'given', file}}),
+    openArtifact: (artifact: Artifact, from: Rect) => change({viewer: {kind: 'artifact', artifact, from}}),
     openBrowser: inChat((channel, id: string) => change({viewer: {kind: 'browser', chatId: channel.id, id}})),
     openComputer: inChat((channel, id: string) => change({viewer: {kind: 'computer', chatId: channel.id, id}})),
     openSkill: (skill: string) => change({skill}),

@@ -1,5 +1,6 @@
 import React, {useRef} from 'react';
 import {AddEnvironmentDialog} from './AddEnvironment';
+import {ArtifactViewer} from './ArtifactsPage';
 import {AutomationDialog} from './AutomationDialog';
 import {BrowserViewer} from './BrowserViewer';
 import type {Switcher} from './Computers';
@@ -99,7 +100,8 @@ export function WindowViewer({viewer, api, now, moves, change}: Shared & {viewer
   };
   switch (viewer.kind) {
     case 'file': return <FileViewer {...files} channelId={viewer.chatId} reference={viewer.path} />;
-    case 'given': return <FileViewer {...files} channelId={now.channel?.id ?? ''} reference={viewer.file.path} directFile={viewer.file} link={viewer.link} from={viewer.from} />;
+    case 'given': return <FileViewer {...files} channelId={now.channel?.id ?? ''} reference={viewer.file.path} directFile={viewer.file} />;
+    case 'artifact': return <ArtifactViewer {...files} artifact={viewer.artifact} actions={actions} from={viewer.from} />;
     case 'browser': return <BrowserSession key={viewer.id} {...session} id={viewer.id} />;
     case 'computer': return <ComputerSession key={viewer.id} {...session} id={viewer.id} />;
   }

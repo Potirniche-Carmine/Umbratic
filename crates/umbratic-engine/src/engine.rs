@@ -232,7 +232,7 @@ pub struct Engine {
     fed: crate::dictation::Fed,
     /// Live Playwright browser sessions tracked while agents run (`browser.rs`).
     browsers: crate::browser::Browsers,
-    /// Ahead-of-time preview thumbnails for artifacts and Claude pages (`previews.rs`).
+    /// Ahead-of-time preview thumbnails for artifacts (`previews.rs`).
     previews: Arc<crate::previews::Previews>,
     /// Live background and attached desktop app sessions tracked while agents run (`computer.rs`).
     computers: crate::computer::Computers,
@@ -1281,6 +1281,11 @@ impl Engine {
     }
 
     /// An artifact's file as the viewer shows it: a page whole, however long.
+    /// Whether `path` is the file of an artifact.
+    pub fn holds_artifact(&self, path: &str) -> bool {
+        crate::artifacts::holds(&self.data_dir, Path::new(path))
+    }
+
     async fn artifact_file(&self, path: &Path) -> Answer<FileView> {
         if !crate::artifacts::holds(&self.data_dir, path) {
             return Err("That artifact is no longer here.".to_owned());

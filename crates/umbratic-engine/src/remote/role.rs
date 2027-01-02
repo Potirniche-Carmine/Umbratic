@@ -52,6 +52,12 @@ const METHODS: &[(&str, &[&str])] = &[
     // A phone answers once; `always` is dropped so it never keeps a rule.
     ("channels.allow", &["channelId", "id", "allow", "answers"]),
     ("images.read", &["path", "maxPx"]),
+    ("artifacts.list", &["projectId"]),
+    ("artifacts.read", &["path"]),
+    ("artifacts.preview", &["path", "dark"]),
+    // Of an artifact only, whose chat does not matter.
+    ("files.page", &["path", "page", "width"]),
+    ("files.part", &["path", "offset"]),
     ("tasks.diff", &["channelId", "taskId"]),
     ("dictation.transcribe", &["audio"]),
     ("dictation.feed", &["id", "audio", "end"]),
@@ -62,7 +68,7 @@ const METHODS: &[(&str, &[&str])] = &[
 
 /// The events a phone hears.
 const EVENTS: &[&str] =
-    &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "skills", "stream"];
+    &["snapshot", "settings", "channel", "message", "messageremoved", "activity", "context", "step", "task", "automations", "artifacts", "skills", "stream"];
 
 /// The fields of a snapshot a phone is sent as they are, and those it is sent empty.
 const SNAPSHOT_KEPT: &[&str] = &[
@@ -199,6 +205,13 @@ pub async fn narrow(engine: &Arc<Engine>, method: &str, params: &Value) -> Resul
         // A null model is the chat's team, not a param left out.
         "automations.set" if params.get("model").is_some_and(Value::is_null) => {
             kept.insert("model".to_owned(), Value::Null);
+        }
+        // No file of the computer's but one kept as an artifact.
+        "files.page" | "files.part" => {
+            if !kept.get("path").and_then(Value::as_str).is_some_and(|path| engine.holds_artifact(path)) {
+                return Err(REFUSED.to_owned());
+            }
+            kept.insert("channelId".to_owned(), json!(""));
         }
         // Nothing but the settings listed: a change of none of them is no change.
         "settings.set" => {
@@ -440,7 +453,7 @@ mod tests {
             "providers.install",
             "browse",
             "files.read",
-            "files.page",
+            "artifacts.remove",
             "tasks.apply",
             "tasks.push",
             "channels.clear",
@@ -501,6 +514,27 @@ mod tests {
             serde_json::from_str::<Value>(&answer("tasks.diff", long)).unwrap(),
             json!({"id": 9, "ok": false, "error": "That answer is too long to send to a phone."})
         );
+    }
+
+    /// A phone looks at artifacts, and reaches no other file through them.
+    #[tokio::test]
+    async fn a_phone_reads_artifacts_and_no_other_file() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::start(data.path(), false).unwrap();
+        let file = |path: &str| {
+            let path = data.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            path.display().to_string()
+        };
+        let (kept, other) = (file("artifacts/p/a/Film.mp4"), file("images/c/film.mp4"));
+        let asked = |path: &str| json!({"channelId": "c", "path": path, "offset": 0});
+        assert_eq!(narrow(&engine, "files.part", &asked(&kept)).await, Ok(json!({"channelId": "", "path": kept, "offset": 0})));
+        for method in ["files.part", "files.page"] {
+            assert_eq!(narrow(&engine, method, &asked(&other)).await, Err(REFUSED.to_owned()));
+        }
+        assert!(allowed("artifacts.list") && allowed("artifacts.read") && allowed("artifacts.preview"));
+        assert!(engine.call("artifacts.read", &json!({"path": other})).await.is_err());
     }
 
     /// A phone answers what an agent's CLI asks, its questions too, with what the person chose — never Always.

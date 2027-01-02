@@ -17,8 +17,10 @@ export type Dialog =
 /** What is looked at over the window; what belongs to a chat only while that chat is open. */
 export type Viewer =
   | {kind: 'file'; chatId: string; path: string}
-  /** A file as it was handed over, a skill's or an artifact's; `link`, where it is on claude.ai; `from`, its card. */
-  | {kind: 'given'; file: FileView; link?: string; from?: Rect}
+  /** A skill's file as it was handed over. */
+  | {kind: 'given'; file: FileView}
+  /** `from` is its card. */
+  | {kind: 'artifact'; artifact: Artifact; from: Rect}
   | {kind: 'browser' | 'computer'; chatId: string; id: string};
 
 export type MenuOwner = 'sidebar' | 'rail' | 'chats' | 'composer';

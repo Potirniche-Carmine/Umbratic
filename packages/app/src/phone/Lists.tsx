@@ -82,10 +82,10 @@ export function seatName(seat: Pick<Seat, 'provider' | 'model'>, providers: Prov
 
 /** A project: its Notes, its Archived chats, its team chats, and its Direct Messages models (configured in Settings). */
 export const ProjectScreen = memo(function ProjectScreen({
-  project, channels, providers, settings, onOpen, onNotes, onArchived, onNewChat, onOpenDmModel, onManageDms, onChatMenu,
+  project, channels, providers, settings, onOpen, onNotes, onArtifacts, onArchived, onNewChat, onOpenDmModel, onManageDms, onChatMenu,
 }: {
   project: Project; channels: Channel[] | undefined; providers: Provider[]; settings: Settings;
-  onOpen: (channel: Channel) => void; onNotes: () => void; onArchived?: () => void; onNewChat: () => void;
+  onOpen: (channel: Channel) => void; onNotes: () => void; onArtifacts: () => void; onArchived?: () => void; onNewChat: () => void;
   onOpenDmModel: (seat: Seat) => void; onManageDms?: () => void; onChatMenu?: (channel: Channel) => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
@@ -111,6 +111,10 @@ export const ProjectScreen = memo(function ProjectScreen({
       <Row label="Notes" onPress={onNotes}>
         <View style={styles.face}><Icon name="notes" size={18} color={colors.muted} /></View>
         <Text numberOfLines={1} style={[styles.name, styles.grow]}>Notes</Text>
+      </Row>
+      <Row label="Artifacts" onPress={onArtifacts}>
+        <View style={styles.face}><Icon name="shapes" size={18} color={colors.muted} /></View>
+        <Text numberOfLines={1} style={[styles.name, styles.grow]}>Artifacts</Text>
       </Row>
       {onArchived ? <Row label="Archived" onPress={onArchived}>
         <View style={styles.face}><Icon name="archive" size={18} color={colors.muted} /></View>

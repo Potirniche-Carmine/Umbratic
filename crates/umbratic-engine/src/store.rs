@@ -607,6 +607,8 @@ impl Store {
             .unwrap_or_default();
         let set_aside = last_set_aside(&self.data_dir.join("backups"));
         let mut removed = 0usize;
+        // Up to 0.5.5, pages read from the person's Claude account were kept here.
+        remove_own_folder(&self.data_dir.join("artifacts"), &self.data_dir.join("artifacts/claude"));
         // `tmp` holds the temporary folders of sandboxed turns (`sandbox.rs`), named for no channel: one left by an engine
         // that stopped is old.
         for sub in ["images", "worktrees", "scratch", "automations", "tmp"] {

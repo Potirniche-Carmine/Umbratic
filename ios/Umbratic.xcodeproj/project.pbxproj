@@ -16,6 +16,7 @@
 		1E0500000000000000000011 /* UMKeychain.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000012 /* UMKeychain.mm */; };
 		1E0500000000000000000013 /* UMScanner.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000014 /* UMScanner.mm */; };
 		1E0500000000000000000015 /* UMPhotoPicker.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000016 /* UMPhotoPicker.mm */; };
+		1E0500000000000000000030 /* UMPageView.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000031 /* UMPageView.mm */; };
 		1E0500000000000000000028 /* UMAudioRecorder.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E0500000000000000000029 /* UMAudioRecorder.mm */; };
 		1E050000000000000000002A /* UMNotifications.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E050000000000000000002B /* UMNotifications.mm */; };
 		1E050000000000000000002C /* UMPreferences.mm in Sources */ = {isa = PBXBuildFile; fileRef = 1E050000000000000000002D /* UMPreferences.mm */; };
@@ -34,6 +35,7 @@
 		1E0500000000000000000012 /* UMKeychain.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMKeychain.mm; path = ../native/ios/UMKeychain.mm; sourceTree = "<group>"; };
 		1E0500000000000000000014 /* UMScanner.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMScanner.mm; path = ../native/ios/UMScanner.mm; sourceTree = "<group>"; };
 		1E0500000000000000000016 /* UMPhotoPicker.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMPhotoPicker.mm; path = ../native/ios/UMPhotoPicker.mm; sourceTree = "<group>"; };
+		1E0500000000000000000031 /* UMPageView.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMPageView.mm; path = ../native/shared/UMPageView.mm; sourceTree = "<group>"; };
 		1E0500000000000000000017 /* Umbratic.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Umbratic.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1E0500000000000000000029 /* UMAudioRecorder.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMAudioRecorder.mm; path = ../native/ios/UMAudioRecorder.mm; sourceTree = "<group>"; };
 		1E050000000000000000002B /* UMNotifications.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = UMNotifications.mm; path = ../native/ios/UMNotifications.mm; sourceTree = "<group>"; };
@@ -90,6 +92,7 @@
 				1E0500000000000000000012 /* UMKeychain.mm */,
 				1E0500000000000000000014 /* UMScanner.mm */,
 				1E0500000000000000000016 /* UMPhotoPicker.mm */,
+				1E0500000000000000000031 /* UMPageView.mm */,
 				1E0500000000000000000029 /* UMAudioRecorder.mm */,
 				1E050000000000000000002B /* UMNotifications.mm */,
 				1E050000000000000000002D /* UMPreferences.mm */,
@@ -277,6 +280,7 @@
 				1E0500000000000000000011 /* UMKeychain.mm in Sources */,
 				1E0500000000000000000013 /* UMScanner.mm in Sources */,
 				1E0500000000000000000015 /* UMPhotoPicker.mm in Sources */,
+				1E0500000000000000000030 /* UMPageView.mm in Sources */,
 				1E0500000000000000000028 /* UMAudioRecorder.mm in Sources */,
 				1E050000000000000000002A /* UMNotifications.mm in Sources */,
 				1E050000000000000000002C /* UMPreferences.mm in Sources */,
@@ -315,6 +319,8 @@
 					AVFoundation,
 					"-framework",
 					PhotosUI,
+					"-framework",
+					WebKit,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app.ios;
 				PRODUCT_NAME = Umbratic;
@@ -353,6 +359,8 @@
 					AVFoundation,
 					"-framework",
 					PhotosUI,
+					"-framework",
+					WebKit,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = ai.umbratic.app.ios;
 				PRODUCT_NAME = Umbratic;

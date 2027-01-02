@@ -3,9 +3,9 @@ import {Animated, ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, ty
 import {mono} from './colors';
 import {Button, CopyButton, Hoverable, IconButton, Segmented, SwapIcon, Tip} from './controls';
 import {useEscape} from './escape';
-import {isVideo, previewKind, parseDelimited, svgDataUrl} from './documents';
-import {canShowPage, HtmlPreview, MarkdownPreview, PdfPages, PictureView, SectionsView, TableView, VideoView} from './DocumentViews';
-import {canOpenDocument, copyText, noFocusRing, openDocument, openLink, web} from './host';
+import {isVideo, previewKind, parseDelimited} from './documents';
+import {canShowPage, FileContent, HtmlPreview} from './DocumentViews';
+import {canOpenDocument, copyText, noFocusRing, openDocument, web} from './host';
 import {Icon} from './Icon';
 import {Backdrop} from './Menu';
 import {Appear, DURATION, EASE_OUT, FadeBackdrop, NATIVE_DRIVER, SPRING} from './motion';
@@ -81,7 +81,7 @@ function rowAt(offsets: Float64Array, y: number): number {
   return lo;
 }
 
-type FileViewerProps = {
+export type FileViewerProps = {
   /** The channel whose folder the file is in. */
   channelId: string;
   reference: string;
@@ -92,8 +92,8 @@ type FileViewerProps = {
   here: boolean;
   onOpenFile?: (path: string) => void;
   directFile?: FileView;
-  /** Where the file is on claude.ai, opened by a button in place of its path. */
-  link?: string;
+  /** An artifact's title, in place of its file's name and path: where it is kept says nothing to the person. */
+  title?: string;
   /** What was pressed to open it, which it grows out of and goes back to. */
   from?: Rect;
   onClose: () => void;
@@ -314,7 +314,7 @@ function FileViewerHeader({p, file, m, wrap, onMode, onToggleWrap, onClose}: {
   onMode: (source: boolean) => void; onToggleWrap: () => void; onClose: () => void;
 }) {
   const {colors} = useTheme(); const styles = useStyles();
-  const {link, here} = p;
+  const {title, here} = p;
   const {shown, kind, hasPreview, showSource, preview, titleName, relPath, lineBadge} = m;
   const [pathCopied, setPathCopied] = useState(false);
   useEffect(() => {
@@ -323,7 +323,7 @@ function FileViewerHeader({p, file, m, wrap, onMode, onToggleWrap, onClose}: {
     return () => clearTimeout(done);
   }, [pathCopied]);
   const isText = !!file && !file.binary && !shown;
-  const showOpen = !link && canOpenDocument && here && !!file && (Boolean(shown ?? kind) || /\.zip$/i.test(file.name));
+  const showOpen = canOpenDocument && here && !!file && (Boolean(shown ?? kind) || /\.zip$/i.test(file.name));
   const meta = shown?.kind === 'pdf' ? `${shown.pageTotal} ${shown.pageTotal === 1 ? 'page' : 'pages'}`
     : file?.binary || shown || preview ? null : LANGUAGE_LABELS[detectLanguage(file?.name ?? relPath)];
   return <View style={styles.header}>
@@ -333,7 +333,7 @@ function FileViewerHeader({p, file, m, wrap, onMode, onToggleWrap, onClose}: {
         {lineBadge ? <View style={styles.lineTag}><Text selectable={false} style={styles.lineTagText}>{lineBadge}</Text></View> : null}
         {meta ? <Text selectable={false} style={styles.meta}>{meta}</Text> : null}
       </View>
-      {relPath !== titleName && !link ? <Hoverable press={0.98} accessibilityRole="button" accessibilityLabel={pathCopied ? 'Path copied' : `Copy path: ${relPath}`}
+      {relPath !== titleName && !title ? <Hoverable press={0.98} accessibilityRole="button" accessibilityLabel={pathCopied ? 'Path copied' : `Copy path: ${relPath}`}
         onPress={() => { copyText(relPath); setPathCopied(true); }} style={({hovered}) => [styles.path, hovered && {backgroundColor: colors.fill}]}>
         {({hovered}) => <>
           <Text selectable={false} numberOfLines={1} ellipsizeMode="middle" style={[styles.filePath, (hovered || pathCopied) && {color: colors.secondary}]}>{relPath}</Text>
@@ -346,8 +346,7 @@ function FileViewerHeader({p, file, m, wrap, onMode, onToggleWrap, onClose}: {
         onChange={mode => onMode(mode === 'source')} /> : null}
       {isText && !preview ? <Tip text="Wrap lines"><IconButton icon="textWrap" label="Wrap lines" size={15} active={wrap} onPress={onToggleWrap} style={styles.tool} /></Tip> : null}
       {isText ? <CopyButton label="Copy" onCopy={() => copyText(file.content)} style={styles.tool} /> : null}
-      {link ? <Button label="Open on claude.ai" icon="external" onPress={() => openLink(link)} style={styles.open} />
-        : showOpen ? <Button label="Open" icon="external" onPress={() => openDocument(file.path)} style={styles.open} /> : null}
+      {showOpen ? <Button label="Open" icon="external" onPress={() => openDocument(file.path)} style={styles.open} /> : null}
       <View style={styles.divider} />
       <IconButton icon="close" label="Close file viewer" onPress={onClose} style={styles.tool} />
     </View>
@@ -453,20 +452,9 @@ function LoadedBody({p, file, m, table, wrap, size, onLayout}: BodyProps & {tabl
   const drawPage = useCallback((page: number, width: number) => loadPage(channelId, file.path, page, width), [loadPage, channelId, file.path]);
   const readPart = useCallback((offset: number) => loadPart(channelId, file.path, offset), [loadPart, channelId, file.path]);
   const {shown, preview, pagePath} = m;
-  if (shown) {
-    if (shown.kind === 'none') return <StateBox text={shown.message ?? ''} />;
-    return <View key="document" style={styles.body} onLayout={onLayout}>
-      {shown.kind === 'pdf' ? <PdfPages key={file.path} view={shown} size={size} load={drawPage} cacheKey={`${file.path}:${file.size}`} />
-        : shown.kind === 'image' && shown.url ? <PictureView uri={shown.url} size={size} />
-        : shown.kind === 'video' ? <VideoView key={file.path} name={file.name} size={file.size} load={readPart} />
-        : <SectionsView key={file.path} view={shown} width={size.width} />}
-    </View>;
-  }
-  if (preview && !pagePath) {
-    return <View key="preview" style={styles.body} onLayout={onLayout}>
-      {preview === 'markdown' ? <MarkdownPreview body={file.content} onOpenFile={p.onOpenFile} />
-        : preview === 'svg' ? <PictureView uri={svgDataUrl(file.content)} size={size} />
-        : table ? <TableView rows={table.rows} width={size.width} /> : null}
+  if (shown || (preview && !pagePath)) {
+    return <View key={shown ? 'document' : 'preview'} style={styles.body} onLayout={onLayout}>
+      <FileContent file={file} preview={preview} table={table} size={size} drawPage={drawPage} readPart={readPart} onOpenFile={p.onOpenFile} />
     </View>;
   }
   if (file.binary) return <StateBox text="This file cannot be shown here." />;
@@ -507,7 +495,8 @@ function FileViewerSheet(p: FileViewerProps) {
     return () => { active = false; };
   }, [channelId, parsed.path, load, directFile]);
 
-  const m = fileMeta(file, reference, parsed, chosen);
+  const read = fileMeta(file, reference, parsed, chosen);
+  const m = {...read, titleName: p.title ?? read.titleName};
   const {shown, kind, hasPreview, preview, pagePath, titleName} = m;
   // A page once shown stays behind its source, so that going back to it does not start it again.
   if (preview && pagePath && pageShown !== pagePath) setPageShown(pagePath);
@@ -517,8 +506,9 @@ function FileViewerSheet(p: FileViewerProps) {
     setBodySize(prev => (prev.width === width && prev.height === height ? prev : {width, height}));
   };
   // A page was made to be looked at in a window, and gets most of this one; what is read stays narrow.
-  // A video gets a widescreen one, known from its name so that the window does not change once it is read.
-  const {cardWidth, cardHeight, origin} = viewerFrame(viewport, hasPreview && kind === 'html', isVideo(parsed.path), from);
+  // A video gets a widescreen one. Both are known from the name, so that the window does not change once it is read.
+  const asPage = file ? hasPreview && kind === 'html' : canShowPage && previewKind(parsed.path) === 'html';
+  const {cardWidth, cardHeight, origin} = viewerFrame(viewport, asPage, isVideo(parsed.path), from);
   const size = {width: bodySize.width || cardWidth, height: bodySize.height || Math.max(240, cardHeight - 54)};
 
   return <>

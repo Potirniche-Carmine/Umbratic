@@ -1,4 +1,4 @@
-//! Ahead-of-time preview thumbnails for artifacts and Claude account pages.
+//! Ahead-of-time preview thumbnails for artifacts.
 //!
 //! Previews are stored beside each artifact as `.preview-light.<ext>` or `.preview-dark.<ext>` and reused while newer
 //! than the artifact file. At most two renders run at once, concurrent requests for the same file and theme share one
@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::artifacts::{b64_decode, data_url, modified_nanos, write_atomic, Inflight};
-use crate::model::{Artifact, Browser, ClaudeArtifact, Theme};
+use crate::model::{Artifact, Browser, Theme};
 use crate::providers::{browser_program, chromium_in, playwright_browsers};
 
 const PREVIEW_PREFIX: &str = ".preview-";
@@ -29,7 +29,6 @@ const WINDOW_HEIGHT: u32 = 800;
 const OUT_WIDTH: u32 = 640;
 const OUT_HEIGHT: u32 = 400;
 const MAX_CONCURRENT: usize = 2;
-const MAX_CLAUDE_WARM: usize = 12;
 const RENDER_LIMIT: Duration = Duration::from_secs(15);
 const CDP_START_LIMIT: Duration = Duration::from_secs(5);
 const CDP_LOAD_LIMIT: Duration = Duration::from_secs(4);
@@ -455,46 +454,6 @@ pub fn warm_project(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<Artif
     });
 }
 
-pub fn newest_pages(items: Vec<ClaudeArtifact>) -> Vec<ClaudeArtifact> {
-    let mut pages: Vec<ClaudeArtifact> = items.into_iter().filter(|item| item.page).collect();
-    pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    pages.truncate(MAX_CLAUDE_WARM);
-    pages
-}
-
-pub fn warm_claude<F, Fut>(previews: Arc<Previews>, data_dir: PathBuf, items: Vec<ClaudeArtifact>, themes: Vec<bool>, read: F)
-where
-    F: Fn(String, String) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<PathBuf, String>> + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut todo = newest_pages(items);
-        todo.retain(|item| !crate::artifacts::claude_has_version(&data_dir, &item.url, &item.updated_at));
-        let stopped = AtomicBool::new(false);
-        let (previews, data_dir, themes, read, stopped) = (&previews, &data_dir, &themes, &read, &stopped);
-        futures_util::stream::iter(todo)
-            .for_each_concurrent(MAX_CONCURRENT, |item| async move {
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                let file = match read(item.url.clone(), item.updated_at).await {
-                    Ok(file) => file,
-                    Err(error) => {
-                        crate::log_debug!("previews", "claude artifact prefetch failed for {}: {error}", item.url);
-                        if crate::artifacts::is_claude_unreachable(&error) {
-                            stopped.store(true, Ordering::Release);
-                        }
-                        return;
-                    }
-                };
-                for &dark in themes {
-                    let _ = previews.render(data_dir, &file, dark).await;
-                }
-            })
-            .await;
-    });
-}
-
 pub fn find_browser() -> Option<PathBuf> {
     browser_program(Browser::Chrome).or_else(|| browser_program(Browser::Edge)).or_else(|| chromium_in(&playwright_browsers()))
 }
@@ -505,6 +464,7 @@ fn extension_of(path: &Path) -> Option<String> {
 
 fn supported(path: &Path) -> bool {
     extension_of(path).is_some_and(|ext| matches!(ext.as_str(), "html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf"))
+        || crate::videos::is_video(path)
 }
 
 fn cache_path(source: &Path, dark: bool, ext: &str) -> PathBuf {
@@ -576,6 +536,18 @@ async fn render_source(pool: &BrowserPool, data_dir: &Path, source: &Path, dark:
                     None
                 }
             }
+        }
+        _ if crate::videos::is_video(source) => {
+            let source = source.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let scratch = ScratchDir::new()?;
+                let still = scratch.path().join("still.jpg");
+                let bytes = crate::videos::make_still(&source, &still).then(|| std::fs::read(&still).ok())??;
+                Some(crate::images::thumbnail(&bytes, "image/jpeg", OUT_WIDTH).unwrap_or((bytes, "image/jpeg")))
+            })
+            .await
+            .ok()
+            .flatten()
         }
         _ => None,
     }
@@ -801,20 +773,6 @@ mod tests {
         assert!(r1.is_some());
         assert_eq!(r1, r2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn only_the_newest_pages_of_the_claude_account_are_read_ahead() {
-        let item = |day: usize, page| ClaudeArtifact {
-            title: String::new(),
-            url: format!("u{day}"),
-            updated_at: format!("2026-12-{day:02}T00:00:00Z"),
-            page,
-            kind: String::new(),
-        };
-        let newest = newest_pages((1..=20).map(|day| item(day, day != 20)).collect());
-        assert_eq!(newest.len(), MAX_CLAUDE_WARM);
-        assert_eq!((newest[0].url.as_str(), newest[11].url.as_str()), ("u19", "u8"));
     }
 
     #[tokio::test]

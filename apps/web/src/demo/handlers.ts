@@ -110,8 +110,6 @@ function miscHandlers(core: DemoCore): Handlers {
     'artifacts.list': () => [],
     'artifacts.preview': noop,
     'artifacts.remove': noop,
-    'artifacts.claude': () => ({at: null, items: []}),
-    'artifacts.claudePreview': noop,
     'settings.set': (params: Partial<Settings>) => {
       const chosen = core.settings.browser.chosen;
       core.settings = {...core.settings, ...params};

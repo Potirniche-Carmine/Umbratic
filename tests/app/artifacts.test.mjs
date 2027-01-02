@@ -1,35 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {cardGrid, newestFirst, pageOf, Previews, stale, STALE_AFTER} from '../../packages/app/src/artifacts.ts';
+import {cardGrid, Previews, versionOf} from '../../packages/app/src/artifacts.ts';
 
-test('a project’s artifacts and a Claude account’s make one kind of list, the last changed first', () => {
-  const mine = {id: 'a', projectId: 'p', channelId: 'c', title: 'Sales', path: '/x/Sales.html', provider: 'codex', createdAt: 1, updatedAt: 5};
-  assert.deepEqual(newestFirst([mine, {...mine, id: 'b', updatedAt: 9}]).map(item => item.key), ['b', 'a']);
-  const [page, doc] = newestFirst([
-    {title: 'Plan', url: 'https://claude.ai/artifact/d', updatedAt: '2026-08-01T00:00:00Z', page: false, kind: 'Docs'},
-    {title: 'Cinder', url: 'https://claude.ai/artifact/c', updatedAt: '2026-08-31T00:00:00Z', page: true, kind: 'web page'},
-  ]);
-  assert.deepEqual([page.title, page.page, page.kind, page.artifact, doc.page, doc.kind], ['Cinder', true, 'web page', undefined, false, 'Docs']);
-  assert.equal(page.version, '2026-08-31T00:00:00Z');
-  assert.equal(newestFirst([{title: 'x', url: 'u', updatedAt: '', page: true, kind: ''}])[0].at, 0);
-});
-
-test('the Claude account is asked again only when its list is old', () => {
-  assert.ok(stale({at: null, items: []}, 0));
-  assert.ok(!stale({at: 1000, items: []}, 1000 + STALE_AFTER));
-  assert.ok(stale({at: 1000, items: []}, 1001 + STALE_AFTER));
-});
-
-test('an artifact shows under its title and keeps its kind', () => {
-  const file = {path: '/d/20260831.html', relativePath: '20260831.html', name: '20260831.html', content: '', lines: 0, truncated: false, binary: false, size: 0};
-  assert.equal(pageOf(file, 'Cinder').name, 'Cinder.html');
-  assert.equal(pageOf(file, 'Cinder').relativePath, 'Cinder.html');
+test('each version of an artifact is its own', () => {
+  const artifact = {id: 'a', projectId: 'p', channelId: 'c', title: 'Sales', path: '/x/Sales.html', provider: 'codex', createdAt: 1, updatedAt: 5};
+  assert.equal(versionOf(artifact), '/x/Sales.html@5');
+  assert.notEqual(versionOf(artifact), versionOf({...artifact, updatedAt: 6}));
 });
 
 test('cards fill the width they have', () => {
   assert.deepEqual(cardGrid(1080), {columns: 4, card: 255});
   assert.deepEqual(cardGrid(620), {columns: 2, card: 300});
   assert.deepEqual(cardGrid(200), {columns: 1, card: 200});
+  assert.deepEqual(cardGrid(358, 150), {columns: 2, card: 169});
 });
 
 test('a preview is asked for once, six at a time, and kept; one that failed is asked again', async () => {

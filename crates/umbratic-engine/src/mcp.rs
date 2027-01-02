@@ -928,7 +928,7 @@ fn peer_tools() -> Vec<Value> {
         }),
         json!({
             "name": "umbratic_save_artifact",
-            "description": "Keep a file you made as an artifact: the person sees it under Artifacts in this project, drawn as a page, document or picture. An .html file must hold everything it needs (styles, scripts, pictures as data: URLs), since nothing beside it is kept. Also .md, .svg, .png, .jpg, .gif, .webp, .pdf, .csv, .docx and .pptx, at most 16 MB.",
+            "description": "Keep a file you made as an artifact: the person sees it under Artifacts in this project, drawn as a page, document or picture. An .html file must hold everything it needs (styles, scripts, pictures as data: URLs), since nothing beside it is kept. Also .md, .svg, .png, .jpg, .gif, .webp, .pdf, .csv, .docx and .pptx, at most 16 MB, and a video as its own .mp4, .mov or .webm, at most 64 MB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
